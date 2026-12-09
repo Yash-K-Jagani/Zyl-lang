@@ -1,8 +1,11 @@
 # Phase 1 progress
 
 **Started:** 2026-12-09
-**Status:** implementation complete; gate pending the first CI run on Windows and Linux.
-**Measurement:** 100 diagnostic cases in 18.4 ms (in-process, Windows debug).
+**Status:** complete. Gate green on Windows and Linux.
+**Commits:** `cf40ae1` (implementation), `5138142` (gate run 48290902740).
+**Measurement:** 100 diagnostic cases in 18.4 ms (in-process, Windows debug);
+34.2 ms on a cold incremental rebuild. Linux run in WSL: workspace tests green,
+`doctor` reports LLVM 23.1.8 linked in process.
 
 ## Done
 
@@ -41,9 +44,6 @@
 
 ## Open
 
-- First CI run on both operating systems. The Windows job uses the runner's
-  LLVM install and fails loudly if its major is not 23; the Linux job installs
-  `llvm-23-dev` from apt.llvm.org.
 - Full uninstall-proof LLVM bundling is a Phase 13 installer job. Phase 1 proves
   in-process linking and that no LLVM executable is needed at runtime.
 - `zyl check` still rejects every non-empty file; the lexer and parser are
@@ -51,6 +51,5 @@
 
 ## Next
 
-Phase 2 Task 1: the lexer, with the 30 lexer cases replacing the placeholder
-spine cases. Do not start Phase 2 until the Phase 1 gate's CI run is green and
-its commit hash is recorded.
+Phase 2: lexer, lossless tree, parser, recovery, formatter. The lexer is the
+first slice and has landed.
