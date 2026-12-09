@@ -54,6 +54,9 @@ version = "0.1.0"
 [[package]]
 name = "zyl-lexer"
 version = "0.1.0"
+dependencies = [
+ "zyl-common",
+]
 
 [[package]]
 name = "zyl-lsp"
@@ -70,6 +73,10 @@ version = "0.1.0"
 [[package]]
 name = "zyl-parser"
 version = "0.1.0"
+dependencies = [
+ "zyl-common",
+ "zyl-lexer",
+]
 
 [[package]]
 name = "zyl-query"

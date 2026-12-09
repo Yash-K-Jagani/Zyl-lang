@@ -10,6 +10,7 @@ license = "MIT"
 [workspace.dependencies]
 zyl-common = { path = "crates/zyl-common" }
 zyl-codegen = { path = "crates/zyl-codegen" }
+zyl-lexer = { path = "crates/zyl-lexer" }
 unicode-width = "0.2"
 
 [profile.release]
