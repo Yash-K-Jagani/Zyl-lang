@@ -1,0 +1,10 @@
+error[E1005]: `f` is already defined in this module
+  --> input.zyl:2:4
+  |
+1 | fn f() -> int { 1 }
+  |    ^ first defined here
+  |
+2 | fn f() -> int { 2 }
+  |    ^ duplicate definition
+  |
+  = help: rename one of the definitions

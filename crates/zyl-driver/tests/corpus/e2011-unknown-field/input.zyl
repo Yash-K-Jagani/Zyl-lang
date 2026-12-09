@@ -1,0 +1,4 @@
+struct S { x: int }
+fn f(s: S) -> int {
+    s.y
+}

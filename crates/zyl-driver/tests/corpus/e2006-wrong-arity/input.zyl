@@ -1,0 +1,4 @@
+fn g(a: int) -> int { a }
+fn f() -> int {
+    g(1, 2)
+}

@@ -1,0 +1,5 @@
+warning[E8005]: `_` arm hides future variants
+  --> input.zyl:5:9
+  |
+5 |         _ => 2,
+  |         ^ here

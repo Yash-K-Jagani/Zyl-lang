@@ -1,0 +1,5 @@
+error[E0001]: expected an expression, found `;`
+  --> input.zyl:2:13
+  |
+2 |     let x = ;
+  |             ^ here

@@ -1,0 +1,7 @@
+error[E7003]: glob imports are not allowed
+  --> input.zyl:1:18
+  |
+1 | import crate::a::*;
+  |                  ^ import each name explicitly
+  |
+  = help: write `import crate::a::{X, y};` with the names you use

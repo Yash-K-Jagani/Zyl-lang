@@ -1,0 +1,7 @@
+error[E2008]: cannot assign to `x`: it is not declared `mut`
+  --> input.zyl:3:5
+  |
+3 |     x = 2;
+  |     ^ immutable binding
+  |
+  = help: declare it with `let mut` to assign to it

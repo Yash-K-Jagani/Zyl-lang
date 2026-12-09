@@ -1,0 +1,5 @@
+error[E2016]: `main` must return `()` or `Result<(), E>`, found `int`
+  --> input.zyl:1:4
+  |
+1 | fn main() -> int {
+  |    ^^^^ invalid `main` signature

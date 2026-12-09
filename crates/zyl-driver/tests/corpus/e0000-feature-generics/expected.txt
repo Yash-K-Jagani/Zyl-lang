@@ -1,0 +1,7 @@
+error[E0000]: `generics` is not enabled in this build
+  --> input.zyl:1:5
+  |
+1 | fn f<T>(x: T) -> T {
+  |     ^^^ arrives in a later phase
+  |
+  = help: traits, generics and `dyn` land in Phase 6

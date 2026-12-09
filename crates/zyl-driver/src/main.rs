@@ -58,29 +58,27 @@ fn cmd_doctor(args: &[String]) -> i32 {
 
 fn cmd_check(args: &[String]) -> i32 {
     let mut json = false;
-    let mut path: Option<PathBuf> = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
             other if other.starts_with('-') => {
                 return usage_error(&format!("`check` does not take `{other}`"));
             }
-            other => {
-                if path.is_some() {
-                    return usage_error("`check` takes exactly one file");
-                }
-                path = Some(PathBuf::from(other));
-            }
+            other => paths.push(PathBuf::from(other)),
         }
     }
-    let Some(path) = path else {
-        return usage_error("`check` takes exactly one file");
-    };
+    if paths.is_empty() {
+        return usage_error("`check` takes at least one file");
+    }
 
-    let display = path.display().to_string();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) => {
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    for path in &paths {
+        let display = path.display().to_string();
+        if !path.is_dir()
+            && let Err(error) = std::fs::read_to_string(path)
+        {
             let mut map = SourceMap::new();
             let file = map.add(display.clone(), "");
             let diagnostic = Diagnostic::error(
@@ -89,20 +87,32 @@ fn cmd_check(args: &[String]) -> i32 {
                 Span::empty(file, 0),
             );
             emit(&map, &[diagnostic], json);
-            return exit::DIAGNOSTICS;
+            errors += 1;
+            continue;
         }
-    };
-
-    let (map, diagnostics) = check::check_source(&display, &text);
-    if diagnostics.is_empty() {
-        if !json {
-            println!("checked 1 file, 0 errors");
+        let (map, diagnostics) = check::check_path(path);
+        for diagnostic in &diagnostics {
+            if diagnostic.is_error() {
+                errors += 1;
+            } else {
+                warnings += 1;
+            }
         }
-        return exit::OK;
+        if !diagnostics.is_empty() {
+            emit(&map, &diagnostics, json);
+        }
     }
 
-    emit(&map, &diagnostics, json);
-    if diagnostics.iter().any(Diagnostic::is_error) {
+    if errors == 0 && !json {
+        let noun = if paths.len() == 1 { "file" } else { "files" };
+        println!(
+            "checked {} {}, 0 errors, {} warnings",
+            paths.len(),
+            noun,
+            warnings
+        );
+    }
+    if errors > 0 {
         exit::DIAGNOSTICS
     } else {
         exit::OK
@@ -197,7 +207,7 @@ fn print_usage() {
 
 usage:
   zyl doctor [--json]
-  zyl check <file> [--json]
+  zyl check <file>... [--json]
   zyl fmt <file> [--check] [--stdout]
   zyl run <file>
   zyl build <file> [-o <path>]",

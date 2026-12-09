@@ -1,0 +1,7 @@
+error[E2001]: integer literal is out of range for `u8` (0..=255)
+  --> input.zyl:2:17
+  |
+2 |     let x: u8 = 300;
+  |                 ^^^ out of range
+  |
+  = help: choose a value in range, or a wider integer type

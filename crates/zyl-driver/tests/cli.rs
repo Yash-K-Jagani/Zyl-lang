@@ -33,7 +33,7 @@ fn doctor_json_is_one_line() {
 }
 
 #[test]
-fn check_empty_file_is_e0001_and_exit_one() {
+fn check_empty_file_is_a_valid_empty_module() {
     let dir = tempdir();
     let file = dir.join("empty.zyl");
     std::fs::write(&file, "").unwrap();
@@ -44,9 +44,8 @@ fn check_empty_file_is_e0001_and_exit_one() {
         .output()
         .expect("run zyl check");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(stdout.starts_with("error[E0001]: unexpected end of file"));
-    assert!(stdout.contains("--> empty.zyl:1:1"));
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert_eq!(stdout.trim(), "checked 1 file, 0 errors, 0 warnings");
 }
 
 #[test]
@@ -86,16 +85,41 @@ fn invalid_utf8_is_a_diagnostic_not_a_panic() {
 #[test]
 fn check_json_is_one_object_per_line() {
     let dir = tempdir();
-    std::fs::write(dir.join("empty.zyl"), "").unwrap();
+    std::fs::write(dir.join("bad.zyl"), "fn f() -> int { missing }\n").unwrap();
 
     let output = zyl()
         .current_dir(&dir)
-        .args(["check", "empty.zyl", "--json"])
+        .args(["check", "bad.zyl", "--json"])
         .output()
         .expect("run zyl check --json");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.lines().count(), 1);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
     assert!(stdout.starts_with('{') && stdout.trim_end().ends_with('}'));
+    assert!(stdout.contains("\"code\":\"E1002\""), "{stdout}");
+}
+
+#[test]
+fn check_multiple_files_and_warning_count() {
+    let dir = tempdir();
+    std::fs::write(dir.join("a.zyl"), "fn a() -> int { 1 }\n").unwrap();
+    std::fs::write(
+        dir.join("b.zyl"),
+        "enum E { A, B }\nfn b(e: E) -> int { match e { E::A => 1, _ => 2 } }\n",
+    )
+    .unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["check", "a.zyl", "b.zyl"])
+        .output()
+        .expect("run zyl check on two files");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains("checked 2 files, 0 errors, 1 warnings"),
+        "{stdout}"
+    );
 }
 
 #[test]

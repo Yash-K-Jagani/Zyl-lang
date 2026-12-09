@@ -1,0 +1,7 @@
+error[E8001]: non-exhaustive match: missing `E::C`
+  --> input.zyl:3:5
+  |
+3 |     match e {
+  |     ^^^^^^^^^ non-exhaustive match
+  |
+  = help: add an arm for each missing case, or a `_` arm

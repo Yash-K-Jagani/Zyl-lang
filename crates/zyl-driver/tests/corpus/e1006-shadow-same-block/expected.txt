@@ -1,0 +1,10 @@
+error[E1006]: `x` is already defined in this block
+  --> input.zyl:3:9
+  |
+2 |     let x = 1;
+  |         ^ first defined here
+  |
+3 |     let x = 2;
+  |         ^ shadowing in the same block
+  |
+  = help: rename one binding, or move it to a nested block

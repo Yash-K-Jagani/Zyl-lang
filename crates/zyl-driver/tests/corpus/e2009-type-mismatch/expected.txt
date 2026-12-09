@@ -1,0 +1,5 @@
+error[E2009]: expected `float`, found `int`
+  --> input.zyl:2:20
+  |
+2 |     let x: float = 1;
+  |                    ^ here

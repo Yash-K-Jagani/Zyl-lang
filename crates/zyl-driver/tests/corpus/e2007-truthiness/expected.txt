@@ -1,0 +1,7 @@
+error[E2007]: expected `bool` in a `if` condition, found `int`
+  --> input.zyl:2:7
+  |
+2 |     if n { 1 } else { 0 }
+  |       ^^ conditions are `bool` (no truthiness)
+  |
+  = help: compare explicitly, e.g. `x != 0`

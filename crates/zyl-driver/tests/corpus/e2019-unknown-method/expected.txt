@@ -1,0 +1,5 @@
+error[E2019]: no method `missing` on `S`
+  --> input.zyl:3:7
+  |
+3 |     s.missing()
+  |       ^^^^^^^ unknown method

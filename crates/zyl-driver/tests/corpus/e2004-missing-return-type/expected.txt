@@ -1,0 +1,7 @@
+error[E2004]: every function signature needs an explicit return type
+  --> input.zyl:1:4
+  |
+1 | fn f() {
+  |    ^ missing `-> T`
+  |
+  = help: write `-> ()` if the function returns nothing

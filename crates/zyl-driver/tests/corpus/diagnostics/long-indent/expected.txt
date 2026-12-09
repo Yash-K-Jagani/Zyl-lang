@@ -1,7 +1,0 @@
-error[E0001]: unexpected token `x`
-  --> input.zyl:1:41
-  |
-1 |                                         x
-  |                                         ^ this build has no parser yet
-  |
-  = help: the parser arrives in Phase 2; until then only an empty file is accepted

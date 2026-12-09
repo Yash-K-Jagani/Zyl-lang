@@ -1,10 +1,12 @@
 use std::path::Path;
 
-/// Every prefix of every corpus input must produce a `Result`, never a panic.
-/// The compiler is allowed to reject malformed input; it is not allowed to die.
+/// Every prefix of every corpus input, through the full checker and the
+/// diagnostic renderer, must produce a `Result`, never a panic. The
+/// compiler is allowed to accept or reject malformed input; it is not
+/// allowed to die, and every diagnostic it emits must render.
 #[test]
 fn every_prefix_of_every_input_returns_a_result() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/diagnostics");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let mut checked = 0usize;
 
     for entry in std::fs::read_dir(&root).expect("read corpus root") {
@@ -19,11 +21,13 @@ fn every_prefix_of_every_input_returns_a_result() {
             .chain(std::iter::once((text.len(), '\0')))
         {
             let prefix = &text[..offset];
-            let (_map, diagnostics) = zyl_driver::check::check_source("prefix.zyl", prefix);
-            assert!(!diagnostics.is_empty(), "a prefix produced no diagnostic");
+            let (map, diagnostics) = zyl_driver::check::check_source("prefix.zyl", prefix);
+            for diagnostic in &diagnostics {
+                let _ = zyl_common::render::render_human(diagnostic, &map);
+            }
             checked += 1;
         }
     }
 
-    assert!(checked > 0, "the corpus has no inputs");
+    assert!(checked > 100, "the corpus has too few inputs: {checked}");
 }

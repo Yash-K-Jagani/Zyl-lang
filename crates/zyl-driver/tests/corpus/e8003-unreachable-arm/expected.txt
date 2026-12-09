@@ -1,0 +1,7 @@
+error[E8003]: unreachable arm
+  --> input.zyl:4:9
+  |
+4 |         5 => 2,
+  |         ^ already covered by an earlier arm
+  |
+  = help: remove this arm, or move the wildcard last

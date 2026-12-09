@@ -1,0 +1,21 @@
+fn total(xs: &[int]) -> int {
+    let mut sum = 0;
+    for x in xs {
+        sum += x;
+    }
+    sum
+}
+
+fn doubled(xs: [int; 3]) -> (int, int, int) {
+    let inc = |x: int| x + 1;
+    (inc(xs[0]), inc(xs[1]), inc(xs[2]))
+}
+
+fn describe(n: int) -> string {
+    match n {
+        0 => "zero",
+        v if v < 0 => "negative",
+        1..=9 => "digit",
+        _ => "many",
+    }
+}

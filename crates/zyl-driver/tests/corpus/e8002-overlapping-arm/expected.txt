@@ -1,0 +1,5 @@
+error[E8002]: overlapping arm for variant `A`
+  --> input.zyl:5:9
+  |
+5 |         E::A => 2,
+  |         ^^^^ already matched above

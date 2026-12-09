@@ -1,7 +1,0 @@
-error[E0001]: unexpected end of file
-  --> input.zyl:1:1
-  |
-1 |
-  | ^
-  |
-  = help: expected an item, found the end of the file

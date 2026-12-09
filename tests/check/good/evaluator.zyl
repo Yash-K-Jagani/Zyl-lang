@@ -1,0 +1,32 @@
+struct Machine {
+    acc: int,
+    steps: int,
+}
+
+fn fresh() -> Machine {
+    Machine { acc: 0, steps: 0 }
+}
+
+impl Machine {
+    fn step(self, op: int) -> Machine {
+        let acc = match op {
+            0 => self.acc,
+            1..=9 => self.acc + op,
+            _ => self.acc + 100,
+        };
+        Machine { acc: acc, steps: self.steps + 1 }
+    }
+
+    fn run(self, ops: &[int]) -> int {
+        let mut machine = self;
+        for op in ops {
+            machine = machine.step(op);
+        }
+        machine.acc + machine.steps
+    }
+}
+
+fn evaluate(ops: &[int]) -> int {
+    let start = fresh();
+    start.run(ops)
+}
