@@ -1,11 +1,9 @@
 # Phase 2 progress
 
 **Started:** 2026-12-09
-**Status:** in progress. Tasks 1 (lexer) and 2 (lossless tree) complete;
-Task 3 (parser and precedence) next.
-**Measurement:** `cargo test -p zyl-lexer` 18 tests in 0.05 s;
-`cargo test -p zyl-parser` 5 tests in 0.02 s; corpus losslessness over all 100
-Phase 1 inputs in both crates.
+**Status:** in progress. Tasks 1–5 complete locally; gate pending the CI run.
+**Measurement:** `zyl-parser` 50 tests, `zyl-fmt` 10 tests, `zyl-driver` CLI
+incl. 4 new `fmt` tests; 20/20 corpus programs format idempotently.
 
 ## Done — Task 1, lexer
 
@@ -85,15 +83,79 @@ Phase 1 inputs in both crates.
 - **Trivia is in the tree.** The formatter gets comments and blank lines for
   free; the parser filters them when it looks ahead.
 
+## Done — Task 3, parser and precedence
+
+- `crates/zyl-parser/src/prec.rs`: the whole precedence table as binding
+  powers, unit-tested (assignment right-assoc and loosest, then range, `||`,
+  `&&`, `|`, `^`, `&`, equality, comparison, shift, `+ -`, `* / %`, cast).
+- `parser.rs` cursor: lookahead never emits; consumption emits trivia first,
+  so losslessness is structural. `TreeBuilder` gained checkpoints
+  (`start_node_at`) so a Pratt loop can wrap an already-parsed left-hand side
+  in `Binary`/`Call`/`FieldExpr`/`Index`/`Range`/`StructLiteral` nodes.
+- `ty.rs`: every type shape; nested generic closers split a fused `>>` token
+  (`Vec<Vec<int>>`) only in type position — `<` in expressions stays
+  comparison (no turbofish, no lookahead heuristics).
+- `expr.rs`: blocks, if/else-if, if-let, match + guards, loop/while/for with
+  labels, closures (single-pattern params so the closing `|` is not eaten as
+  an or-pattern), calls, fields, indexing, `?`, borrows, unary, casts,
+  ranges, tuples, arrays, struct literals with `..spread`, `unsafe`/`arena`/
+  `unchecked` blocks, return/break/continue. Struct literals are suppressed
+  where a block follows (conditions, scrutinees, contracts).
+- `pat.rs`: literals, negative numerics, ranges, paths, tuple/struct
+  patterns with `..`, bindings, `p @ pat`, `|` alternatives.
+- `item.rs`: fn/struct/enum/trait/impl/type/mod/import/const, `pub`,
+  `unsafe fn`, `extern "C" fn ...;`, attributes, generics with inline bounds,
+  `where` predicates, refinement `where` on type aliases, parameter forms
+  `self` / `&self` / `&mut self` / `mut x: T`, contracts between signature
+  and body.
+- `docs/GRAMMAR.md`: the reference grammar, as the design promised.
+- Tests: 30 in `tests/parse.rs`, including the DESIGN.md examples verbatim.
+
+One bug the tests caught twice: lookahead offsets. `peek_nth(0)` is the
+cursor token, so "after `{`" is `peek_nth(1)`, not `(2)` — that broke struct
+literals and import trees on first run.
+
+## Done — Task 4, error recovery
+
+- Recovery sets: `;` (consumed), `}`, closing delimiters, item keywords.
+  Failed expectations report one `E0001`, leave the token, and constructs
+  synchronise locally — a missing `;` or `=` produces exactly one diagnostic
+  and the following statement/item still parses.
+- Depth guard (200) reports instead of overflowing on `((((...`.
+- Tests: 12 in `tests/recovery.rs` — one-diagnostic guarantees, every prefix
+  of the 100 Phase 1 corpus files and of a representative program, deep
+  nesting, 800 random token-soup inputs: always lossless, invariants hold.
+
+## Done — Task 5, formatter
+
+- `crates/zyl-fmt`: `format_source` refuses broken input (returns the
+  diagnostics instead of rewriting). Canonical choices: 4-space indent, no
+  trailing whitespace, one blank line between items, attributes glued to
+  their item, braces on the header line, width default 100 — a bracketed
+  list stays inline iff it fits and has no line comment, else one member per
+  line with a trailing comma. Blocks always expand except `{}`.
+- `corpus/` at the repo root: the twenty programs from the plan, formatted
+  with the formatter itself (dogfooded; `--check` clean on all twenty).
+- `zyl fmt <file> [--check] [--stdout]` in the driver: `--check` prints
+  `<file>: would reformat (<n> hunks)` and exits 1; in-place prints
+  `formatted 1 file`; `--stdout` never touches the file.
+- Meaning preservation is tested as node-kind preorder equality between
+  `parse(src)` and `parse(fmt(src))`, plus byte idempotence — stronger than
+  a token comparison, since trailing commas are re-emitted canonically.
+
 ## Open
 
-- Parser decomposition of interpolated strings (Task 3).
-- The 100-case driver corpus still exercises the Phase 1 spine; it is replaced
-  by the 30-lexer/30-parser split once `zyl check` runs the front end.
-- Diagnostics are not yet wired into `zyl check`; the lexer crate is tested
-  directly until the parser exists.
+- Interpolated-string decomposition: still one `Str` token. Phase 3
+  semantics will split `${...}` parts; formatting preserves the bytes.
+- `zyl check` still runs the Phase 1 spine checker, deliberately: wiring it
+  to the parser changes the 100-case Phase 1 corpus, which is Phase 3 work.
+- `i64` → `int` spelling normalisation is recorded in GRAMMAR.md as not yet
+  done; it is a Phase 10 formatter concern.
+- Comments inside blocks become standalone lines (same-line trailing
+  comments lose their line). Acceptable for the Phase 2 formatter; comment
+  attachment polish is Phase 10.
 
 ## Next
 
-Task 2: the lossless syntax tree. Failing test first: `parse("fn f() {}")`
-keeps every token, and `node.text() == source`.
+Record the Phase 2 gate commit once CI is green on Windows and Linux, then
+Phase 3 (semantics): wire `zyl check` to lexer+parser, then names/types.

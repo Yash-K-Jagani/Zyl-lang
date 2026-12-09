@@ -96,11 +96,11 @@ intact; the parser re-lexes the expression parts with a span-rebasing helper
 - `parse(source: &str, file: FileId) -> (Tree, Vec<Diagnostic>)`
 - Precedence table in one place, matching the design: `||` < `&&` < `|` < `^` < `&` < equality < comparison < shift < `+ -` < `* / %`.
 
-- [ ] **Step 1:** Failing tests for one item of each kind: `fn`, `struct`, `enum`, `trait`, `impl`, `type`, `mod`, `import`, `const`.
-- [ ] **Step 2:** Types: paths, generics, references, arrays, slices, tuples, `dyn`, `()`.
-- [ ] **Step 3:** Expressions: blocks, `if`/`else if`, `match`, `loop`, `while`, `for`, closures, calls, field, index, paths, unary, binary, `unsafe` and `arena` blocks, `return`/`break`/`continue` with labels.
-- [ ] **Step 4:** Patterns: literals, ranges, paths, tuples, structs, `_`, bindings, `|` alternatives, `@` bindings.
-- [ ] **Step 5:** Assert `Vec<i32>` parses as a type and `a < b` parses as a comparison. There is no turbofish, so this must be unambiguous without lookahead heuristics.
+- [x] **Step 1:** Failing tests for one item of each kind: `fn`, `struct`, `enum`, `trait`, `impl`, `type`, `mod`, `import`, `const`.
+- [x] **Step 2:** Types: paths, generics, references, arrays, slices, tuples, `dyn`, `()`.
+- [x] **Step 3:** Expressions: blocks, `if`/`else if`, `match`, `loop`, `while`, `for`, closures, calls, field, index, paths, unary, binary, `unsafe` and `arena` blocks, `return`/`break`/`continue` with labels.
+- [x] **Step 4:** Patterns: literals, ranges, paths, tuples, structs, `_`, bindings, `|` alternatives, `@` bindings.
+- [x] **Step 5:** Assert `Vec<i32>` parses as a type and `a < b` parses as a comparison. There is no turbofish, so this must be unambiguous without lookahead heuristics.
 - [x] **Step 6:** Commit.
 
 ### Task 4: Error recovery
@@ -109,9 +109,9 @@ intact; the parser re-lexes the expression parts with a span-rebasing helper
 - Modify: `crates/zyl-parser/src/*`
 - Test: `crates/zyl-parser/tests/recovery.rs`
 
-- [ ] **Step 1:** Define recovery sets: at `;`, `}`, and at any item keyword.
-- [ ] **Step 2:** One diagnostic per mistake. A missing `;` does not also produce "unknown type" and "unexpected token".
-- [ ] **Step 3:** The `never_panics` loop from Phase 1 runs the parser over every prefix of every corpus file.
+- [x] **Step 1:** Define recovery sets: at `;`, `}`, and at any item keyword.
+- [x] **Step 2:** One diagnostic per mistake. A missing `;` does not also produce "unknown type" and "unexpected token".
+- [x] **Step 3:** The `never_panics` loop from Phase 1 runs the parser over every prefix of every corpus file.
 - [x] **Step 4:** Commit.
 
 ### Task 5: Canonical formatter
@@ -120,11 +120,11 @@ intact; the parser re-lexes the expression parts with a span-rebasing helper
 - Create: `crates/zyl-fmt/src/{lib,printer,layout}.rs`
 - Test: `crates/zyl-fmt/tests/roundtrip.rs`
 
-- [ ] **Step 1:** Failing test: format each corpus file, format the output again, assert the two are identical (idempotence).
-- [ ] **Step 2:** Assert `parse(fmt(x))` and `parse(x)` have equal typed trees (meaning preservation).
-- [ ] **Step 3:** Canonical choices: four-space indent, no trailing whitespace, one blank line between items, braces on the same line, configurable width defaulting to 100 columns.
-- [ ] **Step 4:** `zyl fmt --check` exits 1 when a file is not canonical. `zyl fmt` rewrites in place.
-- [ ] **Step 5:** Commit.
+- [x] **Step 1:** Failing test: format each corpus file, format the output again, assert the two are identical (idempotence).
+- [x] **Step 2:** Assert `parse(fmt(x))` and `parse(x)` have equal typed trees (meaning preservation).
+- [x] **Step 3:** Canonical choices: four-space indent, no trailing whitespace, one blank line between items, braces on the same line, configurable width defaulting to 100 columns.
+- [x] **Step 4:** `zyl fmt --check` exits 1 when a file is not canonical. `zyl fmt` rewrites in place.
+- [x] **Step 5:** Commit.
 
 ## Gate
 
@@ -142,6 +142,14 @@ $ cargo test -p zyl-driver never_panics
 ```
 
 All twenty round-trip byte-for-byte, idempotently, with the typed tree preserved. Every prefix of every corpus file produces a `Result`.
+
+**Status 2026-12-09:** Tasks 3–5 complete locally (parser, recovery,
+formatter, `zyl fmt`, 20-program corpus under `corpus/`). Gate pending the CI
+run at the recording commit. Reference grammar: [`../GRAMMAR.md`](../GRAMMAR.md).
+Two recorded simplifications: an interpolated string stays one `Str` token
+(decomposition is Phase 3 semantics work), and `zyl check` still runs the
+Phase 1 spine — wiring it to the parser is Phase 3, so the Phase 1 corpus
+contract is untouched.
 
 ## Demo
 
