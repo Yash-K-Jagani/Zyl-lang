@@ -4,9 +4,10 @@ Zyl is a statically typed, native, general-purpose programming language for huma
 
 Its thesis: the only trust mechanism that scales to machine-written code is machine-checked guarantee. Zyl spends its complexity budget on verification depth rather than syntax sugar.
 
-- **Strict types** — no implicit conversion, no null, no exceptions, no overloading, exhaustive matching.
+- **Strict types** — no implicit conversion, no `null`, no exceptions, no overloading, exhaustive matching.
 - **Three memory tiers** — owned/borrowed, arena, `unsafe`. Rust-style ownership, no lifetime annotations in source.
 - **Diagnostics as a product** — stable codes, a span, a cause, and the smallest edit that fixes it.
+- **No `clang`** — Cranelift codegen, `rust-lld` linking, a Rust runtime. No LLVM install, no C compiler.
 - **No AI in the compiler** — AI-friendliness comes from removing ambiguity.
 
 ```zyl
@@ -31,13 +32,16 @@ fn main() -> () {
 
 ## Status
 
-Design phase. The language is specified in [docs/DESIGN.md](docs/DESIGN.md); there is no compiler yet.
+**Design v1.0, approved for implementation.** No compiler yet. The implementation is planned in thirteen gated phases.
 
 ## Documents
 
 | Document | Contents |
 |---|---|
-| [docs/DESIGN.md](docs/DESIGN.md) | Charter, strictness rules, grammar sketch, memory model, milestones |
+| [docs/DESIGN.md](docs/DESIGN.md) | The language: strictness rules, grammar, memory model, contracts, diagnostics |
+| [docs/plans/README.md](docs/plans/README.md) | How the plans work |
+| [docs/plans/2026-12-09-zyl-1.0-master-plan.md](docs/plans/2026-12-09-zyl-1.0-master-plan.md) | Phase spine, global constraints, gate protocol |
+| `docs/plans/2026-12-09-phase-*.md` | One file per phase, each with its own gate |
 
 ## License
 

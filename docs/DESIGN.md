@@ -1,8 +1,8 @@
-# Zyl — Design v0.2
+# Zyl — Design v1.0
 
-> **Status:** draft for argument.
-> **Locked** (marked **L**) decisions come from the design interviews; change them deliberately, not accidentally.
-> Everything unmarked is a proposal.
+> **Status:** approved for implementation. This is the identity authority for Zyl 1.0.
+> **Locked** (marked **L**) decisions are part of the language contract; change them deliberately, through a new design revision.
+> Implementation order and gates live in [`docs/plans/`](plans/).
 
 ---
 
@@ -257,7 +257,7 @@ let label = match value {
 - Ranges: `a..b` exclusive, `a..=b` inclusive.
 - `loop { }` may `break value`; `while` and `for` may not.
 - Labels: `'outer: loop { break 'outer; }`.
-- `if let` / `while let` are `match` sugar. **Proposed.**
+- `if let` / `while let` are `match` sugar (**L**).
 
 `for` consumes an iterator:
 
@@ -570,63 +570,81 @@ Machine-readable output is deferred, but the discipline that enables it (codes, 
 
 ## 13. Compiler architecture
 
-One crate per pipeline stage, so each stage is testable alone.
+One crate per pipeline stage, so each stage is testable alone. The organisation mirrors the language's own module rule: a stage owns one job and one fact.
 
 | Crate | Job |
 |---|---|
 | `zyl-common` | `Span`, `SourceMap`, `Diagnostic`, rendering |
 | `zyl-lexer` | bytes → tokens with spans |
-| `zyl-ast` | syntax tree, lossless (formatter + LSP) |
-| `zyl-parser` | tokens → AST, with error recovery |
-| `zyl-hir` | name resolution, types, exhaustiveness |
+| `zyl-parser` | tokens → lossless AST, with error recovery |
+| `zyl-sema` | name resolution, types, inference, exhaustiveness |
+| `zyl-hir` | the typed tree the verifier and back ends consume |
 | `zyl-mir` | desugared, monomorphized core IR |
-| `zyl-borrow` | ownership and borrow checking over MIR |
+| `zyl-borrow` | ownership, moves, borrow checking, `Drop` insertion |
 | `zyl-verify` | contracts, refinement, arena escape |
-| `zyl-interp` | tree-walk execution over MIR |
-| `zyl-codegen` | MIR → textual LLVM IR |
-| `zyl-runtime` | small C shim (panic, print, alloc) linked into binaries |
-| `zyl-std` | standard library, written in Zyl |
-| `zyl-driver` | CLI, pipeline, module loader, toolchain lookup |
+| `zyl-interp` | MIR interpreter |
+| `zyl-codegen` | MIR → Cranelift IR → object file |
+| `zyl-runtime` | Rust `staticlib`: entry, panic, allocator, print |
+| `zyl-stdlib` | standard library, written in Zyl |
+| `zyl-driver` | CLI, pipeline, module loader, linker |
 | `zyl-fmt` | canonical formatter |
 | `zyl-lsp` | language server |
+| `zyl-manifest` | `zyl.toml`, lockfile, local store |
+| `zyl-cache` | content-addressed cache for objects and diagnostics |
+| `zyl-query` | memoised, parallel front end |
+| `zyl-sdk` | structured library surface for editors and agents |
+| `zyl-bench` | benchmark harness and CI gates |
 
 Pipeline:
 
 ```
-source → lexer → AST → HIR → MIR → (interp | LLVM IR → clang → binary)
-                              ↑
-                          borrow / verify
+source → lexer → AST → sema → HIR → MIR → (interp | Cranelift → object → rust-lld → binary)
+                                  ↑
+                             borrow / verify
 ```
 
 ### Backend decision
 
-**Native target: LLVM, via textual IR assembled by `clang`.** This is the path Yashy proved: no LLVM linking, no build-time LLVM dependency, one external tool. It gives real optimized binaries early, and it keeps the ABI and struct-layout questions honest from the first working program.
+**Native target: Cranelift, emitting object files, linked by `rust-lld`.**
 
-**First execution engine: an interpreter over MIR.** Not as a substitute for LLVM, but because the checker is the research and a sub-100 ms edit→answer loop is worth more than codegen while the borrow checker is being built.
+No `clang`. No LLVM installation. No C compiler. The only external tools are `rust-lld`, which ships inside the Rust toolchain the compiler is already built with, and the platform's import libraries.
 
-Both consume the same MIR. Milestone 3 ships both for the same subset, which proves the IR is genuinely backend-neutral. After that, LLVM is the only backend that matters for performance.
+- `zyl-codegen` lowers MIR to Cranelift IR and hands it to `cranelift-object`.
+- `zyl-driver` invokes `rust-lld` with the object files, the runtime archive, and the platform import libraries.
+- `zyl-runtime` is a Rust `staticlib` built by Cargo, not a C shim. There is no C source anywhere in the default build.
+- Cranelift compiles fast and is pure Rust; it gives up some peak optimization against LLVM. The 1.0 budget is **within 2× of C on scalar code**, with the checked-arithmetic opt-outs measured separately. An optional LLVM-as-a-library backend can be added later; it will never be a `clang` pipeline.
 
----
+**First execution engine: an interpreter over MIR**, because the checker is the research and a sub-100 ms edit→answer loop is worth more than codegen while the borrow checker is being built.
 
-## 14. Milestones
-
-| # | Deliverable | Exit criterion |
-|---|---|---|
-| M0 | This document + grammar + 20 example programs | The examples are internally consistent |
-| M1 | Lexer, parser, formatter | `fmt` round-trips every M0 example byte-for-byte |
-| M2 | HIR: names, types, exhaustiveness | Type errors are precise on the example corpus |
-| M3 | MIR + interpreter + LLVM emitter | `zyl run` and `zyl build` produce identical output on the corpus |
-| M4 | Ownership, moves, `Drop` | Leak/double-free programs are rejected |
-| M5 | Borrow checker, no lifetime syntax | Borrow errors ask for restructuring, never annotations |
-| M6 | Traits, generics, `dyn` | A generic container and a trait-object program work |
-| M7 | Arenas, `unsafe`, FFI | A program links against a C library |
-| M8 | Contracts, `@level`, verifier | A `prove`-level module discharges its contracts |
-| M9 | Modules, packages, incremental cache | 10k-line module checks in < 100 ms |
-| M10 | JSON diagnostics, `zyl query` | An agent can locate and fix a seeded bug without prose |
+Both consume the same MIR. Phase 4 ships both for the same subset, which proves the IR is genuinely backend-neutral. After that, native is the only backend that matters for performance.
 
 ---
 
-## 15. Standard library, v1 minimum (proposed)
+## 14. Phases
+
+The implementation is thirteen phases with one gate each. The index is [`docs/plans/2026-12-09-zyl-1.0-master-plan.md`](plans/2026-12-09-zyl-1.0-master-plan.md); the rules are in [`docs/plans/README.md`](plans/README.md).
+
+| # | Phase | Outcome | Gate | ~wks |
+|---|---|---|---|---|
+| 1 | Foundation and feedback | workspace, diagnostic spine, driver skeleton, test harness, CI | `zyl doctor`; 100 diagnostic tests < 2 s; malformed input never panics | 4 |
+| 2 | Front end | lexer, lossless parser with recovery, `zyl fmt` | 20-program corpus round-trips byte-for-byte | 6 |
+| 3 | Semantics | names, modules, types, inference, exhaustiveness | type-error corpus precise; zero cascades | 8 |
+| 4 | Execution | MIR, interpreter, Cranelift codegen, `rust-lld` link | `zyl run` and `zyl build` agree on three programs | 8 |
+| 5 | Ownership | moves, `Drop`, NLL borrow checker, lifetime inference | leak/double-free/use-after-move rejected; no annotation ever demanded | 12 |
+| 6 | Generics | traits, bounds, coherence, `dyn`, operator traits | generic container + trait object + operator impl | 8 |
+| 7 | Unsafe and FFI | arena, raw pointers, `unsafe`, `extern "C"`, bindgen | a program calls a C library through generated declarations | 8 |
+| 8 | Contracts | `requires` / `ensures` / `invariant`, `@level`, verifier | `prove` module discharges its contracts | 6 |
+| 9 | Standard library | collections, text, JSON, IO, generated catalogue | stdlib passes its own tests; catalogue generated | 8 |
+| 10 | Tooling and machine surface | LSP, `zyl query`, JSON diagnostics, structured fixes, `zyl doc` | a seeded bug is located and fixed through JSON only | 6 |
+| 11 | Packages | manifest, lock, cache, registry, SBOM, reproducible builds | publish → add → build; byte-identical rebuild | 6 |
+| 12 | Concurrency | threads, `Mutex`, channels, `Send`/`Share`, nurseries | race corpus clean; safe code has no data races | 6 |
+| 13 | Release | hardening, never-panics, fuzz, conformance, book, 1.0 | every gate green on Windows and Linux; 1.0 tagged | 8 |
+
+**Why this order.** Feedback before anything else, because every later phase is developed on that loop. Front end before semantics so errors have spans and the formatter can become a test oracle. Semantics before execution so the interpreter runs a *checked* program, not a guess. Ownership immediately after execution, before traits, because generic code multiplies every borrow bug. Generics before unsafe, because FFI needs generics for slices and callbacks. Contracts after unsafe, because the verifier must see raw pointers before it can reason about them. Stdlib after the language is stable enough that the stdlib is not rewritten. Tooling before packages, because the package manager is built on the same JSON surface. Concurrency last of the language features, because `Send`/`Share` are auto traits and need the full type system. Release last because it is a check on a language that has stopped moving.
+
+---
+
+## 15. Standard library, v1 minimum
 
 Small enough to specify, large enough to write real programs:
 
@@ -642,27 +660,32 @@ Every public item is documented in the compiler's own doc tables, and `zyl doc` 
 
 ---
 
-## 16. Future surface
+## 16. Planned surface
 
-Explicitly planned, deliberately not v1. Each has a design cost; none is allowed to compromise R1–R15.
+What ships in 1.0 and what waits. Each item has a design cost; none is allowed to compromise R1–R15.
 
-| Feature | Notes |
-|---|---|
-| **Array methods** | `map`, `filter`, `fold`, `sort_by`, `windows`, `chunks`, `iter`. On `[T]` and `[T; N]`, defined in `zyl-std`. |
-| **String methods** | `.chars()`, `.bytes()`, `.split()`, `.trim()`, `.parse::<T>()`, `.find()`, `.replace()`. No numeric indexing. |
-| **`else if`** | In v1 as an `if` chain. |
-| **Objects** | `struct` + `impl` + `trait` + `dyn` already give the object model. A Yashy-style `object` bundling keyword is *not* planned, because it is a second spelling for one construct; revisit if the ergonomics prove it. |
-| **Method catalog** | A generated reference of every method on every built-in type, so discovery does not require reading std. |
-| **Concurrency** | Structured concurrency (nurseries) as the default; `Send`/`Share` auto traits; no detached spawn without an explicit handle. |
-| **Async** | Built on the same ownership rules; no `Pin`, because the borrow checker should handle self-reference. |
-| **Effects** | Inferred, printed in docs, enforced only at `strict`/`prove`. Not in v1 signatures. |
-| **FFI** | `extern "C"` blocks; a bindgen that emits checkable declarations plus layout probes. |
-| **Macros** | Hygienic, syntactic, expansion before parsing. Only if a real need survives v1. |
-| **Traits** | Default methods in v1; associated types and const generics after M6. |
+| Feature | When | Notes |
+|---|---|---|
+| **`else if`** | 1.0 (Phase 2) | An `if` chain. |
+| **Array methods** | 1.0 (Phase 9) | `map`, `filter`, `fold`, `sort_by`, `windows`, `chunks`, `iter` on `[T]` and `[T; N]`. |
+| **String methods** | 1.0 (Phase 9) | `chars`, `bytes`, `split`, `trim`, `find`, `replace`, `parse<T>`. No numeric indexing. |
+| **Method catalog** | 1.0 (Phase 9) | Generated from doc tables, so discovery does not require reading source. |
+| **Traits** | 1.0 (Phase 6) | Default methods, associated types, coherence, `dyn`. |
+| **Operator traits** | 1.0 (Phase 6) | The closed set in §7; no `Deref`. |
+| **Arena tier** | 1.0 (Phase 7) | Bulk-free data with no destructor. |
+| **FFI** | 1.0 (Phase 7) | `extern "C"`, a bindgen for a restricted header subset, layout probes. |
+| **Contracts** | 1.0 (Phase 8) | Runtime checks by default; static discharge at `prove`. |
+| **Packages** | 1.0 (Phase 11) | Manifest, lock, cache, SBOM, reproducible builds. |
+| **Concurrency** | 1.0 (Phase 12) | Threads, `Mutex`, channels, `Send`/`Share`, nurseries. No detached spawn. |
+| **Objects** | n/a | `struct` + `impl` + `trait` + `dyn` is the object model. A bundling `object` keyword is not planned: it is a second spelling for one construct. |
+| **Async** | post-1.0 | Built on the same ownership rules; no `Pin`. |
+| **Effects** | post-1.0 | Inferred, printed in docs, enforced only at `strict`/`prove`. |
+| **Macros** | post-1.0, if ever | Hygienic and syntactic only. |
+| **Const generics** | post-1.0 | Fixed arrays only in 1.0. |
 
 ---
 
-## 17. Resolved in v0.2
+## 17. Interview decisions
 
 | # | Question | Decision |
 |---|---|---|
@@ -677,7 +700,7 @@ Explicitly planned, deliberately not v1. Each has a design cost; none is allowed
 | 9 | `@level` scope | Both module and item; items may tighten, never loosen. **L** |
 | 10 | First slice | Defined below. **L** |
 
-### M1–M3 vertical slice
+### The first slice (Phases 1–4)
 
 The smallest program family that exercises the whole pipeline without touching traits, generics, arenas, or `unsafe`:
 
@@ -690,21 +713,21 @@ The smallest program family that exercises the whole pipeline without touching t
 - `print`
 - `&str` and `&[T]` as parameters only — no user-defined borrows until M5
 
-Target programs: an expression evaluator, a line/word counter, and a JSON tokenizer. If all three run identically under the interpreter and under `zyl build`, M3 is done.
+Target programs: an expression evaluator, a line/word counter, and a JSON tokenizer. If all three run identically under the interpreter and under `zyl build`, Phase 4 is done.
 
 ---
 
-## 18. Still open
+## 18. Resolved for v1.0
 
-Genuinely undecided; each needs its own argument.
+These were open in the interview; v1.0 closes them along Rust's lines, adjusted where Zyl's identity differs.
 
-1. Borrow-checker algorithm (NLL-style vs a simpler region analysis) and the wording of "restructure this" errors.
-2. How `Drop` interacts with arena-owned values that are also `Drop`-typed.
-3. Whether same-type `?` survives contact with real code, or needs an explicit `map_err` sugar.
-4. Trait-object safety rules (`dyn`), and whether it lands with traits or after them.
-5. Which `Display`-like trait the runtime uses to print a `Result` error from `main`.
-6. Concurrency primitives and the nursery API.
-7. FFI bindgen scope and layout probing.
-8. Associated types and const generics: before or after the borrow checker.
-9. The M0 example corpus (the 20 programs the formatter round-trips).
-10. Edition policy: how `edition = "2027"` interacts with R13 and the formatter.
+1. **Borrow checker.** NLL-style, two-phase borrows, region inference at MIR. A borrow that cannot be expressed asks the programmer to restructure (split the borrow, take an index, take ownership); it never asks for a lifetime. `zyl explain E4xxx` enjoys a worked example for each shape.
+2. **`Drop` and arenas.** Arena-allocated types must not implement `Drop`. An arena is for data with no destructor, so its exit is O(1) and true. Allocating a `Drop` type in an arena is `E4xxx` at the allocation, with the fix "move it out of the arena or remove `Drop`".
+3. **Same-type `?`.** Kept. `?` never converts. Application code defines one `AppError` and converts at the boundary with `map_err`. If this proves painful on real code, the revision is an explicit `.or(AppError::X)?`, not an implicit `From`.
+4. **`dyn` object safety.** A trait is object-safe when it has no generic methods, no associated functions returning `Self`, and no `where Self: Sized` requirement on a used method. `dyn` ships with traits in Phase 6, not after.
+5. **Printing a `main` error.** The prelude trait is `Error { fn message(self) -> string }`. `fn main() -> Result<(), E>` requires `E: Error`; the runtime prints `message()` and exits non-zero. No `Debug`-only fallback.
+6. **Concurrency.** Phase 12: OS threads, `Mutex`, `RwLock`, channels, and `Send`/`Share` as auto traits. Structured concurrency (a nursery owning its children) is the only spawn form. No detached spawn. No async in 1.0.
+7. **FFI.** `extern "C"` blocks with generated declarations (`zyl bindgen`), layout probes for every struct that crosses the boundary, and an explicit ownership annotation on every pointer parameter. No implicit transfer.
+8. **Associated types and const generics.** Associated types in Phase 6. Const generics only for fixed arrays in 1.0; general const generics are post-1.0.
+9. **Corpus.** Twenty programs, one per feature family, defined in [`docs/plans/2026-12-09-phase-02-frontend.md`](plans/2026-12-09-phase-02-frontend.md). The formatter must round-trip all twenty byte-for-byte.
+10. **Editions.** 1.0 has exactly one edition, `2027`. Editions are additive; the formatter never changes meaning; `zyl fmt --edition` is the only migration tool. A new edition requires a design revision, not a patch.

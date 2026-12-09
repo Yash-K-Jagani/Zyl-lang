@@ -1,0 +1,55 @@
+# Phase 10 — Tooling and Machine Surface
+
+**Goal:** Make the compiler answer questions instead of only refusing programs.
+
+**Outcome:** LSP complete enough for an editor, `zyl query` over a semantic index, stable JSON diagnostics with structured fixes, `zyl doc`, `zyl explain`, and generated editor grammars — all from one model.
+
+**Time:** ~6 weeks.
+**Depends on:** Phase 9 gate.
+**Spec:** [`../DESIGN.md`](../DESIGN.md) §12, §18.9, §16.
+
+## Deliverables
+
+### Diagnostics as data
+
+- [ ] `--json` schema v1 for `check`, `run`, `build`, `test`, `query`, `explain`. Additive-only changes.
+- [ ] Every diagnostic carries: code, severity, message, primary span, secondary spans, help, and a fix expressed as edits with byte spans and expected text hashes.
+- [ ] A fix applier validates the file before and after; it refuses on a hash mismatch. No shell, no path outside the workspace.
+- [ ] `zyl explain E0311` prints the same page the `docs:` line links to, offline.
+
+### Semantic queries
+
+- [ ] `zyl query type <pos>`, `query effects <fn>`, `query callers <fn>`, `query why-type <expr>`, `query impls <trait>`.
+- [ ] A JSON response per query with spans and stable identifiers.
+- [ ] The index is built from the same HIR as the checker; a query never re-implements a rule.
+
+### LSP
+
+- [ ] Diagnostics, hover with types, go-to-definition, find references, rename, completion, semantic tokens, code actions from structured fixes.
+- [ ] Error recovery from Phase 2 keeps the server alive on malformed files.
+- [ ] Conformance tests against two editors.
+
+### Docs and grammars
+
+- [ ] `zyl doc` builds the reference from doc tables; the gate fails on an undocumented public item.
+- [ ] One grammar source generates the editor grammars; no hand-maintained second grammar.
+- [ ] Shell completions and a man page generated from the command table.
+
+## Gate
+
+```console
+$ zyl check tests/tool/seeded_bug.zyl --json | jq -r '.code'
+E2002
+$ zyl query callers parse --json | jq '.[].span.file' | sort -u
+$ zyl fix tests/tool/seeded_bug.zyl && zyl check tests/tool/seeded_bug.zyl
+# exit 0
+$ cargo test -p zyl-lsp conformance
+```
+
+A seeded bug is located and fixed using only JSON output, with no prose reading.
+
+## Risks
+
+- **Two implementations of a rule.** Every query and LSP feature consumes HIR; a second type resolver is a defect.
+- **Schema drift.** Additive only, versioned; a breaking change needs a new schema version and a migration note.
+- **Fix application corrupting files.** Hash-validated edits, and a test with a concurrent external modification.

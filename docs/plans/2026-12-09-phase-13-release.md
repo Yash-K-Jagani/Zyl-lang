@@ -1,0 +1,41 @@
+# Phase 13 — Release
+
+**Goal:** Call it 1.0 only when every claim has a gate behind it.
+
+**Outcome:** Hardening, the never-panics and conformance corpora, fuzzing, the language reference, the book, signed and reproducible release artifacts, and a tag.
+
+**Time:** ~8 weeks.
+**Depends on:** Phase 12 gate.
+**Spec:** [`../DESIGN.md`](../DESIGN.md) — the whole document; this phase is the audit of it.
+
+## Deliverables
+
+- [ ] **Never panics:** every prefix and every mutation of every corpus file produces a diagnostic. No `unwrap`, `expect`, `panic!`, slice index or integer overflow reachable from user input in the compiler.
+- [ ] **Conformance suite:** one test per R1–R15 rule, one per diagnostic code, one per grammar production.
+- [ ] **Fuzzing:** lexer, parser, formatter round-trip, type checker, and MIR lowering targets, each with a corpus and a time bound.
+- [ ] **Differential:** interpreter and native agree on every corpus program.
+- [ ] **Language reference:** grammar, types, memory model, diagnostics, contracts, all generated where possible.
+- [ ] **Book:** a tutorial that compiles every example in CI.
+- [ ] **Release:** signed archives for Windows x86-64 and Linux x86-64, reproducible, with a `SHA256SUMS` file, an installer, and a `doctor` that works on a clean machine.
+- [ ] **Clean-machine CI:** a runner with `rustup` only; no `clang`, no LLVM, no C compiler, no MSVC Build Tools beyond what the Rust MSVC toolchain requires to link (documented).
+- [ ] **Version:** `zyl 1.0.0`; edition `2027`.
+
+## Gate
+
+```console
+$ cargo test --workspace                  # Windows and Linux
+$ ./scripts/gate.ps1                      # fmt, clippy -D warnings, tests, corpus
+$ zyl doctor                              # clean machine
+$ zyl new hello && cd hello && zyl run    # hello, zyl
+$ zyl check tests/conformance/            # every rule and code
+$ zyl fmt --check corpus/                 # no drift
+$ sha256sum -c SHA256SUMS
+```
+
+All gates green on both operating systems, no P0 open, and the clean-machine job passes with a failing `clang` shim installed.
+
+## Risks
+
+- **Release pressure loosening a rule.** R1–R15 are not negotiable at release time; a cut moves scope, not identity.
+- **Documentation drift.** The book and the reference are generated or compiled; prose that cannot be checked is flagged as a maintenance risk.
+- **Platform claims.** Windows and Linux are claimed. macOS is claimed only when a signed, install-tested archive exists; otherwise it is explicitly unsupported.
