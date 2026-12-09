@@ -577,7 +577,7 @@ Rules:
 | `E7xxx` | Modules, packages, build |
 | `E8xxx` | Patterns, exhaustiveness |
 
-Machine-readable output is deferred, but the discipline that enables it (codes, spans, structured fixes, determinism) is present from day one.
+Machine-readable output is a first-class surface, not an afterthought: `zyl check --json` ships with the first driver, the schema is versioned and additive, and every later verb answers in the same shape. The broader query and LSP surface arrives in Phase 10. The contract is [`DIAGNOSTICS.md`](DIAGNOSTICS.md).
 
 ---
 

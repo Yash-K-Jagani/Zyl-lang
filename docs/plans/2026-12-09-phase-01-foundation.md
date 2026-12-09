@@ -155,7 +155,7 @@ $ echo $?
 
 ## Status
 
-Implementation is complete on Windows. The gate is **not yet marked complete**: the first Windows and Linux CI run is still pending, and its commit hash is recorded when it lands.
+Implementation is complete on Windows at `cf40ae1`. The gate is **not yet marked complete**: the first Windows and Linux CI run is still pending, and its commit hash is recorded when it lands. The diagnostic contract is documented in [`../../DIAGNOSTICS.md`](../../DIAGNOSTICS.md).
 
 ## Exceptions and notes
 

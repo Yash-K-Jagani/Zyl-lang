@@ -40,6 +40,7 @@ fn main() -> () {
 | Document | Contents |
 |---|---|
 | [docs/DESIGN.md](docs/DESIGN.md) | The language: strictness rules, grammar, memory model, contracts, diagnostics |
+| [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) | The diagnostic contract: human form, JSON schema, codes, exit codes |
 | [docs/plans/README.md](docs/plans/README.md) | How the plans work |
 | [docs/plans/2026-12-09-zyl-1.0-master-plan.md](docs/plans/2026-12-09-zyl-1.0-master-plan.md) | Phase spine, global constraints, gate protocol |
 | `docs/plans/2026-12-09-phase-*.md` | One file per phase, each with its own gate |
