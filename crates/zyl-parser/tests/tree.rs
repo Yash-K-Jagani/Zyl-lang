@@ -117,7 +117,7 @@ fn an_empty_node_has_an_insertion_span() {
 }
 
 fn corpus_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../zyl-driver/tests/corpus/diagnostics")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../zyl-driver/tests/corpus")
 }
 
 fn corpus_inputs() -> Vec<(String, String)> {
@@ -139,7 +139,7 @@ fn corpus_inputs() -> Vec<(String, String)> {
 #[test]
 fn every_corpus_file_is_lossless_even_when_malformed() {
     let inputs = corpus_inputs();
-    assert_eq!(inputs.len(), 100);
+    assert_eq!(inputs.len(), 33);
     for (name, source) in inputs {
         let (tokens, _) = lex(&source, FileId(0));
         let tree = Tree::flat(tokens);

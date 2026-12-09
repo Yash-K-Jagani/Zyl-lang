@@ -1,0 +1,7 @@
+error[E2012]: missing field `y` in struct literal
+  --> input.zyl:3:5
+  |
+3 |     S { x: 1 }
+  |     ^^^^^^^^^^ field not initialized
+  |
+  = help: set every field, or end with `..base` to fill the rest

@@ -1,0 +1,7 @@
+error[E2021]: cannot index `str` with a number
+  --> input.zyl:2:5
+  |
+2 |     s[0]
+  |     ^ `str` is UTF-8, not bytes (R10)
+  |
+  = help: use `.chars()` or `.bytes()`

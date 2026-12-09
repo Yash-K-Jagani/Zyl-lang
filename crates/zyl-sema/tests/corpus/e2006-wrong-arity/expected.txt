@@ -1,0 +1,7 @@
+error[E2006]: expected 1 arguments, found 2
+  --> input.zyl:3:5
+  |
+3 |     g(1, 2)
+  |     ^^^^^^^ wrong number of arguments
+  |
+  = help: every call site is the whole call (R5)

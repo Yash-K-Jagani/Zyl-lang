@@ -161,10 +161,17 @@ fn parses_every_type_shape() {
         "fn f(x: *mut u8) -> () {}",
         "fn f(x: crate::ast::Program) -> () {}",
         "fn f(x: Vec<Vec<int>>) -> () {}",
-        "fn f(x: (int)) -> () {}",
     ] {
         parse_ok(source);
     }
+    // `(T)` in type position is a parse error (tuples have arity at least 2).
+    let (_, diagnostics) = zyl_parser::parse("fn f(x: (int)) -> () {}", FileId(0));
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("arity at least 2")),
+        "{diagnostics:?}"
+    );
 }
 
 #[test]
@@ -209,6 +216,24 @@ fn parses_closures_tuples_arrays_and_struct_literals() {
         "fn f() -> () { let p = Pair { first: 1, second: 2 }; let q = Pair { second: 2, ..p }; }",
     );
     parse_ok("fn f() -> () { let s = Rect { w: 1.0 }; }");
+}
+
+#[test]
+fn paren_grouping_wraps_one_expr_and_tuple_wraps_many() {
+    let source = "fn f() -> int { let a = (1 + 2); let t = (1, 2, 3); a }";
+    let tree = parse_ok(source);
+    let f = first_child(&tree, tree.root(), "fn");
+    assert_eq!(count_kind(&tree, f, NodeKind::Paren), 1);
+    assert_eq!(count_kind(&tree, f, NodeKind::Tuple), 1);
+    // The tuple's children are exactly its three elements (no stray wraps).
+    fn find_tuple(tree: &Tree, id: NodeId) -> Option<NodeId> {
+        if tree.kind(id) == NodeKind::Tuple {
+            return Some(id);
+        }
+        tree.child_nodes(id).find_map(|c| find_tuple(tree, c))
+    }
+    let tuple = find_tuple(&tree, f).expect("tuple node");
+    assert_eq!(tree.child_nodes(tuple).count(), 3);
 }
 
 #[test]

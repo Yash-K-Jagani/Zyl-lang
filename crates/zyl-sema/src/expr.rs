@@ -1,0 +1,2081 @@
+//! Expression checking: bidirectional (infer + check against expected),
+//! with inference strictly local to one function body.
+
+use zyl_common::{Diagnostic, Span};
+use zyl_lexer::{Keyword, TokenKind};
+use zyl_parser::{Element, NodeId, NodeKind};
+
+use crate::check::{Checker, Env, LoopFrame, ParamKind};
+use crate::intern::TyId;
+use crate::module::ModuleId;
+use crate::pat::ArmInfo;
+use crate::resolve::Resolved;
+use crate::syntax;
+use crate::ty::{AdtId, Ty};
+use zyl_parser::prec;
+
+impl<'g> Checker<'g> {
+    pub fn check_bodies(&mut self) {
+        // Constants.
+        for index in 0..self.consts.len() {
+            let (module, node, expected) = (
+                self.consts[index].module,
+                self.consts[index].node,
+                self.consts[index].ty,
+            );
+            self.current_module = module;
+            let Some(init) = self.expr_after_eq(module, node) else {
+                continue;
+            };
+            let mut env = Env::new(self.error_ty(), None);
+            let ty = self.infer_expr(module, init, &mut env, expected);
+            if self.consts[index].ty.is_none() {
+                self.consts[index].ty = Some(ty);
+            }
+        }
+        // Functions and methods.
+        for index in 0..self.fns.len() {
+            let (module, node, ret, self_adt, params) = {
+                let def = &self.fns[index];
+                (
+                    def.module,
+                    def.node,
+                    def.sig.ret,
+                    def.self_adt,
+                    def.sig.params.clone(),
+                )
+            };
+            self.current_module = module;
+            let Some(block) =
+                syntax::first_child_of_kind(self.tree_of(module), node, NodeKind::Block)
+            else {
+                continue;
+            };
+            let mut env = Env::new(ret, self_adt);
+            for param in &params {
+                if param.name.is_empty() || param.name == "_" {
+                    continue;
+                }
+                let mutable = param.kind == ParamKind::SelfMutRef;
+                self.bind_name(&mut env, &param.name, param.span, param.ty, mutable);
+            }
+            self.check_block(module, block, &mut env, Some(ret));
+        }
+        self.current_module = self.graph.root;
+    }
+
+    fn expr_after_eq(&self, module: ModuleId, node: NodeId) -> Option<NodeId> {
+        let tree = self.tree_of(module);
+        let mut after_eq = false;
+        let mut found = None;
+        for element in syntax::sig_children(tree, node) {
+            match element {
+                Element::Token(t) if tree.token(t).kind == TokenKind::Eq => after_eq = true,
+                Element::Node(child) if after_eq && found.is_none() => found = Some(child),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// Check a block; returns its type (the tail expression's type, or
+    /// `()` when it ends in `;` or is empty).
+    pub fn check_block(
+        &mut self,
+        module: ModuleId,
+        block: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        env.push_scope();
+        let statements = syntax::child_nodes(tree, block);
+        let mut result: Option<TyId> = None;
+        let last_index = statements.len().saturating_sub(1);
+        for (index, stmt) in statements.iter().enumerate() {
+            let kind = tree.kind(*stmt);
+            let is_last = index == last_index;
+            match kind {
+                NodeKind::LetStmt => self.check_let(module, *stmt, env),
+                NodeKind::ExprStmt => {
+                    let inner = syntax::child_nodes(tree, *stmt);
+                    let has_semi = syntax::has_direct_token(tree, *stmt, TokenKind::Semi);
+                    if let Some(expr) = inner.first() {
+                        if is_last && !has_semi {
+                            let ty = self.infer_expr(module, *expr, env, expected);
+                            if let Some(exp) = expected {
+                                self.expect_ty(tree.span(*expr), ty, exp);
+                            }
+                            result = Some(ty);
+                        } else {
+                            self.infer_expr(module, *expr, env, None);
+                        }
+                    }
+                }
+                NodeKind::Contract => {
+                    if let Some(expr) = syntax::child_nodes(tree, *stmt).first() {
+                        self.infer_expr(module, *expr, env, None);
+                    }
+                }
+                _ => {
+                    // Nested items and attributes: not checked in Phase 3.
+                }
+            }
+        }
+        env.pop_scope();
+
+        match result {
+            Some(ty) => ty,
+            None => {
+                let unit = self.unit_ty();
+                if let Some(exp) = expected
+                    && !self.types_equal(unit, exp)
+                    && !self.is_error_ty(exp)
+                {
+                    self.block_unit_diagnostic(module, block, exp);
+                }
+                unit
+            }
+        }
+    }
+
+    fn block_unit_diagnostic(&mut self, module: ModuleId, block: NodeId, expected: TyId) {
+        let tree = self.tree_of(module);
+        // Find the trailing `;` of the last expression statement, if any.
+        let mut semi_span: Option<Span> = None;
+        for stmt in syntax::child_nodes(tree, block) {
+            if tree.kind(stmt) == NodeKind::ExprStmt {
+                for element in tree.children(stmt) {
+                    if let Element::Token(t) = *element
+                        && tree.token(t).kind == TokenKind::Semi
+                    {
+                        semi_span = Some(tree.token(t).span);
+                    }
+                }
+            }
+        }
+        let expected_name = self.ty_name(expected);
+        match semi_span {
+            Some(span) => {
+                let (line, col) = self.graph.source_map.line_col(span);
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E2003",
+                        format!(
+                            "this block returns `()` because it ends with `;`, expected `{expected_name}`"
+                        ),
+                        span,
+                    )
+                    .with_primary_label("the `;` makes the block yield `()`")
+                    .with_help(format!("remove the `;` at {line}:{col}"))
+                    .with_fix(crate::infer::make_fix(
+                        format!("remove the `;` at {line}:{col}"),
+                        span,
+                        String::new(),
+                    )),
+                );
+            }
+            None => {
+                self.expect_ty(tree.span(block), self.unit_ty(), expected);
+            }
+        }
+    }
+
+    fn check_let(&mut self, module: ModuleId, node: NodeId, env: &mut Env) {
+        let tree = self.tree_of(module);
+        let mutable = syntax::has_direct_kw(tree, node, Keyword::Mut);
+        let elements = syntax::sig_children(tree, node);
+        let mut pattern: Option<NodeId> = None;
+        let mut annotation: Option<TyId> = None;
+        let mut init: Option<NodeId> = None;
+        let mut after_colon = false;
+        let mut after_eq = false;
+        for element in &elements {
+            match *element {
+                Element::Token(t) => match tree.token(t).kind {
+                    TokenKind::Colon => after_colon = true,
+                    TokenKind::Eq => after_eq = true,
+                    _ => {}
+                },
+                Element::Node(child) => {
+                    if after_colon
+                        && annotation.is_none()
+                        && crate::check::is_type_kind(tree.kind(child))
+                    {
+                        annotation = Some(self.resolve_ty(module, child, false));
+                    } else if after_eq && init.is_none() {
+                        init = Some(child);
+                    } else if pattern.is_none() {
+                        pattern = Some(child);
+                    }
+                }
+            }
+        }
+        let Some(init_node) = init else {
+            return;
+        };
+        let init_ty = self.infer_expr(module, init_node, env, annotation);
+        let value_ty = annotation.unwrap_or(init_ty);
+        let Some(pattern_node) = pattern else {
+            return;
+        };
+        if tree.kind(pattern_node) == NodeKind::BindingPattern
+            && syntax::child_nodes(tree, pattern_node).is_empty()
+            && !syntax::has_direct_token(tree, pattern_node, TokenKind::At)
+            && let Some((name, span)) = first_ident(self, module, pattern_node)
+        {
+            self.bind_name(env, &name, span, value_ty, mutable);
+            return;
+        }
+        self.check_pattern(module, pattern_node, value_ty, env);
+    }
+
+    // -- dispatch ------------------------------------------------------------
+
+    pub fn infer_expr(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        match tree.kind(node) {
+            NodeKind::Literal => self.infer_literal(module, node, expected),
+            NodeKind::PathExpr => self.infer_path_value(module, node, env, expected),
+            NodeKind::Block => self.check_block(module, node, env, expected),
+            NodeKind::Paren => {
+                let inner = syntax::child_nodes(tree, node);
+                match inner.first() {
+                    Some(child) => self.infer_expr(module, *child, env, expected),
+                    None => self.unit_ty(),
+                }
+            }
+            NodeKind::Tuple => {
+                let elems = syntax::child_nodes(tree, node);
+                let expected_elems = match expected {
+                    Some(exp) => match self.interner.get(exp).clone() {
+                        Ty::Tuple(list) => Some(list),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let mut tys = Vec::new();
+                for (index, elem) in elems.iter().enumerate() {
+                    let exp = expected_elems
+                        .as_ref()
+                        .and_then(|list| list.get(index).copied());
+                    tys.push(self.infer_expr(module, *elem, env, exp));
+                }
+                self.interner.intern(Ty::Tuple(tys))
+            }
+            NodeKind::Array => self.infer_array(module, node, env, expected),
+            NodeKind::StructLiteral => self.infer_struct_literal(module, node, env),
+            NodeKind::Call => self.infer_call(module, node, env, expected),
+            NodeKind::FieldExpr => self.infer_field_value(module, node, env),
+            NodeKind::Index => self.infer_index(module, node, env),
+            NodeKind::Binary => self.infer_binary(module, node, env, expected),
+            NodeKind::Unary => self.infer_unary(module, node, env, expected),
+            NodeKind::Range => self.infer_range(module, node, env),
+            NodeKind::If => self.infer_if(module, node, env, expected),
+            NodeKind::Match => self.infer_match(module, node, env, expected),
+            NodeKind::Loop => {
+                let block = syntax::child_nodes(tree, node)
+                    .into_iter()
+                    .find(|child| tree.kind(*child) == NodeKind::Block);
+                env.loops.push(LoopFrame {
+                    allows_value: true,
+                    break_tys: Vec::new(),
+                });
+                if let Some(block) = block {
+                    self.check_block(module, block, env, None);
+                }
+                let frame = env.loops.pop().expect("pushed");
+                match frame.break_tys.first() {
+                    Some(ty) => *ty,
+                    None => self.never_ty(),
+                }
+            }
+            NodeKind::While => {
+                let (pattern, cond_ty) = self.condition_head(module, node, env, "while");
+                if let Some(block) = self.block_child(module, node) {
+                    if let Some(pattern) = pattern {
+                        env.push_scope();
+                        self.check_pattern(module, pattern, cond_ty, env);
+                    }
+                    env.loops.push(LoopFrame {
+                        allows_value: false,
+                        break_tys: Vec::new(),
+                    });
+                    self.check_block(module, block, env, None);
+                    env.loops.pop();
+                    if syntax::has_direct_kw(tree, node, Keyword::Let) {
+                        env.pop_scope();
+                    }
+                }
+                self.unit_ty()
+            }
+            NodeKind::For => self.infer_for(module, node, env),
+            NodeKind::Return => {
+                let children = syntax::child_nodes(tree, node);
+                let ret = env.fn_ret;
+                if let Some(expr) = children.first() {
+                    let ty = self.infer_expr(module, *expr, env, Some(ret));
+                    self.expect_ty(tree.span(*expr), ty, ret);
+                } else if !self.is_error_ty(ret) {
+                    self.expect_ty(tree.span(node), self.unit_ty(), ret);
+                }
+                self.never_ty()
+            }
+            NodeKind::Break => {
+                let children = syntax::child_nodes(tree, node);
+                self.infer_break(module, node, children.first().copied(), env);
+                self.never_ty()
+            }
+            NodeKind::Continue => {
+                if env.loops.is_empty() {
+                    self.diag(
+                        "E2017",
+                        "`continue` outside a loop".to_string(),
+                        tree.span(node),
+                    );
+                }
+                self.never_ty()
+            }
+            NodeKind::Closure => self.infer_closure(module, node, env, expected),
+            NodeKind::UnsafeBlock | NodeKind::UncheckedBlock | NodeKind::ArenaBlock => {
+                match self.block_child(module, node) {
+                    Some(block) => self.check_block(module, block, env, expected),
+                    None => self.error_ty(),
+                }
+            }
+            NodeKind::Error => self.error_ty(),
+            _ => self.error_ty(),
+        }
+    }
+
+    fn block_child(&self, module: ModuleId, node: NodeId) -> Option<NodeId> {
+        syntax::child_nodes(self.tree_of(module), node)
+            .into_iter()
+            .find(|child| self.tree_of(module).kind(*child) == NodeKind::Block)
+    }
+
+    fn infer_break(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        value: Option<NodeId>,
+        env: &mut Env,
+    ) {
+        let span = self.tree_of(module).span(node);
+        let Some(frame) = env.loops.last_mut() else {
+            self.diag("E2017", "`break` outside a loop".to_string(), span);
+            if let Some(expr) = value {
+                self.infer_expr(module, expr, env, None);
+            }
+            return;
+        };
+        let allows_value = frame.allows_value;
+        let first_break_ty = frame.break_tys.first().copied();
+        if let Some(expr) = value {
+            if !allows_value {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E2017",
+                        "`break` with a value is only allowed in `loop`".to_string(),
+                        span,
+                    )
+                    .with_primary_label("while/for loops break with `()`"),
+                );
+                self.infer_expr(module, expr, env, None);
+                return;
+            }
+            let ty = self.infer_expr(module, expr, env, None);
+            match first_break_ty {
+                Some(first) => {
+                    if !self.types_equal(first, ty) {
+                        let expr_span = self.tree_of(module).span(expr);
+                        self.expect_ty(expr_span, ty, first);
+                    }
+                }
+                None => {
+                    if let Some(frame) = env.loops.last_mut() {
+                        frame.break_tys.push(ty);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluate a condition head (`if`/`while`, plain or `let` form).
+    /// Returns the let-pattern (if any) and the condition type. The caller
+    /// owns scoping and the body block.
+    fn condition_head(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        what: &str,
+    ) -> (Option<NodeId>, TyId) {
+        let tree = self.tree_of(module);
+        let children = syntax::child_nodes(tree, node);
+        // Children are [pattern?, cond, block, ...]: the condition is NOT
+        // "the last non-block" (an else block would win that), it is the
+        // node right before the first block.
+        let has_let = syntax::has_direct_kw(tree, node, Keyword::Let);
+        let (pattern, cond) = if has_let {
+            (children.first().copied(), children.get(1).copied())
+        } else {
+            (None, children.first().copied())
+        };
+        let Some(cond) = cond else {
+            return (None, self.error_ty());
+        };
+        let ty = self.infer_expr(module, cond, env, None);
+        self.require_bool(module, cond, ty, what);
+        (pattern, ty)
+    }
+
+    pub fn require_bool(&mut self, _module: ModuleId, node: NodeId, ty: TyId, what: &str) {
+        if self.is_error_ty(ty) || matches!(self.interner.get(ty), Ty::Bool) {
+            return;
+        }
+        let ty_name = self.ty_name(ty);
+        let tree = self.tree_of(_module);
+        self.diagnostics.push(
+            Diagnostic::error(
+                "E2007",
+                format!("expected `bool` in a `{what}` condition, found `{ty_name}`"),
+                tree.span(node),
+            )
+            .with_primary_label("conditions are `bool` (no truthiness)")
+            .with_help("compare explicitly, e.g. `x != 0`"),
+        );
+    }
+
+    fn infer_if(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let (pattern, cond_ty) = self.condition_head(module, node, env, "if");
+        let blocks: Vec<NodeId> = syntax::child_nodes(tree, node)
+            .into_iter()
+            .filter(|child| tree.kind(*child) == NodeKind::Block)
+            .collect();
+        let nested_if = syntax::child_nodes(tree, node)
+            .into_iter()
+            .find(|child| tree.kind(*child) == NodeKind::If);
+        let then_block = blocks.first().copied();
+        let then_ty = match (pattern, then_block) {
+            (Some(pattern), Some(block)) => {
+                env.push_scope();
+                self.check_pattern(module, pattern, cond_ty, env);
+                let ty = self.check_block(module, block, env, expected);
+                env.pop_scope();
+                ty
+            }
+            (_, Some(block)) => self.check_block(module, block, env, expected),
+            _ => self.error_ty(),
+        };
+        match (blocks.get(1), nested_if) {
+            (Some(block), _) => {
+                let else_ty = self.check_block(module, *block, env, expected.or(Some(then_ty)));
+                if !self.types_equal(then_ty, else_ty) {
+                    self.expect_ty(tree.span(*block), else_ty, then_ty);
+                }
+                then_ty
+            }
+            (None, Some(if_node)) => {
+                let else_ty = self.infer_expr(module, if_node, env, expected.or(Some(then_ty)));
+                if !self.types_equal(then_ty, else_ty) {
+                    self.expect_ty(tree.span(if_node), else_ty, then_ty);
+                }
+                then_ty
+            }
+            (None, None) => {
+                if self.is_never(then_ty) {
+                    self.never_ty()
+                } else {
+                    self.unit_ty()
+                }
+            }
+        }
+    }
+    fn infer_for(&mut self, module: ModuleId, node: NodeId, env: &mut Env) -> TyId {
+        let tree = self.tree_of(module);
+        let children = syntax::child_nodes(tree, node);
+        let (Some(pattern), Some(iter_node)) = (children.first(), children.get(1)) else {
+            return self.unit_ty();
+        };
+        let iter_ty = self.infer_expr(module, *iter_node, env, None);
+        let elem_ty = self.iter_elem_ty(iter_ty, tree.span(*iter_node));
+        env.push_scope();
+        self.check_pattern(module, *pattern, elem_ty, env);
+        if let Some(block) = self.block_child(module, node) {
+            env.loops.push(LoopFrame {
+                allows_value: false,
+                break_tys: Vec::new(),
+            });
+            self.check_block(module, block, env, None);
+            env.loops.pop();
+        }
+        env.pop_scope();
+        self.unit_ty()
+    }
+
+    fn iter_elem_ty(&mut self, ty: TyId, span: Span) -> TyId {
+        match self.interner.get(ty).clone() {
+            Ty::Slice(elem) | Ty::Array(elem, _) => elem,
+            Ty::Ref { inner, .. } => self.iter_elem_ty(inner, span),
+            Ty::Adt(id, args) if self.adts[id.0 as usize].name == "Range" => {
+                args.first().copied().unwrap_or_else(|| self.error_ty())
+            }
+            Ty::Error => self.error_ty(),
+            _ => {
+                let name = self.ty_name(ty);
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E2009",
+                        format!("expected an iterable, found `{name}`"),
+                        span,
+                    )
+                    .with_primary_label("not iterable"),
+                );
+                self.error_ty()
+            }
+        }
+    }
+}
+
+/// Span of a node's first significant token (node spans can include
+/// leading trivia from their checkpoint; fixes want the token itself).
+fn first_token_span(checker: &Checker, module: ModuleId, node: NodeId) -> Span {
+    syntax::first_significant_token(checker.tree_of(module), node)
+        .map(|(_, _, span)| span)
+        .unwrap_or_else(|| checker.tree_of(module).span(node))
+}
+
+fn first_ident(checker: &Checker, module: ModuleId, node: NodeId) -> Option<(String, Span)> {
+    let tree = checker.tree_of(module);
+    let source = checker.source_of(module);
+    for element in syntax::sig_children(tree, node) {
+        if let Element::Token(t) = element {
+            let token = tree.token(t);
+            if token.kind == TokenKind::Ident {
+                return Some((token.text(source).to_string(), token.span));
+            }
+        }
+    }
+    None
+}
+
+impl<'g> Checker<'g> {
+    fn infer_literal(&mut self, module: ModuleId, node: NodeId, expected: Option<TyId>) -> TyId {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let token = syntax::sig_children(tree, node)
+            .into_iter()
+            .find_map(|element| {
+                if let Element::Token(t) = element {
+                    Some(tree.token(t))
+                } else {
+                    None
+                }
+            });
+        let Some(token) = token else {
+            return self.unit_ty();
+        };
+        match token.kind {
+            TokenKind::Int => self.type_int_literal(token.text(source), token.span, expected),
+            TokenKind::Float => self.type_float_literal(token.text(source), token.span, expected),
+            TokenKind::Char => {
+                let char_ty = self.interner.intern(Ty::Char);
+                if let Some(exp) = expected {
+                    self.expect_ty(token.span, char_ty, exp);
+                }
+                char_ty
+            }
+            TokenKind::Str | TokenKind::RawStr => {
+                let string_ty = self.interner.prim(Ty::String);
+                let str_ty = self.interner.prim(Ty::Str);
+                match expected {
+                    Some(exp) if matches!(self.interner.get(exp), Ty::Ref { inner, .. } if *inner == str_ty) => {
+                        exp
+                    }
+                    Some(exp) if exp == str_ty => exp,
+                    Some(exp) if exp == string_ty => exp,
+                    Some(exp) if self.is_error_ty(exp) => self.error_ty(),
+                    Some(exp) => {
+                        self.expect_ty(token.span, string_ty, exp);
+                        self.error_ty()
+                    }
+                    None => string_ty,
+                }
+            }
+            TokenKind::ByteStr => {
+                // Byte strings get a real type in Phase 9; treat as Error
+                // here so nothing cascades.
+                self.error_ty()
+            }
+            TokenKind::Keyword(Keyword::True | Keyword::False) => self.bool_ty_id(),
+            TokenKind::LParen => self.unit_ty(),
+            _ => self.error_ty(),
+        }
+    }
+
+    fn infer_path_value(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, node)
+            .into_iter()
+            .map(|(text, span, _)| (text, span))
+            .collect();
+        if segments.is_empty() {
+            return self.error_ty();
+        }
+        if segments.len() == 1 {
+            let (name, span) = &segments[0];
+            if let Some(binding) = env.lookup(name) {
+                return binding.ty;
+            }
+            if let Some((adt, index)) = self.resolve_bare_variant(module, name) {
+                return self.variant_value_ty(adt, index, expected);
+            }
+            match self.lookup_item(module, name) {
+                Some(crate::check::ItemDef::Fn(id)) => {
+                    let sig = self.fns[id].sig.clone();
+                    let params: Vec<TyId> = sig
+                        .params
+                        .iter()
+                        .filter(|param| param.kind == ParamKind::Normal)
+                        .map(|param| param.ty)
+                        .collect();
+                    return self.interner.intern(Ty::Fn(params, sig.ret));
+                }
+                Some(crate::check::ItemDef::Const(id)) => {
+                    return self.consts[id].ty.unwrap_or_else(|| self.error_ty());
+                }
+                Some(crate::check::ItemDef::Adt(adt)) => {
+                    let adt_name = self.adt_name(adt).to_string();
+                    self.diag(
+                        "E2009",
+                        format!("`{adt_name}` is a type, not a value"),
+                        *span,
+                    );
+                    return self.error_ty();
+                }
+                Some(crate::check::ItemDef::Module(_)) => {
+                    self.diag("E2009", format!("`{name}` is a module, not a value"), *span);
+                    return self.error_ty();
+                }
+                Some(_) => {
+                    self.diag("E2009", format!("`{name}` is not a value"), *span);
+                    return self.error_ty();
+                }
+                None => {
+                    if let Some(adt) = self.prelude.get(name).copied() {
+                        let adt_name = self.adt_name(adt).to_string();
+                        self.diag(
+                            "E2009",
+                            format!("`{adt_name}` is a type, not a value"),
+                            *span,
+                        );
+                        return self.error_ty();
+                    }
+                    let mut candidates = self.candidate_names(module);
+                    candidates.extend(
+                        env.scopes
+                            .iter()
+                            .flat_map(|scope| scope.keys().cloned().collect::<Vec<_>>()),
+                    );
+                    self.report_unknown(module, name, *span, &candidates);
+                    return self.error_ty();
+                }
+            }
+        }
+        // Multi-segment.
+        if segments[0].0 == "Self" {
+            if let Some(adt) = env.self_adt
+                && segments.len() == 2
+            {
+                if let Some(index) = self.adts[adt.0 as usize]
+                    .variants
+                    .iter()
+                    .position(|variant| variant.name == segments[1].0)
+                {
+                    return self.variant_value_ty(adt, index, expected);
+                }
+                self.report_variant(module, adt, &segments[1].0, segments[1].1);
+                return self.error_ty();
+            }
+            self.report_unknown(module, "Self", segments[0].1, &self.candidate_names(module));
+            return self.error_ty();
+        }
+        if segments[0].0 == "self" {
+            self.report_unknown(module, "self", segments[0].1, &self.candidate_names(module));
+            return self.error_ty();
+        }
+        match self.resolve_path(module, &segments, true) {
+            Some(Resolved::Fn(id)) => {
+                let sig = self.fns[id].sig.clone();
+                let params: Vec<TyId> = sig
+                    .params
+                    .iter()
+                    .filter(|param| param.kind == ParamKind::Normal)
+                    .map(|param| param.ty)
+                    .collect();
+                self.interner.intern(Ty::Fn(params, sig.ret))
+            }
+            Some(Resolved::Const(id)) => self.consts[id].ty.unwrap_or_else(|| self.error_ty()),
+            Some(Resolved::Variant { adt, index }) => self.variant_value_ty(adt, index, expected),
+            Some(Resolved::Adt(adt)) => {
+                let adt_name = self.adt_name(adt).to_string();
+                self.diag(
+                    "E2009",
+                    format!("`{adt_name}` is a type, not a value"),
+                    segments[0].1,
+                );
+                self.error_ty()
+            }
+            Some(Resolved::Module(_)) => {
+                self.diag(
+                    "E2009",
+                    "a module is not a value".to_string(),
+                    segments[0].1,
+                );
+                self.error_ty()
+            }
+            _ => self.error_ty(),
+        }
+    }
+
+    /// Type of a variant used as a value: the adt itself when it carries no
+    /// payload, otherwise a constructor function type.
+    pub fn variant_value_ty(&mut self, adt: AdtId, index: usize, expected: Option<TyId>) -> TyId {
+        let variant = self.adts[adt.0 as usize].variants[index].clone();
+        let whole = match expected {
+            Some(exp) if matches!(self.interner.get(exp), Ty::Adt(id, _) if *id == adt) => exp,
+            _ => {
+                let generic_count = self.adts[adt.0 as usize].generic_params;
+                self.interner
+                    .intern(Ty::Adt(adt, vec![self.error_ty(); generic_count]))
+            }
+        };
+        if variant.fields.is_empty() {
+            return whole;
+        }
+        let payloads = crate::pat::instantiate_payloads(self, &variant.fields, whole, adt);
+        self.interner.intern(Ty::Fn(payloads, whole))
+    }
+
+    fn infer_call(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let children = syntax::child_nodes(tree, node);
+        let Some((callee, args)) = children.split_first() else {
+            return self.error_ty();
+        };
+        if tree.kind(*callee) == NodeKind::FieldExpr {
+            return self.infer_method_call(module, node, *callee, args, env);
+        }
+        if tree.kind(*callee) == NodeKind::PathExpr {
+            let source = self.source_of(module);
+            let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, *callee)
+                .into_iter()
+                .map(|(text, span, _)| (text, span))
+                .collect();
+            // Local closure / function value.
+            if segments.len() == 1 {
+                if let Some(binding) = env.lookup(&segments[0].0).cloned() {
+                    return self.call_typed_value(
+                        module,
+                        node,
+                        binding.ty,
+                        args,
+                        env,
+                        segments[0].1,
+                    );
+                }
+                if let Some((adt, index)) = self.resolve_bare_variant(module, &segments[0].0) {
+                    return self.call_variant(module, node, adt, index, args, env, expected);
+                }
+            }
+            if segments.len() == 2
+                && segments[0].0 == "Self"
+                && let Some(adt) = env.self_adt
+            {
+                if let Some(index) = self.adts[adt.0 as usize]
+                    .variants
+                    .iter()
+                    .position(|variant| variant.name == segments[1].0)
+                {
+                    return self.call_variant(module, node, adt, index, args, env, expected);
+                }
+                self.report_variant(module, adt, &segments[1].0, segments[1].1);
+                self.infer_args_discarded(module, args, env);
+                return self.error_ty();
+            }
+            match self.resolve_path(module, &segments, true) {
+                Some(Resolved::Fn(id)) => {
+                    return self.call_fn(module, node, id, args, env, false);
+                }
+                Some(Resolved::Variant { adt, index }) => {
+                    return self.call_variant(module, node, adt, index, args, env, expected);
+                }
+                Some(Resolved::Const(id)) => {
+                    let ty = self.consts[id].ty.unwrap_or_else(|| self.error_ty());
+                    return self.call_typed_value(module, node, ty, args, env, tree.span(*callee));
+                }
+                Some(Resolved::Alias(id)) => {
+                    let target = self.alias_value(id);
+                    if args.len() != 1 {
+                        self.diag(
+                            "E2006",
+                            format!("expected 1 argument, found {}", args.len()),
+                            tree.span(*callee),
+                        );
+                        self.infer_args_discarded(module, args, env);
+                        return target;
+                    }
+                    let ty = self.infer_expr(module, args[0], env, Some(target));
+                    self.expect_ty(tree.span(args[0]), ty, target);
+                    return target;
+                }
+                Some(Resolved::Adt(adt)) => {
+                    // A struct name called like a function: tuple-struct
+                    // style is not in the grammar; report not callable.
+                    let adt_name = self.adt_name(adt).to_string();
+                    self.diag(
+                        "E2010",
+                        format!("`{adt_name}` is not callable"),
+                        tree.span(*callee),
+                    );
+                    self.infer_args_discarded(module, args, env);
+                    return self.error_ty();
+                }
+                _ => {
+                    self.infer_args_discarded(module, args, env);
+                    return self.error_ty();
+                }
+            }
+        }
+        let callee_ty = self.infer_expr(module, *callee, env, None);
+        self.call_typed_value(module, node, callee_ty, args, env, tree.span(*callee))
+    }
+
+    fn alias_value(&mut self, id: usize) -> TyId {
+        self.alias_resolved(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_variant(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        adt: AdtId,
+        index: usize,
+        args: &[NodeId],
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let variant = self.adts[adt.0 as usize].variants[index].clone();
+        let whole = match expected {
+            Some(exp) if matches!(self.interner.get(exp), Ty::Adt(id, _) if *id == adt) => exp,
+            _ => {
+                let generic_count = self.adts[adt.0 as usize].generic_params;
+                self.interner
+                    .intern(Ty::Adt(adt, vec![self.error_ty(); generic_count]))
+            }
+        };
+        let payloads = crate::pat::instantiate_payloads(self, &variant.fields, whole, adt);
+        if args.len() != payloads.len() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E2006",
+                    format!(
+                        "expected {} arguments, found {}",
+                        payloads.len(),
+                        args.len()
+                    ),
+                    tree.span(node),
+                )
+                .with_primary_label("wrong number of arguments"),
+            );
+        }
+        for (arg, payload_ty) in args.iter().zip(payloads.iter()) {
+            let ty = self.infer_expr(module, *arg, env, Some(*payload_ty));
+            self.expect_ty(tree.span(*arg), ty, *payload_ty);
+        }
+        let _ = &variant;
+        whole
+    }
+
+    fn call_fn(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        fn_id: usize,
+        args: &[NodeId],
+        env: &mut Env,
+        skip_self: bool,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let sig = self.fns[fn_id].sig.clone();
+        let params: Vec<TyId> = sig
+            .params
+            .iter()
+            .filter(|param| !skip_self || param.kind == ParamKind::Normal)
+            .map(|param| param.ty)
+            .collect();
+        if args.len() != params.len() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E2006",
+                    format!("expected {} arguments, found {}", params.len(), args.len()),
+                    tree.span(node),
+                )
+                .with_primary_label("wrong number of arguments")
+                .with_help("every call site is the whole call (R5)"),
+            );
+        }
+        for (arg, param_ty) in args.iter().zip(params.iter()) {
+            let ty = self.infer_expr(module, *arg, env, Some(*param_ty));
+            self.expect_ty(tree.span(*arg), ty, *param_ty);
+        }
+        sig.ret
+    }
+
+    fn call_typed_value(
+        &mut self,
+        module: ModuleId,
+        _node: NodeId,
+        callee_ty: TyId,
+        args: &[NodeId],
+        env: &mut Env,
+        span: Span,
+    ) -> TyId {
+        match self.interner.get(callee_ty).clone() {
+            Ty::Fn(params, ret) => {
+                let tree = self.tree_of(module);
+                if args.len() != params.len() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E2006",
+                            format!("expected {} arguments, found {}", params.len(), args.len()),
+                            tree.span(_node),
+                        )
+                        .with_primary_label("wrong number of arguments"),
+                    );
+                }
+                for (arg, param_ty) in args.iter().zip(params.iter()) {
+                    let ty = self.infer_expr(module, *arg, env, Some(*param_ty));
+                    self.expect_ty(tree.span(*arg), ty, *param_ty);
+                }
+                ret
+            }
+            Ty::Error => {
+                self.infer_args_discarded(module, args, env);
+                self.error_ty()
+            }
+            other => {
+                let name = self.ty_name(callee_ty);
+                let _ = other;
+                self.diag("E2010", format!("`{name}` is not callable"), span);
+                self.infer_args_discarded(module, args, env);
+                self.error_ty()
+            }
+        }
+    }
+
+    fn infer_args_discarded(&mut self, module: ModuleId, args: &[NodeId], env: &mut Env) {
+        for arg in args {
+            self.infer_expr(module, *arg, env, None);
+        }
+    }
+
+    fn infer_method_call(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        callee: NodeId,
+        args: &[NodeId],
+        env: &mut Env,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let recv_children = syntax::child_nodes(tree, callee);
+        let Some(recv) = recv_children.first().copied() else {
+            return self.error_ty();
+        };
+        let (field_name, field_span) = field_token_of(self, module, callee)
+            .unwrap_or_else(|| (String::new(), tree.span(callee)));
+        let recv_ty = self.infer_expr(module, recv, env, None);
+        let adt = match self.interner.get(recv_ty).clone() {
+            Ty::Adt(id, _) => Some(id),
+            Ty::Ref { inner, .. } => match self.interner.get(inner).clone() {
+                Ty::Adt(id, _) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(adt) = adt {
+            if let Some(methods) = self.inherent_methods.get(&adt).cloned() {
+                for fn_id in methods {
+                    if self.fns[fn_id].name == field_name {
+                        return self.call_fn(module, node, fn_id, args, env, true);
+                    }
+                }
+            }
+            let ty_name = self.ty_name(recv_ty);
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E2019",
+                    format!("no method `{field_name}` on `{ty_name}`"),
+                    field_span,
+                )
+                .with_primary_label("unknown method"),
+            );
+            self.infer_args_discarded(module, args, env);
+            return self.error_ty();
+        }
+        if self.is_error_ty(recv_ty) {
+            self.infer_args_discarded(module, args, env);
+            return self.error_ty();
+        }
+        let ty_name = self.ty_name(recv_ty);
+        self.diagnostics.push(
+            Diagnostic::error(
+                "E2019",
+                format!("no method `{field_name}` on `{ty_name}`"),
+                field_span,
+            )
+            .with_primary_label("unknown method"),
+        );
+        let _ = source;
+        self.infer_args_discarded(module, args, env);
+        self.error_ty()
+    }
+
+    fn infer_field_value(&mut self, module: ModuleId, node: NodeId, env: &mut Env) -> TyId {
+        let tree = self.tree_of(module);
+        let recv = syntax::child_nodes(tree, node).first().copied();
+        let Some(recv) = recv else {
+            return self.error_ty();
+        };
+        let (field_name, field_span) =
+            field_token_of(self, module, node).unwrap_or_else(|| (String::new(), tree.span(node)));
+        let recv_ty = self.infer_expr(module, recv, env, None);
+        match self.interner.get(recv_ty).clone() {
+            Ty::Tuple(elems) => {
+                if let Ok(index) = field_name.parse::<usize>()
+                    && let Some(elem) = elems.get(index)
+                {
+                    return *elem;
+                }
+                self.diag(
+                    "E2011",
+                    format!("no field `{field_name}` on a tuple"),
+                    field_span,
+                );
+                self.error_ty()
+            }
+            Ty::Ref { inner, .. } => {
+                // Re-dispatch on the inner type via a fresh recv type.
+                match self.interner.get(inner).clone() {
+                    Ty::Adt(id, _) => {
+                        self.adt_field_ty(module, id, &field_name, field_span, recv_ty)
+                    }
+                    _ => self.unknown_field(field_span, &field_name, recv_ty),
+                }
+            }
+            Ty::Adt(id, _) => self.adt_field_ty(module, id, &field_name, field_span, recv_ty),
+            Ty::Error => self.error_ty(),
+            other => {
+                let _ = other;
+                self.unknown_field(field_span, &field_name, recv_ty)
+            }
+        }
+    }
+
+    fn adt_field_ty(
+        &mut self,
+        _module: ModuleId,
+        adt: AdtId,
+        field_name: &str,
+        field_span: Span,
+        recv_ty: TyId,
+    ) -> TyId {
+        let def = &self.adts[adt.0 as usize];
+        if let Some(field) = def.fields.iter().find(|field| field.name == field_name) {
+            return field.ty;
+        }
+        self.unknown_field(field_span, field_name, recv_ty)
+    }
+
+    fn unknown_field(&mut self, span: Span, field_name: &str, recv_ty: TyId) -> TyId {
+        let ty_name = self.ty_name(recv_ty);
+        self.diagnostics.push(
+            Diagnostic::error(
+                "E2011",
+                format!("no field `{field_name}` on `{ty_name}`"),
+                span,
+            )
+            .with_primary_label("unknown field"),
+        );
+        self.error_ty()
+    }
+
+    fn infer_index(&mut self, module: ModuleId, node: NodeId, env: &mut Env) -> TyId {
+        let tree = self.tree_of(module);
+        let children = syntax::child_nodes(tree, node);
+        let (Some(base), Some(index)) = (children.first(), children.get(1)) else {
+            return self.error_ty();
+        };
+        let base_ty = self.infer_expr(module, *base, env, None);
+        let int_ty = self.interner.int_ty();
+        let index_ty = self.infer_expr(module, *index, env, Some(int_ty));
+        if !self.is_error_ty(index_ty) && index_ty != int_ty {
+            self.expect_ty(tree.span(*index), index_ty, int_ty);
+        }
+        let unwrapped = match self.interner.get(base_ty).clone() {
+            Ty::Ref { inner, .. } => inner,
+            other => {
+                let _ = other;
+                base_ty
+            }
+        };
+        match self.interner.get(unwrapped).clone() {
+            Ty::Slice(elem) | Ty::Array(elem, _) => elem,
+            Ty::Str => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E2021",
+                        "cannot index `str` with a number".to_string(),
+                        tree.span(*base),
+                    )
+                    .with_primary_label("`str` is UTF-8, not bytes (R10)")
+                    .with_help("use `.chars()` or `.bytes()`"),
+                );
+                self.error_ty()
+            }
+            Ty::Error => self.error_ty(),
+            _ => {
+                let name = self.ty_name(base_ty);
+                self.diag("E2021", format!("cannot index `{name}`"), tree.span(*base));
+                self.error_ty()
+            }
+        }
+    }
+
+    fn infer_array(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let children = syntax::child_nodes(tree, node);
+        if syntax::has_direct_token(tree, node, TokenKind::Semi) {
+            let (Some(value_node), Some(count_node)) = (children.first(), children.get(1)) else {
+                return self.error_ty();
+            };
+            let expected_elem = match expected {
+                Some(exp) => match self.interner.get(exp).clone() {
+                    Ty::Array(elem, _) => Some(elem),
+                    _ => None,
+                },
+                None => None,
+            };
+            let elem_ty = self.infer_expr(module, *value_node, env, expected_elem);
+            // Count must be an integer literal in Phase 3.
+            let count_text = literal_token_text(self, module, *count_node);
+            let count = count_text
+                .and_then(|text| zyl_lexer::literal::parse_int(&text))
+                .filter(|value| *value <= u64::MAX as u128)
+                .map(|value| value as u64);
+            return match count {
+                Some(count) => self.interner.intern(Ty::Array(elem_ty, count)),
+                None => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E2014",
+                            "array length must be a constant".to_string(),
+                            tree.span(*count_node),
+                        )
+                        .with_primary_label("not a constant")
+                        .with_help("write an integer literal, e.g. `[0; 4]`"),
+                    );
+                    self.interner.intern(Ty::Array(elem_ty, 0))
+                }
+            };
+        }
+        let expected_elem = match expected {
+            Some(exp) => match self.interner.get(exp).clone() {
+                Ty::Array(elem, count) => {
+                    if count != children.len() as u64 {
+                        self.diag(
+                            "E2009",
+                            format!(
+                                "expected `{exp_name}`, found an array of {} elements",
+                                children.len(),
+                                exp_name = self.ty_name(exp)
+                            ),
+                            tree.span(node),
+                        );
+                    }
+                    Some(elem)
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        let mut elem_ty: Option<TyId> = expected_elem;
+        for child in &children {
+            let ty = self.infer_expr(module, *child, env, elem_ty);
+            match elem_ty {
+                Some(expected_ty) => {
+                    self.expect_ty(tree.span(*child), ty, expected_ty);
+                }
+                None => elem_ty = Some(ty),
+            }
+        }
+        let elem_ty = elem_ty.unwrap_or_else(|| self.error_ty());
+        self.interner
+            .intern(Ty::Array(elem_ty, children.len() as u64))
+    }
+
+    fn infer_struct_literal(&mut self, module: ModuleId, node: NodeId, env: &mut Env) -> TyId {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let children = syntax::child_nodes(tree, node);
+        let Some(path_node) = children.first().copied() else {
+            return self.error_ty();
+        };
+        let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, path_node)
+            .into_iter()
+            .map(|(text, span, _)| (text, span))
+            .collect();
+        let saved = self.current_module;
+        self.current_module = module;
+        let resolved = self.resolve_path(module, &segments, true);
+        self.current_module = saved;
+        let adt = match resolved {
+            Some(Resolved::Adt(id)) => id,
+            Some(Resolved::Alias(id)) => {
+                let target = self.alias_value(id);
+                match self.interner.get(target).clone() {
+                    Ty::Adt(inner, _) => inner,
+                    _ => {
+                        self.infer_args_discarded(module, &children[1..], env);
+                        return self.error_ty();
+                    }
+                }
+            }
+            _ => {
+                for child in &children[1..] {
+                    self.infer_expr(module, *child, env, None);
+                }
+                return self.error_ty();
+            }
+        };
+        let fields = self.adts[adt.0 as usize].fields.clone();
+        let mut provided: Vec<String> = Vec::new();
+        let mut has_spread = false;
+        let mut after_spread = false;
+        for element in syntax::sig_children(tree, node) {
+            match element {
+                Element::Token(t) if tree.token(t).kind == TokenKind::DotDot => {
+                    has_spread = true;
+                    after_spread = true;
+                }
+                Element::Node(child) => {
+                    if child == path_node {
+                        continue;
+                    }
+                    if after_spread {
+                        let ty = self.infer_expr(module, child, env, None);
+                        let whole = self.interner.intern(Ty::Adt(adt, Vec::new()));
+                        self.expect_ty(tree.span(child), ty, whole);
+                        after_spread = false;
+                        continue;
+                    }
+                    if tree.kind(child) == NodeKind::FieldInit {
+                        self.check_field_init(module, child, adt, &fields, env, &mut provided);
+                    } else {
+                        self.infer_expr(module, child, env, None);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !has_spread
+            && let Some(missing) = fields.iter().find(|field| !provided.contains(&field.name))
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E2012",
+                    format!("missing field `{}` in struct literal", missing.name),
+                    tree.span(node),
+                )
+                .with_primary_label("field not initialized")
+                .with_help("set every field, or end with `..base` to fill the rest"),
+            );
+        }
+        self.interner.intern(Ty::Adt(adt, Vec::new()))
+    }
+
+    fn check_field_init(
+        &mut self,
+        module: ModuleId,
+        field_init: NodeId,
+        _adt: AdtId,
+        fields: &[crate::check::FieldDef],
+        env: &mut Env,
+        provided: &mut Vec<String>,
+    ) {
+        let tree = self.tree_of(module);
+        let Some((name, name_span)) = first_ident(self, module, field_init) else {
+            return;
+        };
+        if provided.contains(&name) {
+            self.diag("E2011", format!("field `{name}` is set twice"), name_span);
+            return;
+        }
+        provided.push(name.clone());
+        let Some(field) = fields.iter().find(|field| field.name == name) else {
+            self.diagnostics.push(
+                Diagnostic::error("E2011", format!("no field named `{name}`"), name_span)
+                    .with_primary_label("unknown field"),
+            );
+            if let Some(expr) = syntax::child_nodes(tree, field_init).first() {
+                self.infer_expr(module, *expr, env, None);
+            }
+            return;
+        };
+        let field_ty = field.ty;
+        if let Some(expr) = syntax::child_nodes(tree, field_init).first() {
+            let ty = self.infer_expr(module, *expr, env, Some(field_ty));
+            self.expect_ty(tree.span(*expr), ty, field_ty);
+        } else {
+            // Shorthand: a variable of the same name.
+            match env.lookup(&name).cloned() {
+                Some(binding) => {
+                    self.expect_ty(name_span, binding.ty, field_ty);
+                }
+                None => {
+                    let candidates = self.candidate_names(module);
+                    self.report_unknown(module, &name, name_span, &candidates);
+                }
+            }
+        }
+    }
+}
+
+fn field_token_of(checker: &Checker, module: ModuleId, node: NodeId) -> Option<(String, Span)> {
+    let tree = checker.tree_of(module);
+    let source = checker.source_of(module);
+    let mut found = None;
+    for element in syntax::sig_children(tree, node) {
+        if let Element::Token(t) = element {
+            let token = tree.token(t);
+            if token.kind == TokenKind::Ident || token.kind == TokenKind::Int {
+                found = Some((token.text(source).to_string(), token.span));
+            }
+        }
+    }
+    found
+}
+
+fn literal_token_text(checker: &Checker, module: ModuleId, node: NodeId) -> Option<String> {
+    let tree = checker.tree_of(module);
+    let source = checker.source_of(module);
+    for element in syntax::sig_children(tree, node) {
+        if let Element::Token(t) = element {
+            let token = tree.token(t);
+            if token.kind == TokenKind::Int {
+                return Some(token.text(source).to_string());
+            }
+        }
+    }
+    None
+}
+
+impl<'g> Checker<'g> {
+    fn infer_binary(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let children = syntax::child_nodes(tree, node);
+        let (Some(lhs), Some(rhs)) = (children.first().copied(), children.get(1).copied()) else {
+            return self.error_ty();
+        };
+        // Operator token: the direct token with binding power (or `as`).
+        let op = syntax::sig_children(tree, node)
+            .into_iter()
+            .find_map(|element| {
+                if let Element::Token(t) = element {
+                    let token = tree.token(t);
+                    if prec::infix_binding(token.kind).is_some() {
+                        return Some((token.kind, token.span, token.text(source).to_string()));
+                    }
+                }
+                None
+            });
+        let Some((op_kind, op_span, op_text)) = op else {
+            return self.error_ty();
+        };
+
+        if op_kind == TokenKind::Keyword(Keyword::As) {
+            let from = self.infer_expr(module, lhs, env, None);
+            let to = self.resolve_ty(module, rhs, false);
+            if !self.cast_is_valid(from, to) {
+                let from_name = self.ty_name(from);
+                let to_name = self.ty_name(to);
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E2009",
+                        format!("cannot cast `{from_name}` to `{to_name}` with `as`"),
+                        op_span,
+                    )
+                    .with_primary_label("explicit conversion is not defined between these types"),
+                );
+            }
+            return to;
+        }
+
+        if prec::is_assignment(op_kind) {
+            return self.infer_assignment(module, node, lhs, rhs, op_kind, op_span, env);
+        }
+
+        let lhs_ty = self.infer_expr(module, lhs, env, None);
+        let rhs_ty = self.infer_expr(module, rhs, env, None);
+        let bool_ty = self.bool_ty_id();
+        match op_kind {
+            TokenKind::AmpAmp | TokenKind::PipePipe => {
+                if !self.is_error_ty(lhs_ty) && !matches!(self.interner.get(lhs_ty), Ty::Bool) {
+                    self.require_bool(module, lhs, lhs_ty, &op_text);
+                }
+                if !self.is_error_ty(rhs_ty) && !matches!(self.interner.get(rhs_ty), Ty::Bool) {
+                    self.require_bool(module, rhs, rhs_ty, &op_text);
+                }
+                bool_ty
+            }
+            TokenKind::EqEq | TokenKind::BangEq => {
+                if !self.types_equal(lhs_ty, rhs_ty) {
+                    let lhs_span = first_token_span(self, module, lhs);
+                    let line_col = self.graph.source_map.line_col(lhs_span);
+                    self.binary_mismatch(
+                        &op_text,
+                        lhs_ty,
+                        rhs_ty,
+                        op_span,
+                        lhs_span,
+                        &self.node_trimmed(module, lhs),
+                        line_col,
+                    );
+                }
+                bool_ty
+            }
+            TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => {
+                self.check_binary_operands(
+                    module,
+                    node,
+                    lhs,
+                    rhs,
+                    &op_text,
+                    op_span,
+                    lhs_ty,
+                    rhs_ty,
+                    &[Category::Numeric, Category::Char],
+                );
+                bool_ty
+            }
+            TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Star
+            | TokenKind::Slash
+            | TokenKind::Percent => {
+                let _ = expected;
+                if self.check_binary_operands(
+                    module,
+                    node,
+                    lhs,
+                    rhs,
+                    &op_text,
+                    op_span,
+                    lhs_ty,
+                    rhs_ty,
+                    &[Category::Numeric],
+                ) {
+                    lhs_ty
+                } else {
+                    self.error_ty()
+                }
+            }
+            TokenKind::Shl
+            | TokenKind::Shr
+            | TokenKind::Amp
+            | TokenKind::Pipe
+            | TokenKind::Caret => {
+                if self.check_binary_operands(
+                    module,
+                    node,
+                    lhs,
+                    rhs,
+                    &op_text,
+                    op_span,
+                    lhs_ty,
+                    rhs_ty,
+                    &[Category::Integral],
+                ) {
+                    lhs_ty
+                } else {
+                    self.error_ty()
+                }
+            }
+            _ => lhs_ty,
+        }
+    }
+
+    fn node_trimmed(&self, module: ModuleId, node: NodeId) -> String {
+        syntax::node_text_owned(self.tree_of(module), self.source_of(module), node)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_binary_operands(
+        &mut self,
+        module: ModuleId,
+        _node: NodeId,
+        lhs: NodeId,
+        _rhs: NodeId,
+        op_text: &str,
+        op_span: Span,
+        lhs_ty: TyId,
+        rhs_ty: TyId,
+        allowed: &[Category],
+    ) -> bool {
+        if self.is_error_ty(lhs_ty) || self.is_error_ty(rhs_ty) {
+            return true;
+        }
+        if !self.types_equal(lhs_ty, rhs_ty) {
+            let lhs_span = first_token_span(self, module, lhs);
+            let line_col = self.graph.source_map.line_col(lhs_span);
+            self.binary_mismatch(
+                op_text,
+                lhs_ty,
+                rhs_ty,
+                op_span,
+                lhs_span,
+                &self.node_trimmed(module, lhs),
+                line_col,
+            );
+            return false;
+        }
+        let ty = self.interner.get(lhs_ty).clone();
+        let ok = allowed.iter().any(|category| match category {
+            Category::Numeric => ty.is_numeric(),
+            Category::Integral => ty.is_integral_no_char(),
+            Category::Char => matches!(ty, Ty::Char),
+        });
+        if !ok {
+            let lhs_name = self.ty_name(lhs_ty);
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E2002",
+                    format!("cannot apply `{op_text}` to `{lhs_name}` and `{lhs_name}`"),
+                    op_span,
+                )
+                .with_primary_label("unsupported operand types"),
+            );
+            return false;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn infer_assignment(
+        &mut self,
+        module: ModuleId,
+        _node: NodeId,
+        lhs: NodeId,
+        rhs: NodeId,
+        op_kind: TokenKind,
+        op_span: Span,
+        env: &mut Env,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let lhs_ty = self.infer_expr(module, lhs, env, None);
+        let rhs_ty = self.infer_expr(module, rhs, env, None);
+        // Mutability for plain path targets (R6/R7 companions): fields and
+        // indices are Phase 5's borrow problem; names are checked here.
+        if tree.kind(lhs) == NodeKind::PathExpr {
+            let segments = syntax::path_segments(tree, source, lhs);
+            if segments.len() == 1 {
+                let (name, span, _) = &segments[0];
+                if let Some(binding) = env.lookup(name)
+                    && !binding.mutable
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E2008",
+                            format!("cannot assign to `{name}`: it is not declared `mut`"),
+                            *span,
+                        )
+                        .with_primary_label("immutable binding")
+                        .with_help("declare it with `let mut` to assign to it"),
+                    );
+                }
+            }
+        }
+        if op_kind == TokenKind::Eq {
+            // Chained assignment (`a = b = 1`) has a `()` RHS by design.
+            let rhs_is_assignment = tree.kind(rhs) == NodeKind::Binary
+                && syntax::sig_children(tree, rhs).iter().any(|element| {
+                    matches!(element, Element::Token(t) if prec::is_assignment(tree.token(*t).kind))
+                });
+            if !rhs_is_assignment && !self.types_equal(lhs_ty, rhs_ty) {
+                self.expect_ty(tree.span(rhs), rhs_ty, lhs_ty);
+            }
+        } else {
+            let base_op = op_kind.symbol().unwrap_or("=").trim_end_matches('=');
+            if !self.is_error_ty(lhs_ty) && !self.is_error_ty(rhs_ty) {
+                self.check_binary_operands(
+                    module,
+                    _node,
+                    lhs,
+                    rhs,
+                    base_op,
+                    op_span,
+                    lhs_ty,
+                    rhs_ty,
+                    &[Category::Numeric, Category::Integral, Category::Char],
+                );
+            }
+        }
+        self.unit_ty()
+    }
+
+    fn infer_unary(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let elements = syntax::sig_children(tree, node);
+        let has_question = elements.iter().any(|element| {
+            matches!(element, Element::Token(t) if tree.token(*t).kind == TokenKind::Question)
+        });
+        let operand = syntax::child_nodes(tree, node).first().copied();
+        let Some(operand) = operand else {
+            return self.error_ty();
+        };
+        if has_question {
+            return self.infer_try(module, node, operand, env);
+        }
+        let op_token = elements.iter().find_map(|element| {
+            if let Element::Token(t) = element {
+                let token = tree.token(*t);
+                if matches!(
+                    token.kind,
+                    TokenKind::Minus
+                        | TokenKind::Bang
+                        | TokenKind::Star
+                        | TokenKind::Tilde
+                        | TokenKind::Amp
+                ) {
+                    return Some(token);
+                }
+            }
+            None
+        });
+        let Some(op_token) = op_token else {
+            return self.infer_expr(module, operand, env, expected);
+        };
+        match op_token.kind {
+            TokenKind::Amp => {
+                let mutable = syntax::has_direct_kw(tree, node, Keyword::Mut);
+                let inner = self.infer_expr(module, operand, env, None);
+                self.interner.intern(Ty::Ref { mutable, inner })
+            }
+            TokenKind::Minus => {
+                // Numeric literal negation is range-checked as a signed
+                // value against the expected type (`let x: u8 = -1`).
+                if tree.kind(operand) == NodeKind::Literal
+                    && let Some(int_ty) =
+                        expected.filter(|exp| self.interner.get(*exp).int_range().is_some())
+                {
+                    let token =
+                        syntax::sig_children(tree, operand)
+                            .into_iter()
+                            .find_map(|element| {
+                                if let Element::Token(t) = element {
+                                    Some(tree.token(t))
+                                } else {
+                                    None
+                                }
+                            });
+                    if let Some(token) = token
+                        && token.kind == TokenKind::Int
+                        && let Some(value) = zyl_lexer::literal::parse_int(token.text(source))
+                    {
+                        let signed = if value <= i128::MAX as u128 {
+                            Some(-(value as i128))
+                        } else {
+                            None
+                        };
+                        self.check_int_range(value, signed, token.span, int_ty);
+                        return int_ty;
+                    }
+                }
+                let ty = self.infer_expr(module, operand, env, expected);
+                if self.is_error_ty(ty) {
+                    return ty;
+                }
+                if self.interner.get(ty).is_numeric() {
+                    ty
+                } else {
+                    self.unary_error(op_token, ty, "-");
+                    self.error_ty()
+                }
+            }
+            TokenKind::Bang => {
+                let ty = self.infer_expr(module, operand, env, expected);
+                if self.is_error_ty(ty) {
+                    return ty;
+                }
+                let inner = self.interner.get(ty).clone();
+                if matches!(inner, Ty::Bool) || inner.is_integral_no_char() {
+                    ty
+                } else {
+                    self.unary_error(op_token, ty, "!");
+                    self.error_ty()
+                }
+            }
+            TokenKind::Tilde => {
+                let ty = self.infer_expr(module, operand, env, expected);
+                if self.is_error_ty(ty) {
+                    return ty;
+                }
+                if self.interner.get(ty).is_integral_no_char() {
+                    ty
+                } else {
+                    self.unary_error(op_token, ty, "~");
+                    self.error_ty()
+                }
+            }
+            TokenKind::Star => {
+                let ty = self.infer_expr(module, operand, env, None);
+                match self.interner.get(ty).clone() {
+                    Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => inner,
+                    Ty::Error => self.error_ty(),
+                    _ => {
+                        let name = self.ty_name(ty);
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E2002",
+                                format!("cannot dereference `{name}`"),
+                                op_token.span,
+                            )
+                            .with_primary_label("not a reference"),
+                        );
+                        self.error_ty()
+                    }
+                }
+            }
+            _ => self.infer_expr(module, operand, env, expected),
+        }
+    }
+
+    fn unary_error(&mut self, token: zyl_lexer::Token, ty: TyId, op: &str) {
+        let name = self.ty_name(ty);
+        self.diagnostics.push(
+            Diagnostic::error(
+                "E2002",
+                format!("cannot apply unary `{op}` to `{name}`"),
+                token.span,
+            )
+            .with_primary_label("unsupported operand type"),
+        );
+    }
+
+    fn infer_try(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        operand: NodeId,
+        env: &mut Env,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let ty = self.infer_expr(module, operand, env, None);
+        let question_span = syntax::sig_children(tree, node)
+            .iter()
+            .find_map(|element| {
+                if let Element::Token(t) = element
+                    && tree.token(*t).kind == TokenKind::Question
+                {
+                    Some(tree.token(*t).span)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| tree.span(node));
+        let Ty::Adt(id, args) = self.interner.get(ty).clone() else {
+            if !self.is_error_ty(ty) {
+                let name = self.ty_name(ty);
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E2005",
+                        format!("`?` requires a `Result` or `Option`, found `{name}`"),
+                        question_span,
+                    )
+                    .with_primary_label("not a Result or Option"),
+                );
+            }
+            return self.error_ty();
+        };
+        let adt_name = self.adt_name(id).to_string();
+        if adt_name == "Option" {
+            return args.first().copied().unwrap_or_else(|| self.error_ty());
+        }
+        if adt_name == "Result" {
+            let (Some(ok_ty), Some(err_ty)) = (args.first().copied(), args.get(1).copied()) else {
+                return self.error_ty();
+            };
+            // The enclosing function's error type must match (no `From`).
+            let ret = env.fn_ret;
+            if let Ty::Adt(ret_id, ret_args) = self.interner.get(ret).clone()
+                && self.adt_name(ret_id) == "Result"
+                && let Some(fn_err) = ret_args.get(1).copied()
+                && !self.types_equal(err_ty, fn_err)
+            {
+                let err_name = self.ty_name(err_ty);
+                let fn_err_name = self.ty_name(fn_err);
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E2005",
+                        format!(
+                            "`?` error type `{err_name}` does not match the enclosing function's error type `{fn_err_name}`"
+                        ),
+                        question_span,
+                    )
+                    .with_primary_label("mismatched error types")
+                    .with_help("map the error explicitly, e.g. with `.map_err(...)` (there is no `From`)"),
+                );
+            }
+            return ok_ty;
+        }
+        let name = self.ty_name(ty);
+        self.diagnostics.push(
+            Diagnostic::error(
+                "E2005",
+                format!("`?` requires a `Result` or `Option`, found `{name}`"),
+                question_span,
+            )
+            .with_primary_label("not a Result or Option"),
+        );
+        self.error_ty()
+    }
+
+    fn infer_range(&mut self, module: ModuleId, node: NodeId, env: &mut Env) -> TyId {
+        let tree = self.tree_of(module);
+        let children = syntax::child_nodes(tree, node);
+        let mut elem_ty: Option<TyId> = None;
+        for child in &children {
+            let ty = self.infer_expr(module, *child, env, elem_ty);
+            match elem_ty {
+                Some(expected_ty) => {
+                    self.expect_ty(tree.span(*child), ty, expected_ty);
+                }
+                None => elem_ty = Some(ty),
+            }
+        }
+        let elem = elem_ty.unwrap_or_else(|| self.error_ty());
+        match self.interner.get(elem).clone() {
+            Ty::Error => self.error_ty(),
+            _ if self.interner.get(elem).is_numeric()
+                || matches!(self.interner.get(elem), Ty::Char) =>
+            {
+                match self.prelude_id("Range") {
+                    Some(range_id) => self.interner.intern(Ty::Adt(range_id, vec![elem])),
+                    None => self.error_ty(),
+                }
+            }
+            _ => {
+                let name = self.ty_name(elem);
+                self.diag(
+                    "E2009",
+                    format!("a range needs an integer or `char` endpoint, found `{name}`"),
+                    tree.span(node),
+                );
+                self.error_ty()
+            }
+        }
+    }
+
+    fn infer_match(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let children = syntax::child_nodes(tree, node);
+        let Some(scrutinee) = children.first().copied() else {
+            return self.error_ty();
+        };
+        let scrut_ty = self.infer_expr(module, scrutinee, env, None);
+        let mut result: Option<TyId> = None;
+        let mut arms: Vec<ArmInfo> = Vec::new();
+        for arm in syntax::child_nodes_of_kind(tree, node, NodeKind::MatchArm) {
+            let arm_children = syntax::child_nodes(tree, arm);
+            let Some(pattern) = arm_children.first().copied() else {
+                continue;
+            };
+            let has_guard = syntax::has_direct_kw(tree, arm, Keyword::If);
+            let body = arm_children.last().copied();
+            env.push_scope();
+            self.check_pattern(module, pattern, scrut_ty, env);
+            if has_guard && let Some(guard) = arm_children.get(1).copied() {
+                let ty = self.infer_expr(module, guard, env, None);
+                if !self.is_error_ty(ty) && !matches!(self.interner.get(ty), Ty::Bool) {
+                    self.require_bool(module, guard, ty, "match guard");
+                }
+            }
+            let arm_ty = match body {
+                Some(body_node) => self.infer_expr(module, body_node, env, expected.or(result)),
+                None => self.error_ty(),
+            };
+            env.pop_scope();
+            match result {
+                None => result = Some(arm_ty),
+                Some(prev) => {
+                    if !self.types_equal(prev, arm_ty)
+                        && let Some(body_node) = body
+                    {
+                        self.expect_ty(tree.span(body_node), arm_ty, prev);
+                    }
+                }
+            }
+            arms.push(ArmInfo { pattern, has_guard });
+        }
+        self.check_match_arms(module, node, scrut_ty, &arms);
+        result.unwrap_or_else(|| self.error_ty())
+    }
+
+    fn infer_closure(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let expected_fn = match expected {
+            Some(exp) => match self.interner.get(exp).clone() {
+                Ty::Fn(params, ret) => Some((params, ret)),
+                _ => None,
+            },
+            None => None,
+        };
+        let mut param_tys: Vec<TyId> = Vec::new();
+        env.push_scope();
+        if let Some(list) = syntax::first_child_of_kind(tree, node, NodeKind::ParamList) {
+            for (index, param) in syntax::child_nodes_of_kind(tree, list, NodeKind::Param)
+                .into_iter()
+                .enumerate()
+            {
+                let mut annotation: Option<TyId> = None;
+                let mut pattern: Option<NodeId> = None;
+                let mut after_colon = false;
+                for element in syntax::sig_children(tree, param) {
+                    match element {
+                        Element::Token(t) if tree.token(t).kind == TokenKind::Colon => {
+                            after_colon = true;
+                        }
+                        Element::Node(child) => {
+                            if after_colon && crate::check::is_type_kind(tree.kind(child)) {
+                                annotation = Some(self.resolve_ty(module, child, false));
+                            } else if pattern.is_none() {
+                                pattern = Some(child);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let expected_param = expected_fn
+                    .as_ref()
+                    .and_then(|(params, _)| params.get(index).copied());
+                let param_ty = annotation
+                    .or(expected_param)
+                    .unwrap_or_else(|| self.error_ty());
+                param_tys.push(param_ty);
+                if let Some(pattern) = pattern {
+                    if tree.kind(pattern) == NodeKind::BindingPattern
+                        && syntax::child_nodes(tree, pattern).is_empty()
+                    {
+                        if let Some((name, span)) = first_ident(self, module, pattern) {
+                            self.bind_name(env, &name, span, param_ty, false);
+                        }
+                    } else {
+                        self.check_pattern(module, pattern, param_ty, env);
+                    }
+                }
+            }
+        }
+        let body = syntax::child_nodes(tree, node)
+            .into_iter()
+            .rev()
+            .find(|child| tree.kind(*child) != NodeKind::ParamList);
+        let ret_ty = match body {
+            Some(body_node) if tree.kind(body_node) == NodeKind::Block => self.check_block(
+                module,
+                body_node,
+                env,
+                expected_fn.as_ref().map(|(_, ret)| *ret),
+            ),
+            Some(body_node) => self.infer_expr(
+                module,
+                body_node,
+                env,
+                expected_fn.as_ref().map(|(_, ret)| *ret),
+            ),
+            None => self.error_ty(),
+        };
+        env.pop_scope();
+        self.interner.intern(Ty::Fn(param_tys, ret_ty))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Category {
+    Numeric,
+    Integral,
+    Char,
+}

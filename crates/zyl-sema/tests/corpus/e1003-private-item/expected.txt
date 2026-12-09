@@ -1,0 +1,7 @@
+error[E1003]: `secret` is private to `crate::a`
+  --> input.zyl:5:8
+  |
+5 |     a::secret()
+  |        ^^^^^^ not accessible here
+  |
+  = help: mark it `pub` in `crate::a`, or import it into its own module

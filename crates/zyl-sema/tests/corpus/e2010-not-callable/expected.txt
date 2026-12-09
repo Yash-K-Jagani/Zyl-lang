@@ -1,0 +1,5 @@
+error[E2010]: `int` is not callable
+  --> input.zyl:3:5
+  |
+3 |     x();
+  |     ^ here

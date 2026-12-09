@@ -408,6 +408,9 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+            self.expect(TokenKind::RParen, "`)`");
+            self.builder.finish_node();
+        } else {
             self.builder.start_node_at(NodeKind::Paren, cp);
             self.expect(TokenKind::RParen, "`)`");
             self.builder.finish_node();

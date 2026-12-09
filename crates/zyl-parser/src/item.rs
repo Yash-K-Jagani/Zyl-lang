@@ -151,9 +151,9 @@ impl<'a> Parser<'a> {
         self.parse_param_list();
         if self.eat(TokenKind::Arrow) {
             self.parse_ty();
-        } else {
-            self.error_here("expected `->` and a return type");
         }
+        // A missing `-> T` is not a parse error: semantics reports it as
+        // E2004 (R15), because the tree shape is still well-formed.
         self.parse_contracts();
         if self.at_kw(Keyword::Where) {
             self.parse_where_clause();

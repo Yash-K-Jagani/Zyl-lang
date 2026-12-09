@@ -1,0 +1,4 @@
+fn f(a: int, b: float) -> float {
+    let x = a + b;
+    x
+}

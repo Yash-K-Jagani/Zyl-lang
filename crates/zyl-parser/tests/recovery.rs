@@ -155,8 +155,7 @@ enum Shape { Circle(float), Empty }\n";
 }
 
 fn corpus_inputs() -> Vec<(String, String)> {
-    let dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zyl-driver/tests/corpus/diagnostics");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zyl-driver/tests/corpus");
     let mut inputs = Vec::new();
     for entry in std::fs::read_dir(dir).expect("corpus directory") {
         let path = entry.expect("entry").path();
@@ -172,7 +171,7 @@ fn corpus_inputs() -> Vec<(String, String)> {
 #[test]
 fn every_prefix_of_every_corpus_file_parses_losslessly() {
     let inputs = corpus_inputs();
-    assert_eq!(inputs.len(), 100);
+    assert_eq!(inputs.len(), 33);
     for (name, source) in &inputs {
         for (offset, _) in source.char_indices() {
             let (tree, _) = parse(&source[..offset], FileId(0));

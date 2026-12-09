@@ -39,6 +39,7 @@ dependencies = [
  "zyl-common",
  "zyl-fmt",
  "zyl-parser",
+ "zyl-sema",
 ]
 
 [[package]]
@@ -100,6 +101,11 @@ version = "0.1.0"
 [[package]]
 name = "zyl-sema"
 version = "0.1.0"
+dependencies = [
+ "zyl-common",
+ "zyl-lexer",
+ "zyl-parser",
+]
 
 [[package]]
 name = "zyl-stdlib"

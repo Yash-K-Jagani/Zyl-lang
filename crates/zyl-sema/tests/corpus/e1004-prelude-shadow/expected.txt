@@ -1,0 +1,5 @@
+error[E1004]: `Option` is provided by the prelude and cannot be redefined
+  --> input.zyl:1:8
+  |
+1 | struct Option { x: int }
+  |        ^^^^^^ here

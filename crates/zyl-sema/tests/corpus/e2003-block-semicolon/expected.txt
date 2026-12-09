@@ -1,0 +1,8 @@
+error[E2003]: this block returns `()` because it ends with `;`, expected `int`
+  --> input.zyl:2:6
+  |
+2 |     1;
+  |      ^ the `;` makes the block yield `()`
+  |
+  = help: remove the `;` at 2:6
+  = fix: remove the `;` at 2:6

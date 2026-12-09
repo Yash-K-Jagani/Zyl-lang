@@ -1,0 +1,5 @@
+error[E2017]: `break` with a value is only allowed in `loop`
+  --> input.zyl:3:9
+  |
+3 |         break 1;
+  |         ^^^^^^^ while/for loops break with `()`

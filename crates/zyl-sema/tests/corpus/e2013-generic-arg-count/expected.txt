@@ -1,0 +1,5 @@
+error[E2013]: `Vec` takes 1 generic argument, found 0
+  --> input.zyl:1:9
+  |
+1 | fn f(x: Vec) -> int {
+  |         ^^^ here

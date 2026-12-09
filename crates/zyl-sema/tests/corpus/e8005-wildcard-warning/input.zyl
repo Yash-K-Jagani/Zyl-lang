@@ -1,0 +1,7 @@
+enum E { A, B }
+fn f(e: E) -> int {
+    match e {
+        E::A => 1,
+        _ => 2,
+    }
+}

@@ -1,0 +1,7 @@
+fn f(b: bool) -> int {
+    match b {
+        1 => 0,
+        true => 1,
+        false => 2,
+    }
+}

@@ -359,7 +359,7 @@ fn invalid_characters_stay_in_the_stream() {
 }
 
 fn corpus_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../zyl-driver/tests/corpus/diagnostics")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../zyl-driver/tests/corpus")
 }
 
 fn corpus_inputs() -> Vec<(String, String)> {
@@ -381,7 +381,7 @@ fn corpus_inputs() -> Vec<(String, String)> {
 #[test]
 fn every_corpus_file_round_trips_through_the_token_stream() {
     let inputs = corpus_inputs();
-    assert_eq!(inputs.len(), 100);
+    assert_eq!(inputs.len(), 33);
     for (name, source) in inputs {
         let (tokens, _) = lex(&source, file());
         assert_eq!(

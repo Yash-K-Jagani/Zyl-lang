@@ -1,0 +1,7 @@
+error[E2005]: `?` error type `bool` does not match the enclosing function's error type `str`
+  --> input.zyl:3:16
+  |
+3 |     let x = g()?;
+  |                ^ mismatched error types
+  |
+  = help: map the error explicitly, e.g. with `.map_err(...)` (there is no `From`)

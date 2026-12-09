@@ -1,0 +1,7 @@
+error[E2014]: array length must be a constant
+  --> input.zyl:1:14
+  |
+1 | fn f(x: [int; n]) -> int {
+  |              ^^ not a constant
+  |
+  = help: write an integer literal, e.g. `[int; 4]`

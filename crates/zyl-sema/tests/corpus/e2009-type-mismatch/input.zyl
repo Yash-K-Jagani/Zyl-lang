@@ -1,0 +1,4 @@
+fn f() -> int {
+    let x: float = 1;
+    0
+}

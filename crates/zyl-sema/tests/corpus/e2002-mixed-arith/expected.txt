@@ -1,0 +1,8 @@
+error[E2002]: cannot apply `+` to `int` and `float`
+  --> input.zyl:2:15
+  |
+2 |     let x = a + b;
+  |               ^ both operands must have the same type
+  |
+  = help: convert one side explicitly (numeric conversion)
+  = fix: insert ` as float` after `a` at 2:13

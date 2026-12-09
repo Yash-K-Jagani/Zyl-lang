@@ -99,10 +99,17 @@ impl<'a> Parser<'a> {
                     self.expect(TokenKind::RParen, "`)`");
                     self.builder.finish_node();
                 } else {
-                    // Parenthesised type: keep the inner type's node.
+                    // `(T)` is not a tuple (arity is at least 2) and not a
+                    // grouping: it is a parse error naming the rule. The
+                    // inner type is still parsed so recovery continues.
+                    let open_span = self.peek().span;
                     self.bump();
                     self.parse_ty();
                     self.expect(TokenKind::RParen, "`)`");
+                    self.error_at(
+                        open_span,
+                        "expected `,` after the type: tuples have arity at least 2",
+                    );
                 }
             }
             TokenKind::Ident
@@ -196,6 +203,11 @@ impl<'a> Parser<'a> {
             match self.peek_kind() {
                 TokenKind::Ident
                 | TokenKind::Keyword(Keyword::Crate | Keyword::SelfValue | Keyword::SelfType) => {
+                    self.bump();
+                }
+                // A glob segment parses (the token stays in the tree) so
+                // semantics can report it precisely as E7003.
+                TokenKind::Star => {
                     self.bump();
                 }
                 _ => {

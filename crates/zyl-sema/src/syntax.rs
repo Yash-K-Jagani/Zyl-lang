@@ -1,0 +1,189 @@
+//! Small accessors over the lossless tree, shared by every sema pass.
+//! These are deliberately shallow: they look at one node's significant
+//! children (trivia skipped) and never descend more than one level, so the
+//! passes that walk the tree stay in control of recursion.
+
+use zyl_common::Span;
+use zyl_lexer::{Keyword, TokenKind};
+use zyl_parser::{Element, NodeId, NodeKind, Tree};
+
+/// Significant direct children: non-trivia tokens and child nodes, in order.
+pub fn sig_children(tree: &Tree, id: NodeId) -> Vec<Element> {
+    tree.children(id)
+        .iter()
+        .copied()
+        .filter(|element| match *element {
+            Element::Node(_) => true,
+            Element::Token(t) => {
+                let kind = tree.token(t).kind;
+                !kind.is_trivia() && kind != TokenKind::Eof
+            }
+        })
+        .collect()
+}
+
+pub fn child_nodes(tree: &Tree, id: NodeId) -> Vec<NodeId> {
+    tree.child_nodes(id).collect()
+}
+
+pub fn child_nodes_of_kind(tree: &Tree, id: NodeId, kind: NodeKind) -> Vec<NodeId> {
+    tree.child_nodes(id)
+        .filter(|child| tree.kind(*child) == kind)
+        .collect()
+}
+
+pub fn first_child_of_kind(tree: &Tree, id: NodeId, kind: NodeKind) -> Option<NodeId> {
+    tree.child_nodes(id).find(|child| tree.kind(*child) == kind)
+}
+
+pub fn has_direct_token(tree: &Tree, id: NodeId, kind: TokenKind) -> bool {
+    tree.children(id)
+        .iter()
+        .any(|element| matches!(element, Element::Token(t) if tree.token(*t).kind == kind))
+}
+
+pub fn has_direct_kw(tree: &Tree, id: NodeId, keyword: Keyword) -> bool {
+    has_direct_token(tree, id, TokenKind::Keyword(keyword))
+}
+
+pub fn token_text<'a>(tree: &Tree, source: &'a str, id: u32) -> &'a str {
+    tree.token(id).text(source)
+}
+
+pub fn node_text_owned(tree: &Tree, source: &str, id: NodeId) -> String {
+    tree.node_text(id, source).trim().to_string()
+}
+
+/// The first significant token inside a node, recursively.
+pub fn first_significant_token(tree: &Tree, id: NodeId) -> Option<(u32, TokenKind, Span)> {
+    for element in tree.children(id) {
+        match *element {
+            Element::Token(t) => {
+                let token = tree.token(t);
+                if !token.kind.is_trivia() && token.kind != TokenKind::Eof {
+                    return Some((t, token.kind, token.span));
+                }
+            }
+            Element::Node(child) => {
+                if let Some(found) = first_significant_token(tree, child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Path segments of a `PathExpr`/`PathType` node, in order: `(text, span, kind)`.
+/// Generic argument nodes are not segments.
+pub fn path_segments(tree: &Tree, source: &str, id: NodeId) -> Vec<(String, Span, TokenKind)> {
+    let mut segments = Vec::new();
+    for element in tree.children(id) {
+        if let Element::Token(t) = *element {
+            let token = tree.token(t);
+            if matches!(token.kind, TokenKind::Ident | TokenKind::Primitive(_))
+                || matches!(
+                    token.kind,
+                    TokenKind::Keyword(Keyword::Crate | Keyword::SelfValue | Keyword::SelfType)
+                )
+                || matches!(token.kind, TokenKind::Star)
+            {
+                segments.push((token.text(source).to_string(), token.span, token.kind));
+            }
+        }
+    }
+    segments
+}
+
+/// Item kinds that can appear as module members.
+pub fn is_item_kind(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Fn
+            | NodeKind::Struct
+            | NodeKind::Enum
+            | NodeKind::Trait
+            | NodeKind::Impl
+            | NodeKind::TypeAlias
+            | NodeKind::Mod
+            | NodeKind::Import
+            | NodeKind::ConstItem
+    )
+}
+
+/// The item nodes directly inside a container (SourceFile or Mod body).
+pub fn items_in(tree: &Tree, container: NodeId) -> Vec<NodeId> {
+    tree.child_nodes(container)
+        .filter(|child| is_item_kind(tree.kind(*child)))
+        .collect()
+}
+
+/// `(name, name span)` for a declaration node: the token after its keyword.
+/// Prefixes (`pub`, `unsafe`, `extern "C"`) precede the keyword.
+pub fn item_name(tree: &Tree, source: &str, id: NodeId) -> Option<(String, Span)> {
+    let elements = sig_children(tree, id);
+    let mut after_keyword = false;
+    for element in &elements {
+        if let Element::Token(t) = *element {
+            let token = tree.token(t);
+            if after_keyword {
+                if matches!(token.kind, TokenKind::Ident | TokenKind::Primitive(_))
+                    || token.kind == TokenKind::Keyword(Keyword::SelfType)
+                {
+                    return Some((token.text(source).to_string(), token.span));
+                }
+                return None;
+            }
+            if matches!(
+                token.kind,
+                TokenKind::Keyword(
+                    Keyword::Fn
+                        | Keyword::Struct
+                        | Keyword::Enum
+                        | Keyword::Trait
+                        | Keyword::Type
+                        | Keyword::Mod
+                        | Keyword::Const
+                        | Keyword::Impl
+                )
+            ) {
+                // `impl` has no name; callers must not ask for one.
+                after_keyword = true;
+            }
+        }
+    }
+    None
+}
+
+pub fn is_pub(tree: &Tree, id: NodeId) -> bool {
+    has_direct_kw(tree, id, Keyword::Pub)
+}
+
+/// Edit distance (Levenshtein), for "did you mean" suggestions.
+pub fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i];
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur.push((prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Nearest candidate by edit distance within a small threshold, if any.
+pub fn nearest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut best: Option<(&str, usize)> = None;
+    for candidate in candidates {
+        let distance = edit_distance(name, candidate);
+        let threshold = (name.len() / 3).max(1);
+        if distance <= threshold && best.is_none_or(|(_, d)| distance < d) {
+            best = Some((candidate, distance));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}

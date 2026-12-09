@@ -1,0 +1,5 @@
+error[E1002]: unknown name `missing`
+  --> input.zyl:2:5
+  |
+2 |     missing
+  |     ^^^^^^^ not defined here

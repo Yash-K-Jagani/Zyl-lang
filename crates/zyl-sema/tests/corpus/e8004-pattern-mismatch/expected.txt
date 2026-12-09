@@ -1,0 +1,5 @@
+error[E8004]: integer literal does not match type `bool`
+  --> input.zyl:3:9
+  |
+3 |         1 => 0,
+  |         ^ pattern mismatch

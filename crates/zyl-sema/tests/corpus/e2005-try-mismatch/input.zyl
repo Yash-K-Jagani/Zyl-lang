@@ -1,0 +1,5 @@
+fn g() -> Result<int, bool> { Ok(1) }
+fn f() -> Result<int, str> {
+    let x = g()?;
+    Ok(x)
+}

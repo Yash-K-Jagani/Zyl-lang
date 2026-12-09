@@ -1,0 +1,7 @@
+error[E2015]: `[int]` is unsized and may only appear behind a reference
+  --> input.zyl:1:8
+  |
+1 | fn f(x: [int]) -> int {
+  |        ^^^^^^ unsized type
+  |
+  = help: write `&[T]` to borrow a slice
