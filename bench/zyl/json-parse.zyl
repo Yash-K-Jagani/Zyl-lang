@@ -1,4 +1,43 @@
-// json-parse — Zyl entry point.
-// TODO(phase-4): real implementation, same algorithm as the Rust and C twins.
-fn main() {
+fn main() -> () {
+    let bytes: [u8; 63] = [123, 34, 97, 108, 112, 104, 97, 34, 58, 32, 91, 49, 44, 32, 50, 50, 44, 32, 51, 51, 51, 93, 44, 32, 34, 98, 101, 116, 97, 34, 58, 32, 123, 34, 103, 97, 109, 109, 97, 34, 58, 32, 116, 114, 117, 101, 125, 44, 32, 34, 100, 101, 108, 116, 97, 34, 58, 32, 110, 117, 108, 108, 125];
+    let mut keys = 0;
+    let mut numbers = 0;
+    let mut depth = 0;
+    let mut max_depth = 0;
+    let mut rep = 0;
+    while rep < 20000 {
+    keys = 0;
+    numbers = 0;
+    depth = 0;
+    max_depth = 0;
+    let mut in_number = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 34 && (i == 1 || bytes[i - 2] == 44 || bytes[i - 2] == 123) {
+            keys += 1;
+        }
+        if b >= 48 && b <= 57 {
+            if !in_number {
+                numbers += 1;
+                in_number = true;
+            }
+        } else {
+            in_number = false;
+        }
+        if b == 123 || b == 91 {
+            depth += 1;
+            if depth > max_depth {
+                max_depth = depth;
+            }
+        }
+        if b == 125 || b == 93 {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    rep += 1;
+    }
+    print(keys * 100 + numbers * 10 + max_depth);
+    print("\n");
 }

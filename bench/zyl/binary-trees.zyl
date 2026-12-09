@@ -1,4 +1,20 @@
-// binary-trees — Zyl entry point.
-// TODO(phase-4): real implementation, same algorithm as the Rust and C twins.
-fn main() {
+const MODULUS: int = 1000000007;
+
+fn walk(depth: int, seed: int) -> int {
+    if depth == 0 {
+        seed
+    } else {
+        (walk(depth - 1, (seed * 2 + 1) % MODULUS) + walk(depth - 1, (seed * 2 + 2) % MODULUS)) % MODULUS
+    }
+}
+
+fn main() -> () {
+    let mut total = 0;
+    let mut d = 0;
+    while d <= 20 {
+        total = (total + walk(d, 1)) % MODULUS;
+        d += 1;
+    }
+    print(total);
+    print("\n");
 }

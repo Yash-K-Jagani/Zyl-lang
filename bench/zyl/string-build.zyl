@@ -1,4 +1,39 @@
-// string-build — Zyl entry point.
-// TODO(phase-4): real implementation, same algorithm as the Rust and C twins.
-fn main() {
+fn main() -> () {
+    let mut buf: [u8; 16384] = [0; 16384];
+    let mut len = 0;
+    let mut checksum = 0;
+    let mut n = 0;
+    while n < 2000 {
+        let mut digits: [u8; 12] = [0; 12];
+        let mut nd = 0;
+        let mut v = n;
+        if v == 0 {
+            digits[0] = 48;
+            nd = 1;
+        } else {
+            let mut rev: [u8; 12] = [0; 12];
+            let mut nr = 0;
+            while v > 0 {
+                rev[nr] = (48 + v % 10) as u8;
+                nr += 1;
+                v = v / 10;
+            }
+            let mut k = 0;
+            while k < nr {
+                digits[k] = rev[nr - 1 - k];
+                k += 1;
+            }
+            nd = nr;
+        }
+        let mut k = 0;
+        while k < nd {
+            buf[len] = digits[k];
+            checksum = (checksum + digits[k] as int * (len + 1)) % 1000000007;
+            len += 1;
+            k += 1;
+        }
+        n += 1;
+    }
+    print(len * 1000003 + checksum);
+    print("\n");
 }

@@ -1,4 +1,44 @@
-// tokenizer — Zyl entry point.
-// TODO(phase-4): real implementation, same algorithm as the Rust and C twins.
-fn main() {
+fn main() -> () {
+    let mut bytes: [u8; 8192] = [0; 8192];
+    let mut state: int = 4242;
+    let mut i = 0;
+    while i < 8192 {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        let v = (state / 65536) % 100;
+        if v < 15 {
+            bytes[i] = 32;
+        } else if v < 40 {
+            bytes[i] = (48 + v % 10) as u8;
+        } else {
+            bytes[i] = (97 + v % 26) as u8;
+        }
+        i += 1;
+    }
+    let mut tokens = 0;
+    let mut letters = 0;
+    let mut digits = 0;
+    let mut in_token = false;
+    let mut k = 0;
+    while k < 8192 {
+        let b = bytes[k];
+        let is_letter = b >= 97 && b <= 122;
+        let is_digit = b >= 48 && b <= 57;
+        if is_letter {
+            letters += 1;
+        }
+        if is_digit {
+            digits += 1;
+        }
+        if is_letter || is_digit {
+            if !in_token {
+                tokens += 1;
+                in_token = true;
+            }
+        } else {
+            in_token = false;
+        }
+        k += 1;
+    }
+    print(tokens * 1000000 + letters * 1000 + digits);
+    print("\n");
 }

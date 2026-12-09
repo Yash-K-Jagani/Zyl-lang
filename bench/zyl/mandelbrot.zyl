@@ -1,4 +1,27 @@
-// mandelbrot — Zyl entry point.
-// TODO(phase-4): real implementation, same algorithm as the Rust and C twins.
-fn main() {
+fn main() -> () {
+    let mut count = 0;
+    let mut y = 0;
+    while y < 600 {
+        let mut x = 0;
+        while x < 600 {
+            let cx = (x as float) * 0.015 - 2.2;
+            let cy = (y as float) * 0.015 - 1.5;
+            let mut zr = 0.0;
+            let mut zi = 0.0;
+            let mut iter = 0;
+            while iter < 80 && zr * zr + zi * zi < 4.0 {
+                let next_r = zr * zr - zi * zi + cx;
+                zi = 2.0 * zr * zi + cy;
+                zr = next_r;
+                iter += 1;
+            }
+            if iter == 80 {
+                count += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    print(count);
+    print("\n");
 }

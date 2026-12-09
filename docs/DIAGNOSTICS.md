@@ -136,6 +136,20 @@ in the token stream, so the tree remains lossless and `zyl fmt` can still run.
 | `E2019` | No inherent method with that name on the receiver type. |
 | `E2021` | Type cannot be indexed (including `str`, per R10). |
 
+### Ownership codes (E4xxx)
+
+| Code | Cause |
+|---|---|
+| `E4001` | Use of a moved value (move and use spans both shown). |
+| `E4002` | Use before initialization on some path. |
+| `E4003` | Mutable borrow (or mutation) while a shared/mutable borrow is still live. |
+| `E4004` | Shared borrow while a mutable borrow is live. |
+| `E4005` | Move out of borrowed content. |
+| `E4006` | Returning a borrow of a local value. |
+
+Messages in this range never suggest writing an annotation; they propose a
+restructuring (split the borrow, copy, pass a borrow, take ownership).
+
 ### Module codes (E7xxx)
 
 | Code | Cause |

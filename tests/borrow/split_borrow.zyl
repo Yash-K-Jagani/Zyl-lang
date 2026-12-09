@@ -1,0 +1,6 @@
+fn f() -> int {
+    let mut data: [int; 3] = [1, 2, 3];
+    let view = &data;
+    data[0] = 9;
+    view[0]
+}

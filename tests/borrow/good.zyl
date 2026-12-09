@@ -1,0 +1,13 @@
+fn first(xs: &[int]) -> &int {
+    &xs[0]
+}
+
+fn total(xs: &[int]) -> int {
+    let mut sum = 0;
+    let mut i = 0;
+    while i < xs.len() {
+        sum += xs[i];
+        i += 1;
+    }
+    sum
+}

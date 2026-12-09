@@ -1,4 +1,41 @@
-// spectral-norm — Zyl entry point.
-// TODO(phase-4): real implementation, same algorithm as the Rust and C twins.
-fn main() {
+fn a(i: int, j: int) -> float {
+    let n = (i + j) * (i + j + 1) / 2;
+    1.0 / ((n + i + 1) as float)
+}
+
+fn main() -> () {
+    let mut u: [float; 32] = [1.0; 32];
+    let mut v: [float; 32] = [0.0; 32];
+    let mut estimate = 0.0;
+    let mut iter = 0;
+    while iter < 500 {
+        let mut i = 0;
+        while i < 32 {
+            let mut sum = 0.0;
+            let mut j = 0;
+            while j < 32 {
+                sum += a(i, j) * u[j];
+                j += 1;
+            }
+            v[i] = sum;
+            i += 1;
+        }
+        let mut vsum = 0.0;
+        let mut usum = 0.0;
+        let mut k = 0;
+        while k < 32 {
+            vsum += v[k];
+            usum += u[k];
+            k += 1;
+        }
+        estimate = vsum / usum;
+        let mut m = 0;
+        while m < 32 {
+            u[m] = v[m] / vsum;
+            m += 1;
+        }
+        iter += 1;
+    }
+    print((estimate * 1000000.0) as int);
+    print("\n");
 }

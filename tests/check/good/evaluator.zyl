@@ -30,3 +30,9 @@ fn evaluate(ops: &[int]) -> int {
     let start = fresh();
     start.run(ops)
 }
+
+fn main() -> () {
+    let ops = read_ints();
+    print(evaluate(&ops));
+    print("\n");
+}

@@ -1,0 +1,5 @@
+fn f(text: string) -> int {
+    let owned = text;
+    print(text);
+    0
+}
