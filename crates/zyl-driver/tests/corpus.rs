@@ -61,6 +61,26 @@ fn diagnostic_corpus_matches_byte_for_byte() {
     );
 }
 
+/// The corpus is a byte contract, not a text convention. A checkout on any
+/// platform must reproduce the CRLF and lone-CR fixtures exactly; this fails
+/// loudly if `.gitattributes` ever stops protecting them.
+#[test]
+fn fixtures_keep_their_line_endings() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/diagnostics");
+    assert_eq!(
+        std::fs::read(root.join("crlf-token/input.zyl")).unwrap(),
+        b"fn\r\n"
+    );
+    assert_eq!(
+        std::fs::read(root.join("windows-lines/input.zyl")).unwrap(),
+        b"fn main() {\r\n    let x = 1;\r\n}\r\n"
+    );
+    assert_eq!(
+        std::fs::read(root.join("cr-only/input.zyl")).unwrap(),
+        b"\r"
+    );
+}
+
 fn case_dirs(root: &Path) -> Vec<PathBuf> {
     let mut cases: Vec<PathBuf> = std::fs::read_dir(root)
         .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))

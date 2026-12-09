@@ -6,15 +6,21 @@ set -euo pipefail
 major="$(tr -d '[:space:]' < LLVM_VERSION)"
 codename="$(lsb_release -cs)"
 
+if [ "$(id -u)" -eq 0 ]; then
+  SUDO=""
+else
+  SUDO="sudo"
+fi
+
 echo "installing LLVM ${major} for ${codename}"
 
 curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-  | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+  | $SUDO tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
 echo "deb http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${major} main" \
-  | sudo tee /etc/apt/sources.list.d/llvm-${major}.list >/dev/null
+  | $SUDO tee /etc/apt/sources.list.d/llvm-${major}.list >/dev/null
 
-sudo apt-get update -q
-sudo apt-get install -y "llvm-${major}-dev"
+$SUDO apt-get update -q
+$SUDO apt-get install -y "llvm-${major}-dev"
 
 config="/usr/lib/llvm-${major}/bin/llvm-config"
 if [ ! -x "$config" ]; then
