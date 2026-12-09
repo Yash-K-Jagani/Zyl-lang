@@ -1,0 +1,5 @@
+unsafe fn read_raw(p: *const u8, n: int) -> &[u8] requires p.is_valid_for(n) {
+    unsafe {
+        *p
+    }
+}

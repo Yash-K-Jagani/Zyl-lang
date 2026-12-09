@@ -1,0 +1,7 @@
+fn draw(s: &dyn Area) -> float {
+    s.area()
+}
+
+fn total(a: &dyn Area, b: &dyn Area) -> float {
+    a.area() + b.area()
+}

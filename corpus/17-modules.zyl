@@ -1,0 +1,9 @@
+import crate::ast::{ Program, Node };
+
+import crate::io::read_file;
+
+mod inner { pub fn helper() -> int { 1 } }
+
+pub fn top() -> int {
+    crate::inner::helper()
+}

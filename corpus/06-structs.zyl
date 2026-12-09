@@ -1,0 +1,7 @@
+struct Rect { w: float, h: float }
+
+fn area(r: Rect) -> float {
+    let unit = Rect { w: 1.0, h: 1.0 };
+    let copy = Rect { ..r };
+    r.w * r.h + unit.w
+}

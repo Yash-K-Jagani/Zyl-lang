@@ -1,0 +1,13 @@
+struct Pair<T> { first: T, second: T }
+
+fn max<T: Ord>(a: T, b: T) -> T {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn pick<T>(p: Pair<T>) -> T where T: Clone {
+    p.first.clone()
+}

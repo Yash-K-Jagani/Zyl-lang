@@ -1,0 +1,8 @@
+fn bindings() -> () {
+    let x = 1;
+    let mut total: int = 0;
+    const LIMIT: int = 10;
+    total += x;
+    total = total * 2;
+    print(total);
+}

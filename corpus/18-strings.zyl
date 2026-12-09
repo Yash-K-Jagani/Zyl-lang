@@ -1,0 +1,10 @@
+fn strings(a: int, b: int) -> () {
+    let plain = "text";
+    let sum = "sum = ${a + b}";
+    let raw = r"raw, no escapes\n";
+    let bytes = b"bytes";
+    let ch = 'x';
+    let esc = 'A';
+    let uni = 'λ';
+    print(sum);
+}

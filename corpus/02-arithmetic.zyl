@@ -1,0 +1,18 @@
+fn compute(a: int, b: int) -> int {
+    let sum = a + b;
+    let diff = a - b;
+    let prod = a * b;
+    let quot = a / b;
+    let rem = a % b;
+    let shifted = a << 2 >> 1;
+    let mixed = sum & 0xFF | diff ^ prod;
+    let neg = -a;
+    let inv = !a;
+    let cmp = a < b && a <= b || a > b && a >= b;
+    let eq = a == b || a != b;
+    let casted = a as float;
+    let checked = unchecked {
+        a * b + 1
+    };
+    sum + prod + casted as int
+}

@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use zyl_common::{Diagnostic, SourceMap, Span, json::diagnostic_to_json, render::render_human};
-use zyl_driver::{check, doctor, exit};
+use zyl_driver::{check, doctor, exit, format};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,7 +26,7 @@ fn run(args: &[String]) -> i32 {
         }
         "doctor" => cmd_doctor(&args[1..]),
         "check" => cmd_check(&args[1..]),
-        "fmt" => not_implemented("fmt", "Phase 2"),
+        "fmt" => cmd_fmt(&args[1..]),
         "run" => not_implemented("run", "Phase 4"),
         "build" => not_implemented("build", "Phase 4"),
         other => {
@@ -106,6 +106,65 @@ fn cmd_check(args: &[String]) -> i32 {
         exit::DIAGNOSTICS
     } else {
         exit::OK
+    }
+}
+
+fn cmd_fmt(args: &[String]) -> i32 {
+    let mut check_only = false;
+    let mut stdout = false;
+    let mut path: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            "--stdout" => stdout = true,
+            other if other.starts_with('-') => {
+                return usage_error(&format!("`fmt` does not take `{other}`"));
+            }
+            other => {
+                if path.is_some() {
+                    return usage_error("`fmt` takes exactly one file");
+                }
+                path = Some(PathBuf::from(other));
+            }
+        }
+    }
+    let Some(path) = path else {
+        return usage_error("`fmt` takes exactly one file");
+    };
+    if check_only && stdout {
+        return usage_error("`fmt` cannot take both `--check` and `--stdout`");
+    }
+
+    let display = path.display().to_string();
+    let (map, outcome) = format::fmt_file(&path, check_only);
+    match outcome {
+        format::Outcome::Failed(diagnostics) => {
+            emit(&map, &diagnostics, false);
+            exit::DIAGNOSTICS
+        }
+        format::Outcome::WouldReformat { hunks } => {
+            println!("{display}: would reformat ({hunks} hunks)");
+            exit::DIAGNOSTICS
+        }
+        format::Outcome::Formatted(text) => {
+            if stdout {
+                print!("{text}");
+                exit::OK
+            } else if check_only {
+                exit::OK
+            } else {
+                match std::fs::write(&path, &text) {
+                    Ok(()) => {
+                        println!("formatted 1 file");
+                        exit::OK
+                    }
+                    Err(error) => {
+                        eprintln!("zyl: cannot write `{display}`: {error}");
+                        exit::INTERNAL
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -1,0 +1,9 @@
+enum Shape { Circle(radius: float), Rect { w: float, h: float }, Empty }
+
+fn sides(s: Shape) -> int {
+    match s {
+        Shape::Circle(r) => 0,
+        Shape::Rect { w, h } => 4,
+        Shape::Empty => 0,
+    }
+}

@@ -1,0 +1,3 @@
+trait Area { fn area(self) -> float; fn is_empty(self) -> bool { self.area() == 0.0 } }
+
+impl Area for Rect { fn area(self) -> float { self.w * self.h } }

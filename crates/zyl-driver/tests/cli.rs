@@ -99,6 +99,87 @@ fn check_json_is_one_object_per_line() {
 }
 
 #[test]
+fn fmt_stdout_prints_the_canonical_form() {
+    let dir = tempdir();
+    std::fs::write(dir.join("a.zyl"), "fn f(x:int)->int{x}").unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["fmt", "a.zyl", "--stdout"])
+        .output()
+        .expect("run zyl fmt --stdout");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert_eq!(stdout, "fn f(x: int) -> int {\n    x\n}\n");
+    // --stdout must not modify the file.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.zyl")).unwrap(),
+        "fn f(x:int)->int{x}"
+    );
+}
+
+#[test]
+fn fmt_check_exits_one_and_reports_hunks() {
+    let dir = tempdir();
+    std::fs::write(dir.join("a.zyl"), "fn f(x:int)->int{x}").unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["fmt", "a.zyl", "--check"])
+        .output()
+        .expect("run zyl fmt --check");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("a.zyl: would reformat ("), "{stdout}");
+    assert!(stdout.contains("hunks)"), "{stdout}");
+}
+
+#[test]
+fn fmt_rewrites_in_place_then_check_passes() {
+    let dir = tempdir();
+    let file = dir.join("a.zyl");
+    std::fs::write(&file, "fn f(x:int)->int{x}").unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["fmt", "a.zyl"])
+        .output()
+        .expect("run zyl fmt");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("formatted 1 file"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn f(x: int) -> int {\n    x\n}\n"
+    );
+
+    let check = zyl()
+        .current_dir(&dir)
+        .args(["fmt", "a.zyl", "--check"])
+        .output()
+        .expect("run zyl fmt --check after fmt");
+    assert_eq!(check.status.code(), Some(0));
+}
+
+#[test]
+fn fmt_broken_file_is_a_diagnostic_not_a_rewrite() {
+    let dir = tempdir();
+    let file = dir.join("bad.zyl");
+    let source = "fn f() -> () { let x = ; }";
+    std::fs::write(&file, source).unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["fmt", "bad.zyl"])
+        .output()
+        .expect("run zyl fmt on broken file");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("error[E"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+}
+
+#[test]
 fn unknown_command_is_usage() {
     let output = zyl().arg("nope").output().expect("run zyl nope");
     assert_eq!(output.status.code(), Some(2));

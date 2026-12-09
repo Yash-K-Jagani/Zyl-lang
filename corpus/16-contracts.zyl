@@ -1,0 +1,7 @@
+@level(strict)
+fn divide(a: int, b: int) -> int requires b != 0 ensures result * b + a % b == a {
+    loop {
+        invariant b != 0;
+        break a / b;
+    }
+}

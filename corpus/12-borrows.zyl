@@ -1,0 +1,9 @@
+fn first(xs: &[int]) -> &int {
+    &xs[0]
+}
+
+fn both(text: &str, out: &mut string) -> () {
+    let view = text;
+    out.push_str(view);
+    let whole = first(&[1, 2, 3]);
+}

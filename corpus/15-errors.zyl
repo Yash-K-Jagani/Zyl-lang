@@ -1,0 +1,16 @@
+fn run() -> Result<int, Error> {
+    let text = read_file("main.zyl")?;
+    let ast = parse(&text)?;
+    match ast {
+        Ok(value) => Ok(value),
+        Err(e) => Err(e),
+    }
+}
+
+fn maybe(xs: [int]) -> Option<int> {
+    if xs.len() == 0 {
+        None
+    } else {
+        Some(xs[0])
+    }
+}

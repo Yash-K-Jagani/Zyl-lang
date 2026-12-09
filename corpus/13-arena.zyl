@@ -1,0 +1,7 @@
+fn build() -> () {
+    arena scratch {
+        let bytes = new_in(64, scratch);
+        let owned = bytes.to_owned();
+        print(owned);
+    }
+}

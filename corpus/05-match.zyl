@@ -1,0 +1,9 @@
+fn describe(v: int) -> string {
+    match v {
+        0 => "zero",
+        n if n < 0 => "negative",
+        1..=9 => "digit",
+        p @ 10..=99 => "two digits",
+        _ => "other",
+    }
+}

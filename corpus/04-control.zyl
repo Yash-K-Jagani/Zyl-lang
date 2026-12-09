@@ -1,0 +1,21 @@
+fn control(x: int) -> int {
+    let mut total = 0;
+    if x < 0 {
+        total = 0;
+    } else if x == 0 {
+        total = 1;
+    } else {
+        total = 2;
+    }
+    while total < 10 {
+        total += 1;
+        if total == 5 {
+            continue;
+        }
+        if total == 9 {
+            break;
+        }
+    }
+    'outer: loop { break 'outer; }
+    total
+}
