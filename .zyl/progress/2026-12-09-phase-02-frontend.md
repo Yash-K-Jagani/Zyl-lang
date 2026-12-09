@@ -1,7 +1,10 @@
 # Phase 2 progress
 
 **Started:** 2026-12-09
-**Status:** in progress. Tasks 1–5 complete locally; gate pending the CI run.
+**Status:** complete. Parser `6ac2f59`, formatter/corpus `1e7953a`, gate
+`561b2a3` — CI run 48299843653 green on Windows and Linux (all six jobs).
+Local WSL (`/mnt/d` 9P) matched every corpus byte; its 2-second timing gate
+read 10.9 s over the 9P mount, while CI on native filesystems passes.
 **Measurement:** `zyl-parser` 50 tests, `zyl-fmt` 10 tests, `zyl-driver` CLI
 incl. 4 new `fmt` tests; 20/20 corpus programs format idempotently.
 
@@ -157,5 +160,6 @@ literals and import trees on first run.
 
 ## Next
 
-Record the Phase 2 gate commit once CI is green on Windows and Linux, then
-Phase 3 (semantics): wire `zyl check` to lexer+parser, then names/types.
+Phase 3 (semantics): wire `zyl check` to lexer+parser (replacing the Phase 1
+spine corpus with the 30-lexer/30-parser split), then names, modules, types,
+inference, exhaustiveness.

@@ -143,9 +143,12 @@ $ cargo test -p zyl-driver never_panics
 
 All twenty round-trip byte-for-byte, idempotently, with the typed tree preserved. Every prefix of every corpus file produces a `Result`.
 
-**Status 2026-12-09:** Tasks 3–5 complete locally (parser, recovery,
-formatter, `zyl fmt`, 20-program corpus under `corpus/`). Gate pending the CI
-run at the recording commit. Reference grammar: [`../GRAMMAR.md`](../GRAMMAR.md).
+**Status 2026-12-09:** **Complete.** Parser at `6ac2f59`, formatter and
+corpus at `1e7953a`, gate green in CI at `561b2a3` (run 48299843653, all six
+jobs, Windows and Linux). Reference grammar: [`../GRAMMAR.md`](../GRAMMAR.md).
+A local WSL run over the `/mnt/d` 9P mount matched every corpus byte but took
+10.9 s for the 100-case timing gate; CI on native filesystems passes it, so
+the authoritative number is CI's.
 Two recorded simplifications: an interpolated string stays one `Str` token
 (decomposition is Phase 3 semantics work), and `zyl check` still runs the
 Phase 1 spine — wiring it to the parser is Phase 3, so the Phase 1 corpus

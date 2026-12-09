@@ -33,7 +33,7 @@ fn main() -> () {
 
 ## Status
 
-**Design v1.0, approved for implementation.** Phase 1 (foundation) is implemented: the Rust workspace, the diagnostic spine, `zyl doctor`, `zyl check`, a 100-case corpus, and in-process LLVM linking. The lexer and parser start in Phase 2. 1.0 is the first stable milestone, not the end of the language.
+**Design v1.0, approved for implementation.** Phases 1–2 are implemented and gate-green on Windows and Linux: the Rust workspace, the diagnostic spine, `zyl doctor`, `zyl check`, `zyl fmt`, a lossless lexer/parser for the whole grammar with error recovery, a 100-case diagnostic corpus, the twenty-program round-trip corpus, and in-process LLVM linking. Semantics (Phase 3) is next. 1.0 is the first stable milestone, not the end of the language.
 
 ```console
 $ cargo build -p zyl-driver
@@ -54,6 +54,7 @@ error[E0001]: unexpected end of file
 |---|---|
 | [docs/DESIGN.md](docs/DESIGN.md) | The language: strictness rules, grammar, memory model, contracts, diagnostics |
 | [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) | The diagnostic contract: human form, JSON schema, codes, exit codes |
+| [docs/GRAMMAR.md](docs/GRAMMAR.md) | The reference grammar the parser implements |
 | [docs/plans/README.md](docs/plans/README.md) | How the plans work |
 | [docs/plans/2026-12-09-zyl-1.0-master-plan.md](docs/plans/2026-12-09-zyl-1.0-master-plan.md) | Phase spine, global constraints, gate protocol |
 | `docs/plans/2026-12-09-phase-*.md` | One file per phase, each with its own gate |
