@@ -33,7 +33,7 @@ fn main() -> () {
 
 ## Status
 
-**Design v1.0, approved for implementation.** No compiler yet. The implementation is planned in thirteen gated phases.
+**Design v1.0, approved for implementation.** No compiler yet. The implementation is planned in thirteen gated phases; 1.0 is the first stable milestone, not the end of the language.
 
 ## Documents
 

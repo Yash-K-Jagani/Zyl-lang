@@ -1,6 +1,6 @@
-# Phase 13 — Release
+# Phase 13 — 1.0 Milestone
 
-**Goal:** Call it 1.0 only when every claim has a gate behind it.
+**Goal:** Call it 1.0 only when every claim has a gate behind it — and treat the tag as the start of 1.x, not a freeze.
 
 **Outcome:** Hardening, the never-panics and conformance corpora, fuzzing, the language reference, the book, signed and reproducible release artifacts, and a tag.
 
@@ -19,7 +19,7 @@
 - [ ] **Performance:** the twelve-program suite within budget on both operating systems, published with hardware, OS and commit; the feedback numbers re-measured on the 1.0 compiler; no benchmark row older than the release candidate.
 - [ ] **Release:** signed archives for Windows x86-64 and Linux x86-64, reproducible, with a `SHA256SUMS` file, an installer, and a `doctor` that works on a clean machine.
 - [ ] **Clean-machine CI:** a runner with `rustup` only; no LLVM installation, no C compiler, and a failing `clang` shim on `PATH`. The compiler bundles the LLVM-C library it uses, so the runner proves the bundle is sufficient. No MSVC Build Tools beyond what the Rust MSVC toolchain requires to link (documented).
-- [ ] **Version:** `zyl 1.0.0`; edition `2027`.
+- [ ] **Version:** `zyl 1.0.0`; edition `2027`. The tag opens 1.1 planning; it does not close the design.
 
 ## Gate
 

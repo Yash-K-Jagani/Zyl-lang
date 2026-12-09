@@ -1,6 +1,7 @@
 # Zyl — Design v1.0
 
 > **Status:** approved for implementation. This is the identity authority for Zyl 1.0.
+> **1.0 is a milestone, not a freeze.** The roadmap after it is in §19; the tag opens 1.1 planning.
 > **Locked** (marked **L**) decisions are part of the language contract; change them deliberately, through a new design revision.
 > **Backend:** LLVM with the full optimization pipeline, in-process through its C API. `clang` is allowed, never required; `rust-lld` is the default linker. Users install nothing extra.
 > Implementation order and gates live in [`docs/plans/`](plans/).
@@ -755,3 +756,11 @@ These were open in the interview; v1.0 closes them along Rust's lines, adjusted 
 8. **Associated types and const generics.** Associated types in Phase 6. Const generics only for fixed arrays in 1.0; general const generics are post-1.0.
 9. **Corpus.** Twenty programs, one per feature family, defined in [`docs/plans/2026-12-09-phase-02-frontend.md`](plans/2026-12-09-phase-02-frontend.md). The formatter must round-trip all twenty byte-for-byte.
 10. **Editions.** 1.0 has exactly one edition, `2027`. Editions are additive; the formatter never changes meaning; `zyl fmt --edition` is the only migration tool. A new edition requires a design revision, not a patch.
+
+---
+
+## 19. After 1.0
+
+1.0 is the first stability milestone, not the end of the language. The next slices, in order: **1.1** async and effects; **1.2** macros; **1.3** const generics beyond fixed arrays and specialization; **1.4** self-hosting (the compiler written in Zyl); **1.5** a signed package ecosystem at scale; **2.0** distributed and embedded profiles.
+
+Everything after 1.0 is additive within an edition. A change that breaks code waits for a new edition and a design revision. The full table, with reasons, is in the master plan under "After 1.0".
