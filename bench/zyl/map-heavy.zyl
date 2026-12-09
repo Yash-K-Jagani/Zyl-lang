@@ -1,0 +1,4 @@
+// map-heavy — Zyl entry point.
+// TODO(phase-4): real implementation, same algorithm as the Rust and C twins.
+fn main() {
+}

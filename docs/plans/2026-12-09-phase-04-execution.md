@@ -16,7 +16,7 @@ The no-`clang` constraint is settled here too: LLVM is called in-process through
 
 ## Starting point
 
-Phase 3: typed HIR for the first slice. Phase 1: `llvm-sys` linked, version reported, bundled-library CI job green. No MIR, no execution.
+Phase 3: typed HIR for the first slice. Phase 1: LLVM-C linked in process, version and data layout reported, no-toolchain CI job green. No MIR, no execution.
 
 ## Deliverables
 
@@ -110,7 +110,7 @@ $ PATH=./ci/fake-clang:$PATH zyl build tests/slice/evaluator.zyl
 # succeeds; the default path never needs clang
 $ zyl build --sanitize=address tests/slice/evaluator.zyl && ./evaluator < tests/slice/evaluator.in
 # optional clang path works when clang is present
-$ env -u LLVM_SYS_220_PREFIX zyl run tests/slice/evaluator.zyl
+$ env -u ZYL_LLVM_DIR -u ZYL_LLVM_CONFIG zyl run tests/slice/evaluator.zyl
 # succeeds; no system LLVM is needed at runtime
 $ ./scripts/bench.ps1 --check
 runtime  geomean 1.03x rust  1.09x c   (12 programs)

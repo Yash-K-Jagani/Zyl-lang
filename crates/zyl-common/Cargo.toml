@@ -1,0 +1,8 @@
+[package]
+name = "zyl-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+unicode-width.workspace = true

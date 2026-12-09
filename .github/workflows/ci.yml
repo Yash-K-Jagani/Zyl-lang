@@ -1,0 +1,109 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  gate:
+    name: gate (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: install pinned LLVM (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/ci/install-llvm.sh
+
+      - name: locate pinned LLVM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $major = (Get-Content LLVM_VERSION -Raw).Trim()
+          $root = "C:\Program Files\LLVM"
+          if (-not (Test-Path "$root\lib\LLVM-C.lib")) {
+            throw "LLVM-C.lib not found in $root. Install LLVM $major on the runner or update the workflow."
+          }
+          "ZYL_LLVM_DIR=$root" >> $env:GITHUB_ENV
+          "LLVM_MAJOR=$major" >> $env:GITHUB_ENV
+
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo run -p zyl-driver -- doctor
+      - run: cargo run -p zyl-driver -- doctor --json
+
+  no-clang:
+    name: default path never invokes clang
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/ci/install-llvm.sh
+      - name: install a failing clang shim first on PATH
+        run: |
+          mkdir -p ci/fake-bin
+          marker="$PWD/ci/clang-was-invoked"
+          printf '#!/bin/sh\ntouch "%s"\nexit 127\n' "$marker" > ci/fake-bin/clang
+          chmod +x ci/fake-bin/clang
+          echo "$PWD/ci/fake-bin" >> "$GITHUB_PATH"
+          echo "ZYL_CLANG_MARKER=$marker" >> "$GITHUB_ENV"
+      - run: cargo test --workspace
+      - run: cargo run -p zyl-driver -- doctor
+      - name: assert clang was never executed
+        run: |
+          if [ -e "$ZYL_CLANG_MARKER" ]; then
+            echo "the default path invoked clang" >&2
+            exit 1
+          fi
+          echo "clang was not invoked"
+
+  with-clang:
+    name: optional clang path still works
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/ci/install-llvm.sh
+      - run: clang --version
+      - run: cargo run -p zyl-driver -- doctor | tee doctor.txt
+      - run: grep -q "optional (present" doctor.txt
+
+  no-llvm-tools:
+    name: runs with no LLVM tools on PATH
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/ci/install-llvm.sh
+      - run: cargo build -p zyl-driver
+      - name: run the built binary with LLVM removed from PATH
+        run: |
+          cargo_bin="$(dirname "$(command -v cargo)")"
+          env -u ZYL_LLVM_DIR -u ZYL_LLVM_CONFIG \
+            PATH="${cargo_bin}:/usr/bin:/bin" \
+            LD_LIBRARY_PATH="/usr/lib/llvm-${LLVM_MAJOR}/lib" \
+            ./target/debug/zyl doctor | tee doctor.txt
+          grep -q "(linked, in-process)" doctor.txt
+
+  llvm-symbol:
+    name: the binary depends on LLVM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/ci/install-llvm.sh
+      - run: cargo build -p zyl-driver
+      - run: ldd target/debug/zyl | tee ldd.txt
+      - run: grep -E "libLLVM" ldd.txt

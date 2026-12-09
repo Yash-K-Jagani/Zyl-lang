@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+zyl-common = { path = "crates/zyl-common" }
+zyl-codegen = { path = "crates/zyl-codegen" }
+unicode-width = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

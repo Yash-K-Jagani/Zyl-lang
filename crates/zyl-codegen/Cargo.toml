@@ -1,0 +1,12 @@
+[package]
+name = "zyl-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[features]
+default = ["llvm"]
+llvm = []
+
+[dependencies]

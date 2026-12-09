@@ -1,0 +1,13 @@
+[package]
+name = "zyl-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zyl"
+path = "src/main.rs"
+
+[dependencies]
+zyl-common.workspace = true
+zyl-codegen.workspace = true

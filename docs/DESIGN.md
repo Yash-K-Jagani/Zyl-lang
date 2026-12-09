@@ -621,7 +621,7 @@ source → lexer → AST → sema → HIR → MIR → (LLVM ORC JIT  → run)
 
 ### Backend decision
 
-**Native target: LLVM, called in-process through its C API (`llvm-sys`), running LLVM's full optimization pipeline. `clang` is allowed; `rust-lld` is the default linker.**
+**Native target: LLVM, called in-process through its C API (a thin in-tree binding, not an external process), running LLVM's full optimization pipeline. `clang` is allowed; `rust-lld` is the default linker.**
 
 No `clang` is *required*. No LLVM *installation* for users. No C compiler is needed to build or run a Zyl program.
 
@@ -633,8 +633,8 @@ No `clang` is *required*. No LLVM *installation* for users. No C compiler is nee
 - **Runtime target: Rust-class.** On the twelve-program benchmark suite, geometric mean **≤ 1.05× Rust and ≤ 1.15× C** at `-O3` + LTO, with checked arithmetic on. A benchmark that needs `unchecked` to hit the number is reported with and without it.
 - **Compile-speed target: Yashy-class feedback.** Cold check of a 100k-line workspace ≤ 1.5 s on 8 cores; one-function-body incremental check ≤ 100 ms; edit→diagnostic p50 ≤ 50 ms, p95 ≤ 150 ms; release codegen of 100k lines ≤ 10 s. These are gates from Phase 4, not aspirations.
 - **Checked arithmetic.** `llvm.*.with.overflow` intrinsics; LLVM removes the check when it proves the range. For measured hot loops, an explicit `unchecked { ... }` block disables overflow checks only — not bounds checks, not memory safety — and is visible in review and in `zyl explain`.
-- **LLVM delivery.** The compiler bundles the LLVM-C shared library; users do not install LLVM. Building the compiler from source requires LLVM development libraries and `LLVM_SYS_<n>_PREFIX`.
-- **Version pinning.** One LLVM major version, recorded in a checked-in `LLVM_VERSION` file and in the `llvm-sys` feature flag (1.0 assumes 22.x). Bumping it is a deliberate commit with a conformance and benchmark run, never a floating dependency.
+- **LLVM delivery.** The compiler bundles the LLVM-C shared library; users do not install LLVM. Building the compiler from source requires LLVM development libraries; the build finds them through `ZYL_LLVM_DIR`, `ZYL_LLVM_CONFIG`, the legacy `LLVM_SYS_<n>_PREFIX`, or a standard install location. The binding is in-tree because Windows LLVM distributions ship no `llvm-config`, so a `llvm-config`-dependent wrapper cannot build there.
+- **Version pinning.** One LLVM major version, recorded in a checked-in `LLVM_VERSION` file (1.0 targets 23.x). Minor and patch releases within that major are accepted, because the C ABI moves only between majors. Bumping the major is a deliberate commit with a conformance and benchmark run, never a floating dependency.
 - **Determinism.** The target triple is fixed by the compile target; the CPU defaults to the triple's baseline, never `native`, so two machines produce the same object. `--target-cpu=native` is an explicit opt-in flag.
 - **Debug info.** DWARF on Linux, PDB on Windows, from LLVM; every instruction carries a `DILocation` so a panic points at a source line.
 

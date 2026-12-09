@@ -1,0 +1,147 @@
+use std::io::Write;
+use std::path::PathBuf;
+
+use zyl_common::{Diagnostic, SourceMap, Span, json::diagnostic_to_json, render::render_human};
+use zyl_driver::{check, doctor, exit};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(run(&args));
+}
+
+fn run(args: &[String]) -> i32 {
+    let Some(command) = args.first().map(String::as_str) else {
+        print_usage();
+        return exit::USAGE;
+    };
+
+    match command {
+        "-h" | "--help" | "help" => {
+            print_usage();
+            exit::OK
+        }
+        "-V" | "--version" => {
+            println!("zyl {}", doctor::ZYL_VERSION);
+            exit::OK
+        }
+        "doctor" => cmd_doctor(&args[1..]),
+        "check" => cmd_check(&args[1..]),
+        "fmt" => not_implemented("fmt", "Phase 2"),
+        "run" => not_implemented("run", "Phase 4"),
+        "build" => not_implemented("build", "Phase 4"),
+        other => {
+            eprintln!("zyl: unknown command `{other}`");
+            eprintln!("run `zyl --help` for usage");
+            exit::USAGE
+        }
+    }
+}
+
+fn cmd_doctor(args: &[String]) -> i32 {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => return usage_error(&format!("`doctor` does not take `{other}`")),
+        }
+    }
+
+    let report = doctor::report();
+    let ok = report.ok();
+    if json {
+        println!("{}", doctor::render_json(&report));
+    } else {
+        print!("{}", doctor::render_human(&report));
+    }
+    if ok { exit::OK } else { exit::INTERNAL }
+}
+
+fn cmd_check(args: &[String]) -> i32 {
+    let mut json = false;
+    let mut path: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return usage_error(&format!("`check` does not take `{other}`"));
+            }
+            other => {
+                if path.is_some() {
+                    return usage_error("`check` takes exactly one file");
+                }
+                path = Some(PathBuf::from(other));
+            }
+        }
+    }
+    let Some(path) = path else {
+        return usage_error("`check` takes exactly one file");
+    };
+
+    let display = path.display().to_string();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            let mut map = SourceMap::new();
+            let file = map.add(display.clone(), "");
+            let diagnostic = Diagnostic::error(
+                "E0001",
+                format!("cannot read file `{display}`: {error}"),
+                Span::empty(file, 0),
+            );
+            emit(&map, &[diagnostic], json);
+            return exit::DIAGNOSTICS;
+        }
+    };
+
+    let (map, diagnostics) = check::check_source(&display, &text);
+    if diagnostics.is_empty() {
+        if !json {
+            println!("checked 1 file, 0 errors");
+        }
+        return exit::OK;
+    }
+
+    emit(&map, &diagnostics, json);
+    if diagnostics.iter().any(Diagnostic::is_error) {
+        exit::DIAGNOSTICS
+    } else {
+        exit::OK
+    }
+}
+
+fn emit(map: &SourceMap, diagnostics: &[Diagnostic], json: bool) {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for diagnostic in diagnostics {
+        let _ = if json {
+            writeln!(out, "{}", diagnostic_to_json(diagnostic, map))
+        } else {
+            write!(out, "{}", render_human(diagnostic, map))
+        };
+    }
+}
+
+fn not_implemented(command: &str, phase: &str) -> i32 {
+    eprintln!("zyl: `{command}` is not implemented in this build (arrives in {phase})");
+    exit::INTERNAL
+}
+
+fn usage_error(message: &str) -> i32 {
+    eprintln!("zyl: {message}");
+    eprintln!("run `zyl --help` for usage");
+    exit::USAGE
+}
+
+fn print_usage() {
+    println!(
+        "zyl {} — the Zyl compiler
+
+usage:
+  zyl doctor [--json]
+  zyl check <file> [--json]
+  zyl fmt <file> [--check] [--stdout]
+  zyl run <file>
+  zyl build <file> [-o <path>]",
+        doctor::ZYL_VERSION
+    );
+}
