@@ -1,7 +1,7 @@
 use crate::span::{FileId, Span};
 
 /// One source file and the byte offsets where its lines start.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SourceFile {
     id: FileId,
     name: String,
@@ -96,7 +96,7 @@ impl SourceFile {
 }
 
 /// Owns every file the compiler has read.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SourceMap {
     files: Vec<SourceFile>,
 }

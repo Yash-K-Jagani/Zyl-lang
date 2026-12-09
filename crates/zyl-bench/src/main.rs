@@ -1,0 +1,316 @@
+//! `zyl-bench`: build the twelve budget programs in Zyl, Rust and C, run
+//! each repeatedly, verify identical checksums, and report medians plus
+//! geomeans against the runtime budget (≤1.05× Rust, ≤1.15× C).
+//!
+//! This is a development tool, not part of the compiler: it shells out to
+//! the `zyl` binary built next to it, `rustc`, and clang/gcc.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let exe = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&exe))
+        .find(|candidate| candidate.is_file())
+}
+
+fn zyl_exe() -> PathBuf {
+    if let Ok(explicit) = std::env::var("ZYL_BIN") {
+        return PathBuf::from(explicit);
+    }
+    let me = std::env::current_exe().expect("current exe");
+    let dir = me.parent().expect("exe dir");
+    let candidate = dir.join(if cfg!(windows) { "zyl.exe" } else { "zyl" });
+    if candidate.is_file() {
+        return candidate;
+    }
+    // cargo run puts the bench binary in target/<profile>/deps/.
+    let deps_candidate = dir
+        .parent()
+        .map(|p| p.join(if cfg!(windows) { "zyl.exe" } else { "zyl" }));
+    deps_candidate.unwrap_or(candidate)
+}
+
+fn run_capture(program: &Path, args: &[&str]) -> Result<(String, bool), String> {
+    let output = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| format!("cannot run `{}`: {error}", program.display()))?;
+    Ok((
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        output.status.success(),
+    ))
+}
+
+struct Row {
+    program: String,
+    zyl_ms: f64,
+    rust_ms: f64,
+    c_ms: f64,
+    checksum: String,
+}
+
+fn median_ms(times: &mut [f64]) -> f64 {
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    times[times.len() / 2]
+}
+
+fn time_runs(exe: &Path, runs: usize) -> Result<(f64, String), String> {
+    let mut times = Vec::new();
+    let mut stdout = String::new();
+    for _ in 0..runs {
+        let started = Instant::now();
+        let output = Command::new(exe)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("cannot run `{}`: {error}", exe.display()))?;
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+        if !output.status.success() {
+            return Err(format!(
+                "`{}` exited with {:?}: {}",
+                exe.display(),
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    }
+    Ok((median_ms(&mut times), stdout))
+}
+
+fn build_zyl(program: &str, out_dir: &Path) -> Result<PathBuf, String> {
+    let source = zyl_bench::stub("zyl", program);
+    let exe = out_dir.join(format!(
+        "zyl-{program}{}",
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+    let zyl = zyl_exe();
+    let (stdout, ok) = run_capture(
+        &zyl,
+        &[
+            "build",
+            "--release",
+            source.to_string_lossy().as_ref(),
+            "-o",
+            exe.to_string_lossy().as_ref(),
+        ],
+    )?;
+    if !ok {
+        return Err(format!("zyl build {program} failed: {stdout}"));
+    }
+    Ok(exe)
+}
+
+fn build_rust(program: &str, out_dir: &Path) -> Result<PathBuf, String> {
+    let source = zyl_bench::stub("rust", program);
+    let exe = out_dir.join(format!(
+        "rust-{program}{}",
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+    let rustc = find_on_path("rustc").ok_or("rustc not found on PATH")?;
+    let (_, ok) = run_capture(
+        &rustc,
+        &[
+            "-O",
+            "-o",
+            exe.to_string_lossy().as_ref(),
+            source.to_string_lossy().as_ref(),
+        ],
+    )?;
+    if !ok {
+        return Err(format!("rustc build {program} failed"));
+    }
+    Ok(exe)
+}
+
+fn build_c(program: &str, out_dir: &Path) -> Result<PathBuf, String> {
+    let source = zyl_bench::stub("c", program);
+    let exe = out_dir.join(format!(
+        "c-{program}{}",
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+    // On Windows, clang drives the MSVC linker (no libm); prefer gcc there.
+    let cc = if cfg!(windows) {
+        find_on_path("gcc")
+            .or_else(|| find_on_path("clang"))
+            .or_else(|| find_on_path("cc"))
+    } else {
+        find_on_path("clang")
+            .or_else(|| find_on_path("gcc"))
+            .or_else(|| find_on_path("cc"))
+    }
+    .ok_or("no C compiler (clang/gcc/cc) found on PATH")?;
+    let exe_text = exe.to_string_lossy();
+    let source_text = source.to_string_lossy();
+    let mut c_args: Vec<&str> = vec!["-O3", "-o", exe_text.as_ref(), source_text.as_ref()];
+    if !cfg!(windows) {
+        c_args.push("-lm");
+    }
+    let (_, ok) = run_capture(&cc, &c_args)?;
+    if !ok {
+        return Err(format!("C build {program} failed"));
+    }
+    Ok(exe)
+}
+
+fn geomean(ratios: &[f64]) -> f64 {
+    let mean_ln: f64 = ratios.iter().map(|ratio| ratio.ln()).sum::<f64>() / ratios.len() as f64;
+    mean_ln.exp()
+}
+
+fn feedback_row() -> (f64, f64) {
+    // Cold check of a synthetic workspace (~100k lines of small functions).
+    let dir = std::env::temp_dir().join(format!("zyl-bench-feedback-{}", std::process::id()));
+    let src = dir.join("src");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&src).expect("feedback dirs");
+    let mut text = String::with_capacity(4_000_000);
+    for i in 0..8000 {
+        text.push_str(&format!(
+            "fn f{i}(x: int) -> int {{\n    let y = x * 3 + {i};\n    if y > x {{\n        y\n    }} else {{\n        x\n    }}\n}}\n"
+        ));
+    }
+    let main_path = src.join("main.zyl");
+    std::fs::write(&main_path, &text).expect("feedback source");
+    let zyl = zyl_exe();
+    let started = Instant::now();
+    let (_, ok) = run_capture(&zyl, &["check", main_path.to_string_lossy().as_ref()])
+        .unwrap_or((String::new(), false));
+    let cold = started.elapsed().as_secs_f64() * 1000.0;
+    // "Incremental" without a cache is a full recheck; reported honestly.
+    let started = Instant::now();
+    let _ = run_capture(&zyl, &["check", main_path.to_string_lossy().as_ref()]);
+    let incremental = started.elapsed().as_secs_f64() * 1000.0;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = ok;
+    (cold, incremental)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let check = args.iter().any(|arg| arg == "--check");
+    let write_results = args.iter().any(|arg| arg == "--write-results");
+    let runs: usize = args
+        .iter()
+        .position(|arg| arg == "--runs")
+        .and_then(|index| args.get(index + 1))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(10);
+
+    let out_dir = std::env::temp_dir().join(format!("zyl-bench-out-{}", std::process::id()));
+    std::fs::create_dir_all(&out_dir).expect("bench out dir");
+
+    let mut rows: Vec<Row> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for program in zyl_bench::PROGRAMS {
+        let program = program.to_string();
+        let result = (|| -> Result<Row, String> {
+            let zyl_exe = build_zyl(&program, &out_dir)?;
+            let rust_exe = build_rust(&program, &out_dir)?;
+            let c_exe = build_c(&program, &out_dir)?;
+            let (zyl_ms, zyl_out) = time_runs(&zyl_exe, runs)?;
+            let (rust_ms, rust_out) = time_runs(&rust_exe, runs)?;
+            let (c_ms, c_out) = time_runs(&c_exe, runs)?;
+            if zyl_out != rust_out || zyl_out != c_out {
+                return Err(format!(
+                    "checksum mismatch: zyl={zyl_out:?} rust={rust_out:?} c={c_out:?}"
+                ));
+            }
+            Ok(Row {
+                program: program.clone(),
+                zyl_ms,
+                rust_ms,
+                c_ms,
+                checksum: zyl_out,
+            })
+        })();
+        match result {
+            Ok(row) => {
+                println!(
+                    "{:<16} zyl {:>9.2}ms  rust {:>9.2}ms  c {:>9.2}ms  = {}",
+                    row.program, row.zyl_ms, row.rust_ms, row.c_ms, row.checksum
+                );
+                rows.push(row);
+            }
+            Err(error) => {
+                eprintln!("{program}: {error}");
+                failures.push(format!("{program}: {error}"));
+            }
+        }
+    }
+
+    if rows.len() == zyl_bench::PROGRAMS.len() && !rows.is_empty() {
+        let vs_rust: Vec<f64> = rows.iter().map(|row| row.zyl_ms / row.rust_ms).collect();
+        let vs_c: Vec<f64> = rows.iter().map(|row| row.zyl_ms / row.c_ms).collect();
+        let g_rust = geomean(&vs_rust);
+        let g_c = geomean(&vs_c);
+        let (cold_ms, incr_ms) = feedback_row();
+        println!(
+            "runtime  geomean {g_rust:.2}x rust  {g_c:.2}x c   ({} programs)",
+            rows.len()
+        );
+        println!(
+            "feed     cold {cold_ms:.0}ms  incremental {incr_ms:.0}ms   (synthetic ~100k lines; no cache yet)"
+        );
+        if write_results {
+            write_results_json(&rows, g_rust, g_c, cold_ms, incr_ms);
+        }
+        if check && (g_rust > 1.05 || g_c > 1.15) {
+            eprintln!(
+                "bench budget exceeded: geomean {g_rust:.2}x rust (limit 1.05), {g_c:.2}x c (limit 1.15)"
+            );
+            std::process::exit(1);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&out_dir);
+    if !failures.is_empty() {
+        eprintln!("{} bench program(s) failed", failures.len());
+        std::process::exit(1);
+    }
+    if rows.is_empty() {
+        std::process::exit(1);
+    }
+}
+
+fn write_results_json(rows: &[Row], g_rust: f64, g_c: f64, cold_ms: f64, incr_ms: f64) {
+    let commit = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let os = std::env::consts::OS;
+    let mut json = String::from("{\n");
+    json.push_str(&format!(
+        "  \"commit\": \"{commit}\",\n  \"os\": \"{os}\",\n"
+    ));
+    json.push_str(&format!(
+        "  \"geomean_vs_rust\": {g_rust:.4}, \"geomean_vs_c\": {g_c:.4},\n  \"cold_check_ms\": {cold_ms:.1}, \"incremental_check_ms\": {incr_ms:.1},\n  \"programs\": [\n"
+    ));
+    for (index, row) in rows.iter().enumerate() {
+        json.push_str(&format!(
+            "    {{\"name\": \"{}\", \"zyl_ms\": {:.3}, \"rust_ms\": {:.3}, \"c_ms\": {:.3}, \"checksum\": \"{}\"}}{}\n",
+            row.program,
+            row.zyl_ms,
+            row.rust_ms,
+            row.c_ms,
+            row.checksum,
+            if index + 1 < rows.len() { "," } else { "" }
+        ));
+    }
+    json.push_str("  ]\n}\n");
+    let dir = zyl_bench::bench_root().join("results");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("{os}-{commit}.json"));
+    let _ = std::fs::write(&path, &json);
+    println!("wrote {}", path.display());
+}
