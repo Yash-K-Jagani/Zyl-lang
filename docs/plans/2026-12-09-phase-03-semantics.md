@@ -125,8 +125,9 @@ Zero cascades: asserting the count of primary diagnostics equals the count of in
 
 ## Status
 
-mmplementation complete locally; gate pending the Cm run at the recording
-commit. Measured on Windows (debug, in-process): driver corpus
+**Complete.** Checker at `8fada7e`, driver/corpora at `3538228`, docs at
+`d4979de`; gate green in CI at `d4979de` (run 48314512692, all six jobs,
+Windows and Linux). Measured on Windows (debug, in-process): driver corpus
 `33 diagnostic cases in 14.4 ms`, sema corpus `33 diagnostic cases in 12.3 ms`
 — both far under the two-second budget. Every corpus case reports exactly
 its named code and nothing else (one injected root cause, one diagnostic).

@@ -1,7 +1,8 @@
 # Phase 3 progress
 
 **Started:** 2026-12-09
-**Status:** implementation complete; gate pending the CI run.
+**Status:** complete. Checker `8fada7e`, driver/corpora `3538228`, gate
+`d4979de` — CI run 48314512692 green on Windows and Linux (all six jobs).
 **Measurement:** driver corpus 33 cases in 14.4 ms; sema corpus 33 cases in
 12.3 ms (Windows, debug, in-process). Every corpus case reports exactly its
 named code — one injected root cause, one diagnostic.
