@@ -57,12 +57,20 @@ pub fn lex(source: &str, file: FileId) -> (Vec<Token>, Vec<Diagnostic>);
 pub struct Token { pub kind: TokenKind, pub span: Span }
 ```
 
-- [ ] **Step 1:** Failing test: `lex("let x: int = 1;")` yields the exact token sequence with spans.
-- [ ] **Step 2:** Keywords, primitives, identifiers (ASCII only), punctuation. Longest-match for `::`, `->`, `=>`, `..=`, `..`, `&&`, `||`.
-- [ ] **Step 3:** Literals: decimal/hex/bin/oct with `_`, floats, chars with escapes, strings with `${}` sections, raw strings, byte strings. Unterminated forms produce one diagnostic and recover at the next delimiter.
-- [ ] **Step 4:** Comments: `//`, nestable `/* */`, `///` doc. A doc comment attaches to the next item.
-- [ ] **Step 5:** Property test: for random ASCII, `lex` never panics and every token span is within the source.
-- [ ] **Step 6:** Commit.
+- [x] **Step 1:** Failing test: `lex("let x: int = 1;")` yields the exact token sequence with spans.
+- [x] **Step 2:** Keywords, primitives, identifiers (ASCII only), punctuation. Longest-match for `::`, `->`, `=>`, `..=`, `..`, `&&`, `||`.
+- [x] **Step 3:** Literals: decimal/hex/bin/oct with `_`, floats, chars with escapes, strings with `${}` sections, raw strings, byte strings. Unterminated forms produce one diagnostic and recover at the next delimiter.
+- [x] **Step 4:** Comments: `//`, nestable `/* */`, `///` doc. The lexer classifies a doc comment; attaching it to the next item is the parser's job (Task 3).
+- [x] **Step 5:** Property test: for random ASCII, `lex` never panics and every token span is within the source.
+- [x] **Step 6:** Commit.
+
+**Status 2026-12-09:** landed. One deliberate simplification: an interpolated
+string is one `Str` token. The lexer scans `${...}` with nested braces, strings,
+characters and comments to find the string's true end, and keeps the bytes
+intact; the parser re-lexes the expression parts with a span-rebasing helper
+(Task 3). This keeps the tree lossless and the token stream small. Tests:
+15, including 100-file losslessness, every prefix of every corpus file, and
+3000 random ASCII/Unicode inputs span-checked.
 
 ### Task 2: Lossless syntax tree
 
@@ -73,10 +81,10 @@ pub struct Token { pub kind: TokenKind, pub span: Span }
 - A green tree that keeps every token, including whitespace trivia, so the formatter can reproduce comments and blank lines.
 - Typed accessors over the green tree for parser tests.
 
-- [ ] **Step 1:** Failing test: parse `fn f() {}` and assert the tree's text equals the input.
-- [ ] **Step 2:** Implement rowan-style green/red trees or an equivalent arena. Every token is present.
-- [ ] **Step 3:** Assert `node.text() == source` for every corpus file, even malformed ones.
-- [ ] **Step 4:** Commit.
+- [x] **Step 1:** Failing test: parse `fn f() {}` and assert the tree's text equals the input.
+- [x] **Step 2:** Implement rowan-style green/red trees or an equivalent arena. Every token is present.
+- [x] **Step 3:** Assert `node.text() == source` for every corpus file, even malformed ones.
+- [x] **Step 4:** Commit.
 
 ### Task 3: Parser and precedence
 
@@ -93,7 +101,7 @@ pub struct Token { pub kind: TokenKind, pub span: Span }
 - [ ] **Step 3:** Expressions: blocks, `if`/`else if`, `match`, `loop`, `while`, `for`, closures, calls, field, index, paths, unary, binary, `unsafe` and `arena` blocks, `return`/`break`/`continue` with labels.
 - [ ] **Step 4:** Patterns: literals, ranges, paths, tuples, structs, `_`, bindings, `|` alternatives, `@` bindings.
 - [ ] **Step 5:** Assert `Vec<i32>` parses as a type and `a < b` parses as a comparison. There is no turbofish, so this must be unambiguous without lookahead heuristics.
-- [ ] **Step 6:** Commit.
+- [x] **Step 6:** Commit.
 
 ### Task 4: Error recovery
 
@@ -104,7 +112,7 @@ pub struct Token { pub kind: TokenKind, pub span: Span }
 - [ ] **Step 1:** Define recovery sets: at `;`, `}`, and at any item keyword.
 - [ ] **Step 2:** One diagnostic per mistake. A missing `;` does not also produce "unknown type" and "unexpected token".
 - [ ] **Step 3:** The `never_panics` loop from Phase 1 runs the parser over every prefix of every corpus file.
-- [ ] **Step 4:** Commit.
+- [x] **Step 4:** Commit.
 
 ### Task 5: Canonical formatter
 

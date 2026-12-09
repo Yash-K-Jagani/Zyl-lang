@@ -75,6 +75,27 @@ smallest repair the compiler knows. Edits do not overlap.
 codes are appended to their range; a code is never reused for a different
 cause.
 
+### Lexical codes
+
+The lexer reports one of these per mistake. Every one of them keeps the bytes
+in the token stream, so the tree remains lossless and `zyl fmt` can still run.
+
+| Code | Cause |
+|---|---|
+| `E0001` | Unexpected token or end of file (parser). |
+| `E0002` | A character that starts no token, outside any literal or comment. |
+| `E0003` | A string literal is not closed before the end of its line or the file. |
+| `E0004` | A character literal is not closed. |
+| `E0005` | A block comment is not closed; block comments nest. |
+| `E0006` | A numeric literal has no digits, or a `_` is not between digits. |
+| `E0007` | An escape sequence the language does not define. |
+| `E0008` | A `\u{...}` escape is malformed or not a Unicode scalar value. |
+| `E0009` | A non-ASCII character appears in an identifier (rule R14). |
+| `E0010` | A digit is not valid in the literal's base, for example `0b102`. |
+| `E0011` | A string interpolation `${` is not closed. |
+| `E0012` | A character literal does not contain exactly one character. |
+| `E0013` | A raw string literal is not closed. |
+
 ## Invariants
 
 1. **Stable.** A code means one thing forever.

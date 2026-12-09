@@ -106,6 +106,13 @@ impl Diagnostic {
         self
     }
 
+    /// The same as [`Diagnostic::with_help`], for a diagnostic held behind a
+    /// mutable reference (for example the last one a lexer just pushed).
+    pub fn set_help(&mut self, help: impl Into<String>) -> &mut Self {
+        self.help = Some(help.into());
+        self
+    }
+
     pub fn with_fix(mut self, fix: Fix) -> Self {
         self.fix = Some(fix);
         self
