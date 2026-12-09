@@ -44,9 +44,11 @@ $ zyl query callers parse --json | jq '.[].span.file' | sort -u
 $ zyl fix tests/tool/seeded_bug.zyl && zyl check tests/tool/seeded_bug.zyl
 # exit 0
 $ cargo test -p zyl-lsp conformance
+$ ./scripts/bench.ps1 --feedback-only
+edit->diag p50 44ms  p95 131ms   (100k-line workspace)
 ```
 
-A seeded bug is located and fixed using only JSON output, with no prose reading.
+A seeded bug is located and fixed using only JSON output, with no prose reading, and the LSP meets the feedback budget.
 
 ## Risks
 

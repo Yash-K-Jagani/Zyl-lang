@@ -41,11 +41,12 @@ The phase deliberately ships almost no language. It ships the *spine*.
 
 - [ ] **Step 1:** Create the workspace with the crates the design lists (§13). Empty `lib.rs` per crate. `cargo build --workspace` succeeds.
 - [ ] **Step 2:** Pin the toolchain in `rust-toolchain.toml`. No nightly features.
-- [ ] **Step 3:** Wire `llvm-sys` into `zyl-codegen` at the major version in `LLVM_VERSION`, with `prefer-static` where the platform distribution provides static archives. `zyl_codegen::llvm_version()` calls `LLVMGetVersion` (or the equivalent) and returns it. A smoke test asserts the version matches `LLVM_VERSION`. This is the earliest proof that in-process LLVM works; everything in Phase 4 depends on it.
-- [ ] **Step 4:** Add `scripts/gate.ps1` and `scripts/gate.sh` running `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`.
-- [ ] **Step 5:** CI runs the gate on `windows-latest` and `ubuntu-latest`. It installs the pinned LLVM development libraries (the compiler build needs them) and exports `LLVM_SYS_<n>_PREFIX`. Read `LLVM_VERSION` in CI; never floating.
-- [ ] **Step 6:** CI has three extra jobs: one installs a failing `clang` shim and asserts the build never invokes it; one runs the built `zyl` with LLVM removed from `PATH` and no system LLVM installed, proving the bundled library is enough; one asserts an imported symbol from LLVM exists in the binary's dependency list and that `clang` appears nowhere.
-- [ ] **Step 7:** Commit.
+- [ ] **Step 3:** Wire `llvm-sys` into `zyl-codegen` at the major version in `LLVM_VERSION`, building the full optimization pipeline and ORC. `zyl_codegen::llvm_version()` calls `LLVMGetVersion` (or the equivalent) and returns it. A smoke test asserts the version matches `LLVM_VERSION` and that the target machine reports a data layout. This is the earliest proof that in-process LLVM works; Phase 4 depends on it.
+- [ ] **Step 4:** Add a `zyl-bench` crate with the twelve programs from the master plan as empty stubs, and a `bench/` directory with Rust and C twins. The harness runs later; the corpus exists now so the budget is visible from day one.
+- [ ] **Step 5:** Add `scripts/gate.ps1` and `scripts/gate.sh` running `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`.
+- [ ] **Step 6:** CI runs the gate on `windows-latest` and `ubuntu-latest`. It installs the pinned LLVM development libraries (the compiler build needs them) and exports `LLVM_SYS_<n>_PREFIX`. Read `LLVM_VERSION` in CI; never floating.
+- [ ] **Step 7:** CI has four extra jobs: one installs a failing `clang` shim and asserts the default build still succeeds; one runs with a working `clang` present, proving the optional path is not broken; one runs the built `zyl` with LLVM removed from `PATH` and no system LLVM installed, proving the bundled library is enough; one asserts the LLVM symbol is present in the binary's dependency list.
+- [ ] **Step 8:** Commit.
 
 ### Task 2: Diagnostic model and renderer
 
@@ -85,7 +86,7 @@ pub struct Fix { pub edits: Vec<Edit> }   // insert | delete | replace, byte spa
 - `zyl check <path>` → parse only in this phase, exit 1 on diagnostics.
 - Every command supports `--json`.
 
-- [ ] **Step 1:** Failing test: `zyl doctor` prints a report naming the rustc version, the target triple, the linker path (`rust-lld`), the LLVM version and how it is delivered (`bundled` or `static`), and a `clang: not required` line. Exit 0.
+- [ ] **Step 1:** Failing test: `zyl doctor` prints a report naming the rustc version, the target triple, the linker path (`rust-lld`), the LLVM version and how it is delivered (`bundled` or `static`), and whether `clang` is available (optional either way). Exit 0.
 - [ ] **Step 2:** Implement argument parsing without a derive-macro dependency (hand-rolled or `clap`; choose one and record it).
 - [ ] **Step 3:** `zyl check` reads a file, returns `E0001: cannot find ...` for an empty file, and exits 1. Wire `--json`.
 - [ ] **Step 4:** Define exit codes once: `0` success, `1` diagnostics, `2` usage, `3` internal error. Every command uses the same table.
@@ -120,7 +121,7 @@ rustc   <version>
 target  x86_64-pc-windows-msvc
 llvm    22.x (bundled)
 linker  rust-lld <path>
-clang   not required
+clang   optional (present: <path> | absent)
 $ zyl check empty.zyl
 error[E0001]: unexpected end of file
   --> empty.zyl:1:1
@@ -129,7 +130,7 @@ $ echo $?
 1
 ```
 
-The gate passes when the corpus is under two seconds, every case matches byte-for-byte, `never_panics` is green, LLVM reports the pinned version, and the `clang` shim, no-system-LLVM, and symbol jobs pass on both operating systems.
+The gate passes when the corpus is under two seconds, every case matches byte-for-byte, `never_panics` is green, LLVM reports the pinned version, and the no-`clang`, with-`clang`, no-system-LLVM, and symbol jobs pass on both operating systems.
 
 ## Demo
 

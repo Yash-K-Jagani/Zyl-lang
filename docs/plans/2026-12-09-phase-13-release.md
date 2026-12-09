@@ -16,8 +16,9 @@
 - [ ] **Differential:** interpreter and native agree on every corpus program.
 - [ ] **Language reference:** grammar, types, memory model, diagnostics, contracts, all generated where possible.
 - [ ] **Book:** a tutorial that compiles every example in CI.
+- [ ] **Performance:** the twelve-program suite within budget on both operating systems, published with hardware, OS and commit; the feedback numbers re-measured on the 1.0 compiler; no benchmark row older than the release candidate.
 - [ ] **Release:** signed archives for Windows x86-64 and Linux x86-64, reproducible, with a `SHA256SUMS` file, an installer, and a `doctor` that works on a clean machine.
-- [ ] **Clean-machine CI:** a runner with `rustup` only; no `clang`, no LLVM installation, no C compiler. The compiler bundles the LLVM-C library it uses, so the runner proves the bundle is sufficient. No MSVC Build Tools beyond what the Rust MSVC toolchain requires to link (documented).
+- [ ] **Clean-machine CI:** a runner with `rustup` only; no LLVM installation, no C compiler, and a failing `clang` shim on `PATH`. The compiler bundles the LLVM-C library it uses, so the runner proves the bundle is sufficient. No MSVC Build Tools beyond what the Rust MSVC toolchain requires to link (documented).
 - [ ] **Version:** `zyl 1.0.0`; edition `2027`.
 
 ## Gate
@@ -29,10 +30,11 @@ $ zyl doctor                              # clean machine
 $ zyl new hello && cd hello && zyl run    # hello, zyl
 $ zyl check tests/conformance/            # every rule and code
 $ zyl fmt --check corpus/                 # no drift
+$ ./scripts/bench.ps1 --check             # runtime and feedback budgets
 $ sha256sum -c SHA256SUMS
 ```
 
-All gates green on both operating systems, no P0 open, and the clean-machine job passes with a failing `clang` shim installed and no system LLVM.
+All gates green on both operating systems, no P0 open, the clean-machine job passes with a failing `clang` shim installed and no system LLVM, and the performance row is published.
 
 ## Risks
 

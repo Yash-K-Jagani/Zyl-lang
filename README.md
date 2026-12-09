@@ -7,7 +7,8 @@ Its thesis: the only trust mechanism that scales to machine-written code is mach
 - **Strict types** — no implicit conversion, no `null`, no exceptions, no overloading, exhaustive matching.
 - **Three memory tiers** — owned/borrowed, arena, `unsafe`. Rust-style ownership, no lifetime annotations in source.
 - **Diagnostics as a product** — stable codes, a span, a cause, and the smallest edit that fixes it.
-- **LLVM native, no `clang`** — LLVM through its C API, in-process JIT and object files, `rust-lld` linking. The user installs nothing but Zyl.
+- **Fast like Rust, quick like Yashy** — LLVM `-O3` with LTO and PGO for runtime, query-based incremental checking for sub-100 ms feedback. Benchmarked against Rust and C on every phase gate.
+- **LLVM native** — in-process C API, JIT for `zyl run`, `rust-lld` for binaries. `clang` is used when present, never required; the user installs nothing but Zyl.
 - **No AI in the compiler** — AI-friendliness comes from removing ambiguity.
 
 ```zyl

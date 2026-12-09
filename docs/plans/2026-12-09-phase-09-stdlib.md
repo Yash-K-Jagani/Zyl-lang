@@ -29,7 +29,7 @@
 - [ ] A doc-table entry per public item: signature, summary, example, error behaviour.
 - [ ] `zyl doc` generates the catalogue; the gate fails if a public item is undocumented.
 - [ ] A stdlib test suite that runs under both the interpreter and native.
-- [ ] Benchmark row for the core operations against C and Rust baselines, recorded in the phase file.
+- [ ] Benchmark row for the core operations against the Rust and C twins, within the master-plan runtime budget, recorded in the phase file with hardware named.
 
 ## Gate
 

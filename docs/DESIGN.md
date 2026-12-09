@@ -2,7 +2,7 @@
 
 > **Status:** approved for implementation. This is the identity authority for Zyl 1.0.
 > **Locked** (marked **L**) decisions are part of the language contract; change them deliberately, through a new design revision.
-> **Backend:** LLVM, called in-process through its C API, bundled with the compiler; `rust-lld` links. No `clang`, no LLVM installation for users.
+> **Backend:** LLVM with the full optimization pipeline, in-process through its C API. `clang` is allowed, never required; `rust-lld` is the default linker. Users install nothing extra.
 > Implementation order and gates live in [`docs/plans/`](plans/).
 
 ---
@@ -54,7 +54,7 @@ These are the product. Everything else is implementation.
 | R6 | No shadowing in the same block. Allowed in a nested block. | One name, one binding, per block. |
 | R7 | No null, no undefined, no uninitialized bindings. | `Option<T>` is the only absence. |
 | R8 | No implicit `Copy` on user types. All move; `Copy` is opt-in and excludes `Drop`. | Ownership is visible. |
-| R9 | Checked arithmetic always. Overflow is a fault, not a wrap. | A wrong answer that looks like an answer is the worst outcome. |
+| R9 | Checked arithmetic by default; overflow is a fault, not a wrap. An explicit `unchecked { }` block disables overflow checks in measured hot paths. | A wrong answer that looks like an answer is the worst outcome; speed is opt-in and visible. |
 | R10 | No numeric string indexing. `str` is UTF-8; use `.chars()` or `.bytes()`. | Byte offsets are not character offsets. |
 | R11 | Exhaustive matching. A wildcard must be written, never implied. | Adding a variant must break the build. |
 | R12 | No global mutable state outside `unsafe` or atomics. | Globals are the second-most common source of "how did that happen". |
@@ -78,9 +78,9 @@ Verbosity and a steep first hour. The mitigations are local inference (`let x = 
 ### Keywords (**L**)
 
 ```
-as  break  const  continue  crate  dyn  else  enum  extern  false
+arena  as  break  const  continue  crate  dyn  else  enum  extern  false
 fn  for  if  impl  import  in  let  loop  match  mod  mut  pub
-return  self  Self  static  struct  trait  true  type  unsafe  where  while
+return  self  Self  static  struct  trait  true  type  unchecked  unsafe  where  while
 ```
 
 ### Primitive type keywords (**L**)
@@ -151,7 +151,7 @@ ExprStmt     = Expr ( ";" | Block ) ;
 Expr         = Block | IfExpr | MatchExpr | LoopExpr | WhileExpr | ForExpr
              | ReturnExpr | BreakExpr | ContinueExpr | Binary | Unary | Call
              | Field | Index | Path | Literal | "(" ")" | Closure | UnsafeBlock
-             | ArenaBlock ;
+             | ArenaBlock | UncheckedBlock ;
 
 IfExpr       = "if" Expr Block ( "else" ( IfExpr | Block ) )? ;
 MatchExpr    = "match" Expr "{" { MatchArm } "}" ;
@@ -162,6 +162,7 @@ ForExpr      = "for" Pattern "in" Expr Block ;
 Closure      = "|" Params? "|" Expr | "|" Params? "|" Block ;
 UnsafeBlock  = "unsafe" Block ;
 ArenaBlock   = "arena" Ident Block ;
+UncheckedBlock = "unchecked" Block ;
 
 Path         = "crate" "::" Ident { "::" Ident } | Ident { "::" Ident } ;
 ```
@@ -379,6 +380,16 @@ unsafe fn read_raw(p: *const u8, n: int) -> &[u8]
 ```
 
 Operations that require `unsafe`: raw pointer dereference, calling an `unsafe fn`, reading `static mut`, `transmute`, `extern` call, union field access. `unsafe` does **not** disable the borrow checker; it is a separate, narrower door.
+
+### The `unchecked` block
+
+```zyl
+unchecked {
+    sum = sum + term;   // no overflow check here
+}
+```
+
+`unchecked` is a fourth, narrower opt-out: it removes integer overflow checks inside the block and nothing else. It does not permit raw pointers, does not remove bounds checks, and does not weaken the borrow checker. It exists so a measured hot loop can reach C-level arithmetic cost without `unsafe`. Every use is visible in the source, in review, and in `zyl explain`.
 
 Every `unsafe fn` carries a written `requires` contract naming what the caller must guarantee.
 
@@ -609,20 +620,26 @@ source → lexer → AST → sema → HIR → MIR → (LLVM ORC JIT  → run)
 
 ### Backend decision
 
-**Native target: LLVM, called in-process through its C API (`llvm-sys`), emitting object files that `rust-lld` links.**
+**Native target: LLVM, called in-process through its C API (`llvm-sys`), running LLVM's full optimization pipeline. `clang` is allowed; `rust-lld` is the default linker.**
 
-No `clang`. No LLVM *installation* for users. No C compiler anywhere in the pipeline.
+No `clang` is *required*. No LLVM *installation* for users. No C compiler is needed to build or run a Zyl program.
 
-- `zyl-codegen` lowers MIR to LLVM IR with the C API, then either hands it to `LLVMOrcCreateLLJIT` for `zyl run` or to the target machine to emit an object file.
-- `zyl-driver` invokes `rust-lld` with the object files, the runtime archive, and the platform import libraries. `rust-lld` ships inside the Rust toolchain, so the compiler never searches for a system linker.
-- `zyl-runtime` is a Rust `staticlib` built by Cargo, not a C shim. There is no C source in the default build.
-- `zyl run` is native from the first runnable milestone: it JITs. The interpreter is kept as a test oracle and for `--emit=mir` inspection, not as a user-facing engine.
-- **LLVM delivery.** LLVM's C API is a real library dependency of the compiler binary. It is *not* a dependency of the user's machine: the 1.0 archives bundle the LLVM-C shared library next to `zyl`, and `zyl doctor` reports it. Building the compiler from source requires LLVM development libraries and `LLVM_SYS_<n>_PREFIX`; building *with* Zyl requires neither LLVM nor `clang`.
-- **Version pinning.** One LLVM major version, recorded in a checked-in `LLVM_VERSION` file and in the `llvm-sys` feature flag (1.0 assumes 22.x). Bumping it is a deliberate commit with a conformance run, never a floating dependency.
-- **Determinism.** The target triple is fixed by the compile target; the CPU defaults to the triple's baseline, never `native`, so two machines produce the same object. Optimization level: `-O0` for `zyl run` and debug builds, `-O2` for `--release`.
-- **Budget.** LLVM gives real optimization from day one. The 1.0 budget is **within 1.5× of C on scalar code at `-O2`**, checked arithmetic included; the unchecked `as!` opt-out is measured separately. Debug info (DWARF on Linux, PDB on Windows) comes from LLVM and is what makes a panic point at a source line.
+- `zyl-codegen` lowers MIR to LLVM IR with the C API, then either hands it to `LLVMOrcCreateLLJIT` for `zyl run` or to the target machine to emit an object file. There is no textual IR round trip and no external optimizer.
+- **Optimization levels.** `-O0` for `zyl run`, `zyl test` and debug builds; `default<O2>` for `zyl build`; `--release` selects `default<O3>` plus cross-crate LTO, so generic and trait-object code inlines across module boundaries.
+- **`clang` is permitted, never required.** It is used when present for sanitizer and coverage builds (ASan, UBSan, TSan have no other driver), for PGO profile merging when `llvm-profdata` is absent, and as an optional linker driver. The default path — in-process LLVM plus `rust-lld` — must work with `clang` absent or broken.
+- **PGO and BOLT.** `zyl build --pgo=profile.profdata` uses a profile; `zyl build --pgo-generate` emits instrumented code. BOLT is a post-1.0 experiment, not a 1.0 gate.
+- **Allocator.** The runtime ships a fast allocator (mimalloc) behind `std::alloc`, swappable at build time. `Vec` growth and string building are the hot paths the benchmark suite watches.
+- **Runtime target: Rust-class.** On the twelve-program benchmark suite, geometric mean **≤ 1.05× Rust and ≤ 1.15× C** at `-O3` + LTO, with checked arithmetic on. A benchmark that needs `unchecked` to hit the number is reported with and without it.
+- **Compile-speed target: Yashy-class feedback.** Cold check of a 100k-line workspace ≤ 1.5 s on 8 cores; one-function-body incremental check ≤ 100 ms; edit→diagnostic p50 ≤ 50 ms, p95 ≤ 150 ms; release codegen of 100k lines ≤ 10 s. These are gates from Phase 4, not aspirations.
+- **Checked arithmetic.** `llvm.*.with.overflow` intrinsics; LLVM removes the check when it proves the range. For measured hot loops, an explicit `unchecked { ... }` block disables overflow checks only — not bounds checks, not memory safety — and is visible in review and in `zyl explain`.
+- **LLVM delivery.** The compiler bundles the LLVM-C shared library; users do not install LLVM. Building the compiler from source requires LLVM development libraries and `LLVM_SYS_<n>_PREFIX`.
+- **Version pinning.** One LLVM major version, recorded in a checked-in `LLVM_VERSION` file and in the `llvm-sys` feature flag (1.0 assumes 22.x). Bumping it is a deliberate commit with a conformance and benchmark run, never a floating dependency.
+- **Determinism.** The target triple is fixed by the compile target; the CPU defaults to the triple's baseline, never `native`, so two machines produce the same object. `--target-cpu=native` is an explicit opt-in flag.
+- **Debug info.** DWARF on Linux, PDB on Windows, from LLVM; every instruction carries a `DILocation` so a panic points at a source line.
 
 **Differential rule.** The interpreter and the JIT consume the same MIR and must agree on every corpus program. Any disagreement is a codegen bug until proven otherwise. Phase 4 ships both, which is what makes that rule enforceable.
+
+**Performance is a gate, not a phase.** `zyl-bench` compares against equivalent Rust and C programs, run with `hyperfine` on pinned cores on both operating systems. A change that regresses the geomean by more than 5% fails CI, and the row is recorded in the phase notes.
 
 ---
 
@@ -635,7 +652,7 @@ The implementation is thirteen phases with one gate each. The index is [`docs/pl
 | 1 | Foundation and feedback | workspace, diagnostic spine, driver skeleton, test harness, CI | `zyl doctor`; 100 diagnostic tests < 2 s; malformed input never panics | 4 |
 | 2 | Front end | lexer, lossless parser with recovery, `zyl fmt` | 20-program corpus round-trips byte-for-byte | 6 |
 | 3 | Semantics | names, modules, types, inference, exhaustiveness | type-error corpus precise; zero cascades | 8 |
-| 4 | Execution | MIR, LLVM codegen and JIT, interpreter oracle, `rust-lld` link | `zyl run` and `zyl build` agree on three programs | 8 |
+| 4 | Execution | MIR, LLVM codegen/JIT, interpreter oracle, `rust-lld` link, benchmark suite | run/build/interp agree on three programs; bench suite within budget on both OSes | 8 |
 | 5 | Ownership | moves, `Drop`, NLL borrow checker, lifetime inference | leak/double-free/use-after-move rejected; no annotation ever demanded | 12 |
 | 6 | Generics | traits, bounds, coherence, `dyn`, operator traits | generic container + trait object + operator impl | 8 |
 | 7 | Unsafe and FFI | arena, raw pointers, `unsafe`, `extern "C"`, bindgen | a program calls a C library through generated declarations | 8 |
@@ -644,7 +661,7 @@ The implementation is thirteen phases with one gate each. The index is [`docs/pl
 | 10 | Tooling and machine surface | LSP, `zyl query`, JSON diagnostics, structured fixes, `zyl doc` | a seeded bug is located and fixed through JSON only | 6 |
 | 11 | Packages | manifest, lock, cache, registry, SBOM, reproducible builds | publish → add → build; byte-identical rebuild | 6 |
 | 12 | Concurrency | threads, `Mutex`, channels, `Send`/`Share`, nurseries | race corpus clean; safe code has no data races | 6 |
-| 13 | Release | hardening, never-panics, fuzz, conformance, book, 1.0 | every gate green on Windows and Linux; 1.0 tagged | 8 |
+| 13 | Release | hardening, never-panics, fuzz, conformance, book, 1.0 | every gate green on both OSes; perf budgets met with published numbers; 1.0 tagged | 8 |
 
 **Why this order.** Feedback before anything else, because every later phase is developed on that loop. Front end before semantics so errors have spans and the formatter can become a test oracle. Semantics before execution so the interpreter runs a *checked* program, not a guess. Ownership immediately after execution, before traits, because generic code multiplies every borrow bug. Generics before unsafe, because FFI needs generics for slices and callbacks. Contracts after unsafe, because the verifier must see raw pointers before it can reason about them. Stdlib after the language is stable enough that the stdlib is not rewritten. Tooling before packages, because the package manager is built on the same JSON surface. Concurrency last of the language features, because `Send`/`Share` are auto traits and need the full type system. Release last because it is a check on a language that has stopped moving.
 
@@ -682,6 +699,7 @@ What ships in 1.0 and what waits. Each item has a design cost; none is allowed t
 | **FFI** | 1.0 (Phase 7) | `extern "C"`, a bindgen for a restricted header subset, layout probes. |
 | **Contracts** | 1.0 (Phase 8) | Runtime checks by default; static discharge at `prove`. |
 | **Packages** | 1.0 (Phase 11) | Manifest, lock, cache, SBOM, reproducible builds. |
+| **Performance** | 1.0 (Phase 4) | `-O2`/`-O3`, LTO, PGO, fast allocator, `unchecked { }` for measured hot loops. |
 | **Concurrency** | 1.0 (Phase 12) | Threads, `Mutex`, channels, `Send`/`Share`, nurseries. No detached spawn. |
 | **Objects** | n/a | `struct` + `impl` + `trait` + `dyn` is the object model. A bundling `object` keyword is not planned: it is a second spelling for one construct. |
 | **Async** | post-1.0 | Built on the same ownership rules; no `Pin`. |
