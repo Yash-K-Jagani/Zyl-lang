@@ -37,11 +37,18 @@ version = "0.1.0"
 dependencies = [
  "zyl-codegen",
  "zyl-common",
+ "zyl-fmt",
+ "zyl-parser",
 ]
 
 [[package]]
 name = "zyl-fmt"
 version = "0.1.0"
+dependencies = [
+ "zyl-common",
+ "zyl-lexer",
+ "zyl-parser",
+]
 
 [[package]]
 name = "zyl-hir"

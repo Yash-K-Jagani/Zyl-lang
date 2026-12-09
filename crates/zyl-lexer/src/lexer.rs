@@ -77,6 +77,7 @@ impl<'a> Lexer<'a> {
             b'/' if self.peek_at(1) == Some(b'/') => self.line_comment(),
             b'/' if self.peek_at(1) == Some(b'*') => self.block_comment(),
             b'"' => self.string(),
+            b'\'' if self.label_prefix().is_some() => self.label(),
             b'\'' => self.char_literal(),
             b'r' | b'b' if self.raw_prefix().is_some() => self.raw_string(),
             b'b' if self.peek_at(1) == Some(b'"') => self.byte_string(),
@@ -688,6 +689,35 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// The length of `'name` when it is a label rather than a character
+    /// literal: an identifier that is not followed by a closing quote.
+    fn label_prefix(&self) -> Option<usize> {
+        let mut at = self.pos + 1;
+        let first = *self.bytes.get(at)?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        while let Some(byte) = self.bytes.get(at) {
+            if byte.is_ascii_alphanumeric() || *byte == b'_' {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        if self.bytes.get(at) == Some(&b'\'') {
+            None
+        } else {
+            Some(at - self.pos)
+        }
+    }
+
+    fn label(&mut self) {
+        let start = self.pos;
+        let length = self.label_prefix().expect("checked by caller");
+        self.pos += length;
+        self.push(TokenKind::Label, start);
+    }
+
     fn char_literal(&mut self) {
         let start = self.pos;
         self.pos += 1;
@@ -745,7 +775,7 @@ impl<'a> Lexer<'a> {
                     E_CHAR_ARITY,
                     "character literal contains more than one character",
                     start,
-                    self.pos + 1,
+                    self.pos,
                 )
                 .set_help("a character literal contains exactly one character");
                 while let Some(byte) = self.peek() {

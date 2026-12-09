@@ -1,9 +1,17 @@
 //! The Zyl parser and its lossless syntax tree.
 
 pub mod builder;
+pub mod expr;
+pub mod item;
 pub mod node;
+pub mod parser;
+pub mod pat;
+pub mod prec;
+pub mod stmt;
 pub mod tree;
+pub mod ty;
 
-pub use builder::TreeBuilder;
+pub use builder::{Checkpoint, TreeBuilder};
 pub use node::{Element, Node, NodeId, NodeKind};
+pub use parser::parse;
 pub use tree::Tree;

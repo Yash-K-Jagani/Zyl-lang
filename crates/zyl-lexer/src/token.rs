@@ -226,6 +226,9 @@ pub enum TokenKind {
     Ident,
     Keyword(Keyword),
     Primitive(PrimitiveType),
+    /// A loop label such as `'outer`. Zyl has no lifetimes, so `'name` is
+    /// always a label.
+    Label,
 
     // Literals.
     Int,
@@ -374,6 +377,7 @@ impl TokenKind {
     pub fn describe(self) -> &'static str {
         match self {
             Self::Ident => "identifier",
+            Self::Label => "label",
             Self::Int => "integer literal",
             Self::Float => "float literal",
             Self::Char => "character literal",

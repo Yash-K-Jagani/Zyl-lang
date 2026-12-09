@@ -11,6 +11,8 @@ license = "MIT"
 zyl-common = { path = "crates/zyl-common" }
 zyl-codegen = { path = "crates/zyl-codegen" }
 zyl-lexer = { path = "crates/zyl-lexer" }
+zyl-parser = { path = "crates/zyl-parser" }
+zyl-fmt = { path = "crates/zyl-fmt" }
 unicode-width = "0.2"
 
 [profile.release]

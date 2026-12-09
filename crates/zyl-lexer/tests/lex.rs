@@ -285,8 +285,16 @@ fn characters_hold_one_scalar() {
     );
     assert_eq!(codes("''"), ["E0012"]);
     assert_eq!(codes("'ab'"), ["E0012"]);
-    assert_eq!(codes("'a"), ["E0004"]);
+    assert_eq!(codes("'"), ["E0004"]);
     assert_eq!(codes("'\\q'"), ["E0007"]);
+    // The arity span must end on a char boundary even after a multibyte
+    // character (a mid-character span once crashed the renderer).
+    let source = "'λx'";
+    let (_, diagnostics) = lex(source, file());
+    assert_eq!(diagnostics.len(), 1);
+    assert!(source.is_char_boundary(diagnostics[0].primary.span.end as usize));
+    assert_eq!(significant("'outer 'a"), [TokenKind::Label; 2]);
+    assert_eq!(significant("'a'"), [TokenKind::Char]);
 }
 
 #[test]

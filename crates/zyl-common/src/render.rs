@@ -66,9 +66,13 @@ pub fn render_human(diagnostic: &Diagnostic, map: &SourceMap) -> String {
                 .min(file.line_start(*line_index) + text.len() as u32);
             let rel_start = (start - file.line_start(*line_index)) as usize;
             let rel_end = (end - file.line_start(*line_index)) as usize;
-            let prefix = &text[..rel_start.min(text.len())];
+            // A renderer must never panic, whatever span it is handed:
+            // clamp to character boundaries inside this line.
+            let rel_start = floor_char_boundary(text, rel_start.min(text.len()));
+            let rel_end = floor_char_boundary(text, rel_end.min(text.len())).max(rel_start);
+            let prefix = &text[..rel_start];
             let offset = display_width(prefix);
-            let marked = &text[rel_start.min(text.len())..rel_end.min(text.len())];
+            let marked = &text[rel_start..rel_end];
             let len = display_width(marked).max(1);
 
             if carets.len() < offset + len {
@@ -102,6 +106,14 @@ pub fn render_human(diagnostic: &Diagnostic, map: &SourceMap) -> String {
     }
 
     out
+}
+
+/// Largest char boundary at or below `index` (which must be within `text`).
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 fn display_width(text: &str) -> usize {
