@@ -29,20 +29,23 @@ The phase deliberately ships almost no language. It ships the *spine*.
 ### Task 1: Workspace skeleton
 
 **Files:**
-- Create: `Cargo.toml` (workspace), `rust-toolchain.toml`
-- Create: `crates/zyl-common/Cargo.toml`, `crates/zyl-lexer/Cargo.toml`, `crates/zyl-parser/Cargo.toml`, `crates/zyl-driver/Cargo.toml`
+- Create: `Cargo.toml` (workspace), `rust-toolchain.toml`, `LLVM_VERSION`
+- Create: `crates/zyl-common/Cargo.toml`, `crates/zyl-lexer/Cargo.toml`, `crates/zyl-parser/Cargo.toml`, `crates/zyl-codegen/Cargo.toml`, `crates/zyl-driver/Cargo.toml`
 - Create: `.github/workflows/ci.yml`
 - Create: `scripts/gate.ps1`, `scripts/gate.sh`
 
 **Interfaces:**
 - `zyl_common::{Span, SourceMap, FileId}`
+- `zyl_codegen::llvm_version() -> &'static str`
 - Binary `zyl` from `zyl-driver`
 
 - [ ] **Step 1:** Create the workspace with the crates the design lists (§13). Empty `lib.rs` per crate. `cargo build --workspace` succeeds.
 - [ ] **Step 2:** Pin the toolchain in `rust-toolchain.toml`. No nightly features.
-- [ ] **Step 3:** Add `scripts/gate.ps1` and `scripts/gate.sh` running `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`.
-- [ ] **Step 4:** CI runs the gate on `windows-latest` and `ubuntu-latest`. Add a job that installs a failing `clang` shim and asserts the build never invokes it.
-- [ ] **Step 5:** Commit.
+- [ ] **Step 3:** Wire `llvm-sys` into `zyl-codegen` at the major version in `LLVM_VERSION`, with `prefer-static` where the platform distribution provides static archives. `zyl_codegen::llvm_version()` calls `LLVMGetVersion` (or the equivalent) and returns it. A smoke test asserts the version matches `LLVM_VERSION`. This is the earliest proof that in-process LLVM works; everything in Phase 4 depends on it.
+- [ ] **Step 4:** Add `scripts/gate.ps1` and `scripts/gate.sh` running `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`.
+- [ ] **Step 5:** CI runs the gate on `windows-latest` and `ubuntu-latest`. It installs the pinned LLVM development libraries (the compiler build needs them) and exports `LLVM_SYS_<n>_PREFIX`. Read `LLVM_VERSION` in CI; never floating.
+- [ ] **Step 6:** CI has three extra jobs: one installs a failing `clang` shim and asserts the build never invokes it; one runs the built `zyl` with LLVM removed from `PATH` and no system LLVM installed, proving the bundled library is enough; one asserts an imported symbol from LLVM exists in the binary's dependency list and that `clang` appears nowhere.
+- [ ] **Step 7:** Commit.
 
 ### Task 2: Diagnostic model and renderer
 
@@ -82,7 +85,7 @@ pub struct Fix { pub edits: Vec<Edit> }   // insert | delete | replace, byte spa
 - `zyl check <path>` → parse only in this phase, exit 1 on diagnostics.
 - Every command supports `--json`.
 
-- [ ] **Step 1:** Failing test: `zyl doctor` prints a report naming the rustc version, the target triple, the linker path (`rust-lld`), and a `clang: not required` line. Exit 0.
+- [ ] **Step 1:** Failing test: `zyl doctor` prints a report naming the rustc version, the target triple, the linker path (`rust-lld`), the LLVM version and how it is delivered (`bundled` or `static`), and a `clang: not required` line. Exit 0.
 - [ ] **Step 2:** Implement argument parsing without a derive-macro dependency (hand-rolled or `clap`; choose one and record it).
 - [ ] **Step 3:** `zyl check` reads a file, returns `E0001: cannot find ...` for an empty file, and exits 1. Wire `--json`.
 - [ ] **Step 4:** Define exit codes once: `0` success, `1` diagnostics, `2` usage, `3` internal error. Every command uses the same table.
@@ -115,6 +118,7 @@ $ zyl doctor
 zyl 0.1.0
 rustc   <version>
 target  x86_64-pc-windows-msvc
+llvm    22.x (bundled)
 linker  rust-lld <path>
 clang   not required
 $ zyl check empty.zyl
@@ -125,7 +129,7 @@ $ echo $?
 1
 ```
 
-The gate passes when the corpus is under two seconds, every case matches byte-for-byte, `never_panics` is green, and the `clang` shim job passes on both operating systems.
+The gate passes when the corpus is under two seconds, every case matches byte-for-byte, `never_panics` is green, LLVM reports the pinned version, and the `clang` shim, no-system-LLVM, and symbol jobs pass on both operating systems.
 
 ## Demo
 

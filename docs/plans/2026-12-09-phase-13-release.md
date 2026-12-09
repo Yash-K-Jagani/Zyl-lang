@@ -17,7 +17,7 @@
 - [ ] **Language reference:** grammar, types, memory model, diagnostics, contracts, all generated where possible.
 - [ ] **Book:** a tutorial that compiles every example in CI.
 - [ ] **Release:** signed archives for Windows x86-64 and Linux x86-64, reproducible, with a `SHA256SUMS` file, an installer, and a `doctor` that works on a clean machine.
-- [ ] **Clean-machine CI:** a runner with `rustup` only; no `clang`, no LLVM, no C compiler, no MSVC Build Tools beyond what the Rust MSVC toolchain requires to link (documented).
+- [ ] **Clean-machine CI:** a runner with `rustup` only; no `clang`, no LLVM installation, no C compiler. The compiler bundles the LLVM-C library it uses, so the runner proves the bundle is sufficient. No MSVC Build Tools beyond what the Rust MSVC toolchain requires to link (documented).
 - [ ] **Version:** `zyl 1.0.0`; edition `2027`.
 
 ## Gate
@@ -32,7 +32,7 @@ $ zyl fmt --check corpus/                 # no drift
 $ sha256sum -c SHA256SUMS
 ```
 
-All gates green on both operating systems, no P0 open, and the clean-machine job passes with a failing `clang` shim installed.
+All gates green on both operating systems, no P0 open, and the clean-machine job passes with a failing `clang` shim installed and no system LLVM.
 
 ## Risks
 

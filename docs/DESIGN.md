@@ -2,6 +2,7 @@
 
 > **Status:** approved for implementation. This is the identity authority for Zyl 1.0.
 > **Locked** (marked **L**) decisions are part of the language contract; change them deliberately, through a new design revision.
+> **Backend:** LLVM, called in-process through its C API, bundled with the compiler; `rust-lld` links. No `clang`, no LLVM installation for users.
 > Implementation order and gates live in [`docs/plans/`](plans/).
 
 ---
@@ -582,8 +583,8 @@ One crate per pipeline stage, so each stage is testable alone. The organisation 
 | `zyl-mir` | desugared, monomorphized core IR |
 | `zyl-borrow` | ownership, moves, borrow checking, `Drop` insertion |
 | `zyl-verify` | contracts, refinement, arena escape |
-| `zyl-interp` | MIR interpreter |
-| `zyl-codegen` | MIR → Cranelift IR → object file |
+| `zyl-interp` | MIR interpreter — the differential oracle, not the default engine |
+| `zyl-codegen` | MIR → LLVM IR (C API) → object file, and the ORC JIT session |
 | `zyl-runtime` | Rust `staticlib`: entry, panic, allocator, print |
 | `zyl-stdlib` | standard library, written in Zyl |
 | `zyl-driver` | CLI, pipeline, module loader, linker |
@@ -598,25 +599,30 @@ One crate per pipeline stage, so each stage is testable alone. The organisation 
 Pipeline:
 
 ```
-source → lexer → AST → sema → HIR → MIR → (interp | Cranelift → object → rust-lld → binary)
+source → lexer → AST → sema → HIR → MIR → (LLVM ORC JIT  → run)
+                                  │   └→ LLVM object → rust-lld → binary
+                                  │
+                                  └→ interp (test oracle)
                                   ↑
                              borrow / verify
 ```
 
 ### Backend decision
 
-**Native target: Cranelift, emitting object files, linked by `rust-lld`.**
+**Native target: LLVM, called in-process through its C API (`llvm-sys`), emitting object files that `rust-lld` links.**
 
-No `clang`. No LLVM installation. No C compiler. The only external tools are `rust-lld`, which ships inside the Rust toolchain the compiler is already built with, and the platform's import libraries.
+No `clang`. No LLVM *installation* for users. No C compiler anywhere in the pipeline.
 
-- `zyl-codegen` lowers MIR to Cranelift IR and hands it to `cranelift-object`.
-- `zyl-driver` invokes `rust-lld` with the object files, the runtime archive, and the platform import libraries.
-- `zyl-runtime` is a Rust `staticlib` built by Cargo, not a C shim. There is no C source anywhere in the default build.
-- Cranelift compiles fast and is pure Rust; it gives up some peak optimization against LLVM. The 1.0 budget is **within 2× of C on scalar code**, with the checked-arithmetic opt-outs measured separately. An optional LLVM-as-a-library backend can be added later; it will never be a `clang` pipeline.
+- `zyl-codegen` lowers MIR to LLVM IR with the C API, then either hands it to `LLVMOrcCreateLLJIT` for `zyl run` or to the target machine to emit an object file.
+- `zyl-driver` invokes `rust-lld` with the object files, the runtime archive, and the platform import libraries. `rust-lld` ships inside the Rust toolchain, so the compiler never searches for a system linker.
+- `zyl-runtime` is a Rust `staticlib` built by Cargo, not a C shim. There is no C source in the default build.
+- `zyl run` is native from the first runnable milestone: it JITs. The interpreter is kept as a test oracle and for `--emit=mir` inspection, not as a user-facing engine.
+- **LLVM delivery.** LLVM's C API is a real library dependency of the compiler binary. It is *not* a dependency of the user's machine: the 1.0 archives bundle the LLVM-C shared library next to `zyl`, and `zyl doctor` reports it. Building the compiler from source requires LLVM development libraries and `LLVM_SYS_<n>_PREFIX`; building *with* Zyl requires neither LLVM nor `clang`.
+- **Version pinning.** One LLVM major version, recorded in a checked-in `LLVM_VERSION` file and in the `llvm-sys` feature flag (1.0 assumes 22.x). Bumping it is a deliberate commit with a conformance run, never a floating dependency.
+- **Determinism.** The target triple is fixed by the compile target; the CPU defaults to the triple's baseline, never `native`, so two machines produce the same object. Optimization level: `-O0` for `zyl run` and debug builds, `-O2` for `--release`.
+- **Budget.** LLVM gives real optimization from day one. The 1.0 budget is **within 1.5× of C on scalar code at `-O2`**, checked arithmetic included; the unchecked `as!` opt-out is measured separately. Debug info (DWARF on Linux, PDB on Windows) comes from LLVM and is what makes a panic point at a source line.
 
-**First execution engine: an interpreter over MIR**, because the checker is the research and a sub-100 ms edit→answer loop is worth more than codegen while the borrow checker is being built.
-
-Both consume the same MIR. Phase 4 ships both for the same subset, which proves the IR is genuinely backend-neutral. After that, native is the only backend that matters for performance.
+**Differential rule.** The interpreter and the JIT consume the same MIR and must agree on every corpus program. Any disagreement is a codegen bug until proven otherwise. Phase 4 ships both, which is what makes that rule enforceable.
 
 ---
 
@@ -629,7 +635,7 @@ The implementation is thirteen phases with one gate each. The index is [`docs/pl
 | 1 | Foundation and feedback | workspace, diagnostic spine, driver skeleton, test harness, CI | `zyl doctor`; 100 diagnostic tests < 2 s; malformed input never panics | 4 |
 | 2 | Front end | lexer, lossless parser with recovery, `zyl fmt` | 20-program corpus round-trips byte-for-byte | 6 |
 | 3 | Semantics | names, modules, types, inference, exhaustiveness | type-error corpus precise; zero cascades | 8 |
-| 4 | Execution | MIR, interpreter, Cranelift codegen, `rust-lld` link | `zyl run` and `zyl build` agree on three programs | 8 |
+| 4 | Execution | MIR, LLVM codegen and JIT, interpreter oracle, `rust-lld` link | `zyl run` and `zyl build` agree on three programs | 8 |
 | 5 | Ownership | moves, `Drop`, NLL borrow checker, lifetime inference | leak/double-free/use-after-move rejected; no annotation ever demanded | 12 |
 | 6 | Generics | traits, bounds, coherence, `dyn`, operator traits | generic container + trait object + operator impl | 8 |
 | 7 | Unsafe and FFI | arena, raw pointers, `unsafe`, `extern "C"`, bindgen | a program calls a C library through generated declarations | 8 |
