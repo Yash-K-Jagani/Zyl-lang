@@ -33,7 +33,20 @@ fn main() -> () {
 
 ## Status
 
-**Design v1.0, approved for implementation.** No compiler yet. The implementation is planned in thirteen gated phases; 1.0 is the first stable milestone, not the end of the language.
+**Design v1.0, approved for implementation.** Phase 1 (foundation) is implemented: the Rust workspace, the diagnostic spine, `zyl doctor`, `zyl check`, a 100-case corpus, and in-process LLVM linking. The lexer and parser start in Phase 2. 1.0 is the first stable milestone, not the end of the language.
+
+```console
+$ cargo build -p zyl-driver
+$ ./target/debug/zyl doctor
+$ ./target/debug/zyl check empty.zyl
+error[E0001]: unexpected end of file
+  --> empty.zyl:1:1
+  |
+1 |
+  | ^
+  |
+  = help: expected an item, found the end of the file
+```
 
 ## Documents
 

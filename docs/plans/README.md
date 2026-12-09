@@ -42,5 +42,6 @@ Every phase file has one **Gate** section with copyable commands and expected ou
 ## Reading order for a new contributor
 
 1. [`../DESIGN.md`](../DESIGN.md) — what the language is.
-2. [`2026-12-09-zyl-1.0-master-plan.md`](2026-12-09-zyl-1.0-master-plan.md) — the phase spine, global constraints, gate protocol.
-3. The phase file for the work in front of you.
+2. [`../DIAGNOSTICS.md`](../DIAGNOSTICS.md) — the diagnostic contract every phase renders through.
+3. [`2026-12-09-zyl-1.0-master-plan.md`](2026-12-09-zyl-1.0-master-plan.md) — the phase spine, global constraints, gate protocol.
+4. The phase file for the work in front of you.
