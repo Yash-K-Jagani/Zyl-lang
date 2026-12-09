@@ -1,0 +1,15 @@
+struct Wrap<T> {
+    item: T,
+}
+
+fn wrap<T>(x: T) -> Wrap<T> {
+    Wrap { item: x }
+}
+
+fn grow<T>(x: T) -> int {
+    grow(wrap(x))
+}
+
+fn main() -> () {
+    print(grow(1));
+}

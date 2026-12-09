@@ -45,6 +45,10 @@ pub enum MirTy {
         args: Vec<MirTy>,
     },
     Fn(Vec<MirTy>, Box<MirTy>),
+    /// The i-th type parameter of the enclosing generic item. Only appears
+    /// in templates used for inference at call sites; instantiated MIR
+    /// never contains one.
+    Param(u32),
 }
 
 impl MirTy {
@@ -143,6 +147,49 @@ impl MirTy {
             other => other,
         }
     }
+
+    /// Replace type parameters by index with concrete types.
+    pub fn substitute(&self, subst: &[MirTy]) -> MirTy {
+        match self {
+            MirTy::Param(index) => subst.get(*index as usize).cloned().unwrap_or(MirTy::Error),
+            MirTy::Tuple(elems) => {
+                MirTy::Tuple(elems.iter().map(|elem| elem.substitute(subst)).collect())
+            }
+            MirTy::Array(elem, count) => MirTy::Array(Box::new(elem.substitute(subst)), *count),
+            MirTy::Slice(elem) => MirTy::Slice(Box::new(elem.substitute(subst))),
+            MirTy::Ref { mutable, inner } => MirTy::Ref {
+                mutable: *mutable,
+                inner: Box::new(inner.substitute(subst)),
+            },
+            MirTy::RawPtr { mutable, inner } => MirTy::RawPtr {
+                mutable: *mutable,
+                inner: Box::new(inner.substitute(subst)),
+            },
+            MirTy::Adt { id, name, args } => MirTy::Adt {
+                id: *id,
+                name: name.clone(),
+                args: args.iter().map(|arg| arg.substitute(subst)).collect(),
+            },
+            MirTy::Fn(params, ret) => MirTy::Fn(
+                params.iter().map(|param| param.substitute(subst)).collect(),
+                Box::new(ret.substitute(subst)),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// Whether the type mentions a type parameter.
+    pub fn has_param(&self) -> bool {
+        match self {
+            MirTy::Param(_) => true,
+            MirTy::Tuple(elems) => elems.iter().any(MirTy::has_param),
+            MirTy::Array(elem, _) | MirTy::Slice(elem) => elem.has_param(),
+            MirTy::Ref { inner, .. } | MirTy::RawPtr { inner, .. } => inner.has_param(),
+            MirTy::Adt { args, .. } => args.iter().any(MirTy::has_param),
+            MirTy::Fn(params, ret) => params.iter().any(MirTy::has_param) || ret.has_param(),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for MirTy {
@@ -214,6 +261,7 @@ impl fmt::Display for MirTy {
                 }
                 write!(f, ") -> {ret}")
             }
+            MirTy::Param(index) => write!(f, "${index}"),
         }
     }
 }
@@ -228,7 +276,15 @@ pub enum PayloadTy {
 impl PayloadTy {
     pub fn instantiate(&self, args: &[MirTy]) -> MirTy {
         match self {
-            PayloadTy::Concrete(ty) => ty.clone(),
+            // Concrete payloads may still mention the enclosing parameters
+            // (e.g. a field whose type is a generic struct).
+            PayloadTy::Concrete(ty) => {
+                if args.is_empty() {
+                    ty.clone()
+                } else {
+                    ty.substitute(args)
+                }
+            }
             PayloadTy::Generic(index) => args.get(*index).cloned().unwrap_or(MirTy::Error),
         }
     }

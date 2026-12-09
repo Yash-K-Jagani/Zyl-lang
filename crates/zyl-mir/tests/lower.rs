@@ -84,3 +84,38 @@ fn entry_point_is_marked() {
     assert_eq!(program.entry, Some(0));
     assert_eq!(program.functions[0].symbol, "crate.main");
 }
+
+const GROWING: &str = "\
+struct Wrap<T> { item: T }
+fn wrap<T>(x: T) -> Wrap<T> { Wrap { item: x } }
+fn grow<T>(x: T) -> int { grow(wrap(x)) }
+fn main() -> () { print(grow(1)); }
+";
+
+#[test]
+fn monomorphization_stops_at_the_cap() {
+    let (graph, _) = ModuleGraph::from_single("t.zyl", GROWING);
+    let diagnostics = zyl_mir::lower_graph_with_cap(&graph, 24).expect_err("cap must trip");
+    assert!(
+        diagnostics.iter().any(|d| d.code.0 == "E3010"),
+        "expected E3010, got {diagnostics:?}"
+    );
+}
+
+#[test]
+fn generic_instances_are_shared_and_mangled() {
+    let (graph, _) = ModuleGraph::from_single(
+        "t.zyl",
+        "fn id<T>(x: T) -> T { x }\nfn main() -> () { print(id(1)); print(id(2)); print(id(true)); }\n",
+    );
+    let program = lower_graph(&graph).expect("lowering");
+    let names: Vec<&str> = program
+        .functions
+        .iter()
+        .map(|function| function.symbol.as_str())
+        .collect();
+    // `main` plus two instantiations: `id<int>` (shared twice) and `id<bool>`.
+    assert_eq!(program.functions.len(), 3, "{names:?}");
+    assert!(names.contains(&"crate.id__int"), "{names:?}");
+    assert!(names.contains(&"crate.id__bool"), "{names:?}");
+}

@@ -190,12 +190,55 @@ fn break_with_a_value_needs_loop() {
 }
 
 #[test]
-fn generics_are_not_yet_enabled() {
-    let diagnostics = diagnostics("fn f<T>(x: T) -> T { x }");
-    assert!(
-        diagnostics.iter().any(|d| d.code.0 == "E0000"),
-        "{diagnostics:?}"
-    );
+fn generic_functions_infer_from_arguments() {
+    let source = "\
+fn id<T>(x: T) -> T { x }
+fn use_it() -> int {
+    let a: int = id(1);
+    let b: float = id(1.5);
+    a
+}
+";
+    assert!(error_codes(source).is_empty(), "{:?}", diagnostics(source));
+}
+
+#[test]
+fn generic_structs_infer_from_literals() {
+    let source = "\
+struct Pair<T> { a: T, b: T }
+fn fst<T>(p: Pair<T>) -> T { p.a }
+fn use_it() -> int {
+    let p = Pair { a: 1, b: 2 };
+    fst(p)
+}
+";
+    assert!(error_codes(source).is_empty(), "{:?}", diagnostics(source));
+}
+
+#[test]
+fn generic_methods_use_the_adts_parameters() {
+    let source = "\
+struct Box<T> { v: T }
+impl<T> Box<T> {
+    fn get(&self) -> T { self.v }
+}
+fn use_it() -> int {
+    let b = Box { v: 3 };
+    b.get()
+}
+";
+    assert!(error_codes(source).is_empty(), "{:?}", diagnostics(source));
+}
+
+#[test]
+fn unused_type_parameters_are_e3011() {
+    assert_codes("fn f<T>() -> int { 0 }", &["E3011"]);
+    assert_codes("struct S<T> { x: int }", &["E3011"]);
+    assert_codes("type Alias<T> = int;", &["E3011"]);
+    // Used in a field or the signature: fine.
+    assert!(error_codes("struct S<T> { x: T }").is_empty());
+    assert!(error_codes("fn id<T>(x: T) -> T { x }").is_empty());
+    assert!(error_codes("type Alias<T> = [T; 2];").is_empty());
 }
 
 #[test]

@@ -72,6 +72,7 @@ pub struct AdtDef {
     pub kind: AdtKind,
     pub span: Span,
     pub generic_params: usize,
+    pub generic_param_names: Vec<String>,
     pub prelude: bool,
     pub fields: Vec<FieldDef>,
     pub variants: Vec<VariantDef>,
@@ -112,6 +113,14 @@ pub struct FnDef {
     pub self_adt: Option<AdtId>,
     pub has_arrow: bool,
     pub sig_resolved: bool,
+    /// Generic parameter names declared by this function (may be empty).
+    pub generic_params: Vec<String>,
+    /// Generic parameter names of the enclosing impl/adts this method
+    /// belongs to (for methods, the ADT's parameters).
+    pub owner_generic_params: Vec<String>,
+    /// The `Self` type of the enclosing impl, resolved in the impl's
+    /// parameter scope (e.g. `Box<$0>` for `impl<T> Box<T>`).
+    pub impl_self_ty: Option<TyId>,
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +140,7 @@ pub struct AliasDef {
     pub target: Option<TyId>,
     pub resolving: bool,
     pub name_span: Span,
+    pub generic_params: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -247,7 +257,7 @@ impl<'g> Checker<'g> {
                 span,
             )
             .with_primary_label("arrives in a later phase")
-            .with_help("traits, generics and `dyn` land in Phase 6"),
+            .with_help("this feature arrives in a later phase"),
         );
     }
 }
@@ -434,6 +444,9 @@ impl<'g> Checker<'g> {
                 kind,
                 span: dummy_span,
                 generic_params: generics,
+                generic_param_names: (0..generics)
+                    .map(|i| ((b'T' + i as u8) as char).to_string())
+                    .collect(),
                 prelude: true,
                 fields: Vec::new(),
                 variants,
@@ -501,6 +514,15 @@ impl<'g> Checker<'g> {
                     parts.join(", "),
                     self.ty_name_depth(*ret, depth + 1)
                 )
+            }
+            Ty::Param(index) => {
+                if let Some(name) = self.type_param_scope.get(*index as usize) {
+                    name.clone()
+                } else if *index < 26 {
+                    ((b'T' + *index as u8) as char).to_string()
+                } else {
+                    format!("T{index}")
+                }
             }
             other => other.primitive_name().unwrap_or("_").to_string(),
         }
@@ -575,6 +597,9 @@ impl<'g> Checker<'g> {
                     self.inherent_methods.entry(adt).or_default().push(*fn_id);
                 }
             }
+            for fn_id in &pending_impl.methods {
+                self.fns[*fn_id].impl_self_ty = Some(ty);
+            }
             // Methods on non-ADT self types keep the resolved type in the
             // signature pass via `self_type_of_impl` again; no registration
             // is needed for checking their bodies.
@@ -585,15 +610,36 @@ impl<'g> Checker<'g> {
 
     fn self_type_of_impl(&mut self, module: ModuleId, node: NodeId) -> TyId {
         let tree = self.tree_of(module);
-        for child in syntax::child_nodes(tree, node) {
-            if is_type_kind(tree.kind(child)) {
-                return self.resolve_ty(module, child, false);
+        let impl_params = self.generic_param_names(module, node);
+        let saved = std::mem::replace(&mut self.type_param_scope, impl_params);
+        let result = 'outer: {
+            for child in syntax::child_nodes(tree, node) {
+                if is_type_kind(tree.kind(child)) {
+                    break 'outer self.resolve_ty(module, child, false);
+                }
+                if tree.kind(child) == NodeKind::Block {
+                    break;
+                }
             }
-            if tree.kind(child) == NodeKind::Block {
-                break;
-            }
-        }
-        self.error_ty()
+            self.error_ty()
+        };
+        self.type_param_scope = saved;
+        result
+    }
+
+    /// Type-parameter names in scope for a function's signature/body:
+    /// enclosing impl/ADT parameters first, then the function's own.
+    pub fn fn_scope_names(&self, index: usize) -> Vec<String> {
+        let def = &self.fns[index];
+        let mut names = def.owner_generic_params.clone();
+        names.extend(def.generic_params.iter().cloned());
+        names
+    }
+
+    /// Whether a function needs monomorphization (it or its impl declares
+    /// type parameters).
+    pub fn fn_is_generic(&self, index: usize) -> bool {
+        !self.fn_scope_names(index).is_empty()
     }
 
     pub fn resolve_signatures(&mut self) {
@@ -614,7 +660,13 @@ impl<'g> Checker<'g> {
         for index in 0..self.aliases.len() {
             let (module, node) = (self.aliases[index].module, self.aliases[index].node);
             self.current_module = module;
+            // The target may mention the alias's own type parameters.
+            let saved = std::mem::replace(
+                &mut self.type_param_scope,
+                self.aliases[index].generic_params.clone(),
+            );
             let target = self.alias_target(module, node);
+            self.type_param_scope = saved;
             self.aliases[index].target = Some(target);
         }
 
@@ -647,6 +699,120 @@ impl<'g> Checker<'g> {
                 let def = self.fns[index].clone();
                 self.check_main(&def);
             }
+        }
+
+        self.check_generic_param_usage();
+    }
+
+    /// A declared type parameter must appear in a field, parameter, return
+    /// type or alias target (`E3011`); otherwise its meaning is undefined.
+    fn check_generic_param_usage(&mut self) {
+        let mut pending: Vec<Diagnostic> = Vec::new();
+        for index in 0..self.adts.len() {
+            let def = &self.adts[index];
+            if def.prelude || def.generic_params == 0 {
+                continue;
+            }
+            let mut used = vec![false; def.generic_params];
+            for field in &def.fields {
+                self.mark_params(field.ty, &mut used);
+            }
+            for variant in &def.variants {
+                for field in &variant.fields {
+                    self.mark_params(field.ty, &mut used);
+                }
+            }
+            for (position, name) in def.generic_param_names.iter().enumerate() {
+                if position < used.len() && !used[position] {
+                    pending.push(
+                        Diagnostic::error(
+                            "E3011",
+                            format!("type parameter `{name}` is used by no field or signature"),
+                            def.span,
+                        )
+                        .with_primary_label("unused type parameter")
+                        .with_help("remove it, or use it in a field or signature"),
+                    );
+                }
+            }
+        }
+        for index in 0..self.fns.len() {
+            let def = &self.fns[index];
+            if def.generic_params.is_empty() {
+                continue;
+            }
+            let mut used = vec![false; def.generic_params.len()];
+            for param in &def.sig.params {
+                self.mark_params(param.ty, &mut used);
+            }
+            self.mark_params(def.sig.ret, &mut used);
+            for (position, name) in def.generic_params.iter().enumerate() {
+                if position < used.len() && !used[position] {
+                    pending.push(
+                        Diagnostic::error(
+                            "E3011",
+                            format!("type parameter `{name}` is used by no field or signature"),
+                            def.name_span,
+                        )
+                        .with_primary_label("unused type parameter")
+                        .with_help("remove it, or use it in a field or signature"),
+                    );
+                }
+            }
+        }
+        for index in 0..self.aliases.len() {
+            let def = &self.aliases[index];
+            if def.generic_params.is_empty() {
+                continue;
+            }
+            let Some(target) = def.target else {
+                continue;
+            };
+            let mut used = vec![false; def.generic_params.len()];
+            self.mark_params(target, &mut used);
+            for (position, name) in def.generic_params.iter().enumerate() {
+                if position < used.len() && !used[position] {
+                    pending.push(
+                        Diagnostic::error(
+                            "E3011",
+                            format!("type parameter `{name}` is used by no field or signature"),
+                            def.name_span,
+                        )
+                        .with_primary_label("unused type parameter")
+                        .with_help("remove it, or use it in a field or signature"),
+                    );
+                }
+            }
+        }
+        self.diagnostics.extend(pending);
+    }
+
+    fn mark_params(&self, ty: TyId, used: &mut [bool]) {
+        match self.interner.get(ty) {
+            Ty::Param(position) => {
+                if let Some(slot) = used.get_mut(*position as usize) {
+                    *slot = true;
+                }
+            }
+            Ty::Tuple(elems) => {
+                for elem in elems {
+                    self.mark_params(*elem, used);
+                }
+            }
+            Ty::Array(elem, _) | Ty::Slice(elem) => self.mark_params(*elem, used),
+            Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => self.mark_params(*inner, used),
+            Ty::Adt(_, args) => {
+                for arg in args {
+                    self.mark_params(*arg, used);
+                }
+            }
+            Ty::Fn(params, ret) => {
+                for param in params {
+                    self.mark_params(*param, used);
+                }
+                self.mark_params(*ret, used);
+            }
+            _ => {}
         }
     }
 
@@ -786,14 +952,14 @@ impl<'g> Checker<'g> {
 
     fn resolve_fn_signature(&mut self, index: usize, module: ModuleId, node: NodeId) {
         let tree = self.tree_of(module);
-        let param_names = self.generic_param_names(module, node);
+        let param_names = self.fn_scope_names(index);
         let saved_params = std::mem::replace(&mut self.type_param_scope, param_names);
 
-        // Self type for methods (resolved once in resolve_impl_self_types).
-        let self_ty = match self.fns[index].self_adt {
-            Some(adt) => self.interner.intern(Ty::Adt(adt, Vec::new())),
-            None => self.error_ty(),
-        };
+        // Self type for methods (resolved once in resolve_impl_self_types,
+        // with the impl's own type arguments, e.g. `Box<int>`).
+        let self_ty = self.fns[index]
+            .impl_self_ty
+            .unwrap_or_else(|| self.error_ty());
 
         let mut params = Vec::new();
         if let Some(list) = syntax::first_child_of_kind(tree, node, NodeKind::ParamList) {
@@ -927,8 +1093,12 @@ impl<'g> Checker<'g> {
                         let ty = self.interner.intern(ty);
                         return ty;
                     }
-                    if self.type_param_scope.contains(&segments[0].0) {
-                        return self.error_ty();
+                    if let Some(index) = self
+                        .type_param_scope
+                        .iter()
+                        .position(|name| name == &segments[0].0)
+                    {
+                        return self.interner.intern(Ty::Param(index as u32));
                     }
                 }
                 let args_node = syntax::first_child_of_kind(tree, node, NodeKind::GenericArgs);
@@ -943,11 +1113,7 @@ impl<'g> Checker<'g> {
                         self.instantiate_adt(module, id, args, args_node.is_some(), segments[0].1)
                     }
                     Some(crate::resolve::Resolved::Alias(id)) => {
-                        if args_node.is_some() {
-                            let span = args_node.map(|n| tree.span(n)).unwrap_or(segments[0].1);
-                            self.feature("generics", span);
-                        }
-                        self.alias_resolved(id)
+                        self.alias_instantiated(id, args, segments[0].1)
                     }
                     Some(crate::resolve::Resolved::Variant { adt, .. }) => {
                         let _ = adt;
@@ -1070,11 +1236,6 @@ impl<'g> Checker<'g> {
         let def = &self.adts[id.0 as usize];
         let expected = def.generic_params;
         let name = def.name.clone();
-        let prelude = def.prelude;
-        if !prelude && expected > 0 {
-            self.feature("generics", span);
-            return self.interner.intern(Ty::Adt(id, Vec::new()));
-        }
         if expected == 0 {
             if has_args {
                 self.diag(
@@ -1100,6 +1261,36 @@ impl<'g> Checker<'g> {
     }
 
     pub fn alias_resolved(&mut self, id: usize) -> TyId {
+        self.alias_instantiated(id, Vec::new(), Span::default())
+    }
+
+    pub fn alias_instantiated(&mut self, id: usize, args: Vec<TyId>, span: Span) -> TyId {
+        let expected = self.aliases[id].generic_params.len();
+        if args.len() != expected {
+            let name = self.aliases[id].name.clone();
+            self.diag(
+                "E2013",
+                format!(
+                    "`{name}` takes {expected} generic argument{}, found {}",
+                    if expected == 1 { "" } else { "s" },
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let target = self.alias_target_resolved(id);
+        if args.is_empty() {
+            return target;
+        }
+        let subs: std::collections::HashMap<u32, TyId> = args
+            .into_iter()
+            .enumerate()
+            .map(|(index, ty)| (index as u32, ty))
+            .collect();
+        self.substitute(target, &subs)
+    }
+
+    fn alias_target_resolved(&mut self, id: usize) -> TyId {
         if let Some(target) = self.aliases[id].target {
             return target;
         }
@@ -1109,11 +1300,119 @@ impl<'g> Checker<'g> {
         self.aliases[id].resolving = true;
         let (module, node) = (self.aliases[id].module, self.aliases[id].node);
         self.current_module = module;
+        let saved_params = std::mem::replace(
+            &mut self.type_param_scope,
+            self.aliases[id].generic_params.clone(),
+        );
         let target = self.alias_target(module, node);
+        self.type_param_scope = saved_params;
         self.current_module = self.graph.root;
         self.aliases[id].resolving = false;
         self.aliases[id].target = Some(target);
         target
+    }
+
+    /// Substitute type parameters (by index) throughout a type.
+    pub fn substitute(&mut self, ty: TyId, subs: &std::collections::HashMap<u32, TyId>) -> TyId {
+        match self.interner.get(ty).clone() {
+            Ty::Param(index) => subs.get(&index).copied().unwrap_or(ty),
+            Ty::Tuple(elems) => {
+                let elems: Vec<TyId> = elems
+                    .iter()
+                    .map(|elem| self.substitute(*elem, subs))
+                    .collect();
+                self.interner.intern(Ty::Tuple(elems))
+            }
+            Ty::Array(elem, count) => {
+                let elem = self.substitute(elem, subs);
+                self.interner.intern(Ty::Array(elem, count))
+            }
+            Ty::Slice(elem) => {
+                let elem = self.substitute(elem, subs);
+                self.interner.intern(Ty::Slice(elem))
+            }
+            Ty::Ref { mutable, inner } => {
+                let inner = self.substitute(inner, subs);
+                self.interner.intern(Ty::Ref { mutable, inner })
+            }
+            Ty::RawPtr { mutable, inner } => {
+                let inner = self.substitute(inner, subs);
+                self.interner.intern(Ty::RawPtr { mutable, inner })
+            }
+            Ty::Adt(id, args) => {
+                let args: Vec<TyId> = args.iter().map(|arg| self.substitute(*arg, subs)).collect();
+                self.interner.intern(Ty::Adt(id, args))
+            }
+            Ty::Fn(params, ret) => {
+                let params: Vec<TyId> = params
+                    .iter()
+                    .map(|param| self.substitute(*param, subs))
+                    .collect();
+                let ret = self.substitute(ret, subs);
+                self.interner.intern(Ty::Fn(params, ret))
+            }
+            _ => ty,
+        }
+    }
+
+    /// Whether the type mentions any type parameter.
+    pub fn contains_param(&self, ty: TyId) -> bool {
+        match self.interner.get(ty) {
+            Ty::Param(_) => true,
+            Ty::Tuple(elems) => elems.iter().any(|elem| self.contains_param(*elem)),
+            Ty::Array(elem, _) | Ty::Slice(elem) => self.contains_param(*elem),
+            Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => self.contains_param(*inner),
+            Ty::Adt(_, args) => args.iter().any(|arg| self.contains_param(*arg)),
+            Ty::Fn(params, ret) => {
+                params.iter().any(|param| self.contains_param(*param)) || self.contains_param(*ret)
+            }
+            _ => false,
+        }
+    }
+
+    /// Unify a formal parameter type with an argument type, recording
+    /// parameter bindings into `subs`.
+    pub fn unify(
+        &mut self,
+        formal: TyId,
+        arg: TyId,
+        subs: &mut std::collections::HashMap<u32, TyId>,
+    ) {
+        if self.is_error_ty(arg) {
+            return;
+        }
+        match (
+            self.interner.get(formal).clone(),
+            self.interner.get(arg).clone(),
+        ) {
+            (Ty::Param(index), _) => {
+                subs.entry(index).or_insert(arg);
+            }
+            (Ty::Adt(fid, fargs), Ty::Adt(aid, aargs)) if fid == aid => {
+                for (f, a) in fargs.iter().zip(aargs.iter()) {
+                    self.unify(*f, *a, subs);
+                }
+            }
+            (Ty::Tuple(felems), Ty::Tuple(aelems)) => {
+                for (f, a) in felems.iter().zip(aelems.iter()) {
+                    self.unify(*f, *a, subs);
+                }
+            }
+            (Ty::Array(felem, _), Ty::Array(aelem, _)) | (Ty::Slice(felem), Ty::Slice(aelem)) => {
+                self.unify(felem, aelem, subs);
+            }
+            (Ty::Ref { inner: fi, .. }, Ty::Ref { inner: ai, .. })
+            | (Ty::RawPtr { inner: fi, .. }, Ty::RawPtr { inner: ai, .. }) => {
+                self.unify(fi, ai, subs);
+            }
+            (Ty::Fn(fparams, fret), Ty::Fn(aparams, aret)) => {
+                for (f, a) in fparams.iter().zip(aparams.iter()) {
+                    self.unify(*f, *a, subs);
+                }
+                self.unify(fret, aret, subs);
+            }
+            _ => {}
+        }
     }
 
     fn array_length(&mut self, module: ModuleId, node: NodeId) -> u64 {

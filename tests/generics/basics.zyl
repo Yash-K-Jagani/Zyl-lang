@@ -1,0 +1,66 @@
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+enum Slot<T> {
+    Full(T),
+    Empty,
+}
+
+struct Wrap<T> {
+    item: T,
+}
+
+impl<T> Pair<T> {
+    fn first(&self) -> T { self.a }
+    fn swap(self) -> Pair<T> {
+        Pair { a: self.b, b: self.a }
+    }
+}
+
+impl<T> Wrap<T> {
+    fn get(&self) -> T { self.item }
+    fn into(self) -> T { self.item }
+}
+
+fn id<T>(x: T) -> T { x }
+
+fn depth<T>(x: T, n: int) -> T {
+    if n == 0 { x } else { depth(id(x), n - 1) }
+}
+
+fn count<T>(slots: [Slot<T>; 3]) -> int {
+    let mut n: int = 0;
+    for slot in slots {
+        match slot {
+            Slot::Full(_) => { n = n + 1; }
+            Slot::Empty => {}
+        }
+    }
+    n
+}
+
+fn main() -> () {
+    let p = Pair { a: 3, b: 9 };
+    print(p.first());
+    let q = p.swap();
+    print(q.a);
+    print(id(41) + 1);
+    print(depth(7, 5));
+
+    let slots = [Slot::Full(1), Slot::Empty, Slot::Full(3)];
+    print(count(slots));
+
+    let inner = Wrap { item: Pair { a: 11, b: 12 } };
+    print(inner.get().b);
+
+    let word = Wrap { item: 5 };
+    print(word.into());
+
+    let flag = Slot::Full(true);
+    match flag {
+        Slot::Full(value) => { print(value); }
+        Slot::Empty => { print(false); }
+    }
+}

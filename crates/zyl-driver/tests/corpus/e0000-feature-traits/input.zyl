@@ -1,0 +1,3 @@
+trait Speaker {
+    fn speak(&self) -> int;
+}

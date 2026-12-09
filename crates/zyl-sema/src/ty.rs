@@ -44,6 +44,8 @@ pub enum Ty {
         inner: TyId,
     },
     Adt(AdtId, Vec<TyId>),
+    /// The i-th type parameter of the enclosing generic item.
+    Param(u32),
     Fn(Vec<TyId>, TyId),
     Unit,
     /// The type of diverging expressions (`loop {}`, `break`, `return`).

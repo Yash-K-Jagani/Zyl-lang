@@ -105,12 +105,7 @@ impl<'g> Checker<'g> {
                         name_span,
                     );
                 }
-                if let Some(params) =
-                    syntax::first_child_of_kind(tree, item, NodeKind::GenericParams)
-                {
-                    let span = tree.span(params);
-                    self.feature("generics", span);
-                }
+                let item_generic_params = self.generic_param_names(module, item);
                 match kind {
                     NodeKind::Fn => {
                         let id = self.fns.len();
@@ -127,6 +122,9 @@ impl<'g> Checker<'g> {
                             self_adt: None,
                             has_arrow: syntax::has_direct_token(tree, item, TokenKind::Arrow),
                             sig_resolved: false,
+                            generic_params: item_generic_params.clone(),
+                            owner_generic_params: Vec::new(),
+                            impl_self_ty: None,
                         });
                         self.register_item(module, name, ItemDef::Fn(id), name_span, false);
                     }
@@ -143,6 +141,7 @@ impl<'g> Checker<'g> {
                             },
                             span: name_span,
                             generic_params: generic_count,
+                            generic_param_names: item_generic_params.clone(),
                             prelude: false,
                             fields: Vec::new(),
                             variants: Vec::new(),
@@ -159,6 +158,7 @@ impl<'g> Checker<'g> {
                             target: None,
                             resolving: false,
                             name_span,
+                            generic_params: item_generic_params.clone(),
                         });
                         self.register_item(module, name, ItemDef::Alias(id), name_span, false);
                     }
@@ -222,12 +222,7 @@ impl<'g> Checker<'g> {
             self.feature("traits", span);
             return;
         }
-        if syntax::first_child_of_kind(tree, item, NodeKind::GenericParams).is_some() {
-            let params =
-                syntax::first_child_of_kind(tree, item, NodeKind::GenericParams).expect("checked");
-            let span = tree.span(params);
-            self.feature("generics", span);
-        }
+        let impl_generic_params = self.generic_param_names(module, item);
         let mut methods = Vec::new();
         for member in members_after_lbrace(self, module, item) {
             if tree.kind(member) != NodeKind::Fn {
@@ -251,6 +246,9 @@ impl<'g> Checker<'g> {
                 self_adt: None,
                 has_arrow: syntax::has_direct_token(tree, member, TokenKind::Arrow),
                 sig_resolved: false,
+                generic_params: self.generic_param_names(module, member),
+                owner_generic_params: impl_generic_params.clone(),
+                impl_self_ty: None,
             });
             methods.push(id);
         }

@@ -17,10 +17,10 @@ The standard library is the first consumer. Building collections on non-generic 
 ### Task 1: Generic items
 
 - [ ] Type parameters on functions, structs, enums and traits; inline bounds and `where` clauses.
-- [ ] Type arguments in type position only; inference from arguments; no turbofish.
-- [ ] A type parameter used by no field or signature is an error.
-- [ ] Monomorphization at MIR, one instance per argument tuple, deterministic symbol names.
-- [ ] **Monomorphization cap:** default 100k instances per crate; exceeding it is a diagnostic naming the recursive instantiation, not a compile-time hang.
+- [x] Type arguments in type position only; inference from arguments; no turbofish.
+- [x] A type parameter used by no field or signature is an error (`E3011`).
+- [x] Monomorphization at MIR, one instance per argument tuple, deterministic symbol names.
+- [x] **Monomorphization cap:** default 100k instances per crate; exceeding it is a diagnostic naming the recursive instantiation, not a compile-time hang (`E3010`, `ZYL_MAX_INSTANCES` override for tests).
 
 ### Task 2: Traits
 

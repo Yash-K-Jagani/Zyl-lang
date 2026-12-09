@@ -59,7 +59,10 @@ impl<'g> Checker<'g> {
                 let mutable = param.kind == ParamKind::SelfMutRef;
                 self.bind_name(&mut env, &param.name, param.span, param.ty, mutable);
             }
+            let scope_names = self.fn_scope_names(index);
+            let saved_scope = std::mem::replace(&mut self.type_param_scope, scope_names);
             self.check_block(module, block, &mut env, Some(ret));
+            self.type_param_scope = saved_scope;
         }
         self.current_module = self.graph.root;
     }
@@ -270,7 +273,7 @@ impl<'g> Checker<'g> {
                 self.interner.intern(Ty::Tuple(tys))
             }
             NodeKind::Array => self.infer_array(module, node, env, expected),
-            NodeKind::StructLiteral => self.infer_struct_literal(module, node, env),
+            NodeKind::StructLiteral => self.infer_struct_literal(module, node, env, expected),
             NodeKind::Call => self.infer_call(module, node, env, expected),
             NodeKind::FieldExpr => self.infer_field_value(module, node, env),
             NodeKind::Index => self.infer_index(module, node, env),
@@ -931,7 +934,7 @@ impl<'g> Checker<'g> {
             }
             match self.resolve_path(module, &segments, true) {
                 Some(Resolved::Fn(id)) => {
-                    return self.call_fn(module, node, id, args, env, false);
+                    return self.call_fn(module, node, id, args, env, false, None);
                 }
                 Some(Resolved::Variant { adt, index }) => {
                     return self.call_variant(module, node, adt, index, args, env, expected);
@@ -994,22 +997,23 @@ impl<'g> Checker<'g> {
     ) -> TyId {
         let tree = self.tree_of(module);
         let variant = self.adts[adt.0 as usize].variants[index].clone();
-        let whole = match expected {
-            Some(exp) if matches!(self.interner.get(exp), Ty::Adt(id, _) if *id == adt) => exp,
-            _ => {
-                let generic_count = self.adts[adt.0 as usize].generic_params;
-                self.interner
-                    .intern(Ty::Adt(adt, vec![self.error_ty(); generic_count]))
+        let mut subs: std::collections::HashMap<u32, TyId> = std::collections::HashMap::new();
+        // An expected `Adt<..>` at the use site supplies the arguments.
+        if let Some(exp) = expected
+            && let Ty::Adt(expected_id, args) = self.interner.get(exp).clone()
+            && expected_id == adt
+        {
+            for (index, ty) in args.iter().enumerate() {
+                subs.insert(index as u32, *ty);
             }
-        };
-        let payloads = crate::pat::instantiate_payloads(self, &variant.fields, whole, adt);
-        if args.len() != payloads.len() {
+        }
+        if args.len() != variant.fields.len() {
             self.diagnostics.push(
                 Diagnostic::error(
                     "E2006",
                     format!(
                         "expected {} arguments, found {}",
-                        payloads.len(),
+                        variant.fields.len(),
                         args.len()
                     ),
                     tree.span(node),
@@ -1017,14 +1021,57 @@ impl<'g> Checker<'g> {
                 .with_primary_label("wrong number of arguments"),
             );
         }
-        for (arg, payload_ty) in args.iter().zip(payloads.iter()) {
-            let ty = self.infer_expr(module, *arg, env, Some(*payload_ty));
-            self.expect_ty(tree.span(*arg), ty, *payload_ty);
+        let mut arg_tys: Vec<TyId> = Vec::new();
+        for (arg, field) in args.iter().zip(variant.fields.iter()) {
+            // Prelude payloads are recorded by index; user payloads are
+            // already `Param`-typed fields.
+            let formal = match &field.payload {
+                Some(crate::check::PayloadTy::Generic(index)) => {
+                    self.interner.intern(Ty::Param(*index as u32))
+                }
+                _ => field.ty,
+            };
+            let expected_arg = if self.contains_param(formal) {
+                None
+            } else {
+                Some(formal)
+            };
+            let ty = self.infer_expr(module, *arg, env, expected_arg);
+            self.unify(formal, ty, &mut subs);
+            arg_tys.push(ty);
         }
-        let _ = &variant;
-        whole
+        // Re-check against the now-instantiated payload types so literal
+        // ranges and cross-argument agreement still apply.
+        for ((arg, field), arg_ty) in args.iter().zip(variant.fields.iter()).zip(arg_tys.iter()) {
+            let formal = match &field.payload {
+                Some(crate::check::PayloadTy::Generic(index)) => {
+                    self.interner.intern(Ty::Param(*index as u32))
+                }
+                _ => field.ty,
+            };
+            let expected_ty = self.substitute(formal, &subs);
+            if self.contains_param(expected_ty) {
+                continue;
+            }
+            if tree.kind(*arg) == NodeKind::Literal {
+                let ty = self.infer_expr(module, *arg, env, Some(expected_ty));
+                self.expect_ty(tree.span(*arg), ty, expected_ty);
+            } else {
+                self.expect_ty(tree.span(*arg), *arg_ty, expected_ty);
+            }
+        }
+        let generic_count = self.adts[adt.0 as usize].generic_params;
+        let whole_args: Vec<TyId> = (0..generic_count)
+            .map(|index| {
+                subs.get(&(index as u32))
+                    .copied()
+                    .unwrap_or_else(|| self.error_ty())
+            })
+            .collect();
+        self.interner.intern(Ty::Adt(adt, whole_args))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call_fn(
         &mut self,
         module: ModuleId,
@@ -1033,6 +1080,7 @@ impl<'g> Checker<'g> {
         args: &[NodeId],
         env: &mut Env,
         skip_self: bool,
+        recv_ty: Option<TyId>,
     ) -> TyId {
         let tree = self.tree_of(module);
         let sig = self.fns[fn_id].sig.clone();
@@ -1053,11 +1101,51 @@ impl<'g> Checker<'g> {
                 .with_help("every call site is the whole call (R5)"),
             );
         }
-        for (arg, param_ty) in args.iter().zip(params.iter()) {
-            let ty = self.infer_expr(module, *arg, env, Some(*param_ty));
-            self.expect_ty(tree.span(*arg), ty, *param_ty);
+        // Generic inference: unify argument types against the formal
+        // parameters (literals re-infer against the substituted type so
+        // range checks still apply), then substitute into the result.
+        let mut subs: std::collections::HashMap<u32, TyId> = std::collections::HashMap::new();
+        // Owner (ADT) parameters come from the receiver for methods.
+        if let Some(recv) = recv_ty
+            && let Some(self_param) = sig.params.first()
+        {
+            // Peel receiver refs (`&self` vs a by-value receiver, etc.).
+            let peel = |checker: &Self, ty: TyId| -> TyId {
+                match checker.interner.get(ty).clone() {
+                    Ty::Ref { inner, .. } => inner,
+                    _ => ty,
+                }
+            };
+            let formal = peel(self, self_param.ty);
+            let actual = peel(self, recv);
+            self.unify(formal, actual, &mut subs);
         }
-        sig.ret
+        let mut arg_tys: Vec<TyId> = Vec::new();
+        for (arg, param_ty) in args.iter().zip(params.iter()) {
+            // Against a still-generic formal, infer neutrally (literals
+            // take their default type); unification decides afterwards.
+            let expected = if self.contains_param(*param_ty) {
+                None
+            } else {
+                Some(*param_ty)
+            };
+            let ty = self.infer_expr(module, *arg, env, expected);
+            self.unify(*param_ty, ty, &mut subs);
+            arg_tys.push(ty);
+        }
+        for ((arg, param_ty), arg_ty) in args.iter().zip(params.iter()).zip(arg_tys.iter()) {
+            let expected_ty = self.substitute(*param_ty, &subs);
+            if self.contains_param(expected_ty) {
+                continue;
+            }
+            if tree.kind(*arg) == NodeKind::Literal {
+                let ty = self.infer_expr(module, *arg, env, Some(expected_ty));
+                self.expect_ty(tree.span(*arg), ty, expected_ty);
+            } else {
+                self.expect_ty(tree.span(*arg), *arg_ty, expected_ty);
+            }
+        }
+        self.substitute(sig.ret, &subs)
     }
 
     fn call_typed_value(
@@ -1158,7 +1246,7 @@ impl<'g> Checker<'g> {
             if let Some(methods) = self.inherent_methods.get(&adt).cloned() {
                 for fn_id in methods {
                     if self.fns[fn_id].name == field_name {
-                        return self.call_fn(module, node, fn_id, args, env, true);
+                        return self.call_fn(module, node, fn_id, args, env, true, Some(recv_ty));
                     }
                 }
             }
@@ -1243,7 +1331,21 @@ impl<'g> Checker<'g> {
     ) -> TyId {
         let def = &self.adts[adt.0 as usize];
         if let Some(field) = def.fields.iter().find(|field| field.name == field_name) {
-            return field.ty;
+            // Instantiate generic payloads from the receiver's arguments.
+            let recv_args: Vec<TyId> = match self.interner.get(recv_ty).clone() {
+                Ty::Adt(_, args) => args,
+                Ty::Ref { inner, .. } => match self.interner.get(inner).clone() {
+                    Ty::Adt(_, args) => args,
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            let subs: std::collections::HashMap<u32, TyId> = recv_args
+                .into_iter()
+                .enumerate()
+                .map(|(index, ty)| (index as u32, ty))
+                .collect();
+            return self.substitute(field.ty, &subs);
         }
         self.unknown_field(field_span, field_name, recv_ty)
     }
@@ -1381,7 +1483,13 @@ impl<'g> Checker<'g> {
             .intern(Ty::Array(elem_ty, children.len() as u64))
     }
 
-    fn infer_struct_literal(&mut self, module: ModuleId, node: NodeId, env: &mut Env) -> TyId {
+    fn infer_struct_literal(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
         let tree = self.tree_of(module);
         let source = self.source_of(module);
         let children = syntax::child_nodes(tree, node);
@@ -1419,6 +1527,20 @@ impl<'g> Checker<'g> {
         let mut provided: Vec<String> = Vec::new();
         let mut has_spread = false;
         let mut after_spread = false;
+        let mut subs: std::collections::HashMap<u32, TyId> = std::collections::HashMap::new();
+        let mut spread_check: Option<(NodeId, TyId)> = None;
+        let mut field_checks: Vec<(crate::check::FieldDef, TyId, Span)> = Vec::new();
+        // Expected whole type supplies generic arguments when present.
+        let expected_args: Vec<TyId> = match expected {
+            Some(exp) => match self.interner.get(exp).clone() {
+                Ty::Adt(expected_id, args) if expected_id == adt => args,
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        for (index, ty) in expected_args.iter().enumerate() {
+            subs.insert(index as u32, *ty);
+        }
         for element in syntax::sig_children(tree, node) {
             match element {
                 Element::Token(t) if tree.token(t).kind == TokenKind::DotDot => {
@@ -1431,13 +1553,29 @@ impl<'g> Checker<'g> {
                     }
                     if after_spread {
                         let ty = self.infer_expr(module, child, env, None);
-                        let whole = self.interner.intern(Ty::Adt(adt, Vec::new()));
-                        self.expect_ty(tree.span(child), ty, whole);
+                        spread_check = Some((child, ty));
                         after_spread = false;
                         continue;
                     }
                     if tree.kind(child) == NodeKind::FieldInit {
-                        self.check_field_init(module, child, adt, &fields, env, &mut provided);
+                        let init_ty = self.check_field_init(
+                            module,
+                            child,
+                            adt,
+                            &fields,
+                            env,
+                            &mut provided,
+                            &subs,
+                        );
+                        if let Some(init_ty) = init_ty
+                            && let Some((name, _)) = first_ident(self, module, child)
+                            && let Some(field) = fields.iter().find(|field| field.name == name)
+                        {
+                            field_checks.push((field.clone(), init_ty, tree.span(child)));
+                            // Unify against the declared field type.
+                            let field_ty = field.ty;
+                            self.unify(field_ty, init_ty, &mut subs);
+                        }
                     } else {
                         self.infer_expr(module, child, env, None);
                     }
@@ -1458,9 +1596,30 @@ impl<'g> Checker<'g> {
                 .with_help("set every field, or end with `..base` to fill the rest"),
             );
         }
-        self.interner.intern(Ty::Adt(adt, Vec::new()))
+        // Second pass: verify each initializer against the now-substituted
+        // field type (catches conflicting generic arguments).
+        for (field, init_ty, span) in &field_checks {
+            let expected_ty = self.substitute(field.ty, &subs);
+            if !self.contains_param(expected_ty) {
+                self.expect_ty(*span, *init_ty, expected_ty);
+            }
+        }
+        let generic_count = self.adts[adt.0 as usize].generic_params;
+        let whole_args: Vec<TyId> = (0..generic_count)
+            .map(|index| {
+                subs.get(&(index as u32))
+                    .copied()
+                    .unwrap_or_else(|| self.error_ty())
+            })
+            .collect();
+        let whole = self.interner.intern(Ty::Adt(adt, whole_args));
+        if let Some((spread_node, spread_ty)) = spread_check {
+            self.expect_ty(tree.span(spread_node), spread_ty, whole);
+        }
+        whole
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_field_init(
         &mut self,
         module: ModuleId,
@@ -1469,14 +1628,13 @@ impl<'g> Checker<'g> {
         fields: &[crate::check::FieldDef],
         env: &mut Env,
         provided: &mut Vec<String>,
-    ) {
+        subs: &std::collections::HashMap<u32, TyId>,
+    ) -> Option<TyId> {
         let tree = self.tree_of(module);
-        let Some((name, name_span)) = first_ident(self, module, field_init) else {
-            return;
-        };
+        let (name, name_span) = first_ident(self, module, field_init)?;
         if provided.contains(&name) {
             self.diag("E2011", format!("field `{name}` is set twice"), name_span);
-            return;
+            return None;
         }
         provided.push(name.clone());
         let Some(field) = fields.iter().find(|field| field.name == name) else {
@@ -1487,21 +1645,30 @@ impl<'g> Checker<'g> {
             if let Some(expr) = syntax::child_nodes(tree, field_init).first() {
                 self.infer_expr(module, *expr, env, None);
             }
-            return;
+            return None;
         };
-        let field_ty = field.ty;
+        let field_ty = self.substitute(field.ty, subs);
+        let generic = self.contains_param(field_ty);
         if let Some(expr) = syntax::child_nodes(tree, field_init).first() {
-            let ty = self.infer_expr(module, *expr, env, Some(field_ty));
-            self.expect_ty(tree.span(*expr), ty, field_ty);
+            let expected = if generic { None } else { Some(field_ty) };
+            let ty = self.infer_expr(module, *expr, env, expected);
+            if !generic {
+                self.expect_ty(tree.span(*expr), ty, field_ty);
+            }
+            Some(ty)
         } else {
             // Shorthand: a variable of the same name.
             match env.lookup(&name).cloned() {
                 Some(binding) => {
-                    self.expect_ty(name_span, binding.ty, field_ty);
+                    if !generic {
+                        self.expect_ty(name_span, binding.ty, field_ty);
+                    }
+                    Some(binding.ty)
                 }
                 None => {
                     let candidates = self.candidate_names(module);
                     self.report_unknown(module, &name, name_span, &candidates);
+                    None
                 }
             }
         }

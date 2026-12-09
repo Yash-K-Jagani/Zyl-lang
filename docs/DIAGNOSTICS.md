@@ -100,7 +100,7 @@ in the token stream, so the tree remains lossless and `zyl fmt` can still run.
 
 | Code | Cause |
 |---|---|
-| `E0000` | A construct the parser accepts but semantics does not yet implement (user generics, traits, `dyn`). Phase 6 replaces these with the real E3xxx codes; `E0000` is not part of the released code space. |
+| `E0000` | A construct the parser accepts but semantics does not yet implement (traits, `dyn`). Phase 6 replaces these with the real E3xxx codes; `E0000` is not part of the released code space. |
 
 ### Name codes (E1xxx)
 
@@ -135,6 +135,13 @@ in the token stream, so the tree remains lossless and `zyl fmt` can still run.
 | `E2017` | `break`/`continue` outside a loop, or `break <value>` outside `loop`. |
 | `E2019` | No inherent method with that name on the receiver type. |
 | `E2021` | Type cannot be indexed (including `str`, per R10). |
+
+### Trait and generic codes (E3xxx)
+
+| Code | Cause |
+|---|---|
+| `E3010` | Monomorphization exceeded the instance cap (100k per crate); a recursive instantiation grows the type each cycle. The message names the function and its type arguments; compilation stops instead of hanging. |
+| `E3011` | A declared type parameter is used by no field or signature. |
 
 ### Ownership codes (E4xxx)
 

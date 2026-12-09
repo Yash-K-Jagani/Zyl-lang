@@ -230,6 +230,8 @@ impl<'p> Codegen<'p> {
                 self.ctx.fn_ty(ret_ty, &param_tys)
             }
             MirTy::Adt { id, args, .. } => self.adt_ty(*id, ty, args),
+            // Never present in instantiated MIR; treat like `_`.
+            MirTy::Param(_) => self.ctx.int64(),
         };
         self.ty_cache.insert(key, result);
         result

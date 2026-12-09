@@ -24,9 +24,21 @@ use crate::place::{LocalDef, LocalId, Place};
 use crate::rvalue::{BinOp, Callee, Constant, Rvalue, UnOp};
 use crate::ty::{MirTy, PayloadTy};
 
+/// Default ceiling on monomorphized instances per crate.
+const DEFAULT_MAX_INSTANCES: usize = 100_000;
+
 /// Lower a checked graph to MIR. Any error diagnostic (load or semantic)
 /// aborts lowering and is returned instead.
 pub fn lower_graph(graph: &ModuleGraph) -> Result<Program, Vec<Diagnostic>> {
+    lower_graph_with_cap(graph, max_instances())
+}
+
+/// `lower_graph` with an explicit monomorphization cap (tests use this; the
+/// driver uses the environment/default ceiling).
+pub fn lower_graph_with_cap(
+    graph: &ModuleGraph,
+    max_instances: usize,
+) -> Result<Program, Vec<Diagnostic>> {
     let checked = zyl_sema::check_retain(graph);
     if checked.diagnostics.iter().any(|d| d.is_error()) {
         return Err(checked.diagnostics);
@@ -35,14 +47,52 @@ pub fn lower_graph(graph: &ModuleGraph) -> Result<Program, Vec<Diagnostic>> {
         checker: checked.checker,
         graph,
         fn_map: HashMap::new(),
+        instances: Vec::new(),
+        instance_keys: HashMap::new(),
+        functions: Vec::new(),
+        subst: Vec::new(),
+        max_instances,
+        overflow: None,
     };
-    Ok(lowerer.lower_program())
+    let program = lowerer.lower_program();
+    if let Some(diagnostic) = lowerer.overflow.take() {
+        return Err(vec![diagnostic]);
+    }
+    Ok(program)
+}
+
+fn max_instances() -> usize {
+    std::env::var("ZYL_MAX_INSTANCES")
+        .ok()
+        .and_then(|raw| raw.parse().ok())
+        .filter(|limit| *limit > 0)
+        .unwrap_or(DEFAULT_MAX_INSTANCES)
+}
+
+/// One monomorphized function: the sema function plus its type arguments.
+#[derive(Clone)]
+struct Instance {
+    fn_id: usize,
+    subst: Vec<MirTy>,
 }
 
 struct Lowerer<'g> {
     checker: Checker<'g>,
     graph: &'g ModuleGraph,
+    /// Sema function id → instance slot, for non-generic functions.
     fn_map: HashMap<usize, usize>,
+    /// Every instance, in slot order (`functions[i]` is `instances[i]`).
+    instances: Vec<Instance>,
+    /// `fn_id|args` → slot, so identical instantiations are shared.
+    instance_keys: HashMap<String, usize>,
+    functions: Vec<Option<Function>>,
+    /// Type arguments of the instance currently being lowered.
+    subst: Vec<MirTy>,
+    /// Ceiling on instances when the queue grows.
+    max_instances: usize,
+    /// Set once when the cap is exceeded; lowering finishes so callers get
+    /// a diagnostic instead of a hang.
+    overflow: Option<Diagnostic>,
 }
 
 struct LocalBinding {
@@ -275,26 +325,36 @@ impl<'g> Lowerer<'g> {
             functions: Vec::new(),
             entry: None,
         };
-        // Function slots first (calls reference them by index).
-        let mut slots: Vec<Option<Function>> = Vec::new();
-        let mut fn_ids: Vec<usize> = Vec::new();
+        // Seed one instance for every non-generic function that has a body.
+        // Generic functions are instantiated on demand from call sites and
+        // get appended while this loop runs.
         for index in 0..self.checker.fns.len() {
+            if self.checker.fn_is_generic(index) {
+                continue;
+            }
             let (module, node) = (self.checker.fns[index].module, self.checker.fns[index].node);
             let tree = self.checker.tree_of(module);
             if syntax::first_child_of_kind(tree, node, NodeKind::Block).is_none() {
                 continue;
             }
-            let mir_index = slots.len();
-            self.fn_map.insert(index, mir_index);
-            slots.push(None);
-            fn_ids.push(index);
+            let slot = self.functions.len();
+            self.fn_map.insert(index, slot);
+            self.functions.push(None);
+            self.instances.push(Instance {
+                fn_id: index,
+                subst: Vec::new(),
+            });
         }
-        for (slot_index, slot) in slots.iter_mut().enumerate() {
-            let func = self.lower_function(fn_ids[slot_index]);
-            *slot = Some(func);
+        let mut cursor = 0;
+        while cursor < self.functions.len() {
+            let instance = self.instances[cursor].clone();
+            let func = self.lower_function_instance(instance.fn_id, &instance.subst);
+            self.functions[cursor] = Some(func);
+            cursor += 1;
         }
-        program.functions = slots
-            .into_iter()
+        program.functions = self
+            .functions
+            .drain(..)
             .map(|slot| slot.expect("filled"))
             .collect();
         program.entry = self
@@ -304,6 +364,88 @@ impl<'g> Lowerer<'g> {
             .position(|def| def.name == "main" && def.module == self.graph.root && !def.is_method)
             .and_then(|id| self.fn_map.get(&id).copied());
         program
+    }
+
+    /// Canonical key for an instantiation.
+    fn instance_key(fn_id: usize, subst: &[MirTy]) -> String {
+        let args: Vec<String> = subst.iter().map(|ty| ty.to_string()).collect();
+        format!("{fn_id}|{}", args.join(","))
+    }
+
+    /// The slot for `fn_id` instantiated at `subst`, creating (and queuing
+    /// for lowering) a new instance when this tuple has not been seen.
+    fn instance_for(&mut self, fn_id: usize, subst: Vec<MirTy>) -> usize {
+        let key = Self::instance_key(fn_id, &subst);
+        if let Some(slot) = self.instance_keys.get(&key) {
+            return *slot;
+        }
+        if self.functions.len() >= self.max_instances {
+            if self.overflow.is_none() {
+                let def = &self.checker.fns[fn_id];
+                let span = self.checker.tree_of(def.module).span(def.node);
+                let message = format!(
+                    "monomorphization exceeded {} instances; the instantiation of `{}` at <{}> does not terminate",
+                    self.max_instances,
+                    def.name,
+                    subst
+                        .iter()
+                        .map(|ty| ty.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                self.overflow = Some(
+                    Diagnostic::error("E3010", message, span)
+                        .with_primary_label("instantiation limit reached"),
+                );
+            }
+            return 0;
+        }
+        let slot = self.functions.len();
+        self.instance_keys.insert(key, slot);
+        self.functions.push(None);
+        self.instances.push(Instance { fn_id, subst });
+        slot
+    }
+
+    /// Infer a call's type arguments by unifying the callee's parameter
+    /// templates with the actual argument types, then return the slot.
+    /// `recv` seeds the owner parameters for method calls.
+    fn instantiate_call(
+        &mut self,
+        fn_id: usize,
+        params: &[(zyl_sema::check::ParamKind, TyId)],
+        ret: TyId,
+        arg_tys: &[MirTy],
+        recv: Option<&MirTy>,
+        skip_self: bool,
+    ) -> Option<(usize, MirTy)> {
+        let arity = params.len();
+        if arity != arg_tys.len() + usize::from(skip_self) {
+            return None;
+        }
+        let mut bindings: HashMap<u32, MirTy> = HashMap::new();
+        if skip_self {
+            let (_, self_ty) = params.first()?;
+            let formal = self.mir_ty_template(*self_ty).deref_ref().clone();
+            let actual = recv?.deref_ref().clone();
+            unify_mir(&formal, &actual, &mut bindings);
+        }
+        for ((_, param_ty), arg_ty) in params.iter().skip(usize::from(skip_self)).zip(arg_tys) {
+            let formal = self.mir_ty_template(*param_ty);
+            unify_mir(&formal, arg_ty, &mut bindings);
+        }
+        let count = self.checker.fn_scope_names(fn_id).len();
+        let subst: Vec<MirTy> = (0..count)
+            .map(|index| {
+                bindings
+                    .get(&(index as u32))
+                    .cloned()
+                    .unwrap_or(MirTy::Error)
+            })
+            .collect();
+        let ret_ty = self.mir_ty_template(ret).substitute(&subst);
+        let slot = self.instance_for(fn_id, subst);
+        Some((slot, ret_ty))
     }
 
     fn convert_adts(&mut self) -> Vec<AdtDef> {
@@ -363,18 +505,36 @@ impl<'g> Lowerer<'g> {
     }
 
     fn convert_field(&mut self, field: &zyl_sema::check::FieldDef) -> FieldDef {
-        let payload = field.payload.clone().map(|payload| match payload {
-            SemaPayload::Generic(index) => PayloadTy::Generic(index),
-            SemaPayload::Concrete(ty) => PayloadTy::Concrete(self.mir_ty(ty)),
-        });
+        // Field types are templates: they may mention the ADT's parameters.
+        let template = self.mir_ty_template(field.ty);
+        let payload = match &field.payload {
+            Some(SemaPayload::Generic(index)) => Some(PayloadTy::Generic(*index)),
+            Some(SemaPayload::Concrete(ty)) => {
+                let converted = self.mir_ty_template(*ty);
+                Some(match converted {
+                    // A field that *is* the parameter uses the index form
+                    // so prelude-style instantiation sees it directly.
+                    MirTy::Param(index) => PayloadTy::Generic(index as usize),
+                    other => PayloadTy::Concrete(other),
+                })
+            }
+            None => Some(PayloadTy::Concrete(template.clone())),
+        };
         FieldDef {
             name: field.name.clone(),
-            ty: self.mir_ty(field.ty),
+            ty: template,
             payload,
         }
     }
 
     fn mir_ty(&mut self, id: TyId) -> MirTy {
+        if let SemaTy::Param(index) = self.checker.interner.get(id) {
+            return self
+                .subst
+                .get(*index as usize)
+                .cloned()
+                .unwrap_or(MirTy::Error);
+        }
         match self.checker.interner.get(id).clone() {
             SemaTy::Bool => MirTy::Bool,
             SemaTy::Int => MirTy::Int,
@@ -422,6 +582,8 @@ impl<'g> Lowerer<'g> {
                     params.iter().map(|param| self.mir_ty(*param)).collect();
                 MirTy::Fn(rendered_params, Box::new(self.mir_ty(ret)))
             }
+            // Handled by the subst lookup above.
+            SemaTy::Param(_) => MirTy::Error,
         }
     }
 
@@ -435,10 +597,29 @@ impl<'g> Lowerer<'g> {
             parts.push(self.checker.adt_name(adt).to_string());
         }
         parts.push(def.name.clone());
-        parts.join(".")
+        let mut symbol = parts.join(".");
+        if !self.subst.is_empty() {
+            // Deterministic instantiation suffix: distinct tuples get
+            // distinct symbols, identical tuples share one.
+            let args: Vec<String> = self
+                .subst
+                .iter()
+                .map(|ty| mangle_type(&ty.to_string()))
+                .collect();
+            symbol.push_str("__");
+            symbol.push_str(&args.join("_"));
+        }
+        symbol
     }
 
-    fn lower_function(&mut self, fn_id: usize) -> Function {
+    fn lower_function_instance(&mut self, fn_id: usize, subst: &[MirTy]) -> Function {
+        let saved = std::mem::replace(&mut self.subst, subst.to_vec());
+        let function = self.lower_function_body(fn_id);
+        self.subst = saved;
+        function
+    }
+
+    fn lower_function_body(&mut self, fn_id: usize) -> Function {
         let (module, node, self_adt) = {
             let def = &self.checker.fns[fn_id];
             (def.module, def.node, def.self_adt)
@@ -512,15 +693,81 @@ impl<'g> Lowerer<'g> {
                 Some(SemaPayload::Generic(index)) => {
                     args.get(*index).cloned().unwrap_or(MirTy::Error)
                 }
-                Some(SemaPayload::Concrete(concrete)) => self.mir_ty_clone(*concrete),
-                None => self.mir_ty_clone(field.ty),
+                Some(SemaPayload::Concrete(concrete)) => {
+                    self.mir_ty_template(*concrete).substitute(&args)
+                }
+                None => self.mir_ty_template(field.ty).substitute(&args),
             })
             .collect();
         Some((adt, args, rendered))
     }
 
+    /// Convert a sema type into a MIR type, leaving type parameters as
+    /// `MirTy::Param` (used to infer a call's instantiation).
+    fn mir_ty_template(&self, id: TyId) -> MirTy {
+        match self.checker.interner.get(id) {
+            SemaTy::Param(index) => MirTy::Param(*index),
+            SemaTy::Bool => MirTy::Bool,
+            SemaTy::Int => MirTy::Int,
+            SemaTy::I8 => MirTy::I8,
+            SemaTy::I16 => MirTy::I16,
+            SemaTy::I32 => MirTy::I32,
+            SemaTy::I128 => MirTy::I128,
+            SemaTy::U8 => MirTy::U8,
+            SemaTy::U16 => MirTy::U16,
+            SemaTy::U32 => MirTy::U32,
+            SemaTy::U64 => MirTy::U64,
+            SemaTy::U128 => MirTy::U128,
+            SemaTy::Float => MirTy::Float,
+            SemaTy::F32 => MirTy::F32,
+            SemaTy::Char => MirTy::Char,
+            SemaTy::Str => MirTy::Str,
+            SemaTy::String => MirTy::String,
+            SemaTy::Unit => MirTy::Unit,
+            SemaTy::Never => MirTy::Never,
+            SemaTy::Error => MirTy::Error,
+            SemaTy::Tuple(elems) => MirTy::Tuple(
+                elems
+                    .iter()
+                    .map(|elem| self.mir_ty_template(*elem))
+                    .collect(),
+            ),
+            SemaTy::Array(elem, count) => {
+                MirTy::Array(Box::new(self.mir_ty_template(*elem)), *count)
+            }
+            SemaTy::Slice(elem) => MirTy::Slice(Box::new(self.mir_ty_template(*elem))),
+            SemaTy::Ref { mutable, inner } => MirTy::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.mir_ty_template(*inner)),
+            },
+            SemaTy::RawPtr { mutable, inner } => MirTy::RawPtr {
+                mutable: *mutable,
+                inner: Box::new(self.mir_ty_template(*inner)),
+            },
+            SemaTy::Adt(adt, args) => MirTy::Adt {
+                id: *adt,
+                name: self.checker.adt_name(*adt).to_string(),
+                args: args.iter().map(|arg| self.mir_ty_template(*arg)).collect(),
+            },
+            SemaTy::Fn(params, ret) => MirTy::Fn(
+                params
+                    .iter()
+                    .map(|param| self.mir_ty_template(*param))
+                    .collect(),
+                Box::new(self.mir_ty_template(*ret)),
+            ),
+        }
+    }
+
     fn mir_ty_clone(&self, id: TyId) -> MirTy {
         // Read-only conversion for place typing (no checker mutation).
+        if let SemaTy::Param(index) = self.checker.interner.get(id) {
+            return self
+                .subst
+                .get(*index as usize)
+                .cloned()
+                .unwrap_or(MirTy::Error);
+        }
         match self.checker.interner.get(id) {
             SemaTy::Bool => MirTy::Bool,
             SemaTy::Int => MirTy::Int,
@@ -566,6 +813,8 @@ impl<'g> Lowerer<'g> {
                     .collect(),
                 Box::new(self.mir_ty_clone(*ret)),
             ),
+            // Handled by the subst lookup above.
+            SemaTy::Param(_) => MirTy::Error,
         }
     }
 
@@ -583,8 +832,10 @@ impl<'g> Lowerer<'g> {
                 Some(SemaPayload::Generic(index)) => {
                     args.get(*index).cloned().unwrap_or(MirTy::Error)
                 }
-                Some(SemaPayload::Concrete(concrete)) => self.mir_ty_clone(*concrete),
-                None => self.mir_ty_clone(field.ty),
+                Some(SemaPayload::Concrete(concrete)) => {
+                    self.mir_ty_template(*concrete).substitute(args)
+                }
+                None => self.mir_ty_template(field.ty).substitute(args),
             })
             .collect()
     }
@@ -671,6 +922,66 @@ impl<'g> Lowerer<'g> {
             ty,
             span,
         )
+    }
+}
+
+/// Turn a rendered type into a symbol-safe fragment.
+fn mangle_type(rendered: &str) -> String {
+    let mut out = String::with_capacity(rendered.len());
+    for ch in rendered.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+/// Unify a parameter template (`MirTy::Param`) against a concrete type,
+/// recording bindings. Structural mismatch is ignored: semantics already
+/// reported it.
+fn unify_mir(formal: &MirTy, actual: &MirTy, subs: &mut HashMap<u32, MirTy>) {
+    match (formal, actual) {
+        (MirTy::Param(index), _) => {
+            if !actual.is_error() {
+                subs.entry(*index).or_insert_with(|| actual.clone());
+            }
+        }
+        (MirTy::Tuple(formals), MirTy::Tuple(actuals)) => {
+            for (formal, actual) in formals.iter().zip(actuals) {
+                unify_mir(formal, actual, subs);
+            }
+        }
+        (MirTy::Array(formal, _), MirTy::Array(actual, _))
+        | (MirTy::Slice(formal), MirTy::Slice(actual)) => unify_mir(formal, actual, subs),
+        (MirTy::Ref { inner: formal, .. }, MirTy::Ref { inner: actual, .. })
+        | (MirTy::RawPtr { inner: formal, .. }, MirTy::RawPtr { inner: actual, .. }) => {
+            unify_mir(formal, actual, subs);
+        }
+        (
+            MirTy::Adt {
+                id: formal_id,
+                args: formals,
+                ..
+            },
+            MirTy::Adt {
+                id: actual_id,
+                args: actuals,
+                ..
+            },
+        ) if formal_id == actual_id => {
+            for (formal, actual) in formals.iter().zip(actuals) {
+                unify_mir(formal, actual, subs);
+            }
+        }
+        (MirTy::Fn(formals, formal_ret), MirTy::Fn(actuals, actual_ret)) => {
+            for (formal, actual) in formals.iter().zip(actuals) {
+                unify_mir(formal, actual, subs);
+            }
+            unify_mir(formal_ret, actual_ret, subs);
+        }
+        _ => {}
     }
 }
 
@@ -1035,11 +1346,16 @@ impl<'g> Lowerer<'g> {
             }
             NodeKind::FieldExpr => {
                 let base_node = syntax::child_nodes(tree, node).first().copied()?;
-                let base_ty = self.place_ty_of_expr(module, builder, base_node);
-                let base_place = self.lower_place(module, builder, base_node).or_else(|| {
-                    let local = self.lower_expr(module, builder, base_node, None);
-                    Some(Place::Local(local))
-                })?;
+                // Lower the base first so its type is known even when it is
+                // not itself a place (e.g. `wrapper.get().field`).
+                let base_place = match self.lower_place(module, builder, base_node) {
+                    Some(place) => place,
+                    None => {
+                        let local = self.lower_expr(module, builder, base_node, None);
+                        Place::Local(local)
+                    }
+                };
+                let base_ty = self.place_ty(builder, &base_place);
                 let (field_name, _) = field_token(tree, source, node)?;
                 let index = match base_ty.deref_ref().clone() {
                     MirTy::Tuple(_) => field_name.parse::<usize>().ok()?,
@@ -1196,7 +1512,7 @@ impl<'g> Lowerer<'g> {
                 builder.assign_new(ty, Rvalue::Tuple(elems), span)
             }
             NodeKind::Array => self.lower_array(module, builder, node, expected),
-            NodeKind::StructLiteral => self.lower_struct_literal(module, builder, node),
+            NodeKind::StructLiteral => self.lower_struct_literal(module, builder, node, expected),
             NodeKind::Call => self.lower_call(module, builder, node, expected),
             NodeKind::FieldExpr | NodeKind::Index => {
                 match self.lower_place(module, builder, node) {
@@ -2069,15 +2385,46 @@ impl<'g> Lowerer<'g> {
             match resolved {
                 Some(Resolved::Fn(id)) => {
                     let sig = self.checker.fns[id].sig.clone();
+                    let owns_body = {
+                        let tree = self.checker.tree_of(self.checker.fns[id].module);
+                        syntax::first_child_of_kind(
+                            tree,
+                            self.checker.fns[id].node,
+                            NodeKind::Block,
+                        )
+                        .is_some()
+                    };
+                    let generic = self.checker.fn_is_generic(id);
                     let param_tys: Vec<MirTy> = sig
                         .params
                         .iter()
                         .filter(|param| param.kind == zyl_sema::check::ParamKind::Normal)
                         .map(|param| self.mir_ty_clone(param.ty))
                         .collect();
-                    let ret_ty = self.mir_ty_clone(sig.ret);
+                    let mut ret_ty = self.mir_ty_clone(sig.ret);
                     let arg_locals = lower_arg_locals(self, module, builder, args, &param_tys);
-                    let mir_index = self.fn_map.get(&id).copied();
+                    let mir_index = if generic {
+                        if !owns_body {
+                            None
+                        } else {
+                            let mut arg_tys: Vec<MirTy> = Vec::new();
+                            for local in &arg_locals {
+                                arg_tys.push(builder.local_ty(*local));
+                            }
+                            let templates: Vec<(zyl_sema::check::ParamKind, TyId)> = sig
+                                .params
+                                .iter()
+                                .map(|param| (param.kind, param.ty))
+                                .collect();
+                            self.instantiate_call(id, &templates, sig.ret, &arg_tys, None, false)
+                                .map(|(slot, instantiated)| {
+                                    ret_ty = instantiated;
+                                    slot
+                                })
+                        }
+                    } else {
+                        self.fn_map.get(&id).copied()
+                    };
                     return match mir_index {
                         Some(index) => builder.assign_new(
                             ret_ty.clone(),
@@ -2237,16 +2584,34 @@ impl<'g> Lowerer<'g> {
         expected: Option<MirTy>,
         span: Span,
     ) -> LocalId {
-        let whole = expected
-            .filter(|ty| matches!(ty, MirTy::Adt { id, .. } if *id == adt))
-            .unwrap_or_else(|| MirTy::Adt {
-                id: adt,
-                name: self.checker.adt_name(adt).to_string(),
-                args: Vec::new(),
-            });
-        let whole_args = whole_args(&whole, adt);
-        let payload_tys = self.variant_field_tys(adt, &whole_args, variant);
+        let seed = expected
+            .clone()
+            .filter(|ty| matches!(ty, MirTy::Adt { id, .. } if *id == adt));
+        let fields = self
+            .checker
+            .adts
+            .get(adt.0 as usize)
+            .and_then(|def| def.variants.get(variant))
+            .map(|def| def.fields.clone())
+            .unwrap_or_default();
+        let templates: Vec<MirTy> = fields
+            .iter()
+            .map(|field| self.field_template(field))
+            .collect();
+        let seed_args = seed
+            .map(|whole| whole_args(&whole, adt))
+            .unwrap_or_default();
+        let payload_tys: Vec<MirTy> = templates
+            .iter()
+            .map(|template| template.substitute(&seed_args))
+            .collect();
         let arg_locals = lower_arg_locals(self, module, builder, args, &payload_tys);
+        let pairs: Vec<(MirTy, MirTy)> = templates
+            .iter()
+            .zip(arg_locals.iter())
+            .map(|(template, local)| (template.clone(), builder.local_ty(*local)))
+            .collect();
+        let whole = self.adt_whole_with_args(adt, expected.as_ref(), &pairs);
         builder.assign_new(
             whole.clone(),
             Rvalue::Variant {
@@ -2344,8 +2709,34 @@ impl<'g> Lowerer<'g> {
             .collect();
         let mut arg_locals = vec![recv_local];
         arg_locals.extend(lower_arg_locals(self, module, builder, args, &param_tys));
-        let ret_ty = self.mir_ty_clone(sig.ret);
-        match self.fn_map.get(&method_id).copied() {
+        let mut ret_ty = self.mir_ty_clone(sig.ret);
+        let method_slot = if self.checker.fn_is_generic(method_id) {
+            let mut arg_tys: Vec<MirTy> = Vec::new();
+            for local in arg_locals.iter().skip(1) {
+                arg_tys.push(builder.local_ty(*local));
+            }
+            let recv_ty = builder.local_ty(recv_local);
+            let templates: Vec<(zyl_sema::check::ParamKind, TyId)> = sig
+                .params
+                .iter()
+                .map(|param| (param.kind, param.ty))
+                .collect();
+            self.instantiate_call(
+                method_id,
+                &templates,
+                sig.ret,
+                &arg_tys,
+                Some(&recv_ty),
+                true,
+            )
+            .map(|(slot, instantiated)| {
+                ret_ty = instantiated;
+                slot
+            })
+        } else {
+            self.fn_map.get(&method_id).copied()
+        };
+        match method_slot {
             Some(index) => builder.assign_new(
                 ret_ty.clone(),
                 Rvalue::Call {
@@ -2359,11 +2750,63 @@ impl<'g> Lowerer<'g> {
         }
     }
 
+    /// Instantiate an ADT's type arguments from an expected type and from
+    /// the actual value types of its fields/variants (constructor inference).
+    fn adt_whole_with_args(
+        &self,
+        adt: AdtId,
+        expected: Option<&MirTy>,
+        pairs: &[(MirTy, MirTy)],
+    ) -> MirTy {
+        let mut bindings: HashMap<u32, MirTy> = HashMap::new();
+        if let Some(MirTy::Adt { id, args, .. }) = expected
+            && *id == adt
+        {
+            for (index, arg) in args.iter().enumerate() {
+                if !arg.is_error() {
+                    bindings.insert(index as u32, arg.clone());
+                }
+            }
+        }
+        for (formal, actual) in pairs {
+            unify_mir(formal, actual, &mut bindings);
+        }
+        let count = self
+            .checker
+            .adts
+            .get(adt.0 as usize)
+            .map(|def| def.generic_params)
+            .unwrap_or(0);
+        let args = (0..count)
+            .map(|index| {
+                bindings
+                    .get(&(index as u32))
+                    .cloned()
+                    .unwrap_or(MirTy::Error)
+            })
+            .collect();
+        MirTy::Adt {
+            id: adt,
+            name: self.checker.adt_name(adt).to_string(),
+            args,
+        }
+    }
+
+    /// A field's type template (`$i` for a generic payload).
+    fn field_template(&self, field: &zyl_sema::check::FieldDef) -> MirTy {
+        match &field.payload {
+            Some(SemaPayload::Generic(index)) => MirTy::Param(*index as u32),
+            Some(SemaPayload::Concrete(ty)) => self.mir_ty_template(*ty),
+            None => self.mir_ty_template(field.ty),
+        }
+    }
+
     fn lower_struct_literal(
         &mut self,
         module: ModuleId,
         builder: &mut Builder,
         node: NodeId,
+        expected: Option<MirTy>,
     ) -> LocalId {
         let tree = self.tree(module);
         let source = self.source(module);
@@ -2396,21 +2839,15 @@ impl<'g> Lowerer<'g> {
             }
             _ => return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
         };
-        let whole = MirTy::Adt {
-            id: adt,
-            name: self.checker.adt_name(adt).to_string(),
-            args: Vec::new(),
-        };
-        let (_, _, field_tys) = self
-            .adt_fields_of(&whole)
-            .unwrap_or((adt, Vec::new(), Vec::new()));
         let field_defs = self
             .checker
             .adts
             .get(adt.0 as usize)
             .map(|def| def.fields.clone())
             .unwrap_or_default();
-        let mut locals: Vec<Option<LocalId>> = vec![None; field_tys.len()];
+        let templates: Vec<MirTy> = field_defs.iter().map(|f| self.field_template(f)).collect();
+        let mut pairs: Vec<(MirTy, MirTy)> = Vec::new();
+        let mut locals: Vec<Option<LocalId>> = vec![None; field_defs.len()];
         let mut spread_place: Option<Place> = None;
         let mut after_spread = false;
         for element in syntax::sig_children(tree, node) {
@@ -2423,11 +2860,23 @@ impl<'g> Lowerer<'g> {
                         continue;
                     }
                     if after_spread {
-                        spread_place = self.lower_place(module, builder, child).or_else(|| {
-                            let local =
-                                self.lower_expr(module, builder, child, Some(whole.clone()));
-                            Some(Place::Local(local))
-                        });
+                        let local = self.lower_expr(module, builder, child, None);
+                        let actual = builder.local_ty(local);
+                        let count = self
+                            .checker
+                            .adts
+                            .get(adt.0 as usize)
+                            .map(|def| def.generic_params)
+                            .unwrap_or(0);
+                        let template = MirTy::Adt {
+                            id: adt,
+                            name: self.checker.adt_name(adt).to_string(),
+                            args: (0..count).map(|i| MirTy::Param(i as u32)).collect(),
+                        };
+                        pairs.push((template, actual));
+                        spread_place = self
+                            .lower_place(module, builder, child)
+                            .or(Some(Place::Local(local)));
                         after_spread = false;
                         continue;
                     }
@@ -2439,17 +2888,23 @@ impl<'g> Lowerer<'g> {
                         else {
                             continue;
                         };
-                        let field_ty = field_tys.get(index).cloned().unwrap_or(MirTy::Error);
+                        let template = templates.get(index).cloned().unwrap_or(MirTy::Error);
+                        let expected_field = if template.has_param() {
+                            None
+                        } else {
+                            Some(template.clone())
+                        };
                         let value_nodes = syntax::child_nodes(tree, child);
                         let value = match value_nodes.first() {
                             Some(value_node) => {
-                                self.lower_expr(module, builder, *value_node, Some(field_ty))
+                                self.lower_expr(module, builder, *value_node, expected_field)
                             }
                             None => match builder.lookup(&name) {
                                 Some(binding) => binding.local,
                                 None => self.unit_local(builder, span),
                             },
                         };
+                        pairs.push((template, builder.local_ty(value)));
                         if index < locals.len() {
                             locals[index] = Some(value);
                         }
@@ -2460,10 +2915,13 @@ impl<'g> Lowerer<'g> {
                 _ => {}
             }
         }
+        let whole = self.adt_whole_with_args(adt, expected.as_ref(), &pairs);
+        let whole_args = whole_args(&whole, adt);
         if let Some(spread) = spread_place {
             for (index, slot) in locals.iter_mut().enumerate() {
                 if slot.is_none() {
-                    let ty = field_tys.get(index).cloned().unwrap_or(MirTy::Error);
+                    let template = templates.get(index).cloned().unwrap_or(MirTy::Error);
+                    let ty = template.substitute(&whole_args);
                     *slot = Some(self.copy_place(
                         builder,
                         &Place::Field(Box::new(spread.clone()), index),
