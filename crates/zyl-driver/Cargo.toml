@@ -14,3 +14,7 @@ zyl-codegen.workspace = true
 zyl-fmt.workspace = true
 zyl-parser.workspace = true
 zyl-sema.workspace = true
+zyl-mir.workspace = true
+zyl-interp.workspace = true
+zyl-borrow.workspace = true
+

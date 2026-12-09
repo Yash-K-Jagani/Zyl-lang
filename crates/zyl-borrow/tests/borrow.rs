@@ -1,0 +1,192 @@
+use zyl_borrow::check_program;
+use zyl_mir::lower_graph;
+use zyl_sema::module::ModuleGraph;
+
+fn borrow_diags(source: &str) -> Vec<zyl_common::Diagnostic> {
+    let (graph, _) = ModuleGraph::from_single("t.zyl", source);
+    let program = lower_graph(&graph).unwrap_or_else(|d| panic!("lowering: {d:?}"));
+    check_program(&program)
+}
+
+fn codes(source: &str) -> Vec<String> {
+    borrow_diags(source)
+        .iter()
+        .filter(|d| d.is_error())
+        .map(|d| d.code.0.to_string())
+        .collect()
+}
+
+#[test]
+fn use_after_move_is_e4001_with_both_spans() {
+    let source = "\
+fn f(text: string) -> int {
+    let owned = text;
+    print(text);
+    0
+}
+";
+    let diagnostics = borrow_diags(source);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code.0, "E4001");
+    assert_eq!(diagnostics[0].secondary.len(), 1, "move span is secondary");
+    assert!(
+        diagnostics[0]
+            .help
+            .as_deref()
+            .is_some_and(|help| help.contains("borrow")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn borrowed_use_after_move_is_fine() {
+    let source = "\
+fn f(text: &str) -> int {
+    let view = text;
+    print(view);
+    0
+}
+";
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+}
+
+#[test]
+fn mutable_borrow_while_shared_is_e4003() {
+    let source = "\
+fn f() -> int {
+    let mut data: [int; 3] = [1, 2, 3];
+    let view = &data;
+    data[0] = 9;
+    view[0]
+}
+";
+    let diagnostics = borrow_diags(source);
+    assert!(
+        diagnostics.iter().any(|d| d.code.0 == "E4003"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn shared_borrow_after_mutable_ends_is_fine() {
+    // Non-lexical: the mutable borrow's last use precedes the shared one.
+    let source = "\
+fn f() -> int {
+    let mut data: [int; 3] = [1, 2, 3];
+    let m = &mut data;
+    m[0] = 9;
+    let view = &data;
+    view[0]
+}
+";
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+}
+
+#[test]
+fn two_mutable_borrows_conflict() {
+    let source = "\
+fn f() -> int {
+    let mut data: [int; 3] = [1, 2, 3];
+    let a = &mut data;
+    let b = &mut data;
+    a[0] + b[0]
+}
+";
+    assert!(
+        codes(source).contains(&"E4003".to_string()),
+        "{:?}",
+        codes(source)
+    );
+}
+
+#[test]
+fn move_out_of_borrowed_is_e4005() {
+    let source = "\
+fn take(s: string) -> int { 0 }
+fn f(text: string) -> int {
+    let view = &text;
+    let n = take(text);
+    print(view);
+    n
+}
+";
+    let diagnostics = borrow_diags(source);
+    assert!(
+        diagnostics.iter().any(|d| d.code.0 == "E4005"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn returning_borrow_of_local_is_e4006() {
+    let source = "\
+fn f() -> &int {
+    let x = 41;
+    &x
+}
+";
+    let diagnostics = borrow_diags(source);
+    assert!(
+        diagnostics.iter().any(|d| d.code.0 == "E4006"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn returning_reborrow_of_param_is_fine() {
+    let source = "\
+fn f(xs: &[int]) -> &int {
+    &xs[0]
+}
+";
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+}
+
+#[test]
+fn no_message_suggests_annotations() {
+    let sources = [
+        "fn f(t: string) -> int { let o = t; print(t); 0 }",
+        "fn f() -> int { let mut d: [int; 2] = [1, 2]; let v = &d; d[0] = 3; v[0] }",
+        "fn f() -> &int { let x = 1; &x }",
+    ];
+    for source in sources {
+        for diagnostic in borrow_diags(source) {
+            let mut text = diagnostic.message.clone();
+            if let Some(help) = &diagnostic.help {
+                text.push_str(help);
+            }
+            let text = text.to_lowercase();
+            assert!(
+                !text.contains("lifetime") && !text.contains("'a") && !text.contains("annotate"),
+                "forbidden suggestion wording in: {text} (source: {source})"
+            );
+        }
+    }
+}
+
+#[test]
+fn drop_is_inserted_for_owned_locals() {
+    let source = "\
+struct Guard { n: int }
+impl Guard {
+    fn drop(self) -> () { print(self.n); }
+    fn get(&self) -> int { self.n }
+}
+fn f() -> int {
+    let g = Guard { n: 7 };
+    g.get()
+}
+";
+    let (graph, _) = ModuleGraph::from_single("t.zyl", source);
+    let program = lower_graph(&graph).expect("lowering");
+    let has_drop = program.functions.iter().any(|func| {
+        func.blocks.iter().any(|block| {
+            block
+                .stmts
+                .iter()
+                .any(|stmt| matches!(stmt, zyl_mir::Stmt::Drop { .. }))
+        })
+    });
+    assert!(has_drop, "expected an inserted Drop");
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+}

@@ -210,11 +210,14 @@ fn unknown_command_is_usage() {
 }
 
 #[test]
-fn unimplemented_commands_say_so_and_exit_three() {
-    let output = zyl().args(["run", "x.zyl"]).output().expect("run zyl run");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(3));
-    assert!(stderr.contains("not implemented"));
+fn run_on_a_missing_file_is_a_diagnostic() {
+    let output = zyl()
+        .args(["run", "nope.zyl"])
+        .output()
+        .expect("run zyl run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("error[E"), "{stdout}");
 }
 
 fn tempdir() -> PathBuf {

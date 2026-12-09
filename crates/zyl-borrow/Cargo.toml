@@ -5,3 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+zyl-common.workspace = true
+zyl-mir.workspace = true
+
+[dev-dependencies]
+zyl-sema.workspace = true

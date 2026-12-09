@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use zyl_common::{Diagnostic, SourceMap, Span, json::diagnostic_to_json, render::render_human};
-use zyl_driver::{check, doctor, exit, format};
+use zyl_driver::{check, doctor, exit, format, link, run};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,8 +27,8 @@ fn run(args: &[String]) -> i32 {
         "doctor" => cmd_doctor(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
-        "run" => not_implemented("run", "Phase 4"),
-        "build" => not_implemented("build", "Phase 4"),
+        "run" => cmd_run(&args[1..]),
+        "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("zyl: unknown command `{other}`");
             eprintln!("run `zyl --help` for usage");
@@ -178,6 +178,121 @@ fn cmd_fmt(args: &[String]) -> i32 {
     }
 }
 
+fn finish_outcome(result: Result<run::Outcome, run::Failure>) -> i32 {
+    match result {
+        Ok(outcome) => {
+            if let Some(stdout) = &outcome.stdout {
+                print!("{stdout}");
+            }
+            eprint!("{}", outcome.stderr);
+            outcome.exit_code
+        }
+        Err(run::Failure::Diagnostics(map, diagnostics)) => {
+            emit(&map, &diagnostics, false);
+            exit::DIAGNOSTICS
+        }
+        Err(run::Failure::Internal(message)) => {
+            eprintln!("zyl: {message}");
+            exit::INTERNAL
+        }
+    }
+}
+
+fn cmd_run(args: &[String]) -> i32 {
+    let mut engine = run::Engine::Native;
+    let mut engine_seen = false;
+    let mut path: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if let Some(value) = arg.strip_prefix("--engine=") {
+            engine = run::Engine::parse(value).unwrap_or_else(|| {
+                eprintln!("zyl: `--engine` takes `native`, `jit`, or `interp`");
+                std::process::exit(exit::USAGE);
+            });
+            engine_seen = true;
+        } else if arg == "--engine" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return usage_error("`--engine` needs a value");
+            };
+            engine = match run::Engine::parse(value) {
+                Some(engine) => engine,
+                None => return usage_error("`--engine` takes `native`, `jit`, or `interp`"),
+            };
+            engine_seen = true;
+        } else if arg.starts_with('-') {
+            return usage_error(&format!("`run` does not take `{arg}`"));
+        } else if path.is_none() {
+            path = Some(PathBuf::from(arg));
+        } else {
+            return usage_error("`run` takes exactly one file");
+        }
+        index += 1;
+    }
+    let _ = engine_seen;
+    let Some(path) = path else {
+        return usage_error("`run` takes exactly one file");
+    };
+    finish_outcome(run::run_path(&path, engine, None))
+}
+
+fn cmd_build(args: &[String]) -> i32 {
+    let mut out: Option<PathBuf> = None;
+    let mut mode = run::EmitMode::Binary;
+    let mut release = false;
+    let mut sanitize: Option<String> = None;
+    let mut path: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "-o" | "--output" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return usage_error("`-o` needs a path");
+                };
+                out = Some(PathBuf::from(value));
+            }
+            "--release" => release = true,
+            _ if arg.starts_with("--emit=") => {
+                mode = match &arg["--emit=".len()..] {
+                    "obj" => run::EmitMode::Object,
+                    "llvm-ir" => run::EmitMode::LlvmIr,
+                    "mir" => run::EmitMode::Mir,
+                    "bin" => run::EmitMode::Binary,
+                    other => return usage_error(&format!("unknown `--emit={other}`")),
+                };
+            }
+            _ if arg.starts_with("--sanitize=") => {
+                sanitize = Some(arg["--sanitize=".len()..].to_string());
+            }
+            "--sanitize" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return usage_error("`--sanitize` needs a value");
+                };
+                sanitize = Some(value.clone());
+            }
+            other if other.starts_with('-') => {
+                return usage_error(&format!("`build` does not take `{other}`"));
+            }
+            other => {
+                if path.is_some() {
+                    return usage_error("`build` takes exactly one file");
+                }
+                path = Some(PathBuf::from(other));
+            }
+        }
+        index += 1;
+    }
+    let Some(path) = path else {
+        return usage_error("`build` takes exactly one file");
+    };
+    let _ = link::find_runtime_archive;
+    finish_outcome(run::build_path(&path, mode, out, release, sanitize))
+}
+
 fn emit(map: &SourceMap, diagnostics: &[Diagnostic], json: bool) {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -188,11 +303,6 @@ fn emit(map: &SourceMap, diagnostics: &[Diagnostic], json: bool) {
             write!(out, "{}", render_human(diagnostic, map))
         };
     }
-}
-
-fn not_implemented(command: &str, phase: &str) -> i32 {
-    eprintln!("zyl: `{command}` is not implemented in this build (arrives in {phase})");
-    exit::INTERNAL
 }
 
 fn usage_error(message: &str) -> i32 {
@@ -209,8 +319,8 @@ usage:
   zyl doctor [--json]
   zyl check <file>... [--json]
   zyl fmt <file> [--check] [--stdout]
-  zyl run <file>
-  zyl build <file> [-o <path>]",
+  zyl run [--engine=native|jit|interp] <file>
+  zyl build <file> [-o <path>] [--release] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
         doctor::ZYL_VERSION
     );
 }

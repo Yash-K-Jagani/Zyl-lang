@@ -26,6 +26,7 @@ pub struct Report {
     pub llvm: Llvm,
     pub linker: Option<PathBuf>,
     pub clang: Option<PathBuf>,
+    pub runtime: Option<PathBuf>,
 }
 
 impl Report {
@@ -50,6 +51,7 @@ pub fn report() -> Report {
         llvm,
         linker: find_rust_lld(),
         clang: find_on_path("clang"),
+        runtime: crate::link::find_runtime_archive(),
     }
 }
 
@@ -93,7 +95,13 @@ pub fn render_human(report: &Report) -> String {
         out.push_str(&detail);
         out.push('\n');
     }
-    out.push_str(&format!("linker  {linker}\nclang   {clang}\n"));
+    let runtime = match &report.runtime {
+        Some(path) => path.display().to_string(),
+        None => "not found (build `zyl-runtime`)".to_string(),
+    };
+    out.push_str(&format!(
+        "linker  {linker}\nclang   {clang}\nruntime {runtime}\n"
+    ));
     out
 }
 
@@ -103,6 +111,10 @@ pub fn render_json(report: &Report) -> String {
         None => "null".to_string(),
     };
     let clang = match &report.clang {
+        Some(path) => quote(&path.display().to_string()),
+        None => "null".to_string(),
+    };
+    let runtime = match &report.runtime {
         Some(path) => quote(&path.display().to_string()),
         None => "null".to_string(),
     };
@@ -130,7 +142,7 @@ pub fn render_json(report: &Report) -> String {
         ),
     };
     format!(
-        "{{\"zyl\":{},\"rustc\":{},\"target\":{},\"llvm\":{{\"pinned\":{},\"version\":{},\"linked\":{},\"target_machine\":{},\"data_layout\":{},\"error\":{}}},\"linker\":{},\"clang\":{}}}",
+        "{{\"zyl\":{},\"rustc\":{},\"target\":{},\"llvm\":{{\"pinned\":{},\"version\":{},\"linked\":{},\"target_machine\":{},\"data_layout\":{},\"error\":{}}},\"linker\":{},\"clang\":{},\"runtime\":{}}}",
         quote(ZYL_VERSION),
         quote(&report.rustc),
         quote(TARGET),
@@ -141,7 +153,8 @@ pub fn render_json(report: &Report) -> String {
         layout,
         error,
         linker,
-        clang
+        clang,
+        runtime
     )
 }
 
@@ -154,7 +167,7 @@ fn run_capture(program: &str, args: &[&str]) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-fn find_rust_lld() -> Option<PathBuf> {
+pub fn find_rust_lld() -> Option<PathBuf> {
     let sysroot = run_capture("rustc", &["--print", "sysroot"])?;
     let name = if cfg!(windows) {
         "rust-lld.exe"
@@ -170,7 +183,7 @@ fn find_rust_lld() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn find_on_path(name: &str) -> Option<PathBuf> {
+pub fn find_on_path(name: &str) -> Option<PathBuf> {
     let file = if cfg!(windows) {
         format!("{name}.exe")
     } else {

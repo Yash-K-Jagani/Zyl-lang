@@ -5,15 +5,39 @@ use std::path::Path;
 
 use zyl_common::{Diagnostic, SourceMap};
 
-/// Check one source text as a single-module crate.
+/// Check one source text as a single-module crate: semantics, then (when
+/// clean) MIR lowering + ownership.
 pub fn check_source(name: &str, text: &str) -> (SourceMap, Vec<Diagnostic>) {
-    zyl_sema::check_text(name, text)
+    let (graph, _) = zyl_sema::module::ModuleGraph::from_single(name, text);
+    let checked = zyl_sema::check_retain(&graph);
+    if checked.diagnostics.iter().any(|d| d.is_error()) {
+        return (graph.source_map.clone(), checked.diagnostics);
+    }
+    match zyl_mir::lower_graph(&graph) {
+        Ok(program) => {
+            let mut diagnostics = checked.diagnostics;
+            diagnostics.extend(zyl_borrow::check_program(&program));
+            (graph.source_map.clone(), diagnostics)
+        }
+        Err(diagnostics) => (graph.source_map.clone(), diagnostics),
+    }
 }
 
 /// Check the crate rooted at `path` (a `.zyl` file or a crate directory).
 pub fn check_path(path: &Path) -> (SourceMap, Vec<Diagnostic>) {
-    let (graph, diagnostics) = zyl_sema::load_and_check(path);
-    (graph.source_map, diagnostics)
+    let (graph, _) = zyl_sema::load(path);
+    let checked = zyl_sema::check_retain(&graph);
+    if checked.diagnostics.iter().any(|d| d.is_error()) {
+        return (graph.source_map.clone(), checked.diagnostics);
+    }
+    match zyl_mir::lower_graph(&graph) {
+        Ok(program) => {
+            let mut diagnostics = checked.diagnostics;
+            diagnostics.extend(zyl_borrow::check_program(&program));
+            (graph.source_map.clone(), diagnostics)
+        }
+        Err(diagnostics) => (graph.source_map.clone(), diagnostics),
+    }
 }
 
 #[cfg(test)]
