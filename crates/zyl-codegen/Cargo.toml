@@ -10,3 +10,6 @@ default = ["llvm"]
 llvm = []
 
 [dependencies]
+zyl-common.workspace = true
+zyl-mir.workspace = true
+zyl-sema.workspace = true

@@ -1,0 +1,1548 @@
+//! MIR → LLVM IR lowering, optimization, and object/IR emission.
+//!
+//! Locals live in allocas (load/store), so no SSA construction is needed
+//! here; mem2reg at O2/O3 promotes them. Checked arithmetic uses the
+//! `llvm.*.with.overflow` intrinsics and branches to cold panic blocks;
+//! bounds checks do the same. `unchecked` blocks lower to plain ops.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use zyl_common::{SourceMap, Span};
+use zyl_mir::{
+    BinOp, BlockId, Callee, Constant, LocalId, MirTy, Place, Program, Rvalue, Stmt, Terminator,
+    UnOp,
+};
+use zyl_sema::ty::AdtId;
+
+use crate::capi::{
+    BasicBlock, Builder, Context, Function, ICMP_EQ, ICMP_NE, ICMP_SGE, ICMP_SGT, ICMP_SLE,
+    ICMP_SLT, ICMP_UGE, ICMP_UGT, ICMP_ULE, ICMP_ULT, Module, OEQ, OGE, OGT, OLE, OLT, ONE,
+    OptLevel, TargetMachine, Type, Value, const_bitcast, create_target_machine, data_layout_string,
+    default_triple, size_of_type, struct_set_body,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EmitKind {
+    Object,
+    Ir,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompileOptions {
+    pub opt: OptLevel,
+    pub triple: Option<String>,
+    pub kind: EmitKind,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        CompileOptions {
+            opt: OptLevel::O2,
+            triple: None,
+            kind: EmitKind::Object,
+        }
+    }
+}
+
+struct RuntimeFns {
+    panic: (Function, Type),
+    panic_bounds: (Function, Type),
+    print_int: (Function, Type),
+    print_uint: (Function, Type),
+    print_float: (Function, Type),
+    print_bool: (Function, Type),
+    print_char: (Function, Type),
+    print_str: (Function, Type),
+    read_ints: (Function, Type),
+    read_bytes: (Function, Type),
+    read_text: (Function, Type),
+}
+
+pub struct Codegen<'p> {
+    program: &'p Program,
+    map: &'p SourceMap,
+    ty_cache: HashMap<String, Type>,
+    functions: Vec<(Function, Type, Vec<Value>)>,
+    runtime: RuntimeFns,
+    globals: HashMap<String, Value>,
+    panic_blocks: HashMap<String, BasicBlock>,
+    intrinsics: HashMap<String, (Function, Type)>,
+    // Drop order (declaration order): builder, module, machine, ctx.
+    builder: Builder,
+    module: Module,
+    tm: TargetMachine,
+    #[allow(dead_code)]
+    ctx: Context,
+}
+
+pub fn compile_to_file(
+    program: &Program,
+    map: &SourceMap,
+    options: &CompileOptions,
+    out_path: &Path,
+) -> Result<(), String> {
+    let triple = options
+        .triple
+        .clone()
+        .unwrap_or_else(|| default_triple().unwrap_or_default());
+    let tm = create_target_machine(&triple, options.opt)?;
+    let mut cg = Codegen::new(program, map, &triple)?;
+    cg.generate_all()?;
+    cg.module.verify()?;
+    if options.opt != OptLevel::O0 {
+        cg.module.run_pipeline(&tm, options.opt)?;
+        cg.module.verify()?;
+    }
+    let path_str = out_path.to_string_lossy().into_owned();
+    match options.kind {
+        EmitKind::Object => cg.module.emit_object(&tm, &path_str),
+        EmitKind::Ir => cg.module.print_to_file(&path_str),
+    }
+}
+
+pub fn compile_to_ir(
+    program: &Program,
+    map: &SourceMap,
+    options: &CompileOptions,
+) -> Result<String, String> {
+    let triple = options
+        .triple
+        .clone()
+        .unwrap_or_else(|| default_triple().unwrap_or_default());
+    let tm = create_target_machine(&triple, options.opt)?;
+    let mut cg = Codegen::new(program, map, &triple)?;
+    cg.generate_all()?;
+    cg.module.verify()?;
+    if options.opt != OptLevel::O0 {
+        cg.module.run_pipeline(&tm, options.opt)?;
+        cg.module.verify()?;
+    }
+    cg.module.print_to_string()
+}
+
+struct FnState<'a> {
+    func: &'a zyl_mir::Function,
+    llvm_fn: Function,
+    allocas: &'a HashMap<LocalId, Value>,
+    current: BasicBlock,
+}
+
+impl<'p> Codegen<'p> {
+    fn new(program: &'p Program, map: &'p SourceMap, triple: &str) -> Result<Self, String> {
+        let ctx = Context::new();
+        let module = ctx.module("main")?;
+        let tm = create_target_machine(triple, OptLevel::O0)?;
+        module.set_target(triple);
+        module.set_data_layout_str(&data_layout_string(tm.data));
+        let builder = ctx.builder();
+        let runtime = {
+            let i64t = ctx.int64();
+            let i32t = ctx.int32();
+            let ptr = ctx.ptr_ty();
+            let void = ctx.void_ty();
+            let double = ctx.double_ty();
+            let _slice_ret = ctx.struct_ty(&[ptr, i64t]);
+            let declare =
+                |name: &str, ret: Type, params: &[Type]| -> Result<(Function, Type), String> {
+                    let ty = ctx.fn_ty(ret, params);
+                    let (func, _) = module.add_function(name, ty)?;
+                    Ok((func, ty))
+                };
+            RuntimeFns {
+                panic: declare("zyl_panic", void, &[ptr, i64t, i64t, i64t, ptr, i64t])?,
+                panic_bounds: declare(
+                    "zyl_panic_bounds",
+                    void,
+                    &[i64t, i64t, ptr, i64t, i64t, i64t],
+                )?,
+                print_int: declare("zyl_print_int", void, &[i64t])?,
+                print_uint: declare("zyl_print_uint", void, &[i64t])?,
+                print_float: declare("zyl_print_float", void, &[double])?,
+                print_bool: declare("zyl_print_bool", void, &[i32t])?,
+                print_char: declare("zyl_print_char", void, &[i32t])?,
+                print_str: declare("zyl_print_str", void, &[ptr, i64t])?,
+                read_ints: declare("zyl_read_ints", void, &[ptr])?,
+                read_bytes: declare("zyl_read_bytes", void, &[ptr])?,
+                read_text: declare("zyl_read_text", void, &[ptr])?,
+            }
+        };
+        Ok(Self {
+            program,
+            map,
+            ty_cache: HashMap::new(),
+            functions: Vec::new(),
+            runtime,
+            globals: HashMap::new(),
+            panic_blocks: HashMap::new(),
+            intrinsics: HashMap::new(),
+            builder,
+            module,
+            tm,
+            ctx,
+        })
+    }
+
+    fn ty(&mut self, ty: &MirTy) -> Type {
+        let key = ty.to_string();
+        if let Some(cached) = self.ty_cache.get(&key) {
+            return *cached;
+        }
+        // Reserve the slot first for recursive ADT types.
+        let result = match ty {
+            MirTy::Bool => self.ctx.int1(),
+            MirTy::I8 | MirTy::U8 => self.ctx.int8(),
+            MirTy::I16 | MirTy::U16 => self.ctx.int16(),
+            MirTy::I32 | MirTy::U32 | MirTy::Char => self.ctx.int32(),
+            MirTy::Int | MirTy::U64 => self.ctx.int64(),
+            MirTy::I128 | MirTy::U128 => self.ctx.int128(),
+            MirTy::Float => self.ctx.double_ty(),
+            MirTy::F32 => self.ctx.float_ty(),
+            MirTy::Unit => self.ctx.struct_ty(&[]),
+            MirTy::Never => self.ctx.void_ty(),
+            MirTy::Error => self.ctx.int64(),
+            MirTy::Tuple(elems) => {
+                let elems: Vec<Type> = elems.iter().map(|elem| self.ty(elem)).collect();
+                self.ctx.struct_ty(&elems)
+            }
+            MirTy::Array(elem, count) => {
+                let elem_ty = self.ty(elem);
+                self.ctx.array_ty(elem_ty, *count)
+            }
+            MirTy::Slice(elem) => {
+                let _ = self.ty(elem);
+                let ptr = self.ctx.ptr_ty();
+                self.ctx.struct_ty(&[ptr, self.ctx.int64()])
+            }
+            MirTy::Str => {
+                let ptr = self.ctx.ptr_ty();
+                self.ctx.struct_ty(&[ptr, self.ctx.int64()])
+            }
+            MirTy::String => {
+                let ptr = self.ctx.ptr_ty();
+                let i64t = self.ctx.int64();
+                self.ctx.struct_ty(&[ptr, i64t, i64t])
+            }
+            MirTy::Ref { .. } | MirTy::RawPtr { .. } => self.ctx.ptr_ty(),
+            MirTy::Fn(params, ret) => {
+                let ret_ty = self.ty(ret);
+                let param_tys: Vec<Type> = params.iter().map(|param| self.ty(param)).collect();
+                self.ctx.fn_ty(ret_ty, &param_tys)
+            }
+            MirTy::Adt { id, args, .. } => self.adt_ty(*id, ty, args),
+        };
+        self.ty_cache.insert(key, result);
+        result
+    }
+
+    fn adt_ty(&mut self, id: AdtId, whole: &MirTy, args: &[MirTy]) -> Type {
+        let key = whole.to_string();
+        if let Some(cached) = self.ty_cache.get(&key) {
+            return *cached;
+        }
+        let named = self.ctx.named_struct(&format!("zyt_{}", sanitize(&key)));
+        self.ty_cache.insert(key.clone(), named);
+        let Some(def) = self.program.adt(id).cloned() else {
+            struct_set_body(named, &[]);
+            return named;
+        };
+        let elems: Vec<Type> = match def.kind {
+            zyl_mir::AdtKind::Struct => {
+                let field_tys: Vec<MirTy> = Program::instantiate(&def.fields, args);
+                field_tys.iter().map(|field| self.ty(field)).collect()
+            }
+            zyl_mir::AdtKind::Opaque => {
+                if def.name == "Range" {
+                    let elem_ty = self.ty(args.first().unwrap_or(&MirTy::Int));
+                    vec![elem_ty, elem_ty]
+                } else {
+                    vec![self.ctx.int64(), self.ctx.int64()]
+                }
+            }
+            zyl_mir::AdtKind::Enum => {
+                let mut max_size = 0u64;
+                for variant in &def.variants {
+                    let field_tys: Vec<MirTy> = Program::instantiate(&variant.fields, args);
+                    if field_tys.is_empty() {
+                        continue;
+                    }
+                    let struct_ty = {
+                        let elems: Vec<Type> =
+                            field_tys.iter().map(|field| self.ty(field)).collect();
+                        self.ctx.struct_ty(&elems)
+                    };
+                    max_size = max_size.max(size_of_type(self.tm.data, struct_ty));
+                }
+                let i8t = self.ctx.int8();
+                vec![i8t, self.ctx.array_ty(i8t, max_size)]
+            }
+        };
+        struct_set_body(named, &elems);
+        named
+    }
+
+    fn generate_all(&mut self) -> Result<(), String> {
+        for func in &self.program.functions {
+            let ret_ty = self.ty(&func.ret);
+            let param_tys: Vec<Type> = func.params.iter().map(|param| self.ty(&param.ty)).collect();
+            let fn_ty = self.ctx.fn_ty(ret_ty, &param_tys);
+            let (function, params) = self.module.add_function(&func.symbol, fn_ty)?;
+            self.functions.push((function, fn_ty, params));
+        }
+        for index in 0..self.program.functions.len() {
+            self.generate_function(index)?;
+        }
+        if let Some(entry) = self.program.entry {
+            self.generate_entry_wrapper(entry)?;
+        }
+        Ok(())
+    }
+
+    fn generate_entry_wrapper(&mut self, entry: usize) -> Result<(), String> {
+        let (user_func, user_ty) = (self.functions[entry].0, self.functions[entry].1);
+        let user_ret = self.program.functions[entry].ret.clone();
+        let i32t = self.ctx.int32();
+        let wrapper_ty = self.ctx.fn_ty(i32t, &[]);
+        let (wrapper, _) = self.module.add_function("zyl_main", wrapper_ty)?;
+        let bb = self.ctx.append_block(wrapper, "entry");
+        self.builder.position_at_end(bb);
+        let zero = self.ctx.const_int(i32t, 0, false);
+        if matches!(user_ret, MirTy::Never) {
+            self.builder.call(user_ty, user_func, &[], "callmain");
+            self.builder.unreachable();
+            return Ok(());
+        }
+        let result = self.builder.call(user_ty, user_func, &[], "callmain");
+        let is_result = matches!(&user_ret, MirTy::Adt { name, .. } if name == "Result");
+        if !is_result {
+            self.builder.ret(zero);
+            return Ok(());
+        }
+        // Result<(), E>: tag 1 is Err — print the payload, exit 1.
+        let tag = self.builder.extract_value(result, 0, "resulttag");
+        let one8 = self.ctx.const_int(self.ctx.int8(), 1, false);
+        let is_err = self.builder.icmp(ICMP_EQ, tag, one8, "iserr");
+        let ok_block = self.ctx.append_block(wrapper, "entry.ok");
+        let err_block = self.ctx.append_block(wrapper, "entry.err");
+        self.builder.cond_br(is_err, err_block, ok_block);
+        self.builder.position_at_end(ok_block);
+        self.builder.ret(zero);
+        self.builder.position_at_end(err_block);
+        // Payload: store the enum, load variant 1's payload struct.
+        let ret_ty = self.ty(&user_ret);
+        let slot = self.builder.alloca(ret_ty, "resultslot");
+        self.builder.store(result, slot);
+        let (adt, args) = user_ret.adt().expect("result adt");
+        let payload_tys = self.variant_field_tys(adt, args, 1);
+        if let Some(first_ty) = payload_tys.first().cloned() {
+            let payload_struct = MirTy::Tuple(payload_tys.clone());
+            let payload_struct_ty = self.ty(&payload_struct);
+            let zero32 = self.ctx.const_int(self.ctx.int32(), 0, false);
+            let one32 = self.ctx.const_int(self.ctx.int32(), 1, false);
+            let payload_ptr = self
+                .builder
+                .gep(ret_ty, slot, &[zero32, one32], "errpayload");
+            let loaded = self.builder.load(payload_struct_ty, payload_ptr, "errload");
+            let field = self.builder.extract_value(loaded, 0, "errfield");
+            let empty_allocas: HashMap<LocalId, Value> = HashMap::new();
+            let func = self.program.functions[entry].clone();
+            let mut state = FnState {
+                func: &func,
+                llvm_fn: wrapper,
+                allocas: &empty_allocas,
+                current: err_block,
+            };
+            self.gen_print(&mut state, field, &first_ty, func.span);
+            let (nl_ptr, nl_len) = self.global_str_ptr("\n");
+            let len_val = self.ctx.const_int(self.ctx.int64(), nl_len as u128, false);
+            self.builder.call(
+                self.runtime.print_str.1,
+                self.runtime.print_str.0,
+                &[nl_ptr, len_val],
+                "printnl",
+            );
+        }
+        let one = self.ctx.const_int(i32t, 1, false);
+        self.builder.ret(one);
+        Ok(())
+    }
+
+    fn generate_function(&mut self, index: usize) -> Result<(), String> {
+        let func = self.program.functions[index].clone();
+        let params: Vec<Value> = self.functions[index].2.clone();
+        let mut allocas: HashMap<LocalId, Value> = HashMap::new();
+        let mut blocks: HashMap<BlockId, BasicBlock> = HashMap::new();
+        for block in &func.blocks {
+            let bb = self
+                .ctx
+                .append_block(self.functions[index].0, &format!("bb{}", block.id.0));
+            blocks.insert(block.id, bb);
+        }
+        self.builder.position_at_end(blocks[&func.entry]);
+        for local in &func.locals {
+            let ty = self.ty(&local.ty);
+            let ptr = self.builder.alloca(ty, "slot");
+            allocas.insert(local.id, ptr);
+        }
+        for (param, value) in func.params.iter().zip(params.iter()) {
+            self.builder.store(*value, allocas[&param.local]);
+        }
+        for block in &func.blocks {
+            let mut state = FnState {
+                func: &func,
+                llvm_fn: self.functions[index].0,
+                allocas: &allocas,
+                current: blocks[&block.id],
+            };
+            self.builder.position_at_end(blocks[&block.id]);
+            for stmt in &block.stmts {
+                match stmt {
+                    Stmt::Assign { place, value, span } => {
+                        let computed = self.gen_rvalue(&mut state, value, *span)?;
+                        let addr = self.gen_place_addr(&mut state, place, *span)?;
+                        self.builder.store(computed, addr);
+                    }
+                    Stmt::Drop { place, span } => {
+                        self.gen_drop(&mut state, place, *span)?;
+                    }
+                    Stmt::Nop { .. } => {}
+                }
+            }
+            match &block.terminator {
+                Some(Terminator::Goto(target)) => self.builder.br(blocks[target]),
+                Some(Terminator::Switch {
+                    value,
+                    cases,
+                    default,
+                }) => {
+                    let switch_value = self.gen_use(&state, *value, func.span)?;
+                    let switch = self.builder.switch(switch_value, blocks[default]);
+                    let value_ty = func.local_ty(*value);
+                    for (case, target) in cases {
+                        let case_value = self.const_like(&value_ty, *case as u128);
+                        self.builder.add_case(switch, case_value, blocks[target]);
+                    }
+                }
+                Some(Terminator::Return(Some(local))) => {
+                    if matches!(func.ret, MirTy::Never) {
+                        self.builder.unreachable();
+                    } else {
+                        let value = self.gen_use(&state, *local, func.span)?;
+                        self.builder.ret(value);
+                    }
+                }
+                Some(Terminator::Return(None)) => {
+                    if matches!(func.ret, MirTy::Never) {
+                        self.builder.unreachable();
+                    } else if matches!(func.ret, MirTy::Unit) {
+                        let unit_ty = self.ty(&MirTy::Unit);
+                        self.builder.ret(self.ctx.undef(unit_ty));
+                    } else {
+                        self.builder.ret_void();
+                    }
+                }
+                Some(Terminator::Unreachable) | None => self.builder.unreachable(),
+            }
+        }
+        Ok(())
+    }
+
+    fn gen_drop(&mut self, state: &mut FnState, place: &Place, span: Span) -> Result<(), String> {
+        let ty = self.place_ty_of(state, place);
+        let Some((adt, _)) = ty.deref_ref().adt() else {
+            return Ok(());
+        };
+        let Some(drop_index) = self
+            .program
+            .functions
+            .iter()
+            .position(|func| func.self_adt == Some(adt) && func.name == "drop")
+        else {
+            return Ok(());
+        };
+        let addr = self.gen_place_addr(state, place, span)?;
+        let self_param_ty = self.program.functions[drop_index]
+            .params
+            .first()
+            .map(|param| param.ty.clone())
+            .unwrap_or_else(|| ty.clone());
+        let value = if matches!(self_param_ty, MirTy::Ref { .. }) {
+            addr
+        } else {
+            let llvm_ty = self.ty(&ty);
+            self.builder.load(llvm_ty, addr, "dropval")
+        };
+        let (func, fn_ty) = (self.functions[drop_index].0, self.functions[drop_index].1);
+        self.builder.call(fn_ty, func, &[value], "dropcall");
+        Ok(())
+    }
+
+    fn const_like(&mut self, ty: &MirTy, value: u128) -> Value {
+        let llvm_ty = self.ty(ty);
+        self.ctx.const_int(llvm_ty, value, ty.is_signed())
+    }
+
+    fn gen_use(&mut self, state: &FnState, local: LocalId, _span: Span) -> Result<Value, String> {
+        let ty = self.ty(&state.func.local_ty(local));
+        Ok(self.builder.load(ty, state.allocas[&local], "use"))
+    }
+
+    fn set_builder(&mut self, state: &mut FnState, block: BasicBlock) {
+        self.builder.position_at_end(block);
+        state.current = block;
+    }
+
+    fn location(&self, span: Span) -> (String, i64, i64) {
+        let (line, col) = if span.file.0 as usize <= self.map.len() && !self.map.is_empty() {
+            self.map.line_col(span)
+        } else {
+            (1, 1)
+        };
+        let file = if self.map.len() > (span.file.0 as usize) {
+            self.map.name(span).to_string()
+        } else {
+            String::new()
+        };
+        (file, line as i64, col as i64)
+    }
+
+    fn string_global(&mut self, bytes: &[u8]) -> Value {
+        let key = String::from_utf8_lossy(bytes).into_owned();
+        if let Some(existing) = self.globals.get(&key) {
+            return *existing;
+        }
+        let arr_ty = self.ctx.array_ty(self.ctx.int8(), bytes.len() as u64);
+        let name = format!("str{}", self.globals.len());
+        let global = self.module.declare_global(arr_ty, &name);
+        let init = self.ctx.const_string(bytes);
+        self.module.set_initializer(global, init);
+        self.globals.insert(key, global);
+        global
+    }
+
+    fn global_str_ptr(&mut self, text: &str) -> (Value, i64) {
+        let global = self.string_global(text.as_bytes());
+        let ptr = const_bitcast(global, self.ctx.ptr_ty());
+        (ptr, text.len() as i64)
+    }
+
+    fn panic_block_static(&mut self, state: &mut FnState, message: &str, span: Span) -> BasicBlock {
+        let (file, line, col) = self.location(span);
+        let key = format!("static|{message}|{file}|{line}|{col}");
+        if let Some(block) = self.panic_blocks.get(&key) {
+            return *block;
+        }
+        let block = self.ctx.append_block(state.llvm_fn, "panic");
+        self.panic_blocks.insert(key, block);
+        let saved = state.current;
+        self.builder.position_at_end(block);
+        let (file_ptr, file_len) = self.global_str_ptr(&file);
+        let (msg_ptr, msg_len) = self.global_str_ptr(message);
+        let i64t = self.ctx.int64();
+        let args = [
+            file_ptr,
+            self.ctx.const_int(i64t, file_len as u128, false),
+            self.ctx.const_int(i64t, line as u128, false),
+            self.ctx.const_int(i64t, col as u128, false),
+            msg_ptr,
+            self.ctx.const_int(i64t, msg_len as u128, false),
+        ];
+        self.builder
+            .call(self.runtime.panic.1, self.runtime.panic.0, &args, "panic");
+        self.builder.unreachable();
+        self.builder.position_at_end(saved);
+        block
+    }
+
+    fn check_bounds(&mut self, state: &mut FnState, index: Value, len: Value, span: Span) {
+        let (file, line, col) = self.location(span);
+        let key = format!("bounds|{file}|{line}|{col}");
+        let panic_block = if let Some(block) = self.panic_blocks.get(&key) {
+            *block
+        } else {
+            let block = self.ctx.append_block(state.llvm_fn, "panic.bounds");
+            self.panic_blocks.insert(key.clone(), block);
+            let saved = state.current;
+            self.builder.position_at_end(block);
+            let (file_ptr, file_len) = self.global_str_ptr(&file);
+            let i64t = self.ctx.int64();
+            let args = [
+                index,
+                len,
+                file_ptr,
+                self.ctx.const_int(i64t, file_len as u128, false),
+                self.ctx.const_int(i64t, line as u128, false),
+                self.ctx.const_int(i64t, col as u128, false),
+            ];
+            self.builder.call(
+                self.runtime.panic_bounds.1,
+                self.runtime.panic_bounds.0,
+                &args,
+                "panic.bounds",
+            );
+            self.builder.unreachable();
+            self.builder.position_at_end(saved);
+            block
+        };
+        let ok_block = self.ctx.append_block(state.llvm_fn, "bounds.ok");
+        let cond = self.builder.icmp(ICMP_ULT, index, len, "inbounds");
+        self.builder.cond_br(cond, ok_block, panic_block);
+        self.set_builder(state, ok_block);
+    }
+
+    fn gen_rvalue(
+        &mut self,
+        state: &mut FnState,
+        rvalue: &Rvalue,
+        span: Span,
+    ) -> Result<Value, String> {
+        Ok(match rvalue {
+            Rvalue::Use(local) => self.gen_use(state, *local, span)?,
+            Rvalue::Const(constant) => self.gen_const(state, constant, span)?,
+            Rvalue::Binary {
+                op,
+                lhs,
+                rhs,
+                checked,
+                ty,
+            } => self.gen_binary(state, *op, *lhs, *rhs, *checked, ty, span)?,
+            Rvalue::Unary { op, operand, ty } => {
+                let value = self.gen_use(state, *operand, span)?;
+                match op {
+                    UnOp::Neg => {
+                        if matches!(ty, MirTy::Float | MirTy::F32) {
+                            self.builder.fneg(value, "neg")
+                        } else if ty.is_signed() {
+                            let zero = self.const_like(ty, 0);
+                            self.gen_checked_arith(state, "sub", zero, value, ty, span)?
+                        } else {
+                            let zero = self.const_like(ty, 0);
+                            self.builder.sub(zero, value, "neg")
+                        }
+                    }
+                    UnOp::Not => match state.func.local_ty(*operand) {
+                        MirTy::Bool => {
+                            let one = self.ctx.const_int(self.ctx.int1(), 1, false);
+                            self.builder.xor(value, one, "not")
+                        }
+                        _ => {
+                            let llvm_ty = self.ty(ty);
+                            let all_ones = self.ctx.const_int(llvm_ty, u128::MAX, false);
+                            self.builder.xor(value, all_ones, "not")
+                        }
+                    },
+                }
+            }
+            Rvalue::Cast { operand, ty } => {
+                let value = self.gen_use(state, *operand, span)?;
+                let from_ty = state.func.local_ty(*operand);
+                self.gen_cast(value, &from_ty, ty)?
+            }
+            Rvalue::Ref { place, .. } => self.gen_place_addr(state, place, span)?,
+            Rvalue::Deref(place) => {
+                let addr = self.gen_place_addr(state, place, span)?;
+                let ty = self.place_ty_of(state, place);
+                let llvm_ty = self.ty(&ty);
+                self.builder.load(llvm_ty, addr, "deref")
+            }
+            Rvalue::Field { place, index } => {
+                let addr = self.gen_place_addr_field(state, place, *index, span)?;
+                let base_ty = self.place_ty_of(state, place);
+                let field_ty = self.field_ty_of(&base_ty, *index);
+                let llvm_ty = self.ty(&field_ty);
+                self.builder.load(llvm_ty, addr, "field")
+            }
+            Rvalue::Index { place, index } => {
+                let addr = self.gen_place_addr_index(state, place, *index, span)?;
+                let base_ty = self.place_ty_of(state, place);
+                let elem_ty = index_elem_ty(&base_ty);
+                let llvm_ty = self.ty(&elem_ty);
+                self.builder.load(llvm_ty, addr, "index")
+            }
+            Rvalue::MakeSlice { place, elem } => {
+                let (addr, base_ty) = self.aggregate_addr(state, place, span)?;
+                let count = match &base_ty {
+                    MirTy::Array(_, count) => *count,
+                    _ => 0,
+                };
+                let agg_ty = self.ty(&base_ty);
+                let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+                let ptr = self.builder.gep(agg_ty, addr, &[zero, zero], "slicebase");
+                let elem_ty = self.ty(elem);
+                let ptr = self.builder.bitcast(ptr, self.ctx.ptr_ty(), "slicecast");
+                let _ = elem_ty;
+                let slice_ty = MirTy::Slice(Box::new(elem.clone()));
+                let slice_llvm_ty = self.ty(&slice_ty);
+                let mut slice = self.ctx.undef(slice_llvm_ty);
+                slice = self.builder.insert_value(slice, ptr, 0, "slice0");
+                let len = self.ctx.const_int(self.ctx.int64(), count as u128, false);
+                slice = self.builder.insert_value(slice, len, 1, "slice1");
+                slice
+            }
+            Rvalue::Len(place) => self.gen_len(state, place, span)?,
+            Rvalue::EnumTag(local) => {
+                let addr = state.allocas[local];
+                let local_ty = state.func.local_ty(*local);
+                let enum_ty = self.ty(&local_ty);
+                let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+                let tag_ptr = self.builder.gep(enum_ty, addr, &[zero], "tagptr");
+                self.builder.load(self.ctx.int8(), tag_ptr, "tag")
+            }
+            Rvalue::EnumPayload {
+                value: local,
+                variant,
+                index,
+            } => {
+                let whole_ty = state.func.local_ty(*local);
+                let (adt, args) = whole_ty.adt().expect("payload on enum");
+                let payload_tys = self.variant_field_tys(adt, args, *variant);
+                let field_ty = payload_tys.get(*index).cloned().unwrap_or(MirTy::Error);
+                if payload_tys.is_empty() {
+                    self.ctx.undef(self.ctx.struct_ty(&[]))
+                } else {
+                    let addr = state.allocas[local];
+                    let enum_ty = self.ty(&whole_ty);
+                    let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+                    let one = self.ctx.const_int(self.ctx.int32(), 1, false);
+                    let payload_ptr = self.builder.gep(enum_ty, addr, &[zero, one], "payloadptr");
+                    let payload_struct = MirTy::Tuple(payload_tys.clone());
+                    let payload_struct_ty = self.ty(&payload_struct);
+                    let loaded = self.builder.load(payload_struct_ty, payload_ptr, "payload");
+                    self.builder
+                        .extract_value(loaded, *index as u32, "payloadf")
+                }
+                .also(field_ty)
+            }
+            Rvalue::Call { callee, args, ty } => self.gen_call(state, callee, args, ty, span)?,
+            Rvalue::Tuple(elems) => {
+                let values: Vec<Value> = elems
+                    .iter()
+                    .map(|local| self.gen_use(state, *local, span))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let elem_tys: Vec<MirTy> = elems
+                    .iter()
+                    .map(|local| state.func.local_ty(*local))
+                    .collect();
+                self.build_aggregate(state, &MirTy::Tuple(elem_tys), &values, span)?
+            }
+            Rvalue::Array(elems) => {
+                let elem_ty = elems
+                    .first()
+                    .map(|local| state.func.local_ty(*local))
+                    .unwrap_or(MirTy::Error);
+                let ty = MirTy::Array(Box::new(elem_ty.clone()), elems.len() as u64);
+                // Repeated-element arrays (`[0; N]`) fill via a loop at
+                // codegen level: N stores crash the O2 optimizer.
+                let repeated = !elems.is_empty() && elems.iter().all(|local| *local == elems[0]);
+                if repeated && elems.len() > 16 {
+                    let value = self.gen_use(state, elems[0], span)?;
+                    self.build_array_repeat(state, &ty, &elem_ty, value, elems.len(), span)?
+                } else {
+                    let values: Vec<Value> = elems
+                        .iter()
+                        .map(|local| self.gen_use(state, *local, span))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.build_aggregate(state, &ty, &values, span)?
+                }
+            }
+            Rvalue::Struct { ty, fields, .. } => {
+                let values: Vec<Value> = fields
+                    .iter()
+                    .map(|local| self.gen_use(state, *local, span))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.build_aggregate(state, ty, &values, span)?
+            }
+            Rvalue::Variant {
+                ty: whole,
+                variant,
+                fields,
+                ..
+            } => {
+                let values: Vec<Value> = fields
+                    .iter()
+                    .map(|local| self.gen_use(state, *local, span))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.build_variant(state, whole, *variant, &values, span)?
+            }
+            Rvalue::Range {
+                start,
+                end,
+                inclusive,
+                elem,
+            } => {
+                let start_value = self.gen_use(state, *start, span)?;
+                let end_value = self.gen_use(state, *end, span)?;
+                let _ = inclusive;
+                let range_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Range")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(4));
+                let whole = MirTy::Adt {
+                    id: range_id,
+                    name: "Range".to_string(),
+                    args: vec![elem.clone()],
+                };
+                self.build_aggregate(state, &whole, &[start_value, end_value], span)?
+            }
+        })
+    }
+
+    fn gen_const(
+        &mut self,
+        state: &mut FnState,
+        constant: &Constant,
+        _span: Span,
+    ) -> Result<Value, String> {
+        Ok(match constant {
+            Constant::Bool(value) => self
+                .ctx
+                .const_int(self.ctx.int1(), u128::from(*value), false),
+            Constant::Int { value, ty } => self.const_like(ty, *value),
+            Constant::Float(value) => self.ctx.const_real(self.ctx.double_ty(), *value),
+            Constant::Char(value) => self.ctx.const_int(self.ctx.int32(), *value as u128, false),
+            Constant::Str(text) => self.build_string_value(state, text, &MirTy::String)?,
+            Constant::Unit => self.ctx.undef(self.ctx.struct_ty(&[])),
+        })
+    }
+
+    fn build_string_value(
+        &mut self,
+        _state: &mut FnState,
+        text: &str,
+        ty: &MirTy,
+    ) -> Result<Value, String> {
+        let bytes = text.as_bytes();
+        let global = self.string_global(bytes);
+        let ptr = const_bitcast(global, self.ctx.ptr_ty());
+        let len = self
+            .ctx
+            .const_int(self.ctx.int64(), bytes.len() as u128, false);
+        let struct_ty = self.ty(ty);
+        let mut value = self.ctx.undef(struct_ty);
+        value = self.builder.insert_value(value, ptr, 0, "str0");
+        value = self.builder.insert_value(value, len, 1, "str1");
+        if matches!(ty, MirTy::String) {
+            value = self.builder.insert_value(value, len, 2, "str2");
+        }
+        Ok(value)
+    }
+
+    fn build_aggregate(
+        &mut self,
+        _state: &mut FnState,
+        ty: &MirTy,
+        values: &[Value],
+        _span: Span,
+    ) -> Result<Value, String> {
+        let agg_ty = self.ty(ty);
+        let slot = self.builder.alloca(agg_ty, "agg");
+        let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+        for (index, value) in values.iter().enumerate() {
+            let idx = self.ctx.const_int(self.ctx.int32(), index as u128, false);
+            let field_ptr = self.builder.gep(agg_ty, slot, &[zero, idx], "aggf");
+            self.builder.store(*value, field_ptr);
+        }
+        Ok(self.builder.load(agg_ty, slot, "aggload"))
+    }
+
+    fn build_array_repeat(
+        &mut self,
+        state: &mut FnState,
+        ty: &MirTy,
+        elem_ty: &MirTy,
+        value: Value,
+        count: usize,
+        _span: Span,
+    ) -> Result<Value, String> {
+        // Byte-sized elements fill with one memset (the O3 optimizer
+        // chokes on per-element stores for large repeats).
+        if matches!(elem_ty, MirTy::U8 | MirTy::I8 | MirTy::Bool) {
+            let agg_ty = self.ty(ty);
+            let slot = self.builder.alloca(agg_ty, "aggmemset");
+            let byte = if matches!(elem_ty, MirTy::Bool) {
+                self.builder.zext(value, self.ctx.int8(), "msbyte")
+            } else {
+                value
+            };
+            let ptr_ty = self.ctx.ptr_ty();
+            let i64t = self.ctx.int64();
+            let key = "llvm.memset".to_string();
+            let (func, fn_ty) = if let Some(entry) = self.intrinsics.get(&key) {
+                *entry
+            } else {
+                let func = self.module.intrinsic("llvm.memset", &[ptr_ty, i64t])?;
+                let declared_ty = self.ctx.fn_ty(
+                    self.ctx.void_ty(),
+                    &[ptr_ty, self.ctx.int8(), i64t, self.ctx.int1()],
+                );
+                self.intrinsics.insert(key, (func, declared_ty));
+                (func, declared_ty)
+            };
+            let len = self.ctx.const_int(i64t, count as u128, false);
+            let false_ty = self.ctx.const_int(self.ctx.int1(), 0, false);
+            self.builder
+                .call(fn_ty, func, &[slot, byte, len, false_ty], "memset");
+            return Ok(self.builder.load(agg_ty, slot, "aggmemset.load"));
+        }
+        let agg_ty = self.ty(ty);
+        let elem_llvm_ty = self.ty(elem_ty);
+        let slot = self.builder.alloca(agg_ty, "aggrepeat");
+        let elem_slot = self.builder.alloca(elem_llvm_ty, "aggrepeat.elem");
+        self.builder.store(value, elem_slot);
+        let i32t = self.ctx.int32();
+        let counter = self.builder.alloca(i32t, "aggrepeat.i");
+        self.builder
+            .store(self.ctx.const_int(i32t, 0, false), counter);
+        let header = self.ctx.append_block(state.llvm_fn, "aggrepeat.head");
+        let body = self.ctx.append_block(state.llvm_fn, "aggrepeat.body");
+        let exit = self.ctx.append_block(state.llvm_fn, "aggrepeat.exit");
+        self.builder.br(header);
+        self.set_builder(state, header);
+        let i = self.builder.load(i32t, counter, "aggrepeat.i");
+        let limit = self.ctx.const_int(i32t, count as u128, false);
+        let cond = self.builder.icmp(ICMP_SLT, i, limit, "aggrepeat.lt");
+        self.builder.cond_br(cond, body, exit);
+        self.set_builder(state, body);
+        let i = self.builder.load(i32t, counter, "aggrepeat.i");
+        let elem = self.builder.load(elem_llvm_ty, elem_slot, "aggrepeat.e");
+        let zero = self.ctx.const_int(i32t, 0, false);
+        let field_ptr = self.builder.gep(agg_ty, slot, &[zero, i], "aggrepeat.f");
+        self.builder.store(elem, field_ptr);
+        let next = self
+            .builder
+            .add(i, self.ctx.const_int(i32t, 1, false), "aggrepeat.next");
+        self.builder.store(next, counter);
+        self.builder.br(header);
+        self.set_builder(state, exit);
+        Ok(self.builder.load(agg_ty, slot, "aggrepeat.load"))
+    }
+
+    fn build_variant(
+        &mut self,
+        state: &mut FnState,
+        whole: &MirTy,
+        variant: usize,
+        values: &[Value],
+        span: Span,
+    ) -> Result<Value, String> {
+        let (adt, args) = whole.adt().expect("variant whole type");
+        let def = self.program.adt(adt).ok_or("missing adt")?;
+        let enum_ty = self.ty(whole);
+        let slot = self.builder.alloca(enum_ty, "enumslot");
+        let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+        let one = self.ctx.const_int(self.ctx.int32(), 1, false);
+        let tag_ptr = self.builder.gep(enum_ty, slot, &[zero, zero], "tagptr");
+        self.builder.store(
+            self.ctx.const_int(self.ctx.int8(), variant as u128, false),
+            tag_ptr,
+        );
+        if !values.is_empty() {
+            let field_tys = self.variant_field_tys(adt, args, variant);
+            let payload_ty = MirTy::Tuple(field_tys);
+            let payload_value = self.build_aggregate(state, &payload_ty, values, span)?;
+            let payload_ptr = self.builder.gep(enum_ty, slot, &[zero, one], "payptr");
+            self.builder.store(payload_value, payload_ptr);
+        }
+        let _ = def;
+        Ok(self.builder.load(enum_ty, slot, "enumload"))
+    }
+
+    fn variant_field_tys(&self, adt: AdtId, args: &[MirTy], variant: usize) -> Vec<MirTy> {
+        let Some(def) = self.program.adt(adt) else {
+            return Vec::new();
+        };
+        let Some(variant_def) = def.variants.get(variant) else {
+            return Vec::new();
+        };
+        Program::instantiate(&variant_def.fields, args)
+    }
+
+    fn struct_field_tys(&self, whole: &MirTy) -> Vec<MirTy> {
+        let Some((adt, args)) = whole.adt() else {
+            return Vec::new();
+        };
+        let Some(def) = self.program.adt(adt) else {
+            return Vec::new();
+        };
+        Program::instantiate(&def.fields, args)
+    }
+
+    fn field_ty_of(&self, base_ty: &MirTy, index: usize) -> MirTy {
+        match base_ty.deref_ref() {
+            MirTy::Tuple(elems) => elems.get(index).cloned().unwrap_or(MirTy::Error),
+            MirTy::Adt { .. } => self
+                .struct_field_tys(base_ty.deref_ref())
+                .get(index)
+                .cloned()
+                .unwrap_or(MirTy::Error),
+            _ => MirTy::Error,
+        }
+    }
+
+    fn place_ty_of(&self, state: &FnState, place: &Place) -> MirTy {
+        match place {
+            Place::Local(id) => state.func.local_ty(*id),
+            Place::Deref(base) => self.place_ty_of(state, base).deref_ref().clone(),
+            Place::Field(base, index) => {
+                let base_ty = self.place_ty_of(state, base);
+                self.field_ty_of(&base_ty, *index)
+            }
+            Place::Index(base, _) => {
+                let base_ty = self.place_ty_of(state, base);
+                index_elem_ty(&base_ty)
+            }
+        }
+    }
+
+    fn gen_place_addr(
+        &mut self,
+        state: &mut FnState,
+        place: &Place,
+        span: Span,
+    ) -> Result<Value, String> {
+        match place {
+            Place::Local(id) => Ok(state.allocas[id]),
+            Place::Deref(base) => {
+                let base_addr = self.gen_place_addr(state, base, span)?;
+                let base_ty = self.place_ty_of(state, base);
+                let _ = base_ty;
+                Ok(self.builder.load(self.ctx.ptr_ty(), base_addr, "derefaddr"))
+            }
+            Place::Field(base, index) => self.gen_place_addr_field(state, base, *index, span),
+            Place::Index(base, index) => self.gen_place_addr_index(state, base, *index, span),
+        }
+    }
+
+    fn aggregate_addr(
+        &mut self,
+        state: &mut FnState,
+        place: &Place,
+        span: Span,
+    ) -> Result<(Value, MirTy), String> {
+        // Address of an aggregate value, dereferencing references.
+        let ty = self.place_ty_of(state, place);
+        if matches!(ty, MirTy::Ref { .. } | MirTy::RawPtr { .. }) {
+            let addr = self.gen_place_addr(state, &Place::Deref(Box::new(place.clone())), span)?;
+            return Ok((addr, ty.deref_ref().clone()));
+        }
+        let addr = self.gen_place_addr(state, place, span)?;
+        Ok((addr, ty))
+    }
+
+    fn gen_place_addr_field(
+        &mut self,
+        state: &mut FnState,
+        base: &Place,
+        index: usize,
+        span: Span,
+    ) -> Result<Value, String> {
+        let (addr, base_ty) = self.aggregate_addr(state, base, span)?;
+        let agg_ty = self.ty(&base_ty);
+        let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+        let idx = self.ctx.const_int(self.ctx.int32(), index as u128, false);
+        Ok(self.builder.gep(agg_ty, addr, &[zero, idx], "field"))
+    }
+
+    fn gen_place_addr_index(
+        &mut self,
+        state: &mut FnState,
+        base: &Place,
+        index_local: LocalId,
+        span: Span,
+    ) -> Result<Value, String> {
+        let (addr, base_ty) = self.aggregate_addr(state, base, span)?;
+        let idx = self.gen_use(state, index_local, span)?;
+        match base_ty.clone() {
+            MirTy::Array(_elem, count) => {
+                // Bounds-check against the constant length (optimizer
+                // removes it when the index is provably in range).
+                let len = self.ctx.const_int(self.ctx.int64(), count as u128, false);
+                let idx64 = self.as_i64(state, idx, &state.func.local_ty(index_local));
+                self.check_bounds(state, idx64, len, span);
+                let agg_ty = self.ty(&base_ty);
+                let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+                Ok(self.builder.gep(agg_ty, addr, &[zero, idx], "index"))
+            }
+            MirTy::Slice(_) | MirTy::Str | MirTy::String => {
+                let agg_ty = self.ty(&base_ty);
+                let slice_value = self.builder.load(agg_ty, addr, "slice");
+                let ptr = self.builder.extract_value(slice_value, 0, "sliceptr");
+                let len = self.builder.extract_value(slice_value, 1, "slicelen");
+                let idx64 = self.as_i64(state, idx, &state.func.local_ty(index_local));
+                self.check_bounds(state, idx64, len, span);
+                let elem_ty = index_elem_ty(&base_ty);
+                let elem_llvm_ty = self.ty(&elem_ty);
+                Ok(self.builder.gep(elem_llvm_ty, ptr, &[idx], "index"))
+            }
+            _ => Err(format!("cannot index type `{base_ty}`")),
+        }
+    }
+
+    fn as_i64(&mut self, _state: &FnState, value: Value, from: &MirTy) -> Value {
+        let i64t = self.ctx.int64();
+        match from {
+            MirTy::Int | MirTy::U64 => value,
+            MirTy::Bool => self.builder.zext(value, i64t, "to64"),
+            ty if ty.is_signed() => self.builder.sext(value, i64t, "to64"),
+            ty if ty.is_integral() => self.builder.zext(value, i64t, "to64"),
+            _ => value,
+        }
+    }
+
+    fn gen_len(&mut self, state: &mut FnState, place: &Place, span: Span) -> Result<Value, String> {
+        let ty = self.place_ty_of(state, place);
+        match ty.deref_ref().clone() {
+            MirTy::Array(_, count) => {
+                Ok(self.ctx.const_int(self.ctx.int64(), count as u128, false))
+            }
+            MirTy::Slice(_) | MirTy::Str | MirTy::String => {
+                let (addr, base_ty) = self.aggregate_addr(state, place, span)?;
+                let agg_ty = self.ty(&base_ty);
+                let loaded = self.builder.load(agg_ty, addr, "lenagg");
+                Ok(self.builder.extract_value(loaded, 1, "len"))
+            }
+            MirTy::Adt { name, .. } if name == "Range" => {
+                let (addr, base_ty) = self.aggregate_addr(state, place, span)?;
+                let agg_ty = self.ty(&base_ty);
+                let start_ptr = {
+                    let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+                    let idx = self.ctx.const_int(self.ctx.int32(), 0, false);
+                    self.builder.gep(agg_ty, addr, &[zero, idx], "rangestart")
+                };
+                let end_ptr = {
+                    let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+                    let idx = self.ctx.const_int(self.ctx.int32(), 1, false);
+                    self.builder.gep(agg_ty, addr, &[zero, idx], "rangeend")
+                };
+                let elem = self
+                    .struct_field_tys(&base_ty)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(MirTy::Int);
+                let elem_ty = self.ty(&elem);
+                let start = self.builder.load(elem_ty, start_ptr, "start");
+                let end = self.builder.load(elem_ty, end_ptr, "end");
+                let start64 = self.as_i64(state, start, &elem);
+                let end64 = self.as_i64(state, end, &elem);
+                let diff = self.builder.sub(end64, start64, "rangelen");
+                Ok(diff)
+            }
+            _ => Err(format!("type `{ty}` has no length")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gen_binary(
+        &mut self,
+        state: &mut FnState,
+        op: BinOp,
+        lhs_local: LocalId,
+        rhs_local: LocalId,
+        checked: bool,
+        ty: &MirTy,
+        span: Span,
+    ) -> Result<Value, String> {
+        let lhs = self.gen_use(state, lhs_local, span)?;
+        let rhs = self.gen_use(state, rhs_local, span)?;
+        let lhs_ty = state.func.local_ty(lhs_local);
+        if lhs_ty.is_float() {
+            return Ok(match op {
+                BinOp::Add => self.builder.fadd(lhs, rhs, "fadd"),
+                BinOp::Sub => self.builder.fsub(lhs, rhs, "fsub"),
+                BinOp::Mul => self.builder.fmul(lhs, rhs, "fmul"),
+                BinOp::Div => self.builder.fdiv(lhs, rhs, "fdiv"),
+                BinOp::Rem => self.builder.frem(lhs, rhs, "frem"),
+                BinOp::Eq => self.builder.fcmp(OEQ, lhs, rhs, "fcmp"),
+                BinOp::Ne => self.builder.fcmp(ONE, lhs, rhs, "fcmp"),
+                BinOp::Lt => self.builder.fcmp(OLT, lhs, rhs, "fcmp"),
+                BinOp::Le => self.builder.fcmp(OLE, lhs, rhs, "fcmp"),
+                BinOp::Gt => self.builder.fcmp(OGT, lhs, rhs, "fcmp"),
+                BinOp::Ge => self.builder.fcmp(OGE, lhs, rhs, "fcmp"),
+                _ => lhs,
+            });
+        }
+        if matches!(lhs_ty, MirTy::Bool) {
+            return Ok(match op {
+                BinOp::Eq => self.builder.icmp(ICMP_EQ, lhs, rhs, "cmpeq"),
+                BinOp::Ne => self.builder.icmp(ICMP_NE, lhs, rhs, "cmpne"),
+                _ => lhs,
+            });
+        }
+        // Integer comparisons.
+        let signed = lhs_ty.is_signed();
+        if op.is_comparison() {
+            let pred = match (signed, op) {
+                (true, BinOp::Eq) | (false, BinOp::Eq) => ICMP_EQ,
+                (true, BinOp::Ne) | (false, BinOp::Ne) => ICMP_NE,
+                (true, BinOp::Lt) => ICMP_SLT,
+                (true, BinOp::Le) => ICMP_SLE,
+                (true, BinOp::Gt) => ICMP_SGT,
+                (true, BinOp::Ge) => ICMP_SGE,
+                (false, BinOp::Lt) => ICMP_ULT,
+                (false, BinOp::Le) => ICMP_ULE,
+                (false, BinOp::Gt) => ICMP_UGT,
+                (false, BinOp::Ge) => ICMP_UGE,
+                _ => ICMP_EQ,
+            };
+            return Ok(self.builder.icmp(pred, lhs, rhs, "icmp"));
+        }
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                if checked {
+                    let name = match op {
+                        BinOp::Add => "add",
+                        BinOp::Sub => "sub",
+                        _ => "mul",
+                    };
+                    self.gen_checked_arith_op(state, name, lhs, rhs, ty, span)
+                } else {
+                    Ok(match op {
+                        BinOp::Add => self.builder.add(lhs, rhs, "add"),
+                        BinOp::Sub => self.builder.sub(lhs, rhs, "sub"),
+                        _ => self.builder.mul(lhs, rhs, "mul"),
+                    })
+                }
+            }
+            BinOp::Div | BinOp::Rem => {
+                let op_name = if op == BinOp::Div { "/" } else { "%" };
+                let zero = self.const_like(ty, 0);
+                let is_zero = self.builder.icmp(ICMP_EQ, rhs, zero, "divzero");
+                let panic_zero = self.panic_block_static(
+                    state,
+                    &format!("division by zero in `{op_name}`"),
+                    span,
+                );
+                let ok_block = self.ctx.append_block(state.llvm_fn, "div.ok");
+                self.builder.cond_br(is_zero, panic_zero, ok_block);
+                self.set_builder(state, ok_block);
+                if ty.is_signed() {
+                    let (min, _) = ty.int_range().expect("signed range");
+                    let min_value = self.const_like(ty, min as u128);
+                    let neg_one = self.const_like(ty, u128::MAX);
+                    let is_min = self.builder.icmp(ICMP_EQ, lhs, min_value, "ismin");
+                    let is_neg_one = self.builder.icmp(ICMP_EQ, rhs, neg_one, "isnegone");
+                    let bad = self.builder.and(is_min, is_neg_one, "divbad");
+                    let panic_ovf = self.panic_block_static(
+                        state,
+                        &format!("integer overflow in `{op_name}`"),
+                        span,
+                    );
+                    let ok2 = self.ctx.append_block(state.llvm_fn, "div.ok2");
+                    self.builder.cond_br(bad, panic_ovf, ok2);
+                    self.set_builder(state, ok2);
+                }
+                Ok(if ty.is_signed() {
+                    if op == BinOp::Div {
+                        self.builder.sdiv(lhs, rhs, "sdiv")
+                    } else {
+                        self.builder.srem(lhs, rhs, "srem")
+                    }
+                } else if op == BinOp::Div {
+                    self.builder.udiv(lhs, rhs, "udiv")
+                } else {
+                    self.builder.urem(lhs, rhs, "urem")
+                })
+            }
+            BinOp::Shl => Ok(self.builder.shl(lhs, rhs, "shl")),
+            BinOp::Shr => Ok(if ty.is_signed() {
+                self.builder.ashr(lhs, rhs, "ashr")
+            } else {
+                self.builder.lshr(lhs, rhs, "lshr")
+            }),
+            BinOp::BitAnd => Ok(self.builder.and(lhs, rhs, "and")),
+            BinOp::BitOr => Ok(self.builder.or(lhs, rhs, "or")),
+            BinOp::BitXor => Ok(self.builder.xor(lhs, rhs, "xor")),
+            _ => Ok(lhs),
+        }
+    }
+
+    fn gen_checked_arith(
+        &mut self,
+        state: &mut FnState,
+        op: &str,
+        lhs: Value,
+        rhs: Value,
+        ty: &MirTy,
+        span: Span,
+    ) -> Result<Value, String> {
+        self.gen_checked_arith_op(state, op, lhs, rhs, ty, span)
+    }
+
+    fn gen_checked_arith_op(
+        &mut self,
+        state: &mut FnState,
+        op: &str,
+        lhs: Value,
+        rhs: Value,
+        ty: &MirTy,
+        span: Span,
+    ) -> Result<Value, String> {
+        let signed = ty.is_signed();
+        let intrinsic_name = match (signed, op) {
+            (true, "add") => "llvm.sadd.with.overflow",
+            (true, "sub") => "llvm.ssub.with.overflow",
+            (true, "mul") => "llvm.smul.with.overflow",
+            (false, "add") => "llvm.uadd.with.overflow",
+            (false, "sub") => "llvm.usub.with.overflow",
+            (false, "mul") => "llvm.umul.with.overflow",
+            _ => "llvm.sadd.with.overflow",
+        };
+        let ty_llvm = self.ty(ty);
+        let key = format!("{intrinsic_name}|{}", ty);
+        let (func, fn_ty) = if let Some(entry) = self.intrinsics.get(&key) {
+            *entry
+        } else {
+            let result_ty = self.ctx.struct_ty(&[ty_llvm, self.ctx.int1()]);
+            let func = self.module.intrinsic(intrinsic_name, &[ty_llvm])?;
+            let declared_ty = self.ctx.fn_ty(result_ty, &[ty_llvm, ty_llvm]);
+            self.intrinsics.insert(key.clone(), (func, declared_ty));
+            (func, declared_ty)
+        };
+        let result = self.builder.call(fn_ty, func, &[lhs, rhs], "checked");
+        let value = self.builder.extract_value(result, 0, "checkedres");
+        let overflow = self.builder.extract_value(result, 1, "checkedovf");
+        let symbol = match op {
+            "add" => "+",
+            "sub" => "-",
+            _ => "*",
+        };
+        let panic_block =
+            self.panic_block_static(state, &format!("integer overflow in `{symbol}`"), span);
+        let merge = self.ctx.append_block(state.llvm_fn, "checked.ok");
+        self.builder.cond_br(overflow, panic_block, merge);
+        self.set_builder(state, merge);
+        Ok(value)
+    }
+
+    fn gen_cast(&mut self, value: Value, from: &MirTy, to: &MirTy) -> Result<Value, String> {
+        if from == to {
+            return Ok(value);
+        }
+        let to_ty = self.ty(to);
+        if matches!(
+            (from.deref_ref(), to.deref_ref()),
+            (
+                MirTy::Ref { .. } | MirTy::RawPtr { .. },
+                MirTy::Ref { .. } | MirTy::RawPtr { .. }
+            )
+        ) {
+            return Ok(self.builder.bitcast(value, to_ty, "castptr"));
+        }
+        if to.is_float() {
+            return Ok(if matches!(from, MirTy::Float | MirTy::F32) {
+                if matches!(to, MirTy::Float) {
+                    self.builder.fpext(value, to_ty, "cast")
+                } else {
+                    self.builder.fptrunc(value, to_ty, "cast")
+                }
+            } else if from.is_signed() {
+                self.builder.sitofp(value, to_ty, "cast")
+            } else {
+                self.builder.uitofp(value, to_ty, "cast")
+            });
+        }
+        if from.is_float() {
+            return Ok(if to.is_signed() {
+                self.builder.fptosi(value, to_ty, "cast")
+            } else {
+                self.builder.fptoui(value, to_ty, "cast")
+            });
+        }
+        if to.is_integral() || matches!(to, MirTy::Bool) {
+            let from_bits = from.bits();
+            let to_bits = to.bits();
+            return Ok(if to_bits > from_bits {
+                if from.is_signed() {
+                    self.builder.sext(value, to_ty, "cast")
+                } else {
+                    self.builder.zext(value, to_ty, "cast")
+                }
+            } else if to_bits < from_bits {
+                self.builder.trunc(value, to_ty, "cast")
+            } else {
+                value
+            });
+        }
+        Ok(value)
+    }
+
+    fn gen_call(
+        &mut self,
+        state: &mut FnState,
+        callee: &Callee,
+        args: &[LocalId],
+        ty: &MirTy,
+        span: Span,
+    ) -> Result<Value, String> {
+        match callee {
+            Callee::Fn(index) => {
+                let (func, fn_ty, _) = self.functions[*index];
+                let values: Vec<Value> = args
+                    .iter()
+                    .map(|local| self.gen_use(state, *local, span))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(self.builder.call(fn_ty, func, &values, "call"))
+            }
+            Callee::Local(_) => {
+                let llvm_ty = self.ty(ty);
+                Ok(self.ctx.undef(llvm_ty))
+            }
+            Callee::Print => {
+                let Some(arg_local) = args.first().copied() else {
+                    return Ok(self.ctx.undef(self.ctx.struct_ty(&[])));
+                };
+                let arg_ty = state.func.local_ty(arg_local);
+                let value = self.gen_use(state, arg_local, span)?;
+                self.gen_print(state, value, &arg_ty, span);
+                Ok(self.ctx.undef(self.ctx.struct_ty(&[])))
+            }
+            Callee::ReadInts | Callee::ReadBytes => {
+                let (func, fn_ty) = match callee {
+                    Callee::ReadInts => self.runtime.read_ints,
+                    _ => self.runtime.read_bytes,
+                };
+                let slice_ret = self.ctx.struct_ty(&[self.ctx.ptr_ty(), self.ctx.int64()]);
+                let slot = self.builder.alloca(slice_ret, "readslot");
+                self.builder.call(fn_ty, func, &[slot], "read");
+                let result = self.builder.load(slice_ret, slot, "readload");
+                let slice_ty = self.ty(ty);
+                let mut slice = self.ctx.undef(slice_ty);
+                let ptr = self.builder.extract_value(result, 0, "readptr");
+                let len = self.builder.extract_value(result, 1, "readlen");
+                let elem_ptr_ty = self.ctx.ptr_ty();
+                let casted = self.builder.bitcast(ptr, elem_ptr_ty, "readcast");
+                slice = self.builder.insert_value(slice, casted, 0, "read0");
+                slice = self.builder.insert_value(slice, len, 1, "read1");
+                Ok(slice)
+            }
+            Callee::ReadText => {
+                let (func, fn_ty) = self.runtime.read_text;
+                let slice_ret = self.ctx.struct_ty(&[self.ctx.ptr_ty(), self.ctx.int64()]);
+                let slot = self.builder.alloca(slice_ret, "readslot");
+                self.builder.call(fn_ty, func, &[slot], "readtext");
+                let result = self.builder.load(slice_ret, slot, "readload");
+                let string_ty = self.ty(ty);
+                let mut string = self.ctx.undef(string_ty);
+                let ptr = self.builder.extract_value(result, 0, "readptr");
+                let len = self.builder.extract_value(result, 1, "readlen");
+                let casted = self.builder.bitcast(ptr, self.ctx.ptr_ty(), "readcast");
+                string = self.builder.insert_value(string, casted, 0, "rt0");
+                string = self.builder.insert_value(string, len, 1, "rt1");
+                string = self.builder.insert_value(string, len, 2, "rt2");
+                Ok(string)
+            }
+        }
+    }
+
+    fn gen_print(&mut self, _state: &mut FnState, value: Value, ty: &MirTy, span: Span) {
+        let _ = span;
+        match ty.deref_ref() {
+            MirTy::Bool => {
+                let i32t = self.ctx.int32();
+                let extended = self.builder.zext(value, i32t, "printbool");
+                self.builder.call(
+                    self.runtime.print_bool.1,
+                    self.runtime.print_bool.0,
+                    &[extended],
+                    "print",
+                );
+            }
+            MirTy::Float => {
+                self.builder.call(
+                    self.runtime.print_float.1,
+                    self.runtime.print_float.0,
+                    &[value],
+                    "print",
+                );
+            }
+            MirTy::F32 => {
+                let double = self.ctx.double_ty();
+                let extended = self.builder.fpext(value, double, "printf32");
+                self.builder.call(
+                    self.runtime.print_float.1,
+                    self.runtime.print_float.0,
+                    &[extended],
+                    "print",
+                );
+            }
+            MirTy::Char => {
+                self.builder.call(
+                    self.runtime.print_char.1,
+                    self.runtime.print_char.0,
+                    &[value],
+                    "print",
+                );
+            }
+            MirTy::Str | MirTy::String => {
+                let ptr = self.builder.extract_value(value, 0, "printptr");
+                let len = self.builder.extract_value(value, 1, "printlen");
+                self.builder.call(
+                    self.runtime.print_str.1,
+                    self.runtime.print_str.0,
+                    &[ptr, len],
+                    "print",
+                );
+            }
+            MirTy::Ref { inner, .. } => {
+                let inner_ty = self.ty(inner);
+                let loaded = self.builder.load(inner_ty, value, "printderef");
+                self.gen_print(_state, loaded, inner, span);
+            }
+            MirTy::Unit | MirTy::Never => {}
+            ty if ty.is_integral_no_char() => {
+                let i64t = self.ctx.int64();
+                let converted = if ty.bits() < 64 {
+                    if ty.is_signed() {
+                        self.builder.sext(value, i64t, "printi64")
+                    } else {
+                        self.builder.zext(value, i64t, "printi64")
+                    }
+                } else if ty.bits() > 64 {
+                    self.builder.trunc(value, i64t, "printi64")
+                } else {
+                    value
+                };
+                let (func, fn_ty) = if ty.is_signed() {
+                    self.runtime.print_int
+                } else {
+                    self.runtime.print_uint
+                };
+                self.builder.call(fn_ty, func, &[converted], "print");
+            }
+            _ => {}
+        }
+    }
+}
+
+trait Also {
+    fn also(self, _ty: MirTy) -> Self;
+}
+impl Also for Value {
+    fn also(self, _ty: MirTy) -> Self {
+        self
+    }
+}
+
+fn index_elem_ty(base_ty: &MirTy) -> MirTy {
+    match base_ty.deref_ref() {
+        MirTy::Slice(elem) => (**elem).clone(),
+        MirTy::Array(elem, _) => (**elem).clone(),
+        MirTy::Str | MirTy::String => MirTy::U8,
+        _ => MirTy::Error,
+    }
+}
+
+fn sanitize(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}

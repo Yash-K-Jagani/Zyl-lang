@@ -3,6 +3,10 @@
 //! Phase 1 links the C API, probes the pinned version and computes a data
 //! layout. The MIR lowerer itself lands in Phase 4.
 
+#[cfg(feature = "llvm")]
+pub mod capi;
+#[cfg(feature = "llvm")]
+pub mod emit;
 pub mod llvm;
 
 pub use llvm::{PINNED_LLVM_VERSION, llvm_version};
