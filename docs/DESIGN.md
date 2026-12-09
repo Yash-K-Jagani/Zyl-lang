@@ -711,7 +711,7 @@ The smallest program family that exercises the whole pipeline without touching t
 - `struct`, `enum`, inherent `impl`
 - `Result`, `Option`, `?` (same error type)
 - `print`
-- `&str` and `&[T]` as parameters only — no user-defined borrows until M5
+- `&str` and `&[T]` as parameters only — no user-defined borrows until Phase 5
 
 Target programs: an expression evaluator, a line/word counter, and a JSON tokenizer. If all three run identically under the interpreter and under `zyl build`, Phase 4 is done.
 

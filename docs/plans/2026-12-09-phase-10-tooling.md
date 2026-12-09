@@ -6,7 +6,7 @@
 
 **Time:** ~6 weeks.
 **Depends on:** Phase 9 gate.
-**Spec:** [`../DESIGN.md`](../DESIGN.md) §12, §18.9, §16.
+**Spec:** [`../DESIGN.md`](../DESIGN.md) §12, §16, §17.
 
 ## Deliverables
 

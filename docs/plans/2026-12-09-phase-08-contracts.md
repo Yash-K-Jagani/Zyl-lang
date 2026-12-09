@@ -6,7 +6,7 @@
 
 **Time:** ~6 weeks.
 **Depends on:** Phase 7 gate.
-**Spec:** [`../DESIGN.md`](../DESIGN.md) §7, §10, §18.5.
+**Spec:** [`../DESIGN.md`](../DESIGN.md) §7, §10, §17.
 
 ## Why this phase
 

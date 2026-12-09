@@ -14,7 +14,7 @@ Everything after this phase is built on the loop "compile, run, compare". Shippi
 
 ## Starting point
 
-Phase 3: typed HIR for the M1–M3 slice. No MIR, no execution.
+Phase 3: typed HIR for the first slice. No MIR, no execution.
 
 ## Deliverables
 

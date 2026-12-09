@@ -6,7 +6,7 @@
 
 **Time:** ~6 weeks.
 **Depends on:** Phase 10 gate.
-**Spec:** [`../DESIGN.md`](../DESIGN.md) §11, §18.8, §18.10.
+**Spec:** [`../DESIGN.md`](../DESIGN.md) §11, §18.10, §17.
 
 ## Deliverables
 

@@ -18,7 +18,7 @@ Phase 2: lexer, lossless tree, parser with recovery, formatter. No names, no typ
 
 ## Scope
 
-The Phase 3 checker covers the M1–M3 slice from the design §17: functions, bindings, primitives, control flow, `match`, structs, enums, inherent `impl`, `Result`/`Option`/`?`, tuples, arrays and slices, closures as types. Traits, generics and `dyn` are explicitly out of scope and produce `E9001: feature not enabled in this build` during development so the gap is visible rather than silent.
+The Phase 3 checker covers the first slice from design §17: functions, bindings, primitives, control flow, `match`, structs, enums, inherent `impl`, `Result`/`Option`/`?`, tuples, arrays and slices, closures as types. Traits, generics and `dyn` are explicitly out of scope and produce a development-only "feature not enabled in this build" diagnostic, so the gap is visible rather than silent. That diagnostic is not part of the released code space.
 
 ## Deliverables
 
