@@ -1,0 +1,235 @@
+//! MIR types. These mirror sema types one-to-one (conversion is in
+//! `lower.rs`); carrying the ADT name keeps printed MIR readable and the
+//! print/parse round-trip independent of a global registry.
+
+use std::fmt;
+
+use zyl_sema::ty::AdtId;
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum MirTy {
+    Bool,
+    I8,
+    I16,
+    I32,
+    /// i64, the index type.
+    Int,
+    I128,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Float,
+    F32,
+    Char,
+    Str,
+    String,
+    Unit,
+    Never,
+    Error,
+    Tuple(Vec<MirTy>),
+    Array(Box<MirTy>, u64),
+    Slice(Box<MirTy>),
+    Ref {
+        mutable: bool,
+        inner: Box<MirTy>,
+    },
+    RawPtr {
+        mutable: bool,
+        inner: Box<MirTy>,
+    },
+    Adt {
+        id: AdtId,
+        name: String,
+        args: Vec<MirTy>,
+    },
+    Fn(Vec<MirTy>, Box<MirTy>),
+}
+
+impl MirTy {
+    pub fn is_error(&self) -> bool {
+        matches!(self, MirTy::Error)
+    }
+
+    pub fn is_never(&self) -> bool {
+        matches!(self, MirTy::Never)
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, MirTy::Float | MirTy::F32)
+    }
+
+    pub fn is_integral(&self) -> bool {
+        matches!(
+            self,
+            MirTy::I8
+                | MirTy::I16
+                | MirTy::I32
+                | MirTy::Int
+                | MirTy::I128
+                | MirTy::U8
+                | MirTy::U16
+                | MirTy::U32
+                | MirTy::U64
+                | MirTy::U128
+                | MirTy::Char
+        )
+    }
+
+    pub fn is_integral_no_char(&self) -> bool {
+        matches!(
+            self,
+            MirTy::I8
+                | MirTy::I16
+                | MirTy::I32
+                | MirTy::Int
+                | MirTy::I128
+                | MirTy::U8
+                | MirTy::U16
+                | MirTy::U32
+                | MirTy::U64
+                | MirTy::U128
+        )
+    }
+
+    pub fn is_signed(&self) -> bool {
+        matches!(
+            self,
+            MirTy::I8 | MirTy::I16 | MirTy::I32 | MirTy::Int | MirTy::I128
+        )
+    }
+
+    pub fn bits(&self) -> u32 {
+        match self {
+            MirTy::Bool | MirTy::I8 | MirTy::U8 => 8,
+            MirTy::I16 | MirTy::U16 => 16,
+            MirTy::I32 | MirTy::U32 | MirTy::F32 | MirTy::Char => 32,
+            MirTy::Int | MirTy::U64 | MirTy::Float => 64,
+            MirTy::I128 | MirTy::U128 => 128,
+            _ => 0,
+        }
+    }
+
+    /// Inclusive range for integer/char types as `(min, max)`.
+    pub fn int_range(&self) -> Option<(i128, u128)> {
+        Some(match self {
+            MirTy::I8 => (i8::MIN as i128, i8::MAX as u128),
+            MirTy::I16 => (i16::MIN as i128, i16::MAX as u128),
+            MirTy::I32 => (i32::MIN as i128, i32::MAX as u128),
+            MirTy::Int => (i64::MIN as i128, i64::MAX as u128),
+            MirTy::I128 => (i128::MIN, i128::MAX as u128),
+            MirTy::U8 => (0, u8::MAX as u128),
+            MirTy::U16 => (0, u16::MAX as u128),
+            MirTy::U32 => (0, u32::MAX as u128),
+            MirTy::U64 => (0, u64::MAX as u128),
+            MirTy::U128 => (0, u128::MAX),
+            MirTy::Char => (0, 0x10FFFF),
+            _ => return None,
+        })
+    }
+
+    pub fn adt(&self) -> Option<(AdtId, &[MirTy])> {
+        match self {
+            MirTy::Adt { id, args, .. } => Some((*id, args)),
+            _ => None,
+        }
+    }
+
+    /// Unwrap one reference layer.
+    pub fn deref_ref(&self) -> &MirTy {
+        match self {
+            MirTy::Ref { inner, .. } | MirTy::RawPtr { inner, .. } => inner,
+            other => other,
+        }
+    }
+}
+
+impl fmt::Display for MirTy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MirTy::Bool => write!(f, "bool"),
+            MirTy::I8 => write!(f, "i8"),
+            MirTy::I16 => write!(f, "i16"),
+            MirTy::I32 => write!(f, "i32"),
+            MirTy::Int => write!(f, "int"),
+            MirTy::I128 => write!(f, "i128"),
+            MirTy::U8 => write!(f, "u8"),
+            MirTy::U16 => write!(f, "u16"),
+            MirTy::U32 => write!(f, "u32"),
+            MirTy::U64 => write!(f, "u64"),
+            MirTy::U128 => write!(f, "u128"),
+            MirTy::Float => write!(f, "float"),
+            MirTy::F32 => write!(f, "f32"),
+            MirTy::Char => write!(f, "char"),
+            MirTy::Str => write!(f, "str"),
+            MirTy::String => write!(f, "string"),
+            MirTy::Unit => write!(f, "()"),
+            MirTy::Never => write!(f, "!"),
+            MirTy::Error => write!(f, "_"),
+            MirTy::Tuple(elems) => {
+                write!(f, "(")?;
+                for (index, elem) in elems.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{elem}")?;
+                }
+                write!(f, ")")
+            }
+            MirTy::Array(elem, count) => write!(f, "[{elem}; {count}]"),
+            MirTy::Slice(elem) => write!(f, "[{elem}]"),
+            MirTy::Ref { mutable, inner } => {
+                if *mutable {
+                    write!(f, "&mut {inner}")
+                } else {
+                    write!(f, "&{inner}")
+                }
+            }
+            MirTy::RawPtr { mutable, inner } => {
+                let kw = if *mutable { "*mut " } else { "*const " };
+                write!(f, "{kw}{inner}")
+            }
+            MirTy::Adt { name, args, .. } => {
+                if args.is_empty() {
+                    write!(f, "{name}")
+                } else {
+                    write!(f, "{name}<")?;
+                    for (index, arg) in args.iter().enumerate() {
+                        if index > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{arg}")?;
+                    }
+                    write!(f, ">")
+                }
+            }
+            MirTy::Fn(params, ret) => {
+                write!(f, "fn(")?;
+                for (index, param) in params.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{param}")?;
+                }
+                write!(f, ") -> {ret}")
+            }
+        }
+    }
+}
+
+/// A field/variant payload: concrete, or the enclosing ADT's i-th generic.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum PayloadTy {
+    Concrete(MirTy),
+    Generic(usize),
+}
+
+impl PayloadTy {
+    pub fn instantiate(&self, args: &[MirTy]) -> MirTy {
+        match self {
+            PayloadTy::Concrete(ty) => ty.clone(),
+            PayloadTy::Generic(index) => args.get(*index).cloned().unwrap_or(MirTy::Error),
+        }
+    }
+}

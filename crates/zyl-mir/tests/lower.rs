@@ -1,0 +1,86 @@
+use zyl_mir::{Program, lower_graph};
+use zyl_sema::module::ModuleGraph;
+
+fn lower(source: &str) -> Program {
+    let (graph, _) = ModuleGraph::from_single("t.zyl", source);
+    match lower_graph(&graph) {
+        Ok(program) => program,
+        Err(diagnostics) => panic!("lowering failed: {diagnostics:?}"),
+    }
+}
+
+#[test]
+fn lowers_a_function_to_blocks() {
+    let program = lower("fn add(a: int, b: int) -> int { a + b }");
+    assert_eq!(program.functions.len(), 1);
+    let func = &program.functions[0];
+    assert_eq!(func.symbol, "crate.add");
+    assert!(!func.blocks.is_empty());
+    assert!(func.locals.len() >= 2);
+}
+
+#[test]
+fn lowers_control_flow_to_multiple_blocks() {
+    let program = lower("fn f(x: int) -> int { if x > 0 { x } else { 0 - x } }");
+    let func = &program.functions[0];
+    assert!(
+        func.blocks.len() > 1,
+        "branches need blocks: {:?}",
+        func.blocks.len()
+    );
+}
+
+#[test]
+fn lowers_loops_and_match() {
+    let program = lower(
+        "fn f(n: int) -> int {\n    let mut total = 0;\n    let mut i = 0;\n    while i < n { total += i; i += 1; }\n    match total { 0 => 1, _ => total }\n}\n",
+    );
+    let func = &program.functions[0];
+    assert!(func.blocks.len() >= 4);
+}
+
+#[test]
+fn lowering_refuses_error_programs() {
+    let (graph, _) = ModuleGraph::from_single("t.zyl", "fn f() -> int { missing }");
+    let result = lower_graph(&graph);
+    assert!(result.is_err());
+}
+
+#[test]
+fn printed_mir_reparses_to_the_same_text() {
+    let sources = [
+        "fn add(a: int, b: int) -> int { a + b }",
+        "struct P { x: int, y: int }\nfn f(p: P) -> int { p.x + p.y }",
+        "enum E { A(int), B }\nfn f(e: E) -> int { match e { E::A(v) => v, E::B => 0 } }",
+        "fn f(n: int) -> int { if n > 0 { n } else { 0 - n } }",
+        "fn f(xs: &[int]) -> int { xs[0] + xs[1] }",
+    ];
+    for source in sources {
+        let program = lower(source);
+        let text = program.to_text();
+        let reparsed = Program::parse(&text)
+            .unwrap_or_else(|error| panic!("reparse failed for {source:?}: {error}\n{text}"));
+        assert_eq!(
+            reparsed.to_text(),
+            text,
+            "round-trip changed shape for {source:?}"
+        );
+        assert_eq!(reparsed.functions.len(), program.functions.len());
+        assert_eq!(reparsed.adts.len(), program.adts.len());
+        for (before, after) in program.functions.iter().zip(reparsed.functions.iter()) {
+            assert_eq!(
+                before.blocks.len(),
+                after.blocks.len(),
+                "block count for {source:?}"
+            );
+            assert_eq!(before.locals.len(), after.locals.len());
+        }
+    }
+}
+
+#[test]
+fn entry_point_is_marked() {
+    let program = lower("fn main() -> () {}");
+    assert_eq!(program.entry, Some(0));
+    assert_eq!(program.functions[0].symbol, "crate.main");
+}

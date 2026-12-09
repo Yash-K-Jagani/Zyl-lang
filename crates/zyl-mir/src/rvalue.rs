@@ -1,0 +1,315 @@
+//! Rvalues: everything that computes a value into a local.
+
+use std::fmt;
+
+use crate::place::{LocalId, Place};
+use crate::ty::MirTy;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+        }
+    }
+
+    pub fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Constant {
+    Bool(bool),
+    /// Integer bits (already range-checked by sema), with its type.
+    Int {
+        value: u128,
+        ty: MirTy,
+    },
+    Float(f64),
+    Char(char),
+    Str(String),
+    Unit,
+}
+
+impl fmt::Display for Constant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Constant::Bool(value) => write!(f, "{value}"),
+            Constant::Int { value, .. } => write!(f, "{value}"),
+            Constant::Float(value) => write!(f, "{value:?}"),
+            Constant::Char(value) => write!(f, "{value:?}"),
+            Constant::Str(value) => write!(f, "{value:?}"),
+            Constant::Unit => write!(f, "()"),
+        }
+    }
+}
+
+/// Who a call invokes.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Callee {
+    /// Index into `Program::functions`.
+    Fn(usize),
+    /// A local holding a closure value (lowered later; interpreter
+    /// reports it as unsupported until closures execute in Phase 6+).
+    Local(LocalId),
+    /// `print(x)` — dispatch is by argument type in codegen/interp.
+    Print,
+    ReadInts,
+    ReadBytes,
+    ReadText,
+}
+
+impl fmt::Display for Callee {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Callee::Fn(index) => write!(f, "@{index}"),
+            Callee::Local(id) => write!(f, "_{}", id.0),
+            Callee::Print => write!(f, "print"),
+            Callee::ReadInts => write!(f, "read_ints"),
+            Callee::ReadBytes => write!(f, "read_bytes"),
+            Callee::ReadText => write!(f, "read_text"),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Rvalue {
+    Use(LocalId),
+    Const(Constant),
+    Binary {
+        op: BinOp,
+        lhs: LocalId,
+        rhs: LocalId,
+        /// Checked arithmetic (R9): overflow panics unless in `unchecked`.
+        checked: bool,
+        ty: MirTy,
+    },
+    Unary {
+        op: UnOp,
+        operand: LocalId,
+        ty: MirTy,
+    },
+    Cast {
+        operand: LocalId,
+        ty: MirTy,
+    },
+    Ref {
+        place: Place,
+        mutable: bool,
+    },
+    /// Copy a field/tuple element out of a place.
+    Field {
+        place: Place,
+        index: usize,
+    },
+    /// Copy through a dereference.
+    Deref(Place),
+    /// Copy an indexed element out of a place (bounds-checked in
+    /// interpreter/codegen unless the index is provably in range).
+    Index {
+        place: Place,
+        index: LocalId,
+    },
+    /// Length of an array/slice/string/range place.
+    Len(Place),
+    /// Unsizing conversion: a slice view of an array place.
+    MakeSlice {
+        place: Place,
+        elem: MirTy,
+    },
+    /// Discriminant of an enum value.
+    EnumTag(LocalId),
+    /// Payload field of an enum value.
+    EnumPayload {
+        value: LocalId,
+        variant: usize,
+        index: usize,
+    },
+    Call {
+        callee: Callee,
+        args: Vec<LocalId>,
+        ty: MirTy,
+    },
+    Tuple(Vec<LocalId>),
+    Array(Vec<LocalId>),
+    Struct {
+        adt: zyl_sema::ty::AdtId,
+        ty: MirTy,
+        fields: Vec<LocalId>,
+    },
+    Variant {
+        adt: zyl_sema::ty::AdtId,
+        variant: usize,
+        ty: MirTy,
+        fields: Vec<LocalId>,
+    },
+    Range {
+        start: LocalId,
+        end: LocalId,
+        inclusive: bool,
+        elem: MirTy,
+    },
+}
+
+impl fmt::Display for Rvalue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Rvalue::Use(id) => write!(f, "_{}", id.0),
+            Rvalue::Const(value) => write!(f, "const {value}"),
+            Rvalue::Binary {
+                op,
+                lhs,
+                rhs,
+                checked,
+                ..
+            } => {
+                if *checked {
+                    write!(f, "checked {} _{}, _{}", op.symbol(), lhs.0, rhs.0)
+                } else {
+                    write!(f, "{} _{}, _{}", op.symbol(), lhs.0, rhs.0)
+                }
+            }
+            Rvalue::Unary { op, operand, .. } => {
+                let sym = match op {
+                    UnOp::Neg => "-",
+                    UnOp::Not => "!",
+                };
+                write!(f, "{sym}_{}", operand.0)
+            }
+            Rvalue::Cast { operand, ty } => write!(f, "cast _{} as {ty}", operand.0),
+            Rvalue::Ref { place, mutable } => {
+                if *mutable {
+                    write!(f, "&mut {place}")
+                } else {
+                    write!(f, "&{place}")
+                }
+            }
+            Rvalue::Deref(place) => write!(f, "{place}"),
+            Rvalue::Field { place, index } => write!(f, "{place}.{index}"),
+            Rvalue::Index { place, index } => write!(f, "{place}[_{}]", index.0),
+            Rvalue::Len(place) => write!(f, "len {place}"),
+            Rvalue::MakeSlice { place, .. } => write!(f, "slice {place}"),
+            Rvalue::EnumTag(value) => write!(f, "tag _{}", value.0),
+            Rvalue::EnumPayload {
+                value,
+                variant,
+                index,
+            } => {
+                write!(f, "payload _{}.{variant}.{index}", value.0)
+            }
+            Rvalue::Call { callee, args, .. } => {
+                write!(f, "call {callee}(")?;
+                for (index, arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "_{}", arg.0)?;
+                }
+                write!(f, ")")
+            }
+            Rvalue::Tuple(elems) => {
+                write!(f, "tuple(")?;
+                for (index, elem) in elems.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "_{}", elem.0)?;
+                }
+                write!(f, ")")
+            }
+            Rvalue::Array(elems) => {
+                write!(f, "array[")?;
+                for (index, elem) in elems.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "_{}", elem.0)?;
+                }
+                write!(f, "]")
+            }
+            Rvalue::Struct { adt, fields, .. } => {
+                write!(f, "struct {}(", adt.0)?;
+                for (index, field) in fields.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "_{}", field.0)?;
+                }
+                write!(f, ")")
+            }
+            Rvalue::Variant {
+                adt,
+                variant,
+                fields,
+                ..
+            } => {
+                write!(f, "variant {}.{}(", adt.0, variant)?;
+                for (index, field) in fields.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "_{}", field.0)?;
+                }
+                write!(f, ")")
+            }
+            Rvalue::Range {
+                start,
+                end,
+                inclusive,
+                ..
+            } => {
+                write!(
+                    f,
+                    "range _{}{} _{}",
+                    start.0,
+                    if *inclusive { "..=" } else { ".." },
+                    end.0
+                )
+            }
+        }
+    }
+}

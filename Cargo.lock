@@ -15,6 +15,11 @@ version = "0.1.0"
 [[package]]
 name = "zyl-borrow"
 version = "0.1.0"
+dependencies = [
+ "zyl-common",
+ "zyl-mir",
+ "zyl-sema",
+]
 
 [[package]]
 name = "zyl-cache"
@@ -23,6 +28,11 @@ version = "0.1.0"
 [[package]]
 name = "zyl-codegen"
 version = "0.1.0"
+dependencies = [
+ "zyl-common",
+ "zyl-mir",
+ "zyl-sema",
+]
 
 [[package]]
 name = "zyl-common"
@@ -35,9 +45,12 @@ dependencies = [
 name = "zyl-driver"
 version = "0.1.0"
 dependencies = [
+ "zyl-borrow",
  "zyl-codegen",
  "zyl-common",
  "zyl-fmt",
+ "zyl-interp",
+ "zyl-mir",
  "zyl-parser",
  "zyl-sema",
 ]
@@ -58,6 +71,11 @@ version = "0.1.0"
 [[package]]
 name = "zyl-interp"
 version = "0.1.0"
+dependencies = [
+ "zyl-common",
+ "zyl-mir",
+ "zyl-sema",
+]
 
 [[package]]
 name = "zyl-lexer"
@@ -77,6 +95,12 @@ version = "0.1.0"
 [[package]]
 name = "zyl-mir"
 version = "0.1.0"
+dependencies = [
+ "zyl-common",
+ "zyl-lexer",
+ "zyl-parser",
+ "zyl-sema",
+]
 
 [[package]]
 name = "zyl-parser"

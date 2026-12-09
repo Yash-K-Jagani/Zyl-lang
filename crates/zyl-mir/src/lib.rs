@@ -1,1 +1,22 @@
-//! zyl-mir.
+//! zyl-mir: a typed CFG lowering of checked HIR.
+//!
+//! MIR is the contract between semantics and execution: explicit types,
+//! explicit places, no implicit temporaries. The interpreter executes it
+//! directly; LLVM codegen lowers it block by block. A textual form
+//! (`print`) exists for tests and debugging only — it is not user syntax.
+
+pub mod block;
+pub mod lower;
+pub mod place;
+pub mod print;
+pub mod rvalue;
+pub mod ty;
+
+pub use block::{
+    AdtDef, AdtKind, BasicBlock, BlockId, FieldDef, Function, Param, ParamKind, Program, Stmt,
+    Terminator, VariantDef,
+};
+pub use lower::lower_graph;
+pub use place::{LocalDef, LocalId, Place};
+pub use rvalue::{BinOp, Callee, Constant, Rvalue, UnOp};
+pub use ty::{MirTy, PayloadTy};

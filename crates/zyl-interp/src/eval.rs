@@ -1,0 +1,1043 @@
+//! MIR execution. This is a test oracle: it checks bounds and overflow
+//! exactly where codegen must, and any disagreement with LLVM is a codegen
+//! bug until proven otherwise.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use zyl_common::Span;
+use zyl_mir::{
+    BinOp, Callee, Constant, LocalId, MirTy, Place, Program, Rvalue, Stmt, Terminator, UnOp,
+};
+use zyl_sema::ty::AdtId;
+
+use crate::value::{Value, default_value};
+
+#[derive(Clone, Debug)]
+pub struct Panic {
+    pub message: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Outcome {
+    pub stdout: String,
+    pub exit_code: i32,
+    pub panic: Option<Panic>,
+}
+
+enum Flow {
+    Continue,
+}
+
+pub struct Interpreter<'p> {
+    program: &'p Program,
+    input: Vec<u8>,
+    input_pos: usize,
+    output: String,
+    steps: u64,
+    step_limit: u64,
+}
+
+const DEFAULT_STEP_LIMIT: u64 = 100_000_000;
+
+impl<'p> Interpreter<'p> {
+    pub fn new(program: &'p Program, input: &[u8]) -> Self {
+        Self {
+            program,
+            input: input.to_vec(),
+            input_pos: 0,
+            output: String::new(),
+            steps: 0,
+            step_limit: DEFAULT_STEP_LIMIT,
+        }
+    }
+
+    pub fn run_entry(&mut self) -> Outcome {
+        let Some(entry) = self.program.entry else {
+            return Outcome {
+                stdout: self.output.clone(),
+                exit_code: 3,
+                panic: Some(Panic {
+                    message: "no `main` function".to_string(),
+                    span: Span::default(),
+                }),
+            };
+        };
+        match self.call_function(entry, Vec::new(), Span::default()) {
+            Ok(value) => {
+                let exit_code = self.entry_exit_code(&value);
+                Outcome {
+                    stdout: self.output.clone(),
+                    exit_code,
+                    panic: None,
+                }
+            }
+            Err(panic) => Outcome {
+                stdout: self.output.clone(),
+                exit_code: 1,
+                panic: Some(panic),
+            },
+        }
+    }
+
+    fn entry_exit_code(&mut self, value: &Value) -> i32 {
+        if let Value::Enum {
+            variant, fields, ..
+        } = value
+            && *variant == 1
+            && let Some(err) = fields.borrow().first().cloned()
+        {
+            match &err {
+                Value::Int(bits) => {
+                    let signed = sign_extend(*bits, 64);
+                    self.output.push_str(&signed.to_string());
+                }
+                Value::Str(text) => self.output.push_str(text),
+                _ => self.output.push_str(&format_value(self.program, &err)),
+            }
+            1
+        } else {
+            0
+        }
+    }
+
+    fn tick(&mut self, span: Span) -> Result<(), Panic> {
+        self.steps += 1;
+        if self.steps > self.step_limit {
+            return Err(Panic {
+                message: "step limit exceeded".to_string(),
+                span,
+            });
+        }
+        Ok(())
+    }
+
+    fn call_function(
+        &mut self,
+        index: usize,
+        args: Vec<Value>,
+        span: Span,
+    ) -> Result<Value, Panic> {
+        let func = &self.program.functions[index];
+        let mut locals: Vec<Value> = func
+            .locals
+            .iter()
+            .map(|local| default_value(self.program, &local.ty, 0))
+            .collect();
+        for (param, arg) in func.params.iter().zip(args.iter()) {
+            if let Some(slot) = locals.get_mut(param.local.0 as usize) {
+                *slot = arg.clone();
+            }
+        }
+        let mut block_id = func.entry;
+        loop {
+            let block = func.block(block_id).clone();
+            for stmt in &block.stmts {
+                self.tick(stmt_span(stmt))?;
+                self.exec_stmt(func, &mut locals, stmt)?;
+            }
+            block_id = match block.terminator.clone() {
+                Some(Terminator::Goto(target)) => target,
+                Some(Terminator::Switch {
+                    value,
+                    cases,
+                    default,
+                }) => {
+                    let key = switch_key(func, &locals, &value);
+                    cases
+                        .iter()
+                        .find(|(case, _)| *case == key)
+                        .map(|(_, target)| *target)
+                        .unwrap_or(default)
+                }
+                Some(Terminator::Return(Some(local))) => {
+                    return Ok(locals[local.0 as usize].clone());
+                }
+                Some(Terminator::Return(None)) => return Ok(Value::Unit),
+                Some(Terminator::Unreachable) | None => {
+                    return Err(Panic {
+                        message: "execution reached unreachable code".to_string(),
+                        span,
+                    });
+                }
+            };
+        }
+    }
+
+    fn exec_stmt(
+        &mut self,
+        func: &zyl_mir::Function,
+        locals: &mut [Value],
+        stmt: &Stmt,
+    ) -> Result<Flow, Panic> {
+        match stmt {
+            Stmt::Nop { .. } => Ok(Flow::Continue),
+            Stmt::Drop { place, span } => {
+                let value = self.get_place(func, locals, place, *span)?;
+                let adt = match &value {
+                    Value::Struct { adt, .. } | Value::Enum { adt, .. } => Some(*adt),
+                    Value::Ref(cell) => match &*cell.borrow() {
+                        Value::Struct { adt, .. } | Value::Enum { adt, .. } => Some(*adt),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(adt) = adt
+                    && let Some(drop_fn) = self
+                        .program
+                        .functions
+                        .iter()
+                        .position(|f| f.self_adt == Some(adt) && f.name == "drop")
+                {
+                    self.call_function(drop_fn, vec![value], *span)?;
+                }
+                self.set_place(func, locals, place, Value::Unit, *span)?;
+                Ok(Flow::Continue)
+            }
+            Stmt::Assign { place, value, span } => {
+                let computed = self.eval_rvalue(func, locals, value, *span)?;
+                self.set_place(func, locals, place, computed, *span)?;
+                Ok(Flow::Continue)
+            }
+        }
+    }
+
+    fn eval_rvalue(
+        &mut self,
+        func: &zyl_mir::Function,
+        locals: &mut [Value],
+        rvalue: &Rvalue,
+        span: Span,
+    ) -> Result<Value, Panic> {
+        Ok(match rvalue {
+            Rvalue::Use(id) => locals[id.0 as usize].clone(),
+            Rvalue::Const(constant) => const_value(constant),
+            Rvalue::Binary {
+                op,
+                lhs,
+                rhs,
+                checked,
+                ty,
+            } => {
+                let l = locals[lhs.0 as usize].clone();
+                let r = locals[rhs.0 as usize].clone();
+                self.eval_binary(func, *op, &l, &r, lhs, *checked, ty, span)?
+            }
+            Rvalue::Unary { op, operand, ty } => {
+                let value = locals[operand.0 as usize].clone();
+                self.eval_unary(*op, &value, ty, span)?
+            }
+            Rvalue::Cast { operand, ty } => {
+                let value = locals[operand.0 as usize].clone();
+                let from_ty = func.local_ty(*operand);
+                cast_value(&value, &from_ty, ty, span)?
+            }
+            Rvalue::Ref { place, .. } => {
+                let value = self.get_place(func, locals, place, span)?;
+                Value::Ref(Rc::new(RefCell::new(value)))
+            }
+            Rvalue::Deref(place) => self.get_place(func, locals, place, span)?,
+            Rvalue::Field { place, index } => {
+                let value = self.get_place(func, locals, place, span)?;
+                field_value(&value, *index, span)?
+            }
+            Rvalue::Index { place, index } => {
+                let base = self.get_place(func, locals, place, span)?;
+                let at = locals[index.0 as usize].clone();
+                index_value(&base, &at, span)?
+            }
+            Rvalue::MakeSlice { place, .. } => {
+                let value = self.get_place(func, locals, place, span)?;
+                match value {
+                    Value::Array(data) => {
+                        let len = data.borrow().len();
+                        Value::Slice {
+                            data,
+                            start: 0,
+                            len,
+                        }
+                    }
+                    Value::Ref(cell) => match &*cell.borrow() {
+                        Value::Array(data) => {
+                            let data = data.clone();
+                            let len = data.borrow().len();
+                            Value::Slice {
+                                data,
+                                start: 0,
+                                len,
+                            }
+                        }
+                        _ => Value::Unit,
+                    },
+                    _ => Value::Unit,
+                }
+            }
+            Rvalue::Len(place) => {
+                let value = self.get_place(func, locals, place, span)?;
+                let value = match &value {
+                    Value::Ref(cell) => cell.borrow().clone(),
+                    other => other.clone(),
+                };
+                match value.len() {
+                    Some(len) => Value::Int(len as u128),
+                    None => {
+                        return Err(Panic {
+                            message: format!("value of kind `{}` has no length", value.kind_name()),
+                            span,
+                        });
+                    }
+                }
+            }
+            Rvalue::EnumTag(value) => match &locals[value.0 as usize] {
+                Value::Enum { variant, .. } => Value::Int(*variant as u128),
+                _ => Value::Int(0),
+            },
+            Rvalue::EnumPayload { value, index, .. } => match &locals[value.0 as usize] {
+                Value::Enum { fields, .. } => {
+                    fields.borrow().get(*index).cloned().unwrap_or(Value::Unit)
+                }
+                _ => Value::Unit,
+            },
+            Rvalue::Call { callee, args, ty } => {
+                let arg_values: Vec<Value> = args
+                    .iter()
+                    .map(|arg| locals[arg.0 as usize].clone())
+                    .collect();
+                self.eval_call(func, callee, &arg_values, args, ty, span)?
+            }
+            Rvalue::Tuple(elems) => Value::Tuple(Rc::new(RefCell::new(
+                elems
+                    .iter()
+                    .map(|id| locals[id.0 as usize].clone())
+                    .collect(),
+            ))),
+            Rvalue::Array(elems) => Value::Array(Rc::new(RefCell::new(
+                elems
+                    .iter()
+                    .map(|id| locals[id.0 as usize].clone())
+                    .collect(),
+            ))),
+            Rvalue::Struct { adt, fields, .. } => Value::Struct {
+                adt: *adt,
+                fields: Rc::new(RefCell::new(
+                    fields
+                        .iter()
+                        .map(|id| locals[id.0 as usize].clone())
+                        .collect(),
+                )),
+            },
+            Rvalue::Variant {
+                adt,
+                variant,
+                fields,
+                ..
+            } => Value::Enum {
+                adt: *adt,
+                variant: *variant,
+                fields: Rc::new(RefCell::new(
+                    fields
+                        .iter()
+                        .map(|id| locals[id.0 as usize].clone())
+                        .collect(),
+                )),
+            },
+            Rvalue::Range {
+                start,
+                end,
+                inclusive,
+                elem,
+            } => {
+                let start_bits = int_bits(&locals[start.0 as usize]);
+                let end_bits = int_bits(&locals[end.0 as usize]);
+                Value::Range {
+                    start: start_bits,
+                    end: end_bits,
+                    inclusive: *inclusive,
+                    elem: elem.clone(),
+                }
+            }
+        })
+    }
+
+    fn eval_call(
+        &mut self,
+        func: &zyl_mir::Function,
+        callee: &Callee,
+        args: &[Value],
+        arg_locals: &[LocalId],
+        ty: &MirTy,
+        span: Span,
+    ) -> Result<Value, Panic> {
+        match callee {
+            Callee::Fn(index) => self.call_function(*index, args.to_vec(), span),
+            Callee::Local(_) => Err(Panic {
+                message: "closures are not executed by the interpreter yet".to_string(),
+                span,
+            }),
+            Callee::Print => {
+                if let Some(arg) = args.first() {
+                    let arg_ty = arg_locals
+                        .first()
+                        .map(|id| func.local_ty(*id))
+                        .unwrap_or(MirTy::Error);
+                    self.output.push_str(&format_value_typed(arg, &arg_ty));
+                }
+                Ok(Value::Unit)
+            }
+            Callee::ReadInts => {
+                let rest = self.take_input();
+                let text = String::from_utf8_lossy(&rest);
+                let values: Vec<Value> = text
+                    .split_whitespace()
+                    .filter_map(|token| token.parse::<i64>().ok())
+                    .map(|value| Value::Int(value as u128))
+                    .collect();
+                Ok(Value::Array(Rc::new(RefCell::new(values))))
+            }
+            Callee::ReadBytes => {
+                let rest = self.take_input();
+                let values: Vec<Value> = rest
+                    .into_iter()
+                    .map(|byte| Value::Int(byte as u128))
+                    .collect();
+                Ok(Value::Array(Rc::new(RefCell::new(values))))
+            }
+            Callee::ReadText => {
+                let rest = self.take_input();
+                Ok(Value::Str(String::from_utf8_lossy(&rest).into_owned()))
+            }
+        }
+        .inspect(|_value| {
+            let _ = ty;
+        })
+    }
+
+    fn take_input(&mut self) -> Vec<u8> {
+        let rest = self.input[self.input_pos..].to_vec();
+        self.input_pos = self.input.len();
+        rest
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_binary(
+        &self,
+        _func: &zyl_mir::Function,
+        op: BinOp,
+        lhs: &Value,
+        rhs: &Value,
+        lhs_local: &LocalId,
+        checked: bool,
+        ty: &MirTy,
+        span: Span,
+    ) -> Result<Value, Panic> {
+        let _ = lhs_local;
+        // Floats first.
+        if let (Value::Float(a), Value::Float(b)) = (lhs, rhs) {
+            return Ok(match op {
+                BinOp::Add => Value::Float(a + b),
+                BinOp::Sub => Value::Float(a - b),
+                BinOp::Mul => Value::Float(a * b),
+                BinOp::Div => Value::Float(a / b),
+                BinOp::Rem => Value::Float(a % b),
+                BinOp::Eq => Value::Bool(a == b),
+                BinOp::Ne => Value::Bool(a != b),
+                BinOp::Lt => Value::Bool(a < b),
+                BinOp::Le => Value::Bool(a <= b),
+                BinOp::Gt => Value::Bool(a > b),
+                BinOp::Ge => Value::Bool(a >= b),
+                _ => Value::Float(0.0),
+            });
+        }
+        if let (Value::Bool(a), Value::Bool(b)) = (lhs, rhs) {
+            return Ok(match op {
+                BinOp::Eq => Value::Bool(a == b),
+                BinOp::Ne => Value::Bool(a != b),
+                _ => Value::Bool(false),
+            });
+        }
+        if let (Value::Str(a), Value::Str(b)) = (lhs, rhs) {
+            return Ok(match op {
+                BinOp::Eq => Value::Bool(a == b),
+                BinOp::Ne => Value::Bool(a != b),
+                _ => Value::Bool(false),
+            });
+        }
+        let a_bits = int_bits(lhs);
+        let b_bits = int_bits(rhs);
+        let bits = ty.bits().max(1);
+        let mask = mask_for(bits);
+        let wrap = |value: u128| Value::Int(value & mask);
+        let overflow = |op_name: &str| Panic {
+            message: format!("integer overflow in `{op_name}`"),
+            span,
+        };
+        if ty.is_signed() {
+            let a = sign_extend(a_bits, bits);
+            let b = sign_extend(b_bits, bits);
+            let (min, max) = ty.int_range().expect("signed range");
+            let check = |value: i128, op_name: &str| -> Result<Value, Panic> {
+                if checked && (value < min || value > max as i128) {
+                    Err(overflow(op_name))
+                } else {
+                    Ok(Value::Int(value as u128 & mask))
+                }
+            };
+            return Ok(match op {
+                BinOp::Add => check(a + b, "+")?,
+                BinOp::Sub => check(a - b, "-")?,
+                BinOp::Mul => check(a.wrapping_mul(b), "*")?,
+                BinOp::Div => {
+                    if b == 0 {
+                        return Err(zero_panic(span, "/"));
+                    }
+                    if checked && a == min && b == -1 {
+                        return Err(overflow("/"));
+                    }
+                    Value::Int((a / b) as u128 & mask)
+                }
+                BinOp::Rem => {
+                    if b == 0 {
+                        return Err(zero_panic(span, "%"));
+                    }
+                    if checked && a == min && b == -1 {
+                        return Err(overflow("%"));
+                    }
+                    Value::Int((a % b) as u128 & mask)
+                }
+                BinOp::Shl => {
+                    if b < 0 || b >= bits as i128 {
+                        return Err(overflow("<<"));
+                    }
+                    wrap((a_bits << b) & mask)
+                }
+                BinOp::Shr => {
+                    if b < 0 || b >= bits as i128 {
+                        return Err(overflow(">>"));
+                    }
+                    Value::Int(((a >> b) as u128) & mask)
+                }
+                BinOp::BitAnd => wrap(a_bits & b_bits),
+                BinOp::BitOr => wrap(a_bits | b_bits),
+                BinOp::BitXor => wrap(a_bits ^ b_bits),
+                BinOp::Eq => Value::Bool(a == b),
+                BinOp::Ne => Value::Bool(a != b),
+                BinOp::Lt => Value::Bool(a < b),
+                BinOp::Le => Value::Bool(a <= b),
+                BinOp::Gt => Value::Bool(a > b),
+                BinOp::Ge => Value::Bool(a >= b),
+            });
+        }
+        // Unsigned (including char).
+        let (_min, max) = ty.int_range().unwrap_or((0, u128::MAX));
+        let check = |value: u128, op_name: &str| -> Result<Value, Panic> {
+            if checked && value > max {
+                Err(overflow(op_name))
+            } else {
+                Ok(Value::Int(value & mask))
+            }
+        };
+        Ok(match op {
+            BinOp::Add => check(a_bits.wrapping_add(b_bits) & mask, "+")?,
+            BinOp::Sub => {
+                if checked && a_bits < b_bits {
+                    return Err(overflow("-"));
+                }
+                wrap(a_bits.wrapping_sub(b_bits))
+            }
+            BinOp::Mul => check(a_bits.wrapping_mul(b_bits) & mask, "*")?,
+            BinOp::Div => {
+                if b_bits == 0 {
+                    return Err(zero_panic(span, "/"));
+                }
+                wrap(a_bits / b_bits)
+            }
+            BinOp::Rem => {
+                if b_bits == 0 {
+                    return Err(zero_panic(span, "%"));
+                }
+                wrap(a_bits % b_bits)
+            }
+            BinOp::Shl => {
+                if b_bits >= bits as u128 {
+                    return Err(overflow("<<"));
+                }
+                wrap(a_bits << b_bits)
+            }
+            BinOp::Shr => {
+                if b_bits >= bits as u128 {
+                    return Err(overflow(">>"));
+                }
+                wrap(a_bits >> b_bits)
+            }
+            BinOp::BitAnd => wrap(a_bits & b_bits),
+            BinOp::BitOr => wrap(a_bits | b_bits),
+            BinOp::BitXor => wrap(a_bits ^ b_bits),
+            BinOp::Eq => Value::Bool(a_bits == b_bits),
+            BinOp::Ne => Value::Bool(a_bits != b_bits),
+            BinOp::Lt => Value::Bool(a_bits < b_bits),
+            BinOp::Le => Value::Bool(a_bits <= b_bits),
+            BinOp::Gt => Value::Bool(a_bits > b_bits),
+            BinOp::Ge => Value::Bool(a_bits >= b_bits),
+        })
+    }
+
+    fn eval_unary(&self, op: UnOp, value: &Value, ty: &MirTy, span: Span) -> Result<Value, Panic> {
+        match op {
+            UnOp::Neg => {
+                if let Value::Float(f) = value {
+                    return Ok(Value::Float(-f));
+                }
+                let bits = ty.bits().max(1);
+                let mask = mask_for(bits);
+                if ty.is_signed() {
+                    let current = sign_extend(int_bits(value), bits);
+                    let (min, _) = ty.int_range().expect("signed");
+                    if current == min {
+                        return Err(Panic {
+                            message: "integer overflow in unary `-`".to_string(),
+                            span,
+                        });
+                    }
+                    Ok(Value::Int((-current) as u128 & mask))
+                } else {
+                    Ok(Value::Int((0u128).wrapping_sub(int_bits(value)) & mask))
+                }
+            }
+            UnOp::Not => match value {
+                Value::Bool(b) => Ok(Value::Bool(!b)),
+                Value::Int(bits_value) => {
+                    let bits = ty.bits().max(1);
+                    Ok(Value::Int((!bits_value) & mask_for(bits)))
+                }
+                _ => Ok(Value::Unit),
+            },
+        }
+    }
+
+    fn get_place(
+        &self,
+        _func: &zyl_mir::Function,
+        locals: &[Value],
+        place: &Place,
+        span: Span,
+    ) -> Result<Value, Panic> {
+        match place {
+            Place::Local(id) => Ok(locals[id.0 as usize].clone()),
+            Place::Deref(base) => match self.get_place(_func, locals, base, span)? {
+                Value::Ref(cell) => Ok(cell.borrow().clone()),
+                other => Ok(other),
+            },
+            Place::Field(base, index) => {
+                let value = self.get_place(_func, locals, base, span)?;
+                field_value(&value, *index, span)
+            }
+            Place::Index(base, index) => {
+                let value = self.get_place(_func, locals, base, span)?;
+                let at = locals[index.0 as usize].clone();
+                index_value(&value, &at, span)
+            }
+        }
+    }
+
+    fn set_place(
+        &self,
+        func: &zyl_mir::Function,
+        locals: &mut [Value],
+        place: &Place,
+        value: Value,
+        span: Span,
+    ) -> Result<(), Panic> {
+        match place {
+            Place::Local(id) => {
+                locals[id.0 as usize] = value;
+                Ok(())
+            }
+            Place::Deref(base) => {
+                let target = self.get_place(func, locals, base, span)?;
+                match target {
+                    Value::Ref(cell) => {
+                        *cell.borrow_mut() = value;
+                        Ok(())
+                    }
+                    _ => Err(Panic {
+                        message: "assignment through a non-reference".to_string(),
+                        span,
+                    }),
+                }
+            }
+            Place::Field(base, index) => {
+                let target = self.get_place(func, locals, base, span)?;
+                set_field(&target, *index, value, span)
+            }
+            Place::Index(base, index) => {
+                let target = self.get_place(func, locals, base, span)?;
+                let at = locals[index.0 as usize].clone();
+                set_index(&target, &at, value, span)
+            }
+        }
+    }
+}
+
+fn stmt_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::Assign { span, .. } | Stmt::Drop { span, .. } | Stmt::Nop { span } => *span,
+    }
+}
+
+fn switch_key(func: &zyl_mir::Function, locals: &[Value], value: &LocalId) -> i128 {
+    let local_value = &locals[value.0 as usize];
+    match local_value {
+        Value::Bool(b) => i128::from(*b),
+        Value::Char(ch) => *ch as i128,
+        Value::Int(bits) => {
+            let ty = func.local_ty(*value);
+            if ty.is_signed() {
+                sign_extend(*bits, ty.bits().max(1))
+            } else {
+                *bits as i128
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn const_value(constant: &Constant) -> Value {
+    match constant {
+        Constant::Bool(value) => Value::Bool(*value),
+        Constant::Int { value, .. } => Value::Int(*value),
+        Constant::Float(value) => Value::Float(*value),
+        Constant::Char(value) => Value::Char(*value),
+        Constant::Str(value) => Value::Str(value.clone()),
+        Constant::Unit => Value::Unit,
+    }
+}
+
+fn int_bits(value: &Value) -> u128 {
+    match value {
+        Value::Int(bits) => *bits,
+        Value::Bool(b) => u128::from(*b),
+        Value::Char(ch) => *ch as u128,
+        _ => 0,
+    }
+}
+
+pub fn sign_extend(bits: u128, width: u32) -> i128 {
+    if width >= 128 {
+        return bits as i128;
+    }
+    let shift = 128 - width;
+    ((bits << shift) as i128) >> shift
+}
+
+fn mask_for(bits: u32) -> u128 {
+    if bits >= 128 {
+        u128::MAX
+    } else if bits == 0 {
+        0
+    } else {
+        (1u128 << bits) - 1
+    }
+}
+
+fn zero_panic(span: Span, op: &str) -> Panic {
+    Panic {
+        message: format!("division by zero in `{op}`"),
+        span,
+    }
+}
+
+fn field_value(value: &Value, index: usize, span: Span) -> Result<Value, Panic> {
+    let fields = match value {
+        Value::Struct { fields, .. } | Value::Enum { fields, .. } => fields.borrow(),
+        Value::Tuple(fields) => fields.borrow(),
+        Value::Ref(cell) => {
+            let inner = cell.borrow().clone();
+            return field_value(&inner, index, span);
+        }
+        _ => {
+            return Err(Panic {
+                message: format!("value of kind `{}` has no fields", value.kind_name()),
+                span,
+            });
+        }
+    };
+    fields.get(index).cloned().ok_or(Panic {
+        message: "field index out of range".to_string(),
+        span,
+    })
+}
+
+fn set_field(target: &Value, index: usize, value: Value, span: Span) -> Result<(), Panic> {
+    match target {
+        Value::Struct { fields, .. } | Value::Tuple(fields) => {
+            let mut fields = fields.borrow_mut();
+            match fields.get_mut(index) {
+                Some(slot) => {
+                    *slot = value;
+                    Ok(())
+                }
+                None => Err(Panic {
+                    message: "field index out of range".to_string(),
+                    span,
+                }),
+            }
+        }
+        Value::Ref(cell) => {
+            let inner = cell.borrow().clone();
+            set_field(&inner, index, value, span)
+        }
+        _ => Err(Panic {
+            message: format!("value of kind `{}` has no fields", target.kind_name()),
+            span,
+        }),
+    }
+}
+
+fn index_value(base: &Value, at: &Value, span: Span) -> Result<Value, Panic> {
+    let index = int_bits(at) as usize;
+    let out_of_bounds = |len: usize| Panic {
+        message: format!("index out of bounds: index {index}, length {len}"),
+        span,
+    };
+    match base {
+        Value::Array(data) => {
+            let data = data.borrow();
+            data.get(index)
+                .cloned()
+                .ok_or_else(|| out_of_bounds(data.len()))
+        }
+        Value::Slice { data, start, len } => {
+            if index >= *len {
+                return Err(out_of_bounds(*len));
+            }
+            Ok(data.borrow()[start + index].clone())
+        }
+        Value::Str(text) => {
+            let bytes = text.as_bytes();
+            bytes
+                .get(index)
+                .map(|byte| Value::Int(*byte as u128))
+                .ok_or_else(|| out_of_bounds(bytes.len()))
+        }
+        Value::Ref(cell) => {
+            let inner = cell.borrow().clone();
+            index_value(&inner, at, span)
+        }
+        _ => Err(Panic {
+            message: format!("value of kind `{}` cannot be indexed", base.kind_name()),
+            span,
+        }),
+    }
+}
+
+fn set_index(target: &Value, at: &Value, value: Value, span: Span) -> Result<(), Panic> {
+    let index = int_bits(at) as usize;
+    match target {
+        Value::Array(data) => {
+            let mut data = data.borrow_mut();
+            if index >= data.len() {
+                return Err(Panic {
+                    message: format!("index out of bounds: index {index}, length {}", data.len()),
+                    span,
+                });
+            }
+            data[index] = value;
+            Ok(())
+        }
+        Value::Slice { data, start, len } => {
+            if index >= *len {
+                return Err(Panic {
+                    message: format!("index out of bounds: index {index}, length {len}"),
+                    span,
+                });
+            }
+            data.borrow_mut()[start + index] = value;
+            Ok(())
+        }
+        Value::Ref(cell) => {
+            let inner = cell.borrow().clone();
+            set_index(&inner, at, value, span)
+        }
+        _ => Err(Panic {
+            message: format!("value of kind `{}` cannot be indexed", target.kind_name()),
+            span,
+        }),
+    }
+}
+
+fn cast_value(value: &Value, from_ty: &MirTy, to_ty: &MirTy, span: Span) -> Result<Value, Panic> {
+    if matches!(to_ty, MirTy::Bool) {
+        return Ok(match value {
+            Value::Bool(b) => Value::Bool(*b),
+            _ => Value::Bool(false),
+        });
+    }
+    if to_ty.is_float() {
+        return Ok(Value::Float(match value {
+            Value::Float(f) => *f,
+            Value::Int(bits) => {
+                if from_ty.is_signed() {
+                    sign_extend(*bits, from_ty.bits().max(1)) as f64
+                } else {
+                    *bits as f64
+                }
+            }
+            Value::Bool(b) => f64::from(*b),
+            Value::Char(ch) => *ch as u32 as f64,
+            _ => 0.0,
+        }));
+    }
+    if matches!(to_ty, MirTy::Char) {
+        let code = match value {
+            Value::Int(bits) => *bits as u32,
+            Value::Char(ch) => *ch as u32,
+            _ => 0,
+        };
+        return match char::from_u32(code) {
+            Some(ch) => Ok(Value::Char(ch)),
+            None => Err(Panic {
+                message: "invalid char in cast".to_string(),
+                span,
+            }),
+        };
+    }
+    if to_ty.is_integral() || matches!(to_ty, MirTy::Bool) {
+        let bits = match value {
+            Value::Float(f) => {
+                if to_ty.is_signed() {
+                    let (min, max) = to_ty.int_range().expect("range");
+                    let clamped = f.clamp(min as f64, max as f64);
+                    clamped as i128 as u128
+                } else {
+                    let (_, max) = to_ty.int_range().expect("range");
+                    f.clamp(0.0, max as f64) as u128
+                }
+            }
+            Value::Bool(b) => u128::from(*b),
+            Value::Char(ch) => *ch as u128,
+            Value::Int(bits) => {
+                if from_ty.is_signed() {
+                    sign_extend(*bits, from_ty.bits().max(1)) as u128
+                } else {
+                    *bits
+                }
+            }
+            _ => 0,
+        };
+        return Ok(Value::Int(bits & mask_for(to_ty.bits().max(1))));
+    }
+    Ok(value.clone())
+}
+
+pub fn format_value(program: &Program, value: &Value) -> String {
+    match value {
+        Value::Unit => "()".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(bits) => bits.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Char(ch) => ch.to_string(),
+        Value::Str(text) => text.clone(),
+        Value::Ref(cell) => format_value(program, &cell.borrow().clone()),
+        Value::Array(data) => {
+            let parts: Vec<String> = data
+                .borrow()
+                .iter()
+                .map(|v| format_value(program, v))
+                .collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Value::Slice { data, start, len } => {
+            let borrowed = data.borrow();
+            let parts: Vec<String> = borrowed[*start..*start + *len]
+                .iter()
+                .map(|v| format_value(program, v))
+                .collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Value::Struct { adt, fields } => {
+            let name = program
+                .adt(*adt)
+                .map(|def| def.name.as_str())
+                .unwrap_or("?");
+            let parts: Vec<String> = fields
+                .borrow()
+                .iter()
+                .map(|v| format_value(program, v))
+                .collect();
+            format!("{name}({})", parts.join(", "))
+        }
+        Value::Tuple(fields) => {
+            let parts: Vec<String> = fields
+                .borrow()
+                .iter()
+                .map(|v| format_value(program, v))
+                .collect();
+            format!("({})", parts.join(", "))
+        }
+        Value::Enum {
+            adt,
+            variant,
+            fields,
+        } => {
+            let name = program
+                .adt(*adt)
+                .and_then(|def| def.variants.get(*variant))
+                .map(|variant| variant.name.as_str())
+                .unwrap_or("?");
+            let parts: Vec<String> = fields
+                .borrow()
+                .iter()
+                .map(|v| format_value(program, v))
+                .collect();
+            if parts.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name}({})", parts.join(", "))
+            }
+        }
+        Value::Range {
+            start,
+            end,
+            inclusive,
+            elem,
+        } => {
+            format!("{start}..{end} (elem {elem}, incl={inclusive})")
+        }
+    }
+}
+
+fn format_value_typed(value: &Value, ty: &MirTy) -> String {
+    match value {
+        Value::Int(bits) => {
+            if ty.is_signed() {
+                sign_extend(*bits, ty.bits().max(1)).to_string()
+            } else {
+                bits.to_string()
+            }
+        }
+        Value::Ref(cell) => format_value_typed(&cell.borrow().clone(), ty.deref_ref()),
+        _ => format_value_untyped(value),
+    }
+}
+
+fn format_value_untyped(value: &Value) -> String {
+    match value {
+        Value::Unit => "()".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(bits) => bits.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Char(ch) => ch.to_string(),
+        Value::Str(text) => text.clone(),
+        Value::Ref(cell) => format_value_untyped(&cell.borrow().clone()),
+        _ => value.kind_name().to_string(),
+    }
+}
+
+pub fn adt_id_of(value: &Value) -> Option<AdtId> {
+    match value {
+        Value::Struct { adt, .. } | Value::Enum { adt, .. } => Some(*adt),
+        Value::Ref(cell) => adt_id_of(&cell.borrow().clone()),
+        _ => None,
+    }
+}

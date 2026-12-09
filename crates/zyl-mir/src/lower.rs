@@ -1,0 +1,3590 @@
+//! HIR (checked syntax tree) → MIR lowering.
+//!
+//! Lowering consumes the retained [`zyl_sema::check::Checked`] state, so
+//! signatures and ADT definitions come from semantics, never recomputed.
+//! Programs with errors never reach here: `lower_graph` refuses them.
+
+use std::collections::HashMap;
+
+use zyl_common::{Diagnostic, Span};
+use zyl_lexer::{Keyword, TokenKind};
+use zyl_parser::{Element, NodeId, NodeKind};
+use zyl_sema::check::{AdtKind as SemaAdtKind, Checker, PayloadTy as SemaPayload};
+use zyl_sema::intern::TyId;
+use zyl_sema::module::{ModuleGraph, ModuleId};
+use zyl_sema::resolve::Resolved;
+use zyl_sema::syntax;
+use zyl_sema::ty::{AdtId, Ty as SemaTy};
+
+use crate::block::{
+    AdtDef, AdtKind, BasicBlock, BlockId, FieldDef, Function, Param, ParamKind, Program, Stmt,
+    Terminator, VariantDef,
+};
+use crate::place::{LocalDef, LocalId, Place};
+use crate::rvalue::{BinOp, Callee, Constant, Rvalue, UnOp};
+use crate::ty::{MirTy, PayloadTy};
+
+/// Lower a checked graph to MIR. Any error diagnostic (load or semantic)
+/// aborts lowering and is returned instead.
+pub fn lower_graph(graph: &ModuleGraph) -> Result<Program, Vec<Diagnostic>> {
+    let checked = zyl_sema::check_retain(graph);
+    if checked.diagnostics.iter().any(|d| d.is_error()) {
+        return Err(checked.diagnostics);
+    }
+    let mut lowerer = Lowerer {
+        checker: checked.checker,
+        graph,
+        fn_map: HashMap::new(),
+    };
+    Ok(lowerer.lower_program())
+}
+
+struct Lowerer<'g> {
+    checker: Checker<'g>,
+    graph: &'g ModuleGraph,
+    fn_map: HashMap<usize, usize>,
+}
+
+struct LocalBinding {
+    local: LocalId,
+    ty: MirTy,
+    mutable: bool,
+}
+
+struct LoopFrame {
+    label: Option<String>,
+    header: BlockId,
+    break_block: BlockId,
+    result: Option<LocalId>,
+}
+
+struct Builder {
+    locals: Vec<LocalDef>,
+    blocks: Vec<BasicBlock>,
+    current: BlockId,
+    scopes: Vec<HashMap<String, LocalBinding>>,
+    /// Locals declared directly in each scope (for Drop insertion).
+    scope_locals: Vec<Vec<LocalId>>,
+    /// Locals moved anywhere in this function (flow-insensitive; a moved
+    /// local's Drop is skipped — leaking beats double-dropping in v1).
+    moved: std::collections::HashSet<LocalId>,
+    loops: Vec<LoopFrame>,
+    ret: MirTy,
+    self_adt: Option<AdtId>,
+    unchecked: bool,
+}
+
+fn mir_is_copy(ty: &MirTy) -> bool {
+    match ty {
+        MirTy::Bool
+        | MirTy::I8
+        | MirTy::I16
+        | MirTy::I32
+        | MirTy::Int
+        | MirTy::I128
+        | MirTy::U8
+        | MirTy::U16
+        | MirTy::U32
+        | MirTy::U64
+        | MirTy::U128
+        | MirTy::Float
+        | MirTy::F32
+        | MirTy::Char
+        | MirTy::Unit
+        | MirTy::Never
+        | MirTy::Error => true,
+        // References are pointers: there is nothing to drop, and treating
+        // them as droppable would extend loans to scope exit.
+        MirTy::Ref { .. } | MirTy::RawPtr { .. } => true,
+        MirTy::Tuple(elems) => elems.iter().all(mir_is_copy),
+        _ => false,
+    }
+}
+
+impl Builder {
+    fn new() -> Self {
+        let entry = BasicBlock {
+            id: BlockId(0),
+            stmts: Vec::new(),
+            terminator: None,
+        };
+        Self {
+            locals: Vec::new(),
+            blocks: vec![entry],
+            current: BlockId(0),
+            scopes: vec![HashMap::new()],
+            scope_locals: vec![Vec::new()],
+            moved: std::collections::HashSet::new(),
+            loops: Vec::new(),
+            ret: MirTy::Error,
+            self_adt: None,
+            unchecked: false,
+        }
+    }
+
+    fn new_local(&mut self, name: &str, ty: MirTy, mutable: bool, span: Span) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(LocalDef {
+            id,
+            name: name.to_string(),
+            ty,
+            mutable,
+            span,
+        });
+        id
+    }
+
+    fn temp(&mut self, ty: MirTy, span: Span) -> LocalId {
+        self.new_local("", ty, false, span)
+    }
+
+    fn local_ty(&self, id: LocalId) -> MirTy {
+        self.locals
+            .get(id.0 as usize)
+            .map(|local| local.ty.clone())
+            .unwrap_or(MirTy::Error)
+    }
+
+    fn set_local_ty(&mut self, id: LocalId, ty: MirTy) {
+        if let Some(local) = self.locals.get_mut(id.0 as usize)
+            && local.ty.is_error()
+        {
+            local.ty = ty;
+        }
+    }
+
+    fn new_block(&mut self) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32);
+        self.blocks.push(BasicBlock {
+            id,
+            stmts: Vec::new(),
+            terminator: None,
+        });
+        id
+    }
+
+    fn set_current(&mut self, block: BlockId) {
+        self.current = block;
+    }
+
+    fn terminated(&self) -> bool {
+        self.blocks[self.current.0 as usize].terminator.is_some()
+    }
+
+    fn ensure_live(&mut self) {
+        if self.terminated() {
+            let block = self.new_block();
+            self.current = block;
+        }
+    }
+
+    fn terminate(&mut self, terminator: Terminator) {
+        let block = &mut self.blocks[self.current.0 as usize];
+        if block.terminator.is_none() {
+            block.terminator = Some(terminator);
+        }
+    }
+
+    fn goto(&mut self, target: BlockId) {
+        if !self.terminated() {
+            self.terminate(Terminator::Goto(target));
+        }
+    }
+
+    fn emit(&mut self, place: Place, value: Rvalue, span: Span) {
+        self.ensure_live();
+        self.blocks[self.current.0 as usize]
+            .stmts
+            .push(Stmt::Assign { place, value, span });
+    }
+
+    fn assign_new(&mut self, ty: MirTy, value: Rvalue, span: Span) -> LocalId {
+        let local = self.temp(ty, span);
+        self.emit(Place::Local(local), value, span);
+        local
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+        self.scope_locals.push(Vec::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+        self.scope_locals.pop();
+    }
+
+    /// Emit Drop statements for this scope's locals, reverse order.
+    fn emit_scope_drops(&mut self) {
+        if self.terminated() {
+            return;
+        }
+        let Some(scope) = self.scope_locals.last() else {
+            return;
+        };
+        let locals: Vec<LocalId> = scope.iter().rev().copied().collect();
+        for local in locals {
+            if self.moved.contains(&local) {
+                continue;
+            }
+            let def = &self.locals[local.0 as usize];
+            if mir_is_copy(&def.ty) {
+                continue;
+            }
+            let span = def.span;
+            self.blocks[self.current.0 as usize].stmts.push(Stmt::Drop {
+                place: Place::Local(local),
+                span,
+            });
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<LocalBinding> {
+        // Clone the small descriptor out of the scope stack.
+        for scope in self.scopes.iter().rev() {
+            if let Some(binding) = scope.get(name) {
+                return Some(LocalBinding {
+                    local: binding.local,
+                    ty: binding.ty.clone(),
+                    mutable: binding.mutable,
+                });
+            }
+        }
+        None
+    }
+
+    fn bind(&mut self, name: &str, local: LocalId, ty: MirTy, mutable: bool) {
+        if name == "_" || name.is_empty() {
+            return;
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), LocalBinding { local, ty, mutable });
+        }
+        if let Some(declared) = self.scope_locals.last_mut()
+            && !declared.contains(&local)
+        {
+            declared.push(local);
+        }
+    }
+}
+
+impl<'g> Lowerer<'g> {
+    fn lower_program(&mut self) -> Program {
+        let mut program = Program {
+            adts: self.convert_adts(),
+            functions: Vec::new(),
+            entry: None,
+        };
+        // Function slots first (calls reference them by index).
+        let mut slots: Vec<Option<Function>> = Vec::new();
+        let mut fn_ids: Vec<usize> = Vec::new();
+        for index in 0..self.checker.fns.len() {
+            let (module, node) = (self.checker.fns[index].module, self.checker.fns[index].node);
+            let tree = self.checker.tree_of(module);
+            if syntax::first_child_of_kind(tree, node, NodeKind::Block).is_none() {
+                continue;
+            }
+            let mir_index = slots.len();
+            self.fn_map.insert(index, mir_index);
+            slots.push(None);
+            fn_ids.push(index);
+        }
+        for (slot_index, slot) in slots.iter_mut().enumerate() {
+            let func = self.lower_function(fn_ids[slot_index]);
+            *slot = Some(func);
+        }
+        program.functions = slots
+            .into_iter()
+            .map(|slot| slot.expect("filled"))
+            .collect();
+        program.entry = self
+            .checker
+            .fns
+            .iter()
+            .position(|def| def.name == "main" && def.module == self.graph.root && !def.is_method)
+            .and_then(|id| self.fn_map.get(&id).copied());
+        program
+    }
+
+    fn convert_adts(&mut self) -> Vec<AdtDef> {
+        let mut out = Vec::new();
+        for (index, def) in self.checker.adts.clone().iter().enumerate() {
+            let module_path: Vec<String> = def
+                .module
+                .map(|module| self.graph.module(module).path.clone())
+                .unwrap_or_default();
+            let mut fields: Vec<FieldDef> = def
+                .fields
+                .iter()
+                .map(|field| self.convert_field(field))
+                .collect();
+            if def.prelude && def.name == "Range" && fields.is_empty() {
+                fields = vec![
+                    FieldDef {
+                        name: "start".to_string(),
+                        ty: MirTy::Error,
+                        payload: Some(PayloadTy::Generic(0)),
+                    },
+                    FieldDef {
+                        name: "end".to_string(),
+                        ty: MirTy::Error,
+                        payload: Some(PayloadTy::Generic(0)),
+                    },
+                ];
+            }
+            let variants: Vec<VariantDef> = def
+                .variants
+                .iter()
+                .map(|variant| VariantDef {
+                    name: variant.name.clone(),
+                    fields: variant
+                        .fields
+                        .iter()
+                        .map(|field| self.convert_field(field))
+                        .collect(),
+                })
+                .collect();
+            out.push(AdtDef {
+                id: AdtId(index as u32),
+                name: def.name.clone(),
+                module_path,
+                kind: match def.kind {
+                    SemaAdtKind::Struct => AdtKind::Struct,
+                    SemaAdtKind::Enum => AdtKind::Enum,
+                    SemaAdtKind::Opaque => AdtKind::Opaque,
+                },
+                generic_params: def.generic_params,
+                prelude: def.prelude,
+                fields,
+                variants,
+            });
+        }
+        out
+    }
+
+    fn convert_field(&mut self, field: &zyl_sema::check::FieldDef) -> FieldDef {
+        let payload = field.payload.clone().map(|payload| match payload {
+            SemaPayload::Generic(index) => PayloadTy::Generic(index),
+            SemaPayload::Concrete(ty) => PayloadTy::Concrete(self.mir_ty(ty)),
+        });
+        FieldDef {
+            name: field.name.clone(),
+            ty: self.mir_ty(field.ty),
+            payload,
+        }
+    }
+
+    fn mir_ty(&mut self, id: TyId) -> MirTy {
+        match self.checker.interner.get(id).clone() {
+            SemaTy::Bool => MirTy::Bool,
+            SemaTy::Int => MirTy::Int,
+            SemaTy::I8 => MirTy::I8,
+            SemaTy::I16 => MirTy::I16,
+            SemaTy::I32 => MirTy::I32,
+            SemaTy::I128 => MirTy::I128,
+            SemaTy::U8 => MirTy::U8,
+            SemaTy::U16 => MirTy::U16,
+            SemaTy::U32 => MirTy::U32,
+            SemaTy::U64 => MirTy::U64,
+            SemaTy::U128 => MirTy::U128,
+            SemaTy::Float => MirTy::Float,
+            SemaTy::F32 => MirTy::F32,
+            SemaTy::Char => MirTy::Char,
+            SemaTy::Str => MirTy::Str,
+            SemaTy::String => MirTy::String,
+            SemaTy::Unit => MirTy::Unit,
+            SemaTy::Never => MirTy::Never,
+            SemaTy::Error => MirTy::Error,
+            SemaTy::Tuple(elems) => {
+                MirTy::Tuple(elems.iter().map(|elem| self.mir_ty(*elem)).collect())
+            }
+            SemaTy::Array(elem, count) => MirTy::Array(Box::new(self.mir_ty(elem)), count),
+            SemaTy::Slice(elem) => MirTy::Slice(Box::new(self.mir_ty(elem))),
+            SemaTy::Ref { mutable, inner } => MirTy::Ref {
+                mutable,
+                inner: Box::new(self.mir_ty(inner)),
+            },
+            SemaTy::RawPtr { mutable, inner } => MirTy::RawPtr {
+                mutable,
+                inner: Box::new(self.mir_ty(inner)),
+            },
+            SemaTy::Adt(adt, args) => {
+                let rendered_args: Vec<MirTy> = args.iter().map(|arg| self.mir_ty(*arg)).collect();
+                let name = self.checker.adt_name(adt).to_string();
+                MirTy::Adt {
+                    id: adt,
+                    name,
+                    args: rendered_args,
+                }
+            }
+            SemaTy::Fn(params, ret) => {
+                let rendered_params: Vec<MirTy> =
+                    params.iter().map(|param| self.mir_ty(*param)).collect();
+                MirTy::Fn(rendered_params, Box::new(self.mir_ty(ret)))
+            }
+        }
+    }
+
+    fn symbol_for(&self, fn_id: usize) -> String {
+        let def = &self.checker.fns[fn_id];
+        // The entry wrapper (`zyl_main`, generated by codegen) calls this
+        // symbol; it is never `zyl_main` itself.
+        let mut parts = vec!["crate".to_string()];
+        parts.extend(self.graph.module(def.module).path.iter().cloned());
+        if let Some(adt) = def.self_adt {
+            parts.push(self.checker.adt_name(adt).to_string());
+        }
+        parts.push(def.name.clone());
+        parts.join(".")
+    }
+
+    fn lower_function(&mut self, fn_id: usize) -> Function {
+        let (module, node, self_adt) = {
+            let def = &self.checker.fns[fn_id];
+            (def.module, def.node, def.self_adt)
+        };
+        self.checker.current_module = module;
+        let sig = self.checker.fns[fn_id].sig.clone();
+        let ret = self.mir_ty(sig.ret);
+        let mut builder = Builder::new();
+        builder.ret = ret.clone();
+        builder.self_adt = self_adt;
+        let mut params = Vec::new();
+        for param in &sig.params {
+            let ty = self.mir_ty(param.ty);
+            let local = builder.new_local(&param.name, ty.clone(), false, param.span);
+            let kind = match param.kind {
+                zyl_sema::check::ParamKind::Normal => ParamKind::Normal,
+                zyl_sema::check::ParamKind::SelfValue => ParamKind::SelfValue,
+                zyl_sema::check::ParamKind::SelfRef => ParamKind::SelfRef,
+                zyl_sema::check::ParamKind::SelfMutRef => ParamKind::SelfMutRef,
+            };
+            let mutable = param.kind == zyl_sema::check::ParamKind::SelfMutRef;
+            if mutable {
+                builder.locals[local.0 as usize].mutable = true;
+            }
+            builder.bind(&param.name, local, ty.clone(), mutable);
+            params.push(Param {
+                local,
+                name: param.name.clone(),
+                ty,
+                kind,
+            });
+        }
+        let tree = self.checker.tree_of(module);
+        let body =
+            syntax::first_child_of_kind(tree, node, NodeKind::Block).expect("function has a body");
+        let tail = self.lower_block(module, &mut builder, body, Some(ret.clone()));
+        if !builder.terminated() {
+            builder.terminate(Terminator::Return(Some(tail)));
+        }
+        Function {
+            name: self.checker.fns[fn_id].name.clone(),
+            symbol: self.symbol_for(fn_id),
+            params,
+            ret,
+            locals: builder.locals,
+            blocks: builder.blocks,
+            entry: BlockId(0),
+            self_adt,
+            span: self.checker.fns[fn_id].name_span,
+        }
+    }
+}
+
+impl<'g> Lowerer<'g> {
+    fn tree(&self, module: ModuleId) -> &'g zyl_parser::Tree {
+        self.checker.tree_of(module)
+    }
+
+    fn source(&self, module: ModuleId) -> &'g str {
+        self.checker.source_of(module)
+    }
+
+    fn adt_fields_of(&self, ty: &MirTy) -> Option<(AdtId, Vec<MirTy>, Vec<MirTy>)> {
+        let (adt, args) = ty.adt()?;
+        let def = self.checker.adts.get(adt.0 as usize)?;
+        let args: Vec<MirTy> = args.to_vec();
+        let rendered: Vec<MirTy> = def
+            .fields
+            .iter()
+            .map(|field| match &field.payload {
+                Some(SemaPayload::Generic(index)) => {
+                    args.get(*index).cloned().unwrap_or(MirTy::Error)
+                }
+                Some(SemaPayload::Concrete(concrete)) => self.mir_ty_clone(*concrete),
+                None => self.mir_ty_clone(field.ty),
+            })
+            .collect();
+        Some((adt, args, rendered))
+    }
+
+    fn mir_ty_clone(&self, id: TyId) -> MirTy {
+        // Read-only conversion for place typing (no checker mutation).
+        match self.checker.interner.get(id) {
+            SemaTy::Bool => MirTy::Bool,
+            SemaTy::Int => MirTy::Int,
+            SemaTy::I8 => MirTy::I8,
+            SemaTy::I16 => MirTy::I16,
+            SemaTy::I32 => MirTy::I32,
+            SemaTy::I128 => MirTy::I128,
+            SemaTy::U8 => MirTy::U8,
+            SemaTy::U16 => MirTy::U16,
+            SemaTy::U32 => MirTy::U32,
+            SemaTy::U64 => MirTy::U64,
+            SemaTy::U128 => MirTy::U128,
+            SemaTy::Float => MirTy::Float,
+            SemaTy::F32 => MirTy::F32,
+            SemaTy::Char => MirTy::Char,
+            SemaTy::Str => MirTy::Str,
+            SemaTy::String => MirTy::String,
+            SemaTy::Unit => MirTy::Unit,
+            SemaTy::Never => MirTy::Never,
+            SemaTy::Error => MirTy::Error,
+            SemaTy::Tuple(elems) => {
+                MirTy::Tuple(elems.iter().map(|elem| self.mir_ty_clone(*elem)).collect())
+            }
+            SemaTy::Array(elem, count) => MirTy::Array(Box::new(self.mir_ty_clone(*elem)), *count),
+            SemaTy::Slice(elem) => MirTy::Slice(Box::new(self.mir_ty_clone(*elem))),
+            SemaTy::Ref { mutable, inner } => MirTy::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.mir_ty_clone(*inner)),
+            },
+            SemaTy::RawPtr { mutable, inner } => MirTy::RawPtr {
+                mutable: *mutable,
+                inner: Box::new(self.mir_ty_clone(*inner)),
+            },
+            SemaTy::Adt(adt, args) => MirTy::Adt {
+                id: *adt,
+                name: self.checker.adt_name(*adt).to_string(),
+                args: args.iter().map(|arg| self.mir_ty_clone(*arg)).collect(),
+            },
+            SemaTy::Fn(params, ret) => MirTy::Fn(
+                params
+                    .iter()
+                    .map(|param| self.mir_ty_clone(*param))
+                    .collect(),
+                Box::new(self.mir_ty_clone(*ret)),
+            ),
+        }
+    }
+
+    fn variant_field_tys(&self, adt: AdtId, args: &[MirTy], variant: usize) -> Vec<MirTy> {
+        let Some(def) = self.checker.adts.get(adt.0 as usize) else {
+            return Vec::new();
+        };
+        let Some(variant_def) = def.variants.get(variant) else {
+            return Vec::new();
+        };
+        variant_def
+            .fields
+            .iter()
+            .map(|field| match &field.payload {
+                Some(SemaPayload::Generic(index)) => {
+                    args.get(*index).cloned().unwrap_or(MirTy::Error)
+                }
+                Some(SemaPayload::Concrete(concrete)) => self.mir_ty_clone(*concrete),
+                None => self.mir_ty_clone(field.ty),
+            })
+            .collect()
+    }
+
+    fn place_ty(&self, builder: &Builder, place: &Place) -> MirTy {
+        match place {
+            Place::Local(id) => builder.local_ty(*id),
+            Place::Deref(base) => self.place_ty(builder, base).deref_ref().clone(),
+            Place::Index(base, _) => {
+                let base_ty = self.place_ty(builder, base);
+                match base_ty.deref_ref() {
+                    MirTy::Slice(elem) => (**elem).clone(),
+                    MirTy::Array(elem, _) => (**elem).clone(),
+                    MirTy::String => MirTy::U8,
+                    _ => MirTy::Error,
+                }
+            }
+            Place::Field(base, index) => {
+                let base_ty = self.place_ty(builder, base);
+                match base_ty.deref_ref().clone() {
+                    MirTy::Tuple(elems) => elems.get(*index).cloned().unwrap_or(MirTy::Error),
+                    MirTy::Adt { id, args, .. } => {
+                        let def_fields = self.adt_fields_of(&MirTy::Adt {
+                            id,
+                            name: String::new(),
+                            args: args.clone(),
+                        });
+                        def_fields
+                            .and_then(|(_, _, tys)| tys.get(*index).cloned())
+                            .unwrap_or(MirTy::Error)
+                    }
+                    _ => MirTy::Error,
+                }
+            }
+        }
+    }
+
+    fn copy_place(&self, builder: &mut Builder, place: &Place, ty: MirTy, span: Span) -> LocalId {
+        if let Place::Local(id) = place {
+            let copy = builder.temp(ty, span);
+            builder.emit(Place::Local(copy), Rvalue::Use(*id), span);
+            return copy;
+        }
+        let value = match place {
+            Place::Local(id) => Rvalue::Use(*id),
+            Place::Field(base, index) => Rvalue::Field {
+                place: (**base).clone(),
+                index: *index,
+            },
+            Place::Index(base, index) => Rvalue::Index {
+                place: (**base).clone(),
+                index: *index,
+            },
+            Place::Deref(base) => Rvalue::Deref((**base).clone()),
+        };
+        builder.assign_new(ty, value, span)
+    }
+
+    fn const_local(
+        &self,
+        builder: &mut Builder,
+        constant: Constant,
+        ty: MirTy,
+        span: Span,
+    ) -> LocalId {
+        builder.assign_new(ty, Rvalue::Const(constant), span)
+    }
+
+    fn unit_local(&self, builder: &mut Builder, span: Span) -> LocalId {
+        self.const_local(builder, Constant::Unit, MirTy::Unit, span)
+    }
+
+    fn bool_const(&self, builder: &mut Builder, value: bool, span: Span) -> LocalId {
+        self.const_local(builder, Constant::Bool(value), MirTy::Bool, span)
+    }
+
+    fn int_const(&self, builder: &mut Builder, value: u128, ty: MirTy, span: Span) -> LocalId {
+        self.const_local(
+            builder,
+            Constant::Int {
+                value: mask_int(value, &ty),
+                ty: ty.clone(),
+            },
+            ty,
+            span,
+        )
+    }
+}
+
+fn mask_int(value: u128, ty: &MirTy) -> u128 {
+    let bits = ty.bits();
+    if bits == 0 || bits >= 128 {
+        value
+    } else {
+        value & ((1u128 << bits) - 1)
+    }
+}
+
+impl<'g> Lowerer<'g> {
+    fn lower_block(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        block: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        builder.push_scope();
+        let statements = syntax::child_nodes(tree, block);
+        let mut result: Option<LocalId> = None;
+        let last = statements.len().saturating_sub(1);
+        for (index, stmt) in statements.iter().enumerate() {
+            match tree.kind(*stmt) {
+                NodeKind::LetStmt => self.lower_let(module, builder, *stmt),
+                NodeKind::ExprStmt => {
+                    let inner = syntax::child_nodes(tree, *stmt);
+                    let has_semi = syntax::has_direct_token(tree, *stmt, TokenKind::Semi);
+                    if let Some(expr) = inner.first().copied() {
+                        if index == last && !has_semi {
+                            result = Some(self.lower_expr(module, builder, expr, expected.clone()));
+                        } else {
+                            self.lower_expr(module, builder, expr, None);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        builder.emit_scope_drops();
+        builder.pop_scope();
+        match result {
+            Some(local) => local,
+            None => self.unit_local(builder, tree.span(block)),
+        }
+    }
+
+    fn lower_let(&mut self, module: ModuleId, builder: &mut Builder, node: NodeId) {
+        let tree = self.tree(module);
+        let mutable = syntax::has_direct_kw(tree, node, Keyword::Mut);
+        let mut pattern: Option<NodeId> = None;
+        let mut annotation: Option<MirTy> = None;
+        let mut init: Option<NodeId> = None;
+        let mut after_colon = false;
+        let mut after_eq = false;
+        for element in syntax::sig_children(tree, node) {
+            match element {
+                Element::Token(t) => match tree.token(t).kind {
+                    TokenKind::Colon => after_colon = true,
+                    TokenKind::Eq => after_eq = true,
+                    _ => {}
+                },
+                Element::Node(child) => {
+                    if after_colon
+                        && annotation.is_none()
+                        && zyl_sema::check::is_type_kind(tree.kind(child))
+                    {
+                        self.checker.current_module = module;
+                        let ty_id = self.checker.resolve_ty(module, child, false);
+                        annotation = Some(self.mir_ty(ty_id));
+                    } else if after_eq && init.is_none() {
+                        init = Some(child);
+                    } else if pattern.is_none() {
+                        pattern = Some(child);
+                    }
+                }
+            }
+        }
+        let Some(init_node) = init else { return };
+        let local = self.lower_expr(module, builder, init_node, annotation.clone());
+        let ty = annotation.unwrap_or_else(|| builder.local_ty(local));
+        let Some(pattern_node) = pattern else { return };
+        self.bind_pattern(
+            module,
+            builder,
+            pattern_node,
+            Place::Local(local),
+            ty,
+            mutable,
+        );
+    }
+
+    fn bind_pattern(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        pattern: NodeId,
+        place: Place,
+        ty: MirTy,
+        mutable: bool,
+    ) {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        match tree.kind(pattern) {
+            NodeKind::BindingPattern => {
+                let mut name: Option<String> = None;
+                let mut subpattern: Option<NodeId> = None;
+                let mut after_at = false;
+                for element in syntax::sig_children(tree, pattern) {
+                    match element {
+                        Element::Token(t) => {
+                            let token = tree.token(t);
+                            if token.kind == TokenKind::At {
+                                after_at = true;
+                            } else if token.kind == TokenKind::Ident && name.is_none() && !after_at
+                            {
+                                name = Some(token.text(source).to_string());
+                            }
+                        }
+                        Element::Node(child) => subpattern = Some(child),
+                    }
+                }
+                if let Some(sub) = subpattern {
+                    self.bind_pattern(module, builder, sub, place.clone(), ty.clone(), mutable);
+                }
+                if let Some(name) = name {
+                    let local = match &place {
+                        Place::Local(id) => *id,
+                        _ => self.copy_place(builder, &place, ty.clone(), tree.span(pattern)),
+                    };
+                    builder.bind(&name, local, ty, mutable);
+                }
+            }
+            NodeKind::TuplePattern => {
+                let children = syntax::child_nodes(tree, pattern);
+                let elem_tys: Vec<MirTy> = match ty.deref_ref().clone() {
+                    MirTy::Tuple(elems) => elems,
+                    MirTy::Array(elem, _) | MirTy::Slice(elem) => {
+                        vec![(*elem).clone(); children.len()]
+                    }
+                    _ => vec![MirTy::Error; children.len()],
+                };
+                for (index, child) in children.iter().enumerate() {
+                    let child_ty = elem_tys.get(index).cloned().unwrap_or(MirTy::Error);
+                    self.bind_pattern(
+                        module,
+                        builder,
+                        *child,
+                        Place::Field(Box::new(place.clone()), index),
+                        child_ty,
+                        false,
+                    );
+                }
+            }
+            NodeKind::Pattern | NodeKind::PathExpr => {
+                self.bind_path_pattern(module, builder, pattern, place, ty);
+            }
+            NodeKind::OrPattern => {
+                if let Some(first) = syntax::child_nodes(tree, pattern).first().copied() {
+                    self.bind_pattern(module, builder, first, place, ty, mutable);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bind_path_pattern(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        pattern: NodeId,
+        place: Place,
+        ty: MirTy,
+    ) {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let path_node = if tree.kind(pattern) == NodeKind::Pattern {
+            syntax::first_child_of_kind(tree, pattern, NodeKind::PathExpr).unwrap_or(pattern)
+        } else {
+            pattern
+        };
+        let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, path_node)
+            .into_iter()
+            .map(|(text, span, _)| (text, span))
+            .collect();
+        if segments.is_empty() {
+            return;
+        }
+        self.checker.current_module = module;
+        let resolved = self.checker.resolve_path(module, &segments, false);
+        let payload_nodes: Vec<NodeId> = if tree.kind(pattern) == NodeKind::Pattern {
+            syntax::child_nodes(tree, pattern)
+                .into_iter()
+                .filter(|child| *child != path_node)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        match resolved {
+            Some(Resolved::Variant { adt, index }) => {
+                let args = whole_args(&ty, adt);
+                let field_tys = self.variant_field_tys(adt, &args, index);
+                let named = payload_nodes
+                    .iter()
+                    .any(|node| tree.kind(*node) == NodeKind::FieldInit);
+                if named {
+                    if let Some(def) = self.checker.adts.get(adt.0 as usize) {
+                        let fields = def.variants[index].fields.clone();
+                        for field_node in &payload_nodes {
+                            self.bind_named_field(
+                                module,
+                                builder,
+                                *field_node,
+                                &fields,
+                                &field_tys,
+                                place.clone(),
+                                true,
+                                adt,
+                                index,
+                            );
+                        }
+                    }
+                } else {
+                    for (payload_index, payload_node) in payload_nodes.iter().enumerate() {
+                        let payload_ty = field_tys
+                            .get(payload_index)
+                            .cloned()
+                            .unwrap_or(MirTy::Error);
+                        let root = place.root();
+                        let payload = builder.assign_new(
+                            payload_ty.clone(),
+                            Rvalue::EnumPayload {
+                                value: root,
+                                variant: index,
+                                index: payload_index,
+                            },
+                            tree.span(*payload_node),
+                        );
+                        self.bind_pattern(
+                            module,
+                            builder,
+                            *payload_node,
+                            Place::Local(payload),
+                            payload_ty,
+                            false,
+                        );
+                    }
+                }
+            }
+            Some(Resolved::Adt(adt)) => {
+                let args = whole_args(&ty, adt);
+                let (_, _, field_tys) = self
+                    .adt_fields_of(&MirTy::Adt {
+                        id: adt,
+                        name: String::new(),
+                        args: args.clone(),
+                    })
+                    .unwrap_or((adt, args, Vec::new()));
+                let fields = self
+                    .checker
+                    .adts
+                    .get(adt.0 as usize)
+                    .map(|def| def.fields.clone())
+                    .unwrap_or_default();
+                for field_node in &payload_nodes {
+                    self.bind_named_field(
+                        module,
+                        builder,
+                        *field_node,
+                        &fields,
+                        &field_tys,
+                        place.clone(),
+                        false,
+                        adt,
+                        0,
+                    );
+                }
+            }
+            _ => {}
+        }
+        self.checker.current_module = self.graph.root;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_named_field(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        field_node: NodeId,
+        fields: &[zyl_sema::check::FieldDef],
+        field_tys: &[MirTy],
+        place: Place,
+        is_variant: bool,
+        adt: AdtId,
+        variant: usize,
+    ) {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let Some((name, _)) = first_ident_token(tree, source, field_node) else {
+            return;
+        };
+        let Some(field_index) = fields.iter().position(|field| field.name == name) else {
+            return;
+        };
+        let field_ty = field_tys.get(field_index).cloned().unwrap_or(MirTy::Error);
+        let subpatterns = syntax::child_nodes(tree, field_node);
+        let field_place = if is_variant {
+            let root = place.root();
+            let payload = builder.assign_new(
+                field_ty.clone(),
+                Rvalue::EnumPayload {
+                    value: root,
+                    variant,
+                    index: field_index,
+                },
+                tree.span(field_node),
+            );
+            let _ = adt;
+            Place::Local(payload)
+        } else {
+            Place::Field(Box::new(place), field_index)
+        };
+        if let Some(sub) = subpatterns.first() {
+            self.bind_pattern(module, builder, *sub, field_place, field_ty, false);
+        } else {
+            let local = match &field_place {
+                Place::Local(id) => *id,
+                _ => self.copy_place(
+                    builder,
+                    &field_place,
+                    field_ty.clone(),
+                    tree.span(field_node),
+                ),
+            };
+            builder.bind(&name, local, field_ty, false);
+        }
+    }
+
+    fn lower_place(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+    ) -> Option<Place> {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        match tree.kind(node) {
+            NodeKind::PathExpr => {
+                let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, node)
+                    .into_iter()
+                    .map(|(text, span, _)| (text, span))
+                    .collect();
+                if segments.len() == 1
+                    && let Some(binding) = builder.lookup(&segments[0].0)
+                {
+                    return Some(Place::Local(binding.local));
+                }
+                None
+            }
+            NodeKind::FieldExpr => {
+                let base_node = syntax::child_nodes(tree, node).first().copied()?;
+                let base_ty = self.place_ty_of_expr(module, builder, base_node);
+                let base_place = self.lower_place(module, builder, base_node).or_else(|| {
+                    let local = self.lower_expr(module, builder, base_node, None);
+                    Some(Place::Local(local))
+                })?;
+                let (field_name, _) = field_token(tree, source, node)?;
+                let index = match base_ty.deref_ref().clone() {
+                    MirTy::Tuple(_) => field_name.parse::<usize>().ok()?,
+                    MirTy::Adt { id, args, .. } => {
+                        let def = self.checker.adts.get(id.0 as usize)?;
+                        let _ = args;
+                        def.fields
+                            .iter()
+                            .position(|field| field.name == field_name)?
+                    }
+                    _ => return None,
+                };
+                Some(Place::Field(Box::new(base_place), index))
+            }
+            NodeKind::Index => {
+                let children = syntax::child_nodes(tree, node);
+                let base_node = *children.first()?;
+                let index_node = *children.get(1)?;
+                let index = self.lower_expr(module, builder, index_node, Some(MirTy::Int));
+                let base_place = self.lower_place(module, builder, base_node).or_else(|| {
+                    let local = self.lower_expr(module, builder, base_node, None);
+                    Some(Place::Local(local))
+                })?;
+                Some(Place::Index(Box::new(base_place), index))
+            }
+            NodeKind::Paren => {
+                let inner = syntax::child_nodes(tree, node).first().copied()?;
+                self.lower_place(module, builder, inner)
+            }
+            NodeKind::Unary => {
+                let operand = syntax::child_nodes(tree, node).first().copied()?;
+                let base = self.lower_place(module, builder, operand)?;
+                Some(Place::Deref(Box::new(base)))
+            }
+            _ => None,
+        }
+    }
+
+    fn place_ty_of_expr(&mut self, module: ModuleId, builder: &Builder, node: NodeId) -> MirTy {
+        match self.lower_place_peek(module, builder, node) {
+            Some(place) => self.place_ty(builder, &place),
+            None => MirTy::Error,
+        }
+    }
+
+    fn lower_place_peek(&self, module: ModuleId, builder: &Builder, node: NodeId) -> Option<Place> {
+        // Read-only place resolution for typing: locals and fields only.
+        let tree = self.tree(module);
+        let source = self.source(module);
+        match tree.kind(node) {
+            NodeKind::PathExpr => {
+                let segments: Vec<String> = syntax::path_segments(tree, source, node)
+                    .into_iter()
+                    .map(|(text, _, _)| text)
+                    .collect();
+                if segments.len() == 1 {
+                    builder
+                        .lookup(&segments[0])
+                        .map(|binding| Place::Local(binding.local))
+                } else {
+                    None
+                }
+            }
+            NodeKind::FieldExpr => {
+                let base_node = syntax::child_nodes(tree, node).first().copied()?;
+                let base_place = self.lower_place_peek(module, builder, base_node)?;
+                let base_ty = self.place_ty(builder, &base_place);
+                let (field_name, _) = field_token(tree, source, node)?;
+                let index = match base_ty.deref_ref() {
+                    MirTy::Tuple(_) => field_name.parse::<usize>().ok()?,
+                    MirTy::Adt { id, .. } => self
+                        .checker
+                        .adts
+                        .get(id.0 as usize)?
+                        .fields
+                        .iter()
+                        .position(|field| field.name == field_name)?,
+                    _ => return None,
+                };
+                Some(Place::Field(Box::new(base_place), index))
+            }
+            NodeKind::Paren => {
+                let inner = syntax::child_nodes(tree, node).first().copied()?;
+                self.lower_place_peek(module, builder, inner)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn first_ident_token(
+    tree: &zyl_parser::Tree,
+    source: &str,
+    node: NodeId,
+) -> Option<(String, Span)> {
+    for element in syntax::sig_children(tree, node) {
+        if let Element::Token(t) = element {
+            let token = tree.token(t);
+            if token.kind == TokenKind::Ident {
+                return Some((token.text(source).to_string(), token.span));
+            }
+        }
+    }
+    None
+}
+
+fn field_token(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> Option<(String, Span)> {
+    let mut found = None;
+    for element in syntax::sig_children(tree, node) {
+        if let Element::Token(t) = element {
+            let token = tree.token(t);
+            if token.kind == TokenKind::Ident || token.kind == TokenKind::Int {
+                found = Some((token.text(source).to_string(), token.span));
+            }
+        }
+    }
+    found
+}
+
+fn whole_args(ty: &MirTy, adt: AdtId) -> Vec<MirTy> {
+    match ty {
+        MirTy::Adt { id, args, .. } if *id == adt => args.clone(),
+        _ => Vec::new(),
+    }
+}
+
+impl<'g> Lowerer<'g> {
+    fn lower_expr(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let span = tree.span(node);
+        match tree.kind(node) {
+            NodeKind::Literal => self.lower_literal(module, builder, node, expected),
+            NodeKind::PathExpr => self.lower_path_value(module, builder, node, expected),
+            NodeKind::Block => self.lower_block(module, builder, node, expected),
+            NodeKind::Paren => {
+                let inner = syntax::child_nodes(tree, node);
+                match inner.first() {
+                    Some(child) => self.lower_expr(module, builder, *child, expected),
+                    None => self.unit_local(builder, span),
+                }
+            }
+            NodeKind::Tuple => {
+                let elems: Vec<LocalId> = syntax::child_nodes(tree, node)
+                    .into_iter()
+                    .map(|child| self.lower_expr(module, builder, child, None))
+                    .collect();
+                let ty = MirTy::Tuple(elems.iter().map(|local| builder.local_ty(*local)).collect());
+                builder.assign_new(ty, Rvalue::Tuple(elems), span)
+            }
+            NodeKind::Array => self.lower_array(module, builder, node, expected),
+            NodeKind::StructLiteral => self.lower_struct_literal(module, builder, node),
+            NodeKind::Call => self.lower_call(module, builder, node, expected),
+            NodeKind::FieldExpr | NodeKind::Index => {
+                match self.lower_place(module, builder, node) {
+                    Some(place) => {
+                        let ty = self.place_ty(builder, &place);
+                        self.copy_place(builder, &place, ty, span)
+                    }
+                    None => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
+                }
+            }
+            NodeKind::Binary => self.lower_binary(module, builder, node, expected),
+            NodeKind::Unary => self.lower_unary(module, builder, node, expected),
+            NodeKind::Range => self.lower_range(module, builder, node, expected),
+            NodeKind::If => self.lower_if(module, builder, node, expected),
+            NodeKind::Match => self.lower_match(module, builder, node, expected),
+            NodeKind::Loop => self.lower_loop(module, builder, node, expected),
+            NodeKind::While => self.lower_while(module, builder, node),
+            NodeKind::For => self.lower_for(module, builder, node),
+            NodeKind::Return => {
+                let children = syntax::child_nodes(tree, node);
+                let ret = builder.ret.clone();
+                let local = match children.first() {
+                    Some(expr) => self.lower_expr(module, builder, *expr, Some(ret.clone())),
+                    None => self.unit_local(builder, span),
+                };
+                builder.terminate(Terminator::Return(Some(local)));
+                self.unit_local(builder, span)
+            }
+            NodeKind::Break => self.lower_break(module, builder, node),
+            NodeKind::Continue => {
+                let tree = self.tree(module);
+                let label = label_token(tree, self.source(module), node);
+                let header = find_loop(builder, label.as_deref())
+                    .map(|frame| frame.header)
+                    .unwrap_or(BlockId(0));
+                builder.goto(header);
+                self.unit_local(builder, span)
+            }
+            NodeKind::Closure => builder.assign_new(
+                expected.unwrap_or(MirTy::Error),
+                Rvalue::Const(Constant::Unit),
+                span,
+            ),
+            NodeKind::UnsafeBlock | NodeKind::ArenaBlock => match block_child(tree, node) {
+                Some(block) => self.lower_block(module, builder, block, expected),
+                None => self.unit_local(builder, span),
+            },
+            NodeKind::UncheckedBlock => {
+                let previous = builder.unchecked;
+                builder.unchecked = true;
+                let result = match block_child(tree, node) {
+                    Some(block) => self.lower_block(module, builder, block, expected),
+                    None => self.unit_local(builder, span),
+                };
+                builder.unchecked = previous;
+                result
+            }
+            _ => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
+        }
+    }
+
+    fn lower_literal(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let span = tree.span(node);
+        let token = syntax::sig_children(tree, node)
+            .into_iter()
+            .find_map(|element| {
+                if let Element::Token(t) = element {
+                    Some(tree.token(t))
+                } else {
+                    None
+                }
+            });
+        let Some(token) = token else {
+            return self.unit_local(builder, span);
+        };
+        match token.kind {
+            TokenKind::Int => {
+                let ty = expected.filter(|ty| ty.is_integral()).unwrap_or(MirTy::Int);
+                let value = zyl_lexer::literal::parse_int(token.text(source)).unwrap_or(0);
+                self.int_const(builder, value, ty, token.span)
+            }
+            TokenKind::Float => {
+                let ty = expected.filter(|ty| ty.is_float()).unwrap_or(MirTy::Float);
+                let value = zyl_lexer::literal::parse_float(token.text(source)).unwrap_or(0.0);
+                self.const_local(builder, Constant::Float(value), ty, token.span)
+            }
+            TokenKind::Char => {
+                let body = &token.text(source)[1..token.text(source).len() - 1];
+                let ch = zyl_lexer::literal::char_value(body).unwrap_or('\0');
+                self.const_local(builder, Constant::Char(ch), MirTy::Char, token.span)
+            }
+            TokenKind::Str | TokenKind::RawStr | TokenKind::ByteStr => {
+                let text = decode_string_token(token.text(source), token.kind);
+                let ty = expected
+                    .filter(|ty| matches!(ty, MirTy::String | MirTy::Str))
+                    .unwrap_or(MirTy::String);
+                self.const_local(builder, Constant::Str(text), ty, token.span)
+            }
+            TokenKind::Keyword(Keyword::True) => self.bool_const(builder, true, token.span),
+            TokenKind::Keyword(Keyword::False) => self.bool_const(builder, false, token.span),
+            _ => self.unit_local(builder, token.span),
+        }
+    }
+
+    fn lower_path_value(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let span = tree.span(node);
+        let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, node)
+            .into_iter()
+            .map(|(text, span, _)| (text, span))
+            .collect();
+        if segments.is_empty() {
+            return self.unit_local(builder, span);
+        }
+        if segments.len() == 1 {
+            let (name, name_span) = &segments[0];
+            if let Some(binding) = builder.lookup(name) {
+                let local = binding.local;
+                if !mir_is_copy(&binding.ty) {
+                    builder.moved.insert(local);
+                }
+                return self.copy_place(builder, &Place::Local(local), binding.ty, *name_span);
+            }
+            if self
+                .checker
+                .consts
+                .iter()
+                .any(|def| def.module == module && def.name == *name)
+                && let Some(local) = self.lower_const_init(module, builder, name, span)
+            {
+                return local;
+            }
+            if let Some((adt, index)) = self.checker.resolve_bare_variant(module, name) {
+                return self.variant_no_payload(module, builder, adt, index, expected, span);
+            }
+            return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
+        }
+        if segments[0].0 == "Self"
+            && let Some(adt) = builder.self_adt
+            && segments.len() == 2
+            && let Some(index) = self
+                .checker
+                .adts
+                .get(adt.0 as usize)
+                .and_then(|def| variant_index_of(def, &segments[1].0))
+        {
+            return self.variant_no_payload(module, builder, adt, index, expected, span);
+        }
+        self.checker.current_module = module;
+        let resolved = self.checker.resolve_path(module, &segments, false);
+        self.checker.current_module = self.graph.root;
+        match resolved {
+            Some(Resolved::Variant { adt, index }) => {
+                self.variant_no_payload(module, builder, adt, index, expected, span)
+            }
+            Some(Resolved::Const(id)) => {
+                let ty = self
+                    .checker
+                    .consts
+                    .get(id)
+                    .and_then(|def| def.ty)
+                    .map(|ty| self.mir_ty_clone(ty))
+                    .unwrap_or(MirTy::Error);
+                builder.assign_new(ty, Rvalue::Const(Constant::Unit), span)
+            }
+            _ => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
+        }
+    }
+
+    fn variant_no_payload(
+        &self,
+        _module: ModuleId,
+        builder: &mut Builder,
+        adt: AdtId,
+        variant: usize,
+        expected: Option<MirTy>,
+        span: Span,
+    ) -> LocalId {
+        let whole = expected
+            .filter(|ty| matches!(ty, MirTy::Adt { id, .. } if *id == adt))
+            .unwrap_or_else(|| MirTy::Adt {
+                id: adt,
+                name: self.checker.adt_name(adt).to_string(),
+                args: Vec::new(),
+            });
+        builder.assign_new(
+            whole.clone(),
+            Rvalue::Variant {
+                adt,
+                variant,
+                ty: whole,
+                fields: Vec::new(),
+            },
+            span,
+        )
+    }
+
+    fn lower_const_init(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        name: &str,
+        span: Span,
+    ) -> Option<LocalId> {
+        let id = self
+            .checker
+            .consts
+            .iter()
+            .position(|def| def.name == name)?;
+        let node = self.checker.consts[id].node;
+        let tree = self.tree(module);
+        let mut after_eq = false;
+        let mut init = None;
+        for element in syntax::sig_children(tree, node) {
+            match element {
+                Element::Token(t) if tree.token(t).kind == TokenKind::Eq => after_eq = true,
+                Element::Node(child) if after_eq && init.is_none() => init = Some(child),
+                _ => {}
+            }
+        }
+        let init = init?;
+        let ty = self
+            .checker
+            .consts
+            .get(id)
+            .and_then(|def| def.ty)
+            .map(|ty| self.mir_ty_clone(ty));
+        let _ = span;
+        Some(self.lower_expr(module, builder, init, ty))
+    }
+
+    fn lower_array(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let children = syntax::child_nodes(tree, node);
+        let span = tree.span(node);
+        if syntax::has_direct_token(tree, node, TokenKind::Semi) {
+            let (Some(value_node), Some(count_node)) =
+                (children.first().copied(), children.get(1).copied())
+            else {
+                return self.unit_local(builder, span);
+            };
+            let elem_ty = match &expected {
+                Some(MirTy::Array(elem, _)) => Some((**elem).clone()),
+                _ => None,
+            };
+            let value = self.lower_expr(module, builder, value_node, elem_ty.clone());
+            let count_text = literal_int_text(self.tree(module), self.source(module), count_node);
+            let count: u64 = count_text
+                .and_then(|text| zyl_lexer::literal::parse_int(&text))
+                .filter(|value| *value <= u64::MAX as u128)
+                .map(|value| value as u64)
+                .unwrap_or(0);
+            let elem_ty = elem_ty.unwrap_or_else(|| builder.local_ty(value));
+            let elems = vec![value; count as usize];
+            let ty = MirTy::Array(Box::new(elem_ty), count);
+            return builder.assign_new(ty, Rvalue::Array(elems), span);
+        }
+        let expected_elem = match &expected {
+            Some(MirTy::Array(elem, _)) => Some((**elem).clone()),
+            _ => None,
+        };
+        let mut elems = Vec::new();
+        let mut elem_ty = expected_elem;
+        for child in &children {
+            let local = self.lower_expr(module, builder, *child, elem_ty.clone());
+            if elem_ty.is_none() {
+                elem_ty = Some(builder.local_ty(local));
+            }
+            elems.push(local);
+        }
+        let ty = MirTy::Array(
+            Box::new(elem_ty.unwrap_or(MirTy::Error)),
+            elems.len() as u64,
+        );
+        builder.assign_new(ty, Rvalue::Array(elems), span)
+    }
+
+    fn lower_range(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let children = syntax::child_nodes(tree, node);
+        let span = tree.span(node);
+        let inclusive = syntax::has_direct_token(tree, node, TokenKind::DotDotEq);
+        let elem_from_expected = match &expected {
+            Some(MirTy::Adt { args, .. }) => args.first().cloned(),
+            _ => None,
+        };
+        let start = match children.first() {
+            Some(child) => self.lower_expr(module, builder, *child, elem_from_expected.clone()),
+            None => {
+                let ty = elem_from_expected.clone().unwrap_or(MirTy::Int);
+                self.int_const(builder, 0, ty, span)
+            }
+        };
+        let elem_ty = elem_from_expected.unwrap_or_else(|| builder.local_ty(start));
+        let end = match children.get(1) {
+            Some(child) => self.lower_expr(module, builder, *child, Some(elem_ty.clone())),
+            None => {
+                let max = elem_ty.int_range().map(|(_, max)| max).unwrap_or(0);
+                self.int_const(builder, max, elem_ty.clone(), span)
+            }
+        };
+        let range_id = self.checker.prelude_id("Range").unwrap_or(AdtId(u32::MAX));
+        let ty = MirTy::Adt {
+            id: range_id,
+            name: "Range".to_string(),
+            args: vec![elem_ty.clone()],
+        };
+        builder.assign_new(
+            ty,
+            Rvalue::Range {
+                start,
+                end,
+                inclusive,
+                elem: elem_ty,
+            },
+            span,
+        )
+    }
+}
+
+fn block_child(tree: &zyl_parser::Tree, node: NodeId) -> Option<NodeId> {
+    syntax::child_nodes(tree, node)
+        .into_iter()
+        .find(|child| tree.kind(*child) == NodeKind::Block)
+}
+
+fn label_token(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> Option<String> {
+    for element in syntax::sig_children(tree, node) {
+        if let Element::Token(t) = element {
+            let token = tree.token(t);
+            if token.kind == TokenKind::Label {
+                return Some(token.text(source).trim_start_matches('\'').to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_loop<'a>(builder: &'a Builder, label: Option<&str>) -> Option<&'a LoopFrame> {
+    builder.loops.iter().rev().find(|frame| match label {
+        Some(label) => frame.label.as_deref() == Some(label),
+        None => true,
+    })
+}
+
+fn literal_int_text(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> Option<String> {
+    for element in syntax::sig_children(tree, node) {
+        if let Element::Token(t) = element {
+            let token = tree.token(t);
+            if token.kind == TokenKind::Int {
+                return Some(token.text(source).to_string());
+            }
+        }
+    }
+    None
+}
+
+fn decode_string_token(text: &str, kind: TokenKind) -> String {
+    if kind == TokenKind::RawStr
+        || (text.starts_with('r') || text.starts_with("br")) && text.contains('"')
+    {
+        // Raw forms: strip prefix up to the first quote and the closing
+        // quote plus hashes at the end.
+        if let Some(first) = text.find('"')
+            && let Some(last) = text.rfind('"')
+            && last > first
+        {
+            return text[first + 1..last].to_string();
+        }
+    }
+    if text.starts_with('b') && text.len() >= 2 && text.as_bytes()[1] == b'"' {
+        return decode_escapes(&text[2..text.len() - 1]);
+    }
+    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+        return decode_escapes(&text[1..text.len() - 1]);
+    }
+    text.to_string()
+}
+
+impl<'g> Lowerer<'g> {
+    fn lower_binary(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let _source = self.source(module);
+        let span = tree.span(node);
+        let children = syntax::child_nodes(tree, node);
+        let (Some(lhs_node), Some(rhs_node)) =
+            (children.first().copied(), children.get(1).copied())
+        else {
+            return self.unit_local(builder, span);
+        };
+        let op_token = syntax::sig_children(tree, node)
+            .into_iter()
+            .find_map(|element| {
+                if let Element::Token(t) = element {
+                    let token = tree.token(t);
+                    if zyl_parser::prec::infix_binding(token.kind).is_some() {
+                        return Some(token);
+                    }
+                }
+                None
+            });
+        let Some(op_token) = op_token else {
+            return self.unit_local(builder, span);
+        };
+
+        if op_token.kind == TokenKind::Keyword(Keyword::As) {
+            let from = self.lower_expr(module, builder, lhs_node, None);
+            self.checker.current_module = module;
+            let ty_id = self.checker.resolve_ty(module, rhs_node, false);
+            self.checker.current_module = self.graph.root;
+            let ty = self.mir_ty(ty_id);
+            return builder.assign_new(ty.clone(), Rvalue::Cast { operand: from, ty }, span);
+        }
+
+        if zyl_parser::prec::is_assignment(op_token.kind) {
+            return self.lower_assignment(
+                module,
+                builder,
+                node,
+                lhs_node,
+                rhs_node,
+                op_token.kind,
+                span,
+            );
+        }
+
+        if matches!(op_token.kind, TokenKind::AmpAmp | TokenKind::PipePipe) {
+            return self.lower_logic(
+                module,
+                builder,
+                lhs_node,
+                rhs_node,
+                op_token.kind == TokenKind::AmpAmp,
+                span,
+            );
+        }
+
+        let lhs = self.lower_expr(module, builder, lhs_node, expected.clone());
+        let lhs_ty = builder.local_ty(lhs);
+        let rhs_expected = if op_token.kind == TokenKind::EqEq
+            || op_token.kind == TokenKind::BangEq
+            || matches!(
+                op_token.kind,
+                TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq
+            ) {
+            // Comparisons: literal on either side takes the other's type.
+            Some(lhs_ty.clone())
+        } else {
+            Some(lhs_ty.clone())
+        };
+        let rhs = self.lower_expr(module, builder, rhs_node, rhs_expected);
+        let op = binop_of(op_token.kind).unwrap_or(BinOp::Add);
+        let result_ty = if op.is_comparison() {
+            MirTy::Bool
+        } else {
+            lhs_ty.clone()
+        };
+        builder.assign_new(
+            result_ty,
+            Rvalue::Binary {
+                op,
+                lhs,
+                rhs,
+                checked: !builder.unchecked,
+                ty: lhs_ty,
+            },
+            span,
+        )
+    }
+
+    fn lower_logic(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        lhs_node: NodeId,
+        rhs_node: NodeId,
+        is_and: bool,
+        span: Span,
+    ) -> LocalId {
+        let result = builder.temp(MirTy::Bool, span);
+        let lhs = self.lower_expr(module, builder, lhs_node, Some(MirTy::Bool));
+        let rhs_block = builder.new_block();
+        let short_block = builder.new_block();
+        let merge = builder.new_block();
+        if is_and {
+            builder.emit(
+                Place::Local(result),
+                Rvalue::Const(Constant::Bool(false)),
+                span,
+            );
+            builder.terminate(Terminator::Switch {
+                value: lhs,
+                cases: vec![(1, rhs_block)],
+                default: short_block,
+            });
+        } else {
+            builder.emit(
+                Place::Local(result),
+                Rvalue::Const(Constant::Bool(true)),
+                span,
+            );
+            builder.terminate(Terminator::Switch {
+                value: lhs,
+                cases: vec![(1, short_block)],
+                default: rhs_block,
+            });
+        }
+        builder.set_current(rhs_block);
+        let rhs = self.lower_expr(module, builder, rhs_node, Some(MirTy::Bool));
+        if !builder.terminated() {
+            builder.emit(Place::Local(result), Rvalue::Use(rhs), span);
+            builder.goto(merge);
+        }
+        builder.set_current(short_block);
+        builder.goto(merge);
+        builder.set_current(merge);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_assignment(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        _node: NodeId,
+        lhs_node: NodeId,
+        rhs_node: NodeId,
+        op_kind: TokenKind,
+        span: Span,
+    ) -> LocalId {
+        let Some(place) = self.lower_place(module, builder, lhs_node) else {
+            self.lower_expr(module, builder, rhs_node, None);
+            return self.unit_local(builder, span);
+        };
+        let target_ty = self.place_ty(builder, &place);
+        if op_kind == TokenKind::Eq {
+            let value = self.lower_expr(module, builder, rhs_node, Some(target_ty));
+            builder.emit(place, Rvalue::Use(value), span);
+            return self.unit_local(builder, span);
+        }
+        let current = self.copy_place(builder, &place, target_ty.clone(), span);
+        let rhs = self.lower_expr(module, builder, rhs_node, Some(target_ty.clone()));
+        let op = compound_base(op_kind).unwrap_or(BinOp::Add);
+        let computed = builder.assign_new(
+            target_ty.clone(),
+            Rvalue::Binary {
+                op,
+                lhs: current,
+                rhs,
+                checked: !builder.unchecked,
+                ty: target_ty,
+            },
+            span,
+        );
+        builder.emit(place, Rvalue::Use(computed), span);
+        self.unit_local(builder, span)
+    }
+
+    fn lower_unary(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let span = tree.span(node);
+        let elements = syntax::sig_children(tree, node);
+        let operand_node = syntax::child_nodes(tree, node).first().copied();
+        let Some(operand_node) = operand_node else {
+            return self.unit_local(builder, span);
+        };
+        let op_token = elements.iter().find_map(|element| {
+            if let Element::Token(t) = element {
+                let token = tree.token(*t);
+                if matches!(
+                    token.kind,
+                    TokenKind::Minus
+                        | TokenKind::Bang
+                        | TokenKind::Star
+                        | TokenKind::Tilde
+                        | TokenKind::Amp
+                        | TokenKind::Question
+                ) {
+                    return Some(token);
+                }
+            }
+            None
+        });
+        let Some(op_token) = op_token else {
+            return self.lower_expr(module, builder, operand_node, expected);
+        };
+        match op_token.kind {
+            TokenKind::Question => {
+                let operand = self.lower_expr(module, builder, operand_node, None);
+                self.lower_try(module, builder, operand, span)
+            }
+            TokenKind::Amp => {
+                let mutable = syntax::has_direct_kw(tree, node, Keyword::Mut);
+                let Some(place) = self.lower_place(module, builder, operand_node) else {
+                    let value = self.lower_expr(module, builder, operand_node, None);
+                    let ty = MirTy::Ref {
+                        mutable,
+                        inner: Box::new(builder.local_ty(value)),
+                    };
+                    return builder.assign_new(
+                        ty,
+                        Rvalue::Ref {
+                            place: Place::Local(value),
+                            mutable,
+                        },
+                        span,
+                    );
+                };
+                let inner = self.place_ty(builder, &place);
+                // Unsizing: `&array` where `&[T]` is expected materializes
+                // a slice struct, then references it.
+                let slice_elem = match &expected {
+                    Some(MirTy::Ref {
+                        inner: expected_inner,
+                        ..
+                    }) => match &**expected_inner {
+                        MirTy::Slice(elem) => Some((**elem).clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(elem) = slice_elem
+                    && matches!(&inner, MirTy::Array(array_elem, _) if **array_elem == elem)
+                {
+                    let slice_ty = MirTy::Slice(Box::new(elem.clone()));
+                    let slice_local = builder.assign_new(
+                        slice_ty.clone(),
+                        Rvalue::MakeSlice {
+                            place: place.clone(),
+                            elem: elem.clone(),
+                        },
+                        span,
+                    );
+                    let ty = MirTy::Ref {
+                        mutable,
+                        inner: Box::new(slice_ty),
+                    };
+                    return builder.assign_new(
+                        ty,
+                        Rvalue::Ref {
+                            place: Place::Local(slice_local),
+                            mutable,
+                        },
+                        span,
+                    );
+                }
+                let ty = MirTy::Ref {
+                    mutable,
+                    inner: Box::new(inner),
+                };
+                builder.assign_new(ty, Rvalue::Ref { place, mutable }, span)
+            }
+            TokenKind::Star => match self.lower_place(module, builder, operand_node) {
+                Some(place) => {
+                    let inner = self.place_ty(builder, &place);
+                    self.copy_place(builder, &place, inner, span)
+                }
+                None => {
+                    let value = self.lower_expr(module, builder, operand_node, None);
+                    let inner = builder.local_ty(value).deref_ref().clone();
+                    builder.assign_new(inner.clone(), Rvalue::Deref(Place::Local(value)), span)
+                }
+            },
+            TokenKind::Minus | TokenKind::Bang | TokenKind::Tilde => {
+                let operand = self.lower_expr(module, builder, operand_node, expected.clone());
+                let ty = builder.local_ty(operand);
+                // `~x` on integers is `!x` bitwise; MIR spells it Not and
+                // codegen interprets by operand type.
+                let uop = if op_token.kind == TokenKind::Minus {
+                    UnOp::Neg
+                } else {
+                    UnOp::Not
+                };
+                builder.assign_new(
+                    ty.clone(),
+                    Rvalue::Unary {
+                        op: uop,
+                        operand,
+                        ty,
+                    },
+                    span,
+                )
+            }
+            _ => self.lower_expr(module, builder, operand_node, expected),
+        }
+    }
+
+    fn lower_try(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        operand: LocalId,
+        span: Span,
+    ) -> LocalId {
+        let _ = module;
+        let operand_ty = builder.local_ty(operand);
+        let (adt, args) = match operand_ty.adt() {
+            Some(pair) => pair,
+            None => return builder.temp(MirTy::Error, span),
+        };
+        let adt_name = self.checker.adt_name(adt).to_string();
+        let tag = builder.assign_new(MirTy::U8, Rvalue::EnumTag(operand), span);
+        let ok_block = builder.new_block();
+        let err_block = builder.new_block();
+        let payload_ty = args.first().cloned().unwrap_or(MirTy::Error);
+        let payload = builder.assign_new(
+            payload_ty.clone(),
+            Rvalue::EnumPayload {
+                value: operand,
+                variant: 0,
+                index: 0,
+            },
+            span,
+        );
+        let _ = (ok_block, err_block);
+        builder.terminate(Terminator::Switch {
+            value: tag,
+            cases: vec![(0, ok_block)],
+            default: err_block,
+        });
+        // Error path: return the Err/None construction from this function.
+        builder.set_current(err_block);
+        let error_local = if adt_name == "Option" {
+            let none_variant = self
+                .checker
+                .adts
+                .get(adt.0 as usize)
+                .and_then(|def| variant_index_of(def, "None"))
+                .unwrap_or(1);
+            builder.assign_new(
+                builder.ret.clone(),
+                Rvalue::Variant {
+                    adt,
+                    variant: none_variant,
+                    ty: builder.ret.clone(),
+                    fields: Vec::new(),
+                },
+                span,
+            )
+        } else {
+            let err_variant = self
+                .checker
+                .adts
+                .get(adt.0 as usize)
+                .and_then(|def| variant_index_of(def, "Err"))
+                .unwrap_or(1);
+            builder.assign_new(
+                builder.ret.clone(),
+                Rvalue::Variant {
+                    adt,
+                    variant: err_variant,
+                    ty: builder.ret.clone(),
+                    fields: vec![payload],
+                },
+                span,
+            )
+        };
+        builder.terminate(Terminator::Return(Some(error_local)));
+        builder.set_current(ok_block);
+        payload
+    }
+
+    fn lower_call(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let span = tree.span(node);
+        let children = syntax::child_nodes(tree, node);
+        let Some((callee, args)) = children.split_first() else {
+            return self.unit_local(builder, span);
+        };
+        if tree.kind(*callee) == NodeKind::FieldExpr {
+            return self.lower_method_call(module, builder, node, *callee, args, span);
+        }
+        if tree.kind(*callee) == NodeKind::PathExpr {
+            let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, *callee)
+                .into_iter()
+                .map(|(text, span, _)| (text, span))
+                .collect();
+            if segments.len() == 1 {
+                if let Some(binding) = builder.lookup(&segments[0].0) {
+                    let arg_locals: Vec<LocalId> = args
+                        .iter()
+                        .map(|arg| self.lower_expr(module, builder, *arg, None))
+                        .collect();
+                    let ty = match builder.local_ty(binding.local) {
+                        MirTy::Fn(_, ret) => *ret,
+                        _ => expected.unwrap_or(MirTy::Error),
+                    };
+                    return builder.assign_new(
+                        ty.clone(),
+                        Rvalue::Call {
+                            callee: Callee::Local(binding.local),
+                            args: arg_locals,
+                            ty,
+                        },
+                        span,
+                    );
+                }
+                if is_builtin_name(&segments[0].0)
+                    && self.checker.lookup_item(module, &segments[0].0).is_none()
+                {
+                    return self.lower_builtin(module, builder, &segments[0].0, args, span);
+                }
+                if let Some((adt, index)) =
+                    self.checker.resolve_bare_variant(module, &segments[0].0)
+                {
+                    return self
+                        .lower_variant_call(module, builder, adt, index, args, expected, span);
+                }
+            }
+            if segments.len() == 2
+                && segments[0].0 == "Self"
+                && let Some(adt) = builder.self_adt
+                && let Some(index) = self
+                    .checker
+                    .adts
+                    .get(adt.0 as usize)
+                    .and_then(|def| variant_index_of(def, &segments[1].0))
+            {
+                return self.lower_variant_call(module, builder, adt, index, args, expected, span);
+            }
+            self.checker.current_module = module;
+            let resolved = self.checker.resolve_path(module, &segments, false);
+            self.checker.current_module = self.graph.root;
+            match resolved {
+                Some(Resolved::Fn(id)) => {
+                    let sig = self.checker.fns[id].sig.clone();
+                    let param_tys: Vec<MirTy> = sig
+                        .params
+                        .iter()
+                        .filter(|param| param.kind == zyl_sema::check::ParamKind::Normal)
+                        .map(|param| self.mir_ty_clone(param.ty))
+                        .collect();
+                    let ret_ty = self.mir_ty_clone(sig.ret);
+                    let arg_locals = lower_arg_locals(self, module, builder, args, &param_tys);
+                    let mir_index = self.fn_map.get(&id).copied();
+                    return match mir_index {
+                        Some(index) => builder.assign_new(
+                            ret_ty.clone(),
+                            Rvalue::Call {
+                                callee: Callee::Fn(index),
+                                args: arg_locals,
+                                ty: ret_ty,
+                            },
+                            span,
+                        ),
+                        None => {
+                            builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span)
+                        }
+                    };
+                }
+                Some(Resolved::Variant { adt, index }) => {
+                    return self
+                        .lower_variant_call(module, builder, adt, index, args, expected, span);
+                }
+                Some(Resolved::Alias(id)) => {
+                    let target = self.checker.alias_resolved(id);
+                    let target_ty = self.mir_ty(target);
+                    if let MirTy::Adt { id: adt_id, .. } = target_ty {
+                        let first_arg = args.first().copied();
+                        let value = match first_arg {
+                            Some(arg) => self.lower_expr(module, builder, arg, None),
+                            None => self.unit_local(builder, span),
+                        };
+                        let kind = self
+                            .checker
+                            .adts
+                            .get(adt_id.0 as usize)
+                            .map(|def| def.kind.clone());
+                        return match kind {
+                            Some(SemaAdtKind::Enum) => {
+                                let variant = 0;
+                                builder.assign_new(
+                                    target_ty.clone(),
+                                    Rvalue::Variant {
+                                        adt: adt_id,
+                                        variant,
+                                        ty: target_ty.clone(),
+                                        fields: vec![value],
+                                    },
+                                    span,
+                                )
+                            }
+                            _ => builder.assign_new(
+                                target_ty.clone(),
+                                Rvalue::Struct {
+                                    adt: adt_id,
+                                    ty: target_ty.clone(),
+                                    fields: vec![value],
+                                },
+                                span,
+                            ),
+                        };
+                    }
+                    return self.unit_local(builder, span);
+                }
+                _ => {
+                    for arg in args {
+                        self.lower_expr(module, builder, *arg, None);
+                    }
+                    return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
+                }
+            }
+        }
+        let callee_local = self.lower_expr(module, builder, *callee, None);
+        let arg_locals: Vec<LocalId> = args
+            .iter()
+            .map(|arg| self.lower_expr(module, builder, *arg, None))
+            .collect();
+        let ty = expected.unwrap_or(MirTy::Error);
+        builder.assign_new(
+            ty.clone(),
+            Rvalue::Call {
+                callee: Callee::Local(callee_local),
+                args: arg_locals,
+                ty,
+            },
+            span,
+        )
+    }
+
+    fn lower_builtin(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        name: &str,
+        args: &[NodeId],
+        span: Span,
+    ) -> LocalId {
+        match name {
+            "print" => {
+                let arg = args.first().copied();
+                let arg_local = match arg {
+                    Some(arg_node) => self.lower_expr(module, builder, arg_node, None),
+                    None => self.unit_local(builder, span),
+                };
+                builder.assign_new(
+                    MirTy::Unit,
+                    Rvalue::Call {
+                        callee: Callee::Print,
+                        args: vec![arg_local],
+                        ty: MirTy::Unit,
+                    },
+                    span,
+                )
+            }
+            "read_ints" => {
+                let elem = MirTy::Int;
+                let ty = MirTy::Slice(Box::new(elem));
+                builder.assign_new(
+                    ty.clone(),
+                    Rvalue::Call {
+                        callee: Callee::ReadInts,
+                        args: Vec::new(),
+                        ty,
+                    },
+                    span,
+                )
+            }
+            "read_bytes" => {
+                let ty = MirTy::Slice(Box::new(MirTy::U8));
+                builder.assign_new(
+                    ty.clone(),
+                    Rvalue::Call {
+                        callee: Callee::ReadBytes,
+                        args: Vec::new(),
+                        ty,
+                    },
+                    span,
+                )
+            }
+            "read_text" => builder.assign_new(
+                MirTy::String,
+                Rvalue::Call {
+                    callee: Callee::ReadText,
+                    args: Vec::new(),
+                    ty: MirTy::String,
+                },
+                span,
+            ),
+            _ => self.unit_local(builder, span),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_variant_call(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        adt: AdtId,
+        variant: usize,
+        args: &[NodeId],
+        expected: Option<MirTy>,
+        span: Span,
+    ) -> LocalId {
+        let whole = expected
+            .filter(|ty| matches!(ty, MirTy::Adt { id, .. } if *id == adt))
+            .unwrap_or_else(|| MirTy::Adt {
+                id: adt,
+                name: self.checker.adt_name(adt).to_string(),
+                args: Vec::new(),
+            });
+        let whole_args = whole_args(&whole, adt);
+        let payload_tys = self.variant_field_tys(adt, &whole_args, variant);
+        let arg_locals = lower_arg_locals(self, module, builder, args, &payload_tys);
+        builder.assign_new(
+            whole.clone(),
+            Rvalue::Variant {
+                adt,
+                variant,
+                ty: whole,
+                fields: arg_locals,
+            },
+            span,
+        )
+    }
+
+    fn lower_method_call(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        callee: NodeId,
+        args: &[NodeId],
+        span: Span,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let recv_node = syntax::child_nodes(tree, callee).first().copied();
+        let Some(recv_node) = recv_node else {
+            return self.unit_local(builder, span);
+        };
+        let (field_name, _) = field_token(tree, source, callee).unwrap_or_default();
+        let recv_ty = self.place_ty_of_expr(module, builder, recv_node);
+        if field_name == "len"
+            && matches!(
+                recv_ty.deref_ref(),
+                MirTy::Array(..) | MirTy::Slice(_) | MirTy::Str | MirTy::String
+            )
+        {
+            for arg in args {
+                self.lower_expr(module, builder, *arg, None);
+            }
+            let place = self
+                .lower_place(module, builder, recv_node)
+                .unwrap_or_else(|| {
+                    let local = self.lower_expr(module, builder, recv_node, None);
+                    Place::Local(local)
+                });
+            return builder.assign_new(MirTy::Int, Rvalue::Len(place), span);
+        }
+        let Some((adt, _)) = recv_ty.deref_ref().adt() else {
+            for arg in args {
+                self.lower_expr(module, builder, *arg, None);
+            }
+            return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
+        };
+        let method_id = self.checker.inherent_methods.get(&adt).and_then(|methods| {
+            methods
+                .iter()
+                .copied()
+                .find(|id| self.checker.fns[*id].name == field_name)
+        });
+        let Some(method_id) = method_id else {
+            for arg in args {
+                self.lower_expr(module, builder, *arg, None);
+            }
+            return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
+        };
+        let sig = self.checker.fns[method_id].sig.clone();
+        let self_param = sig.params.first();
+        let self_kind = self_param.map(|param| param.kind);
+        let recv_local = match self_kind {
+            Some(zyl_sema::check::ParamKind::SelfValue) => {
+                self.lower_expr(module, builder, recv_node, None)
+            }
+            Some(zyl_sema::check::ParamKind::SelfRef)
+            | Some(zyl_sema::check::ParamKind::SelfMutRef) => {
+                let mutable = self_kind == Some(zyl_sema::check::ParamKind::SelfMutRef);
+                match self.lower_place(module, builder, recv_node) {
+                    Some(place) => {
+                        let inner = self.place_ty(builder, &place);
+                        let ty = MirTy::Ref {
+                            mutable,
+                            inner: Box::new(inner),
+                        };
+                        builder.assign_new(ty, Rvalue::Ref { place, mutable }, span)
+                    }
+                    None => self.lower_expr(module, builder, recv_node, None),
+                }
+            }
+            _ => self.lower_expr(module, builder, recv_node, None),
+        };
+        let _ = node;
+        let param_tys: Vec<MirTy> = sig
+            .params
+            .iter()
+            .filter(|param| param.kind == zyl_sema::check::ParamKind::Normal)
+            .map(|param| self.mir_ty_clone(param.ty))
+            .collect();
+        let mut arg_locals = vec![recv_local];
+        arg_locals.extend(lower_arg_locals(self, module, builder, args, &param_tys));
+        let ret_ty = self.mir_ty_clone(sig.ret);
+        match self.fn_map.get(&method_id).copied() {
+            Some(index) => builder.assign_new(
+                ret_ty.clone(),
+                Rvalue::Call {
+                    callee: Callee::Fn(index),
+                    args: arg_locals,
+                    ty: ret_ty,
+                },
+                span,
+            ),
+            None => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
+        }
+    }
+
+    fn lower_struct_literal(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let span = tree.span(node);
+        let children = syntax::child_nodes(tree, node);
+        let Some(path_node) = children.first().copied() else {
+            return self.unit_local(builder, span);
+        };
+        let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, path_node)
+            .into_iter()
+            .map(|(text, span, _)| (text, span))
+            .collect();
+        self.checker.current_module = module;
+        let resolved = self.checker.resolve_path(module, &segments, false);
+        self.checker.current_module = self.graph.root;
+        let adt = match resolved {
+            Some(Resolved::Adt(id)) => id,
+            Some(Resolved::Alias(id)) => {
+                let target = self.checker.alias_resolved(id);
+                match self.mir_ty(target) {
+                    MirTy::Adt { id, .. } => id,
+                    _ => {
+                        return builder.assign_new(
+                            MirTy::Error,
+                            Rvalue::Const(Constant::Unit),
+                            span,
+                        );
+                    }
+                }
+            }
+            _ => return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
+        };
+        let whole = MirTy::Adt {
+            id: adt,
+            name: self.checker.adt_name(adt).to_string(),
+            args: Vec::new(),
+        };
+        let (_, _, field_tys) = self
+            .adt_fields_of(&whole)
+            .unwrap_or((adt, Vec::new(), Vec::new()));
+        let field_defs = self
+            .checker
+            .adts
+            .get(adt.0 as usize)
+            .map(|def| def.fields.clone())
+            .unwrap_or_default();
+        let mut locals: Vec<Option<LocalId>> = vec![None; field_tys.len()];
+        let mut spread_place: Option<Place> = None;
+        let mut after_spread = false;
+        for element in syntax::sig_children(tree, node) {
+            match element {
+                Element::Token(t) if tree.token(t).kind == TokenKind::DotDot => {
+                    after_spread = true;
+                }
+                Element::Node(child) => {
+                    if child == path_node {
+                        continue;
+                    }
+                    if after_spread {
+                        spread_place = self.lower_place(module, builder, child).or_else(|| {
+                            let local =
+                                self.lower_expr(module, builder, child, Some(whole.clone()));
+                            Some(Place::Local(local))
+                        });
+                        after_spread = false;
+                        continue;
+                    }
+                    if tree.kind(child) == NodeKind::FieldInit {
+                        let Some((name, _)) = first_ident_token(tree, source, child) else {
+                            continue;
+                        };
+                        let Some(index) = field_defs.iter().position(|field| field.name == name)
+                        else {
+                            continue;
+                        };
+                        let field_ty = field_tys.get(index).cloned().unwrap_or(MirTy::Error);
+                        let value_nodes = syntax::child_nodes(tree, child);
+                        let value = match value_nodes.first() {
+                            Some(value_node) => {
+                                self.lower_expr(module, builder, *value_node, Some(field_ty))
+                            }
+                            None => match builder.lookup(&name) {
+                                Some(binding) => binding.local,
+                                None => self.unit_local(builder, span),
+                            },
+                        };
+                        if index < locals.len() {
+                            locals[index] = Some(value);
+                        }
+                    } else {
+                        self.lower_expr(module, builder, child, None);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(spread) = spread_place {
+            for (index, slot) in locals.iter_mut().enumerate() {
+                if slot.is_none() {
+                    let ty = field_tys.get(index).cloned().unwrap_or(MirTy::Error);
+                    *slot = Some(self.copy_place(
+                        builder,
+                        &Place::Field(Box::new(spread.clone()), index),
+                        ty,
+                        span,
+                    ));
+                }
+            }
+        }
+        let fields: Vec<LocalId> = locals
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| self.unit_local(builder, span)))
+            .collect();
+        builder.assign_new(
+            whole.clone(),
+            Rvalue::Struct {
+                adt,
+                ty: whole,
+                fields,
+            },
+            span,
+        )
+    }
+}
+
+fn lower_arg_locals(
+    lowerer: &mut Lowerer,
+    module: ModuleId,
+    builder: &mut Builder,
+    args: &[NodeId],
+    param_tys: &[MirTy],
+) -> Vec<LocalId> {
+    args.iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            let expected = param_tys.get(index).cloned();
+            lowerer.lower_expr(module, builder, *arg, expected)
+        })
+        .collect()
+}
+
+fn variant_index_of(def: &zyl_sema::check::AdtDef, name: &str) -> Option<usize> {
+    def.variants.iter().position(|variant| variant.name == name)
+}
+
+fn is_builtin_name(name: &str) -> bool {
+    matches!(name, "print" | "read_ints" | "read_bytes" | "read_text")
+}
+
+fn binop_of(kind: TokenKind) -> Option<BinOp> {
+    Some(match kind {
+        TokenKind::Plus => BinOp::Add,
+        TokenKind::Minus => BinOp::Sub,
+        TokenKind::Star => BinOp::Mul,
+        TokenKind::Slash => BinOp::Div,
+        TokenKind::Percent => BinOp::Rem,
+        TokenKind::Shl => BinOp::Shl,
+        TokenKind::Shr => BinOp::Shr,
+        TokenKind::Amp => BinOp::BitAnd,
+        TokenKind::Pipe => BinOp::BitOr,
+        TokenKind::Caret => BinOp::BitXor,
+        TokenKind::EqEq => BinOp::Eq,
+        TokenKind::BangEq => BinOp::Ne,
+        TokenKind::Lt => BinOp::Lt,
+        TokenKind::LtEq => BinOp::Le,
+        TokenKind::Gt => BinOp::Gt,
+        TokenKind::GtEq => BinOp::Ge,
+        _ => return None,
+    })
+}
+
+fn compound_base(kind: TokenKind) -> Option<BinOp> {
+    Some(match kind {
+        TokenKind::PlusEq => BinOp::Add,
+        TokenKind::MinusEq => BinOp::Sub,
+        TokenKind::StarEq => BinOp::Mul,
+        TokenKind::SlashEq => BinOp::Div,
+        TokenKind::PercentEq => BinOp::Rem,
+        TokenKind::AmpEq => BinOp::BitAnd,
+        TokenKind::PipeEq => BinOp::BitOr,
+        TokenKind::CaretEq => BinOp::BitXor,
+        TokenKind::ShlEq => BinOp::Shl,
+        TokenKind::ShrEq => BinOp::Shr,
+        _ => return None,
+    })
+}
+
+impl<'g> Lowerer<'g> {
+    fn condition_parts(
+        &self,
+        module: ModuleId,
+        node: NodeId,
+    ) -> (Option<NodeId>, NodeId, Option<MirTy>) {
+        let tree = self.tree(module);
+        let children = syntax::child_nodes(tree, node);
+        let has_let = syntax::has_direct_kw(tree, node, Keyword::Let);
+        if has_let {
+            (
+                children.first().copied(),
+                children.get(1).copied().unwrap_or(NodeId(0)),
+                None,
+            )
+        } else {
+            (None, children.first().copied().unwrap_or(NodeId(0)), None)
+        }
+    }
+
+    fn lower_if(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let span = tree.span(node);
+        let (pattern, cond_node, _) = self.condition_parts(module, node);
+        let cond_ty = pattern.map(|_| MirTy::Error);
+        let _ = cond_ty;
+        let cond = self.lower_expr(module, builder, cond_node, Some(MirTy::Bool));
+        let blocks: Vec<NodeId> = syntax::child_nodes(tree, node)
+            .into_iter()
+            .filter(|child| tree.kind(*child) == NodeKind::Block)
+            .collect();
+        let nested_if = syntax::child_nodes(tree, node)
+            .into_iter()
+            .find(|child| tree.kind(*child) == NodeKind::If);
+        let then_block = builder.new_block();
+        let else_block = builder.new_block();
+        let merge = builder.new_block();
+        builder.terminate(Terminator::Switch {
+            value: cond,
+            cases: vec![(1, then_block)],
+            default: else_block,
+        });
+        let result = builder.temp(expected.clone().unwrap_or(MirTy::Error), span);
+        // Then branch.
+        builder.set_current(then_block);
+        if pattern.is_some() {
+            builder.push_scope();
+        }
+        if let Some(block) = blocks.first().copied() {
+            if let Some(pattern) = pattern {
+                self.bind_pattern(
+                    module,
+                    builder,
+                    pattern,
+                    Place::Local(cond),
+                    builder.local_ty(cond),
+                    false,
+                );
+            }
+            let value = self.lower_block(module, builder, block, expected.clone());
+            if !value_is_placeholder(value) {
+                builder.set_local_ty(result, builder.local_ty(value));
+            }
+            if !builder.terminated() {
+                builder.emit(Place::Local(result), Rvalue::Use(value), span);
+                builder.goto(merge);
+            }
+        }
+        if pattern.is_some() {
+            builder.pop_scope();
+        }
+        // Else branch.
+        builder.set_current(else_block);
+        let mut has_else = false;
+        if let Some(block) = blocks.get(1).copied() {
+            has_else = true;
+            let value = self.lower_block(module, builder, block, expected.clone());
+            builder.set_local_ty(result, builder.local_ty(value));
+            if !builder.terminated() {
+                builder.emit(Place::Local(result), Rvalue::Use(value), span);
+                builder.goto(merge);
+            }
+        } else if let Some(if_node) = nested_if {
+            has_else = true;
+            let value = self.lower_expr(module, builder, if_node, expected.clone());
+            builder.set_local_ty(result, builder.local_ty(value));
+            if !builder.terminated() {
+                builder.emit(Place::Local(result), Rvalue::Use(value), span);
+                builder.goto(merge);
+            }
+        }
+        if !has_else && !builder.terminated() {
+            // No else: the result is `()` on this path (initialize it so
+            // downstream reads are defined).
+            let unit = self.unit_local(builder, span);
+            builder.emit(Place::Local(result), Rvalue::Use(unit), span);
+            builder.goto(merge);
+        }
+        builder.set_current(merge);
+        if expected.is_none() && builder.local_ty(result).is_error() {
+            builder.set_local_ty(result, MirTy::Unit);
+            let unit = self.unit_local(builder, span);
+            builder.emit(Place::Local(result), Rvalue::Use(unit), span);
+        }
+        result
+    }
+
+    fn lower_match(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let span = tree.span(node);
+        let scrutinee = syntax::child_nodes(tree, node).first().copied();
+        let Some(scrutinee) = scrutinee else {
+            return self.unit_local(builder, span);
+        };
+        let scrut = self.lower_expr(module, builder, scrutinee, None);
+        let scrut_ty = builder.local_ty(scrut);
+        let result = builder.temp(expected.clone().unwrap_or(MirTy::Error), span);
+        let merge = builder.new_block();
+        let mut next_block = builder.new_block();
+        builder.goto(next_block);
+        let arms = syntax::child_nodes_of_kind(tree, node, NodeKind::MatchArm);
+        for arm in arms {
+            let arm_children = syntax::child_nodes(tree, arm);
+            let Some(pattern) = arm_children.first().copied() else {
+                continue;
+            };
+            let has_guard = syntax::has_direct_kw(tree, arm, Keyword::If);
+            let guard = if has_guard {
+                arm_children.get(1).copied()
+            } else {
+                None
+            };
+            let body = arm_children.last().copied();
+            let body_block = builder.new_block();
+            let after_block = builder.new_block();
+            builder.set_current(next_block);
+            self.lower_pattern_test(
+                module,
+                builder,
+                pattern,
+                Place::Local(scrut),
+                scrut_ty.clone(),
+                body_block,
+                after_block,
+            );
+            builder.set_current(body_block);
+            builder.push_scope();
+            self.bind_pattern(
+                module,
+                builder,
+                pattern,
+                Place::Local(scrut),
+                scrut_ty.clone(),
+                false,
+            );
+            let mut proceed = true;
+            if has_guard {
+                if let Some(guard_node) = guard {
+                    let guard_local =
+                        self.lower_expr(module, builder, guard_node, Some(MirTy::Bool));
+                    let guard_ok = builder.new_block();
+                    builder.terminate(Terminator::Switch {
+                        value: guard_local,
+                        cases: vec![(1, guard_ok)],
+                        default: after_block,
+                    });
+                    builder.set_current(guard_ok);
+                } else {
+                    proceed = false;
+                }
+            }
+            if proceed && let Some(body_node) = body {
+                let value = self.lower_expr(module, builder, body_node, expected.clone());
+                builder.set_local_ty(result, builder.local_ty(value));
+                if !builder.terminated() {
+                    builder.emit(Place::Local(result), Rvalue::Use(value), span);
+                    builder.goto(merge);
+                }
+            }
+            builder.pop_scope();
+            builder.set_current(after_block);
+            next_block = after_block;
+        }
+        builder.set_current(next_block);
+        builder.terminate(Terminator::Unreachable);
+        builder.set_current(merge);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_pattern_test(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        pattern: NodeId,
+        place: Place,
+        ty: MirTy,
+        success: BlockId,
+        failure: BlockId,
+    ) {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let span = tree.span(pattern);
+        match tree.kind(pattern) {
+            NodeKind::WildcardPattern | NodeKind::BindingPattern => {
+                // `name @ sub` tests the subpattern.
+                if tree.kind(pattern) == NodeKind::BindingPattern
+                    && let Some(sub) = syntax::child_nodes(tree, pattern).first().copied()
+                {
+                    self.lower_pattern_test(module, builder, sub, place, ty, success, failure);
+                } else {
+                    builder.goto(success);
+                }
+            }
+            NodeKind::OrPattern => {
+                let alternatives = syntax::child_nodes(tree, pattern);
+                let mut current_failure = failure;
+                for (index, alternative) in alternatives.iter().enumerate() {
+                    let is_last = index + 1 == alternatives.len();
+                    let next_failure = if is_last {
+                        failure
+                    } else {
+                        let block = builder.new_block();
+                        current_failure = block;
+                        block
+                    };
+                    self.lower_pattern_test(
+                        module,
+                        builder,
+                        *alternative,
+                        place.clone(),
+                        ty.clone(),
+                        success,
+                        next_failure,
+                    );
+                    builder.set_current(next_failure);
+                    let _ = current_failure;
+                }
+            }
+            NodeKind::LiteralPattern => {
+                let constant = literal_pattern_constant(self, module, pattern);
+                let Some((constant, const_ty)) = constant else {
+                    builder.goto(success);
+                    return;
+                };
+                let value = self.copy_place(builder, &place, ty.clone(), span);
+                let expected_literal = self.const_local(
+                    builder,
+                    match &constant {
+                        Constant::Int { value, .. } => Constant::Int {
+                            value: *value,
+                            ty: const_ty.clone(),
+                        },
+                        other => other.clone(),
+                    },
+                    const_ty,
+                    span,
+                );
+                let cmp = builder.assign_new(
+                    MirTy::Bool,
+                    Rvalue::Binary {
+                        op: BinOp::Eq,
+                        lhs: value,
+                        rhs: expected_literal,
+                        checked: false,
+                        ty: ty.clone(),
+                    },
+                    span,
+                );
+                builder.terminate(Terminator::Switch {
+                    value: cmp,
+                    cases: vec![(1, success)],
+                    default: failure,
+                });
+            }
+            NodeKind::RangePattern => {
+                self.lower_range_test(module, builder, pattern, place, ty, success, failure);
+            }
+            NodeKind::TuplePattern => {
+                let children = syntax::child_nodes(tree, pattern);
+                let elem_tys: Vec<MirTy> = match ty.deref_ref().clone() {
+                    MirTy::Tuple(elems) => elems,
+                    MirTy::Array(elem, _) | MirTy::Slice(elem) => {
+                        vec![(*elem).clone(); children.len()]
+                    }
+                    _ => vec![MirTy::Error; children.len()],
+                };
+                let mut current_success = success;
+                for (index, child) in children.iter().enumerate().rev() {
+                    let child_ty = elem_tys.get(index).cloned().unwrap_or(MirTy::Error);
+                    let next = if index == 0 {
+                        success
+                    } else {
+                        let block = builder.new_block();
+                        current_success = block;
+                        block
+                    };
+                    self.lower_pattern_test(
+                        module,
+                        builder,
+                        *child,
+                        Place::Field(Box::new(place.clone()), index),
+                        child_ty,
+                        next,
+                        failure,
+                    );
+                    let _ = current_success;
+                    builder.set_current(next);
+                }
+                if children.is_empty() {
+                    builder.goto(success);
+                }
+            }
+            NodeKind::Pattern | NodeKind::PathExpr => {
+                if syntax::has_direct_token(tree, pattern, TokenKind::Amp) {
+                    let inner = self.child_pattern_node(tree, pattern).unwrap_or(pattern);
+                    self.lower_pattern_test(
+                        module,
+                        builder,
+                        inner,
+                        Place::Deref(Box::new(place)),
+                        ty.deref_ref().clone(),
+                        success,
+                        failure,
+                    );
+                    return;
+                }
+                self.lower_path_pattern_test(module, builder, pattern, place, ty, success, failure);
+            }
+            _ => builder.goto(success),
+        }
+        let _ = source;
+    }
+
+    fn child_pattern_node(&self, tree: &zyl_parser::Tree, pattern: NodeId) -> Option<NodeId> {
+        syntax::child_nodes(tree, pattern).last().copied()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_range_test(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        pattern: NodeId,
+        place: Place,
+        ty: MirTy,
+        success: BlockId,
+        failure: BlockId,
+    ) {
+        let tree = self.tree(module);
+        let span = tree.span(pattern);
+        let inclusive = syntax::has_direct_token(tree, pattern, TokenKind::DotDotEq);
+        let children = syntax::child_nodes(tree, pattern);
+        let value = self.copy_place(builder, &place, ty.clone(), span);
+        // Chain: start-test block -> end-test block -> success.
+        let mut chain: Vec<(BinOp, LocalId)> = Vec::new();
+        if let Some(start_node) = children.first().copied()
+            && let Some((constant, const_ty)) = literal_pattern_constant(self, module, start_node)
+        {
+            chain.push((
+                BinOp::Ge,
+                self.pattern_const(builder, constant, const_ty, span),
+            ));
+        }
+        if children.len() > 1
+            && let Some(end_node) = children.last().copied()
+            && let Some((constant, const_ty)) = literal_pattern_constant(self, module, end_node)
+        {
+            chain.push((
+                if inclusive { BinOp::Le } else { BinOp::Lt },
+                self.pattern_const(builder, constant, const_ty, span),
+            ));
+        }
+        if chain.is_empty() {
+            builder.goto(success);
+            return;
+        }
+        let mut current = success;
+        for (op, bound) in chain.into_iter().rev() {
+            let cmp = builder.assign_new(
+                MirTy::Bool,
+                Rvalue::Binary {
+                    op,
+                    lhs: value,
+                    rhs: bound,
+                    checked: false,
+                    ty: ty.clone(),
+                },
+                span,
+            );
+            let next = current;
+            builder.terminate(Terminator::Switch {
+                value: cmp,
+                cases: vec![(1, next)],
+                default: failure,
+            });
+            let entry = builder.new_block();
+            current = entry;
+            builder.set_current(entry);
+        }
+    }
+
+    fn pattern_const(
+        &self,
+        builder: &mut Builder,
+        constant: Constant,
+        ty: MirTy,
+        span: Span,
+    ) -> LocalId {
+        match constant {
+            Constant::Int { value, .. } => self.int_const(builder, value, ty, span),
+            other => self.const_local(builder, other, ty, span),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_path_pattern_test(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        pattern: NodeId,
+        place: Place,
+        ty: MirTy,
+        success: BlockId,
+        failure: BlockId,
+    ) {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let span = tree.span(pattern);
+        let path_node = if tree.kind(pattern) == NodeKind::Pattern {
+            syntax::first_child_of_kind(tree, pattern, NodeKind::PathExpr).unwrap_or(pattern)
+        } else {
+            pattern
+        };
+        let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, path_node)
+            .into_iter()
+            .map(|(text, span, _)| (text, span))
+            .collect();
+        if segments.is_empty() {
+            builder.goto(success);
+            return;
+        }
+        self.checker.current_module = module;
+        let resolved = self.checker.resolve_path(module, &segments, false);
+        self.checker.current_module = self.graph.root;
+        let payload_nodes: Vec<NodeId> = if tree.kind(pattern) == NodeKind::Pattern {
+            syntax::child_nodes(tree, pattern)
+                .into_iter()
+                .filter(|child| *child != path_node)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        match resolved {
+            Some(Resolved::Variant { adt, index }) => {
+                let root = place.root();
+                let _ = place;
+                let tag = builder.assign_new(MirTy::U8, Rvalue::EnumTag(root), span);
+                if payload_nodes.is_empty() {
+                    builder.terminate(Terminator::Switch {
+                        value: tag,
+                        cases: vec![(index as i128, success)],
+                        default: failure,
+                    });
+                    return;
+                }
+                let payload_block = builder.new_block();
+                builder.terminate(Terminator::Switch {
+                    value: tag,
+                    cases: vec![(index as i128, payload_block)],
+                    default: failure,
+                });
+                builder.set_current(payload_block);
+                let args = whole_args(&ty, adt);
+                let field_tys = self.variant_field_tys(adt, &args, index);
+                let named = payload_nodes
+                    .iter()
+                    .any(|node| tree.kind(*node) == NodeKind::FieldInit);
+                if named {
+                    let fields = self
+                        .checker
+                        .adts
+                        .get(adt.0 as usize)
+                        .map(|def| def.variants[index].fields.clone())
+                        .unwrap_or_default();
+                    self.test_named_fields(
+                        module,
+                        builder,
+                        &payload_nodes,
+                        &fields,
+                        &field_tys,
+                        root,
+                        true,
+                        index,
+                        success,
+                        failure,
+                    );
+                } else {
+                    let mut current_success = success;
+                    for (payload_index, payload_node) in payload_nodes.iter().enumerate().rev() {
+                        let payload_ty = field_tys
+                            .get(payload_index)
+                            .cloned()
+                            .unwrap_or(MirTy::Error);
+                        let payload_local = builder.assign_new(
+                            payload_ty.clone(),
+                            Rvalue::EnumPayload {
+                                value: root,
+                                variant: index,
+                                index: payload_index,
+                            },
+                            span,
+                        );
+                        let next = if payload_index == 0 {
+                            success
+                        } else {
+                            let block = builder.new_block();
+                            current_success = block;
+                            block
+                        };
+                        self.lower_pattern_test(
+                            module,
+                            builder,
+                            *payload_node,
+                            Place::Local(payload_local),
+                            payload_ty,
+                            next,
+                            failure,
+                        );
+                        let _ = current_success;
+                        builder.set_current(next);
+                    }
+                }
+            }
+            Some(Resolved::Adt(adt)) => {
+                let args = whole_args(&ty, adt);
+                let (_, _, field_tys) = self
+                    .adt_fields_of(&MirTy::Adt {
+                        id: adt,
+                        name: String::new(),
+                        args: args.clone(),
+                    })
+                    .unwrap_or((adt, args, Vec::new()));
+                let fields = self
+                    .checker
+                    .adts
+                    .get(adt.0 as usize)
+                    .map(|def| def.fields.clone())
+                    .unwrap_or_default();
+                self.test_named_fields(
+                    module,
+                    builder,
+                    &payload_nodes,
+                    &fields,
+                    &field_tys,
+                    place.root(),
+                    false,
+                    0,
+                    success,
+                    failure,
+                );
+            }
+            Some(Resolved::Const(id)) => {
+                let const_ty = self
+                    .checker
+                    .consts
+                    .get(id)
+                    .and_then(|def| def.ty)
+                    .map(|ty| self.mir_ty_clone(ty))
+                    .unwrap_or(MirTy::Error);
+                let const_local = self.lower_const_init(
+                    module,
+                    builder,
+                    &segments
+                        .last()
+                        .map(|(name, _)| name.clone())
+                        .unwrap_or_default(),
+                    span,
+                );
+                let Some(const_local) = const_local else {
+                    builder.goto(failure);
+                    return;
+                };
+                let value = self.copy_place(builder, &place, ty, span);
+                let cmp = builder.assign_new(
+                    MirTy::Bool,
+                    Rvalue::Binary {
+                        op: BinOp::Eq,
+                        lhs: value,
+                        rhs: const_local,
+                        checked: false,
+                        ty: const_ty,
+                    },
+                    span,
+                );
+                builder.terminate(Terminator::Switch {
+                    value: cmp,
+                    cases: vec![(1, success)],
+                    default: failure,
+                });
+            }
+            _ => builder.goto(success),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_named_fields(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        payload_nodes: &[NodeId],
+        fields: &[zyl_sema::check::FieldDef],
+        field_tys: &[MirTy],
+        root: LocalId,
+        is_variant: bool,
+        variant: usize,
+        success: BlockId,
+        failure: BlockId,
+    ) {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let mut pending: Vec<(NodeId, Place, MirTy)> = Vec::new();
+        for field_node in payload_nodes {
+            if tree.kind(*field_node) != NodeKind::FieldInit {
+                continue;
+            }
+            let Some((name, _)) = first_ident_token(tree, source, *field_node) else {
+                continue;
+            };
+            let Some(field_index) = fields.iter().position(|field| field.name == name) else {
+                continue;
+            };
+            let field_ty = field_tys.get(field_index).cloned().unwrap_or(MirTy::Error);
+            let place = if is_variant {
+                let payload = builder.assign_new(
+                    field_ty.clone(),
+                    Rvalue::EnumPayload {
+                        value: root,
+                        variant,
+                        index: field_index,
+                    },
+                    tree.span(*field_node),
+                );
+                Place::Local(payload)
+            } else {
+                Place::Field(Box::new(Place::Local(root)), field_index)
+            };
+            if let Some(sub) = syntax::child_nodes(tree, *field_node).first().copied() {
+                pending.push((sub, place, field_ty));
+            }
+        }
+        if pending.is_empty() {
+            builder.goto(success);
+            return;
+        }
+        for (index, (sub, place, field_ty)) in pending.into_iter().enumerate().rev() {
+            let next = if index == 0 {
+                success
+            } else {
+                builder.new_block()
+            };
+            self.lower_pattern_test(module, builder, sub, place, field_ty, next, failure);
+            builder.set_current(next);
+        }
+    }
+
+    fn lower_loop(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let span = tree.span(node);
+        let label = label_token(tree, source, node);
+        let result = builder.temp(expected.unwrap_or(MirTy::Error), span);
+        let header = builder.new_block();
+        let body = builder.new_block();
+        let merge = builder.new_block();
+        builder.goto(header);
+        builder.set_current(header);
+        builder.goto(body);
+        builder.set_current(body);
+        builder.loops.push(LoopFrame {
+            label,
+            header,
+            break_block: merge,
+            result: Some(result),
+        });
+        if let Some(block) = block_child(tree, node) {
+            self.lower_block(module, builder, block, None);
+        }
+        builder.loops.pop();
+        // Only loop back while still in the body (break/return terminated).
+        if !builder.terminated() {
+            builder.goto(header);
+        }
+        builder.set_current(merge);
+        result
+    }
+
+    fn lower_while(&mut self, module: ModuleId, builder: &mut Builder, node: NodeId) -> LocalId {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let span = tree.span(node);
+        let label = label_token(tree, source, node);
+        let (pattern, cond_node, _) = self.condition_parts(module, node);
+        let header = builder.new_block();
+        let body = builder.new_block();
+        let exit = builder.new_block();
+        builder.goto(header);
+        builder.set_current(header);
+        let cond = self.lower_expr(module, builder, cond_node, Some(MirTy::Bool));
+        // With a let-pattern, the test gates entry to the body.
+        let body_entry = if pattern.is_some() {
+            let tested = builder.new_block();
+            builder.terminate(Terminator::Switch {
+                value: cond,
+                cases: vec![(1, tested)],
+                default: exit,
+            });
+            builder.set_current(tested);
+            tested
+        } else {
+            builder.terminate(Terminator::Switch {
+                value: cond,
+                cases: vec![(1, body)],
+                default: exit,
+            });
+            body
+        };
+        builder.set_current(body_entry);
+        if let Some(pattern) = pattern {
+            builder.push_scope();
+            self.bind_pattern(
+                module,
+                builder,
+                pattern,
+                Place::Local(cond),
+                builder.local_ty(cond),
+                false,
+            );
+        }
+        builder.loops.push(LoopFrame {
+            label,
+            header,
+            break_block: exit,
+            result: None,
+        });
+        if let Some(block) = block_child(tree, node) {
+            self.lower_block(module, builder, block, None);
+        }
+        builder.loops.pop();
+        if pattern.is_some() {
+            builder.pop_scope();
+        }
+        if !builder.terminated() {
+            builder.goto(header);
+        }
+        builder.set_current(exit);
+        self.unit_local(builder, span)
+    }
+
+    fn lower_for(&mut self, module: ModuleId, builder: &mut Builder, node: NodeId) -> LocalId {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let span = tree.span(node);
+        let label = label_token(tree, source, node);
+        let children = syntax::child_nodes(tree, node);
+        let (Some(pattern), Some(iter_node)) =
+            (children.first().copied(), children.get(1).copied())
+        else {
+            return self.unit_local(builder, span);
+        };
+        // Range iteration and indexed iteration share an index loop.
+        let iter_is_place = self.lower_place(module, builder, iter_node);
+        let (base_place, len_local, mut index_local, elem_ty) = match iter_is_place {
+            Some(place)
+                if matches!(
+                    self.place_ty(builder, &place).deref_ref(),
+                    MirTy::Array(..) | MirTy::Slice(..)
+                ) =>
+            {
+                let base_ty = self.place_ty(builder, &place).deref_ref().clone();
+                let elem = match &base_ty {
+                    MirTy::Array(elem, _) | MirTy::Slice(elem) => (**elem).clone(),
+                    _ => MirTy::Error,
+                };
+                let len = builder.assign_new(MirTy::Int, Rvalue::Len(place.clone()), span);
+                let index = self.int_const(builder, 0, MirTy::Int, span);
+                (place, len, index, elem)
+            }
+            _ => {
+                let iter_local = self.lower_expr(module, builder, iter_node, None);
+                let iter_ty = builder.local_ty(iter_local);
+                match iter_ty.clone() {
+                    MirTy::Adt { args, .. } => {
+                        let start = builder.assign_new(
+                            args.first().cloned().unwrap_or(MirTy::Int),
+                            Rvalue::Field {
+                                place: Place::Local(iter_local),
+                                index: 0,
+                            },
+                            span,
+                        );
+                        let end = builder.assign_new(
+                            args.first().cloned().unwrap_or(MirTy::Int),
+                            Rvalue::Field {
+                                place: Place::Local(iter_local),
+                                index: 1,
+                            },
+                            span,
+                        );
+                        let elem = args.first().cloned().unwrap_or(MirTy::Int);
+                        (Place::Local(iter_local), end, start, elem)
+                    }
+                    MirTy::Slice(elem) | MirTy::Array(elem, _) => {
+                        let place = Place::Local(iter_local);
+                        let len = builder.assign_new(MirTy::Int, Rvalue::Len(place.clone()), span);
+                        let index = self.int_const(builder, 0, MirTy::Int, span);
+                        (place, len, index, (*elem).clone())
+                    }
+                    _ => {
+                        let place = Place::Local(iter_local);
+                        let len = builder.assign_new(MirTy::Int, Rvalue::Len(place.clone()), span);
+                        let index = self.int_const(builder, 0, MirTy::Int, span);
+                        (place, len, index, MirTy::Error)
+                    }
+                }
+            }
+        };
+        let is_range = matches!(builder.local_ty(index_local), MirTy::Int)
+            && matches!(self.place_ty(builder, &base_place), MirTy::Adt { .. });
+        let _ = is_range;
+        let header = builder.new_block();
+        let body = builder.new_block();
+        let exit = builder.new_block();
+        builder.goto(header);
+        builder.set_current(header);
+        let cmp = builder.assign_new(
+            MirTy::Bool,
+            Rvalue::Binary {
+                op: BinOp::Lt,
+                lhs: index_local,
+                rhs: len_local,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        builder.terminate(Terminator::Switch {
+            value: cmp,
+            cases: vec![(1, body)],
+            default: exit,
+        });
+        builder.set_current(body);
+        builder.push_scope();
+        let elem_place = Place::Index(Box::new(base_place.clone()), index_local);
+        self.bind_pattern(module, builder, pattern, elem_place, elem_ty, false);
+        builder.loops.push(LoopFrame {
+            label,
+            header,
+            break_block: exit,
+            result: None,
+        });
+        if let Some(block) = block_child(tree, node) {
+            self.lower_block(module, builder, block, None);
+        }
+        builder.loops.pop();
+        builder.pop_scope();
+        if !builder.terminated() {
+            let one = self.int_const(builder, 1, MirTy::Int, span);
+            let next = builder.assign_new(
+                MirTy::Int,
+                Rvalue::Binary {
+                    op: BinOp::Add,
+                    lhs: index_local,
+                    rhs: one,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            builder.emit(Place::Local(index_local), Rvalue::Use(next), span);
+            index_local = next;
+            let _ = index_local;
+            builder.goto(header);
+        }
+        builder.set_current(exit);
+        self.unit_local(builder, span)
+    }
+
+    fn lower_break(&mut self, module: ModuleId, builder: &mut Builder, node: NodeId) -> LocalId {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let span = tree.span(node);
+        let label = label_token(tree, source, node);
+        let value_node = syntax::child_nodes(tree, node).first().copied();
+        let frame =
+            find_loop(builder, label.as_deref()).map(|frame| (frame.break_block, frame.result));
+        let Some((break_block, result)) = frame else {
+            return self.unit_local(builder, span);
+        };
+        if let Some(value_node) = value_node {
+            let expected_ty = result.map(|local| builder.local_ty(local));
+            let value = self.lower_expr(module, builder, value_node, expected_ty);
+            if let Some(result) = result {
+                builder.set_local_ty(result, builder.local_ty(value));
+                if !builder.terminated() {
+                    builder.emit(Place::Local(result), Rvalue::Use(value), span);
+                }
+            }
+        }
+        if !builder.terminated() {
+            builder.terminate(Terminator::Goto(break_block));
+        }
+        self.unit_local(builder, span)
+    }
+}
+
+fn value_is_placeholder(_local: LocalId) -> bool {
+    false
+}
+
+fn literal_pattern_constant(
+    lowerer: &Lowerer,
+    module: ModuleId,
+    pattern: NodeId,
+) -> Option<(Constant, MirTy)> {
+    let tree = lowerer.tree(module);
+    let source = lowerer.source(module);
+    for element in syntax::sig_children(tree, pattern) {
+        if let Element::Token(t) = element {
+            let token = tree.token(t);
+            match token.kind {
+                TokenKind::Int => {
+                    let value = zyl_lexer::literal::parse_int(token.text(source))?;
+                    return Some((
+                        Constant::Int {
+                            value,
+                            ty: MirTy::Int,
+                        },
+                        MirTy::Int,
+                    ));
+                }
+                TokenKind::Float => {
+                    let value = zyl_lexer::literal::parse_float(token.text(source))?;
+                    return Some((Constant::Float(value), MirTy::Float));
+                }
+                TokenKind::Char => {
+                    let body = &token.text(source)[1..token.text(source).len() - 1];
+                    let ch = zyl_lexer::literal::char_value(body)?;
+                    return Some((Constant::Char(ch), MirTy::Char));
+                }
+                TokenKind::Str | TokenKind::RawStr | TokenKind::ByteStr => {
+                    return Some((
+                        Constant::Str(decode_string_token(token.text(source), token.kind)),
+                        MirTy::String,
+                    ));
+                }
+                TokenKind::Keyword(Keyword::True) => {
+                    return Some((Constant::Bool(true), MirTy::Bool));
+                }
+                TokenKind::Keyword(Keyword::False) => {
+                    return Some((Constant::Bool(false), MirTy::Bool));
+                }
+                TokenKind::Minus => {
+                    // Negative numeric pattern: handled by the caller via
+                    // the following token in a second pass below.
+                    let _ = token;
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn decode_escapes(body: &str) -> String {
+    if body.contains("${") {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some('$') => out.push('$'),
+            Some('u') => {
+                let mut hex = String::new();
+                if chars.next() == Some('{') {
+                    for next in chars.by_ref() {
+                        if next == '}' {
+                            break;
+                        }
+                        hex.push(next);
+                    }
+                    if let Some(code) = u32::from_str_radix(&hex, 16).ok()
+                        && let Some(value) = char::from_u32(code)
+                    {
+                        out.push(value);
+                    }
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
