@@ -34,9 +34,14 @@ fn slice_programs_agree_across_engines() {
             "{name} interp output"
         );
 
-        // Native binary (where a linker path exists on this host).
+        // Native binary (where a linker path exists on this host and the
+        // runtime archive has been built; the gate builds it first).
         if !zyl_driver::link::native_link_available() {
             eprintln!("skipping native check for {name}: no linker path on this host");
+            continue;
+        }
+        if zyl_driver::link::find_runtime_archive().is_none() {
+            eprintln!("skipping native check for {name}: runtime archive not built");
             continue;
         }
         let exe = slice_dir().join(format!("{name}-test.exe"));

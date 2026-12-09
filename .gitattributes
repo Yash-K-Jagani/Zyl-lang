@@ -5,6 +5,7 @@
 crates/zyl-driver/tests/corpus/** -text
 crates/zyl-sema/tests/corpus/** -text
 corpus/** -text
+tests/generics/*.out -text
 
 # Shell scripts run on Linux runners and in WSL; keep LF.
 *.sh text eol=lf
