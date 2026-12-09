@@ -33,19 +33,22 @@ fn main() -> () {
 
 ## Status
 
-**Design v1.0, approved for implementation.** Phases 1–2 are implemented and gate-green on Windows and Linux: the Rust workspace, the diagnostic spine, `zyl doctor`, `zyl check`, `zyl fmt`, a lossless lexer/parser for the whole grammar with error recovery, a 100-case diagnostic corpus, the twenty-program round-trip corpus, and in-process LLVM linking. Semantics (Phase 3) is next. 1.0 is the first stable milestone, not the end of the language.
+**Design v1.0, approved for implementation.** Phases 1–2 are implemented and gate-green on Windows and Linux; Phase 3 (semantics) is implemented: the Rust workspace, the diagnostic spine, `zyl doctor`, a real `zyl check` (module graph, name resolution, bidirectional type checking, exhaustiveness, one-diagnostic-per-cause corpus), `zyl fmt`, a lossless lexer/parser for the whole grammar with error recovery, the twenty-program round-trip corpus, and in-process LLVM linking. Execution (Phase 4) is next. 1.0 is the first stable milestone, not the end of the language.
 
 ```console
 $ cargo build -p zyl-driver
 $ ./target/debug/zyl doctor
-$ ./target/debug/zyl check empty.zyl
-error[E0001]: unexpected end of file
-  --> empty.zyl:1:1
+$ ./target/debug/zyl check tests/check/bad/mixed_arith.zyl
+error[E2002]: cannot apply `+` to `int` and `float`
+  --> tests/check/bad/mixed_arith.zyl:3:15
   |
-1 |
-  | ^
+3 |     let x = a + b;
+  |               ^ both operands must have the same type
   |
-  = help: expected an item, found the end of the file
+  = help: convert one side explicitly (numeric conversion)
+  = fix: insert ` as float` after `a` at 3:12
+$ echo $?
+1
 ```
 
 ## Documents

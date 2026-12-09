@@ -79,7 +79,7 @@ Type          = Primitive
               | "[" Type "]"                  (* slice *)
               | "(" ")"                       (* unit *)
               | "(" Type "," Type { "," Type } ")"
-              | "(" Type ")"                  (* parenthesised *)
+              | "(" Type ")"                  (* parse error: arity at least 2 *)
               | "dyn" Path { "+" Bound }
               | Path [ "<" Type { "," Type } ">" ] ;
 Path          = ("crate" | "self" | "Self" | Ident) { "::" Ident } ;

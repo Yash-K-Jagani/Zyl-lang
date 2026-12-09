@@ -96,6 +96,65 @@ in the token stream, so the tree remains lossless and `zyl fmt` can still run.
 | `E0012` | A character literal does not contain exactly one character. |
 | `E0013` | A raw string literal is not closed. |
 
+### Development-only codes
+
+| Code | Cause |
+|---|---|
+| `E0000` | A construct the parser accepts but semantics does not yet implement (user generics, traits, `dyn`). Phase 6 replaces these with the real E3xxx codes; `E0000` is not part of the released code space. |
+
+### Name codes (E1xxx)
+
+| Code | Cause |
+|---|---|
+| `E1002` | Unknown name (suggestion and rename fix when a near name exists). |
+| `E1003` | Item is private to its defining module. |
+| `E1004` | A prelude name (`Option`, `Result`, `Vec`, `Map`, `Range`) is redefined. |
+| `E1005` | Duplicate definition in one module (no overloading, R4). |
+| `E1006` | Shadowing in the same block (R6). |
+
+### Type codes (E2xxx)
+
+| Code | Cause |
+|---|---|
+| `E2001` | Integer/float literal out of range for its context type; both bounds are in the message (R3). |
+| `E2002` | Operator operands have different types, or the operator is undefined for them; a numeric mismatch carries an `as`-cast fix (R1). |
+| `E2003` | A block ends with `;` so it yields `()`, where a value was expected; the fix deletes the `;`. |
+| `E2004` | Missing explicit return type (R15). |
+| `E2005` | `?` on a non-`Result`/`Option`, or error type differs from the enclosing function's. |
+| `E2006` | Wrong number of call arguments (R5). |
+| `E2007` | Condition (or guard, or `&&`/`||` operand) is not `bool` (R2). |
+| `E2008` | Assignment to an immutable binding. |
+| `E2009` | Type mismatch: expected one type, found another (annotations, arguments, returns, fields, casts). |
+| `E2010` | Expression is not callable. |
+| `E2011` | Unknown field, or a field set twice in a struct literal. |
+| `E2012` | Struct literal is missing a field (and has no `..` spread). |
+| `E2013` | Wrong number of generic type arguments. |
+| `E2014` | Array length is not a constant literal. |
+| `E2015` | Unsized `[T]` used anywhere but behind a reference. |
+| `E2016` | `main` does not return `()` or `Result<(), E>`. |
+| `E2017` | `break`/`continue` outside a loop, or `break <value>` outside `loop`. |
+| `E2019` | No inherent method with that name on the receiver type. |
+| `E2021` | Type cannot be indexed (including `str`, per R10). |
+
+### Module codes (E7xxx)
+
+| Code | Cause |
+|---|---|
+| `E7001` | A `.zyl` file in a crate layout is not declared by any `mod`. |
+| `E7002` | Both `name.zyl` and `name/mod.zyl` exist for one module. |
+| `E7003` | Glob import (`import crate::a::*;`). |
+| `E7004` | Module file (or crate root) not found / unreadable. |
+
+### Pattern codes (E8xxx)
+
+| Code | Cause |
+|---|---|
+| `E8001` | Match is not exhaustive; the message names the missing cases (R11). |
+| `E8002` | Overlapping unguarded arms. |
+| `E8003` | Unreachable arm (covered by an earlier arm). |
+| `E8004` | Pattern shape/literals incompatible with the scrutinee type. |
+| `E8005` | Warning: a `_` arm on an enum/bool match hides future variants. |
+
 ## Invariants
 
 1. **Stable.** A code means one thing forever.
