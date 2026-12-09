@@ -1,0 +1,8 @@
+* text=auto
+
+# Corpus fixtures are byte-exact: CRLF, lone CR, Unicode and control bytes are
+# the test. Git must never normalise them, on any platform.
+crates/zyl-driver/tests/corpus/** -text
+
+# Shell scripts run on Linux runners and in WSL; keep LF.
+*.sh text eol=lf

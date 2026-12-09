@@ -26,16 +26,27 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/ci/install-llvm.sh
 
-      - name: locate pinned LLVM (Windows)
+      - name: install pinned LLVM (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          # Bump only together with LLVM_VERSION. The archive is the official
+          # release; the runner's preinstalled LLVM is not trusted to match.
+          LLVM_DIST: 23.1.7
         run: |
           $major = (Get-Content LLVM_VERSION -Raw).Trim()
-          $root = "C:\Program Files\LLVM"
-          if (-not (Test-Path "$root\lib\LLVM-C.lib")) {
-            throw "LLVM-C.lib not found in $root. Install LLVM $major on the runner or update the workflow."
+          if (-not $env:LLVM_DIST.StartsWith("$major.")) {
+            throw "LLVM_DIST=$env:LLVM_DIST does not match LLVM_VERSION=$major"
           }
-          "ZYL_LLVM_DIR=$root" >> $env:GITHUB_ENV
+          $archive = "$env:RUNNER_TEMP\llvm.tar.xz"
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_DIST/clang+llvm-$env:LLVM_DIST-x86_64-pc-windows-msvc.tar.xz"
+          curl.exe -L --retry 3 --fail -o $archive $url
+          New-Item -ItemType Directory -Force llvm | Out-Null
+          tar -xf $archive -C llvm --strip-components=1
+          if (-not (Test-Path "llvm\lib\LLVM-C.lib")) {
+            throw "the LLVM archive did not contain lib/LLVM-C.lib"
+          }
+          "ZYL_LLVM_DIR=$env:GITHUB_WORKSPACE\llvm" >> $env:GITHUB_ENV
           "LLVM_MAJOR=$major" >> $env:GITHUB_ENV
 
       - run: cargo fmt --all -- --check
@@ -76,6 +87,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - run: bash scripts/ci/install-llvm.sh
+      - run: sudo apt-get install -y clang
       - run: clang --version
       - run: cargo run -p zyl-driver -- doctor | tee doctor.txt
       - run: grep -q "optional (present" doctor.txt
