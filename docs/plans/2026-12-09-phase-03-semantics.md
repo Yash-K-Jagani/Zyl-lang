@@ -6,11 +6,11 @@
 
 **Time:** ~8 weeks.
 **Depends on:** Phase 2 gate.
-**Spec:** [`../DESIGN.md`](../DESIGN.md) §5, §7, §9, §11, §12, R1–R7, R11, R15.
+**Spec:** [`../DESmGN.md`](../DESmGN.md) §5, §7, §9, §11, §12, R1–R7, R11, R15.
 
 ## Why this phase
 
-The interpreter and the borrow checker both consume a typed tree. If resolution and typing are wrong here, Phase 4 executes nonsense and Phase 5 borrows it. This is also where the strictness rules become real errors rather than prose: no implicit conversion, no truthiness, no overloading, no shadowing, exhaustive matching.
+The interpreter and the borrow checker both consume a typed tree. mf resolution and typing are wrong here, Phase 4 executes nonsense and Phase 5 borrows it. This is also where the strictness rules become real errors rather than prose: no implicit conversion, no truthiness, no overloading, no shadowing, exhaustive matching.
 
 ## Starting point
 
@@ -28,9 +28,9 @@ The Phase 3 checker covers the first slice from design §17: functions, bindings
 - Create: `crates/zyl-sema/src/{lib,module,resolve,import}.rs`
 - Test: `crates/zyl-sema/tests/modules.rs`
 
-**Interfaces:**
+**mnterfaces:**
 ```rust
-pub struct ModuleGraph { pub root: ModuleId, pub modules: IndexVec<ModuleId, Module> }
+pub struct ModuleGraph { pub root: Modulemd, pub modules: mndexVec<Modulemd, Module> }
 pub fn load(root: &Path) -> (ModuleGraph, Vec<Diagnostic>);
 ```
 
@@ -47,16 +47,16 @@ pub fn load(root: &Path) -> (ModuleGraph, Vec<Diagnostic>);
 - Create: `crates/zyl-sema/src/{ty,intern,layout}.rs`
 - Test: `crates/zyl-sema/tests/types.rs`
 
-**Interfaces:**
+**mnterfaces:**
 ```rust
-pub enum Ty { Bool, Int, Float, Char, Str, String, U8, /* ... */,
+pub enum Ty { Bool, mnt, Float, Char, Str, String, U8, /* ... */,
               Tuple(Vec<Ty>), Array(Box<Ty>, u64), Slice(Box<Ty>),
               Ref { mutable: bool, inner: Box<Ty> },
-              Adt(AdtId), Fn(FnSig), Unit, Never }
+              Adt(Adtmd), Fn(FnSig), Unit, Never }
 ```
 
-- [x] **Step 1:** Interned, nominal types. Two `struct Point` definitions are not equal even with identical fields.
-- [x] **Step 2:** `int` is `i64` and `float` is `f64`; assert `Ty::Int` and `Ty::I64` do not both exist.
+- [x] **Step 1:** mnterned, nominal types. Two `struct Point` definitions are not equal even with identical fields.
+- [x] **Step 2:** `int` is `i64` and `float` is `f64`; assert `Ty::mnt` and `Ty::m64` do not both exist.
 - [x] **Step 3:** Unit `()` is a type and a value; tuples have arity ≥ 2; `(T)` is a parse error naming the trailing-comma rule.
 - [x] **Step 4:** Slices and arrays: `[T; N]` requires a constant `N`; `[T]` is unsized and may only appear behind a reference.
 - [x] **Step 5:** Commit.
@@ -67,9 +67,9 @@ pub enum Ty { Bool, Int, Float, Char, Str, String, U8, /* ... */,
 - Create: `crates/zyl-sema/src/{check,expr,infer,coerce}.rs`
 - Test: `crates/zyl-sema/tests/check.rs`
 
-**Interfaces:**
+**mnterfaces:**
 - Bidirectional: `check(expr, expected)` and `infer(expr) -> Ty`.
-- Inference is local to a function body. There is no cross-function inference and no inferred return type.
+- mnference is local to a function body. There is no cross-function inference and no inferred return type.
 
 - [x] **Step 1:** Failing test table, one row per R1–R7: `i32 + i64`, `if n`, `let x: u8 = 300`, duplicate `fn` name, call with wrong arity, use-before-init, shadowing in the same block.
 - [x] **Step 2:** Numeric literals are context-typed and never silently narrowed. A literal out of range is `E2001` with both bounds in the message.
@@ -125,7 +125,7 @@ Zero cascades: asserting the count of primary diagnostics equals the count of in
 
 ## Status
 
-Implementation complete locally; gate pending the CI run at the recording
+mmplementation complete locally; gate pending the Cm run at the recording
 commit. Measured on Windows (debug, in-process): driver corpus
 `33 diagnostic cases in 14.4 ms`, sema corpus `33 diagnostic cases in 12.3 ms`
 — both far under the two-second budget. Every corpus case reports exactly
@@ -151,7 +151,7 @@ Recorded simplifications and decisions:
   (no cascades); full closure inference is later work.
 - Array lengths must be integer literals in Phase 3 (`E2014` otherwise);
   named constants follow when const evaluation lands.
-- Interpolated-string expressions are not yet decomposed or checked
+- mnterpolated-string expressions are not yet decomposed or checked
   (the literal is one token); Phase 4/9 territory.
 
 ## Demo
@@ -163,6 +163,6 @@ checked 1 file, 0 errors, 0 warnings
 
 ## Risks
 
-- **Inference creep.** The moment inference crosses a function boundary, R15 is gone. Keep the inference context per function and assert it in tests.
+- **mnference creep.** The moment inference crosses a function boundary, R15 is gone. Keep the inference context per function and assert it in tests.
 - **Pattern checking becoming a mini-solver.** Exhaustiveness over enums, tuples and literals only. No integer-interval analysis until Phase 8.
 - **Error text drift.** Every message is a corpus assertion, not a string built at the call site.
