@@ -551,6 +551,10 @@ impl<'g> Checker<'g> {
     }
 }
 
+fn is_builtin_name(name: &str) -> bool {
+    matches!(name, "print" | "read_ints" | "read_bytes" | "read_text")
+}
+
 /// Span of a node's first significant token (node spans can include
 /// leading trivia from their checkpoint; fixes want the token itself).
 fn first_token_span(checker: &Checker, module: ModuleId, node: NodeId) -> Span {
@@ -650,6 +654,12 @@ impl<'g> Checker<'g> {
             }
             if let Some((adt, index)) = self.resolve_bare_variant(module, name) {
                 return self.variant_value_ty(adt, index, expected);
+            }
+            if self.lookup_item(module, name).is_none()
+                && !self.prelude.contains_key(name)
+                && let Some(ty) = self.builtin_fn_ty(name)
+            {
+                return ty;
             }
             match self.lookup_item(module, name) {
                 Some(crate::check::ItemDef::Fn(id)) => {
@@ -778,6 +788,82 @@ impl<'g> Checker<'g> {
         self.interner.intern(Ty::Fn(payloads, whole))
     }
 
+    /// Runtime builtins available to the first slice. They are not prelude
+    /// names and are shadowed by any user item or local binding.
+    fn builtin_fn_ty(&mut self, name: &str) -> Option<TyId> {
+        let unit = self.unit_ty();
+        let error = self.error_ty();
+        Some(match name {
+            "print" => self.interner.intern(Ty::Fn(vec![error], unit)),
+            "read_ints" => {
+                let int = self.interner.int_ty();
+                let slice = self.interner.intern(Ty::Slice(int));
+                self.interner.intern(Ty::Fn(vec![], slice))
+            }
+            "read_bytes" => {
+                let u8_ty = self.interner.prim(Ty::U8);
+                let slice = self.interner.intern(Ty::Slice(u8_ty));
+                self.interner.intern(Ty::Fn(vec![], slice))
+            }
+            "read_text" => {
+                let string = self.interner.prim(Ty::String);
+                self.interner.intern(Ty::Fn(vec![], string))
+            }
+            _ => return None,
+        })
+    }
+
+    fn call_builtin(
+        &mut self,
+        module: ModuleId,
+        _node: NodeId,
+        name: &str,
+        args: &[NodeId],
+        env: &mut Env,
+        span: Span,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let unit = self.unit_ty();
+        match name {
+            "print" => {
+                if args.len() != 1 {
+                    self.diag(
+                        "E2006",
+                        format!("expected 1 argument, found {}", args.len()),
+                        span,
+                    );
+                    self.infer_args_discarded(module, args, env);
+                    return unit;
+                }
+                self.infer_expr(module, args[0], env, None);
+                let _ = tree;
+                unit
+            }
+            "read_ints" | "read_bytes" | "read_text" => {
+                if !args.is_empty() {
+                    self.diag(
+                        "E2006",
+                        format!("expected 0 arguments, found {}", args.len()),
+                        span,
+                    );
+                    self.infer_args_discarded(module, args, env);
+                }
+                match name {
+                    "read_ints" => {
+                        let int = self.interner.int_ty();
+                        self.interner.intern(Ty::Slice(int))
+                    }
+                    "read_bytes" => {
+                        let u8_ty = self.interner.prim(Ty::U8);
+                        self.interner.intern(Ty::Slice(u8_ty))
+                    }
+                    _ => self.interner.prim(Ty::String),
+                }
+            }
+            _ => self.error_ty(),
+        }
+    }
+
     fn infer_call(
         &mut self,
         module: ModuleId,
@@ -813,6 +899,19 @@ impl<'g> Checker<'g> {
                 }
                 if let Some((adt, index)) = self.resolve_bare_variant(module, &segments[0].0) {
                     return self.call_variant(module, node, adt, index, args, env, expected);
+                }
+                if self.lookup_item(module, &segments[0].0).is_none()
+                    && !self.prelude.contains_key(&segments[0].0)
+                    && is_builtin_name(&segments[0].0)
+                {
+                    return self.call_builtin(
+                        module,
+                        node,
+                        &segments[0].0,
+                        args,
+                        env,
+                        segments[0].1,
+                    );
                 }
             }
             if segments.len() == 2
@@ -1026,6 +1125,27 @@ impl<'g> Checker<'g> {
         let (field_name, field_span) = field_token_of(self, module, callee)
             .unwrap_or_else(|| (String::new(), tree.span(callee)));
         let recv_ty = self.infer_expr(module, recv, env, None);
+        // Intrinsic `.len()` on arrays, slices and strings.
+        if field_name == "len" {
+            let derefed = match self.interner.get(recv_ty).clone() {
+                Ty::Ref { inner, .. } => inner,
+                _ => recv_ty,
+            };
+            if matches!(
+                self.interner.get(derefed),
+                Ty::Array(..) | Ty::Slice(_) | Ty::Str | Ty::String
+            ) {
+                if !args.is_empty() {
+                    self.diag(
+                        "E2006",
+                        format!("expected 0 arguments, found {}", args.len()),
+                        field_span,
+                    );
+                }
+                self.infer_args_discarded(module, args, env);
+                return self.interner.int_ty();
+            }
+        }
         let adt = match self.interner.get(recv_ty).clone() {
             Ty::Adt(id, _) => Some(id),
             Ty::Ref { inner, .. } => match self.interner.get(inner).clone() {
@@ -1469,8 +1589,23 @@ impl<'g> Checker<'g> {
             return self.infer_assignment(module, node, lhs, rhs, op_kind, op_span, env);
         }
 
-        let lhs_ty = self.infer_expr(module, lhs, env, None);
-        let rhs_ty = self.infer_expr(module, rhs, env, None);
+        // Literals are context-typed: a literal operand takes the other
+        // side's type (so `b == 32` checks 32 as u8, R3), and a literal
+        // left operand takes the right side's type.
+        let is_logic = matches!(op_kind, TokenKind::AmpAmp | TokenKind::PipePipe);
+        let (lhs_ty, rhs_ty) = if is_logic {
+            let lhs_ty = self.infer_expr(module, lhs, env, None);
+            let rhs_ty = self.infer_expr(module, rhs, env, None);
+            (lhs_ty, rhs_ty)
+        } else if self.tree_of(module).kind(lhs) == NodeKind::Literal {
+            let rhs_ty = self.infer_expr(module, rhs, env, None);
+            let lhs_ty = self.infer_expr(module, lhs, env, expected.or(Some(rhs_ty)));
+            (lhs_ty, rhs_ty)
+        } else {
+            let lhs_ty = self.infer_expr(module, lhs, env, expected);
+            let rhs_ty = self.infer_expr(module, rhs, env, Some(lhs_ty));
+            (lhs_ty, rhs_ty)
+        };
         let bool_ty = self.bool_ty_id();
         match op_kind {
             TokenKind::AmpAmp | TokenKind::PipePipe => {
@@ -1628,7 +1763,8 @@ impl<'g> Checker<'g> {
         let tree = self.tree_of(module);
         let source = self.source_of(module);
         let lhs_ty = self.infer_expr(module, lhs, env, None);
-        let rhs_ty = self.infer_expr(module, rhs, env, None);
+        // RHS literals take the target's type (R3 range-checking applies).
+        let rhs_ty = self.infer_expr(module, rhs, env, Some(lhs_ty));
         // Mutability for plain path targets (R6/R7 companions): fields and
         // indices are Phase 5's borrow problem; names are checked here.
         if tree.kind(lhs) == NodeKind::PathExpr {
@@ -1720,7 +1856,24 @@ impl<'g> Checker<'g> {
         match op_token.kind {
             TokenKind::Amp => {
                 let mutable = syntax::has_direct_kw(tree, node, Keyword::Mut);
-                let inner = self.infer_expr(module, operand, env, None);
+                // Unsizing: `&array` where `&[T]` is expected.
+                let expected_inner = match expected {
+                    Some(exp) => match self.interner.get(exp).clone() {
+                        Ty::Ref {
+                            inner,
+                            mutable: exp_mut,
+                        } if exp_mut == mutable => Some(inner),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let inner = self.infer_expr(module, operand, env, expected_inner);
+                let inner = match (self.interner.get(inner).clone(), expected_inner) {
+                    (Ty::Array(elem, _), Some(exp_inner)) if matches!(self.interner.get(exp_inner), Ty::Slice(e) if *e == elem) => {
+                        exp_inner
+                    }
+                    _ => inner,
+                };
                 self.interner.intern(Ty::Ref { mutable, inner })
             }
             TokenKind::Minus => {

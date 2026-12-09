@@ -315,7 +315,24 @@ impl Env {
 /// Run every semantic pass over `graph` and return all diagnostics,
 /// load diagnostics first, then semantic ones sorted by span for
 /// determinism within each group.
-pub fn check_graph(graph: &ModuleGraph) -> Vec<Diagnostic> {
+/// A checked graph plus the checker state that produced it. MIR lowering
+/// consumes this: signatures, ADT definitions and the type interner stay
+/// available instead of being recomputed (or worse, approximated).
+pub struct Checked<'g> {
+    pub checker: Checker<'g>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Like [`check_graph`], but retains the checker for later passes.
+pub fn check_retain<'g>(graph: &'g ModuleGraph) -> Checked<'g> {
+    let indexed = run_checks(graph);
+    Checked {
+        checker: indexed.0,
+        diagnostics: indexed.1,
+    }
+}
+
+fn run_checks(graph: &ModuleGraph) -> (Checker<'_>, Vec<Diagnostic>) {
     let mut checker = Checker::new(graph);
     checker.register_prelude();
     checker.collect_declarations();
@@ -325,7 +342,7 @@ pub fn check_graph(graph: &ModuleGraph) -> Vec<Diagnostic> {
     checker.check_bodies();
 
     let mut diagnostics = graph.load_diagnostics.clone();
-    let mut semantic = checker.diagnostics;
+    let mut semantic = std::mem::take(&mut checker.diagnostics);
     semantic.sort_by(|a, b| {
         (
             a.primary.span.file,
@@ -341,7 +358,11 @@ pub fn check_graph(graph: &ModuleGraph) -> Vec<Diagnostic> {
             ))
     });
     diagnostics.extend(semantic);
-    diagnostics
+    (checker, diagnostics)
+}
+
+pub fn check_graph(graph: &ModuleGraph) -> Vec<Diagnostic> {
+    run_checks(graph).1
 }
 
 impl<'g> Checker<'g> {

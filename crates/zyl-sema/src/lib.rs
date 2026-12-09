@@ -20,7 +20,7 @@ pub mod resolve;
 pub mod syntax;
 pub mod ty;
 
-pub use check::check_graph;
+pub use check::{Checked, check_graph, check_retain};
 pub use module::{ModuleGraph, ModuleId, load};
 
 use zyl_common::{Diagnostic, SourceMap};
