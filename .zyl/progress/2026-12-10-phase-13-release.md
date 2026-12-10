@@ -25,6 +25,17 @@
   (interp is fine). The book uses index loops; recorded here as
   a pre-1.0 fix item rather than a release blocker for the audit.
 
+## Done — published bench row (1.0.0)
+
+- `./scripts/bench.ps1 --check` at `3b17fa7` (Windows, this host,
+  debug-built driver): **geomean 0.97× Rust, 1.11× C** over the
+  twelve programs — inside the ≤1.05×/≤1.15× budget. Checksums
+  equal across Zyl/Rust/C. Row recorded in
+  `bench/results/windows-3b17fa7.json`.
+- Feedback row in the same run: cold 9348ms / incremental 9191ms
+  on the synthetic workspace (debug build, whole-program recheck;
+  the incremental-index budget remains the recorded exception).
+
 ## Next
 
 - Re-run the twelve-program bench and publish the row.
