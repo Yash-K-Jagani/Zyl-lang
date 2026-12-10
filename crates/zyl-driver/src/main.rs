@@ -29,6 +29,7 @@ fn run(args: &[String]) -> i32 {
         "bindgen" => cmd_bindgen(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "run" => cmd_run(&args[1..]),
+        "test" => cmd_test(&args[1..]),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("zyl: unknown command `{other}`");
@@ -338,6 +339,97 @@ fn cmd_run(args: &[String]) -> i32 {
     finish_outcome(run::run_path(&path, engine, None))
 }
 
+fn cmd_test(args: &[String]) -> i32 {
+    let mut engine = run::Engine::Native;
+    let mut path: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if let Some(value) = arg.strip_prefix("--engine=") {
+            engine = match run::Engine::parse(value) {
+                Some(engine) => engine,
+                None => return usage_error("`--engine` takes `native`, `jit`, or `interp`"),
+            };
+        } else if arg == "--engine" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return usage_error("`--engine` needs a value");
+            };
+            engine = match run::Engine::parse(value) {
+                Some(engine) => engine,
+                None => return usage_error("`--engine` takes `native`, `jit`, or `interp`"),
+            };
+        } else if arg.starts_with('-') {
+            return usage_error(&format!("`test` does not take `{arg}`"));
+        } else if path.is_none() {
+            path = Some(PathBuf::from(arg));
+        } else {
+            return usage_error("`test` takes exactly one directory or file");
+        }
+        index += 1;
+    }
+    let Some(path) = path else {
+        return usage_error("`test` takes exactly one directory or file");
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    if path.is_file() {
+        files.push(path.clone());
+    } else if path.is_dir() {
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                eprintln!("zyl: cannot read directory `{}`: {error}", path.display());
+                return exit::INTERNAL;
+            }
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            if candidate.extension().is_some_and(|ext| ext == "zyl") {
+                files.push(candidate);
+            }
+        }
+        files.sort();
+    } else {
+        return usage_error(&format!("`{}` is not a file or directory", path.display()));
+    }
+    if files.is_empty() {
+        eprintln!("zyl: no .zyl files in `{}`", path.display());
+        return exit::USAGE;
+    }
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for file in &files {
+        let display = file.display().to_string();
+        match run::run_path(file, engine, Some(&[])) {
+            Ok(outcome) if outcome.exit_code == 0 => {
+                passed += 1;
+                println!("pass {display}");
+            }
+            Ok(outcome) => {
+                failed += 1;
+                println!("FAIL {display} (exit {})", outcome.exit_code);
+                eprint!("{}", outcome.stderr);
+            }
+            Err(run::Failure::Diagnostics(map, diagnostics)) => {
+                failed += 1;
+                println!("FAIL {display}");
+                emit(&map, &diagnostics, false);
+            }
+            Err(run::Failure::Internal(message)) => {
+                failed += 1;
+                println!("FAIL {display}");
+                eprintln!("zyl: {message}");
+            }
+        }
+    }
+    println!("{passed} passed, {failed} failed");
+    if failed > 0 {
+        exit::DIAGNOSTICS
+    } else {
+        exit::OK
+    }
+}
+
 fn cmd_build(args: &[String]) -> i32 {
     let mut out: Option<PathBuf> = None;
     let mut mode = run::EmitMode::Binary;
@@ -422,6 +514,7 @@ usage:
   zyl bindgen <header.h>
   zyl fmt <file> [--check] [--stdout]
   zyl run [--engine=native|jit|interp] <file>
+  zyl test [--engine=native|jit|interp] <dir-or-file>
   zyl build <file> [-o <path>] [--release] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
         doctor::ZYL_VERSION
     );

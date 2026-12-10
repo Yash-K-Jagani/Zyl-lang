@@ -1,0 +1,50 @@
+// Determinism: insertion-ordered maps, string ops, and vec growth
+// must produce byte-identical output on every run and both engines.
+fn main() -> () {
+    let mut m: Map<string, int> = Map::new();
+    m.insert("gamma", 3);
+    m.insert("alpha", 1);
+    m.insert("beta", 2);
+    m.insert("delta", 4);
+    match m.remove("beta") {
+        Option::Some(_) => print("removed "),
+        Option::None => print("missing "),
+    }
+    m.insert("epsilon", 5);
+    print(m.len());
+    let keys: [string; 4] = ["gamma", "alpha", "delta", "epsilon"];
+    let mut i = 0;
+    let mut total = 0;
+    while i < 4 {
+        match m.get(keys[i]) {
+            Option::Some(v) => {
+                print(keys[i]);
+                print("=");
+                print(*v);
+                print(" ");
+                total = total + *v;
+            }
+            Option::None => print("missing "),
+        }
+        i = i + 1;
+    }
+    print(total);
+    let text = "{\"b\": [3, 1, 2], \"a\": \"x\"}";
+    match std::json::parse(text) {
+        Result::Ok(v) => print(std::json::stringify(&v)),
+        Result::Err(c) => print(c),
+    }
+    let mut v: Vec<int> = Vec::new();
+    let mut j = 500;
+    while j >= 0 {
+        v.push(j * j % 97);
+        j = j - 1;
+    }
+    let mut sum = 0;
+    let mut k = 0;
+    while k < v.len() {
+        sum = sum + v[k];
+        k = k + 1;
+    }
+    print(sum);
+}

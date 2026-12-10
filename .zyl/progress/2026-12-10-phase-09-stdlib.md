@@ -109,6 +109,15 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
   interpreter does the same. Scalar/string payloads print directly.
 - `tests/std/main_err.zyl`: both engines print `boom` to stderr, exit 1.
 
+## Done — `zyl test` and determinism fixture
+
+- `zyl test <dir-or-file> [--engine=...]`: runs every `.zyl` program
+  (exit 0 = pass), reports per-file pass/FAIL and a summary.
+  `zyl test tests/std` → 7 passed (main_err fixture lives in
+  `tests/errors/` since exit 1 is its expected behavior).
+- `tests/std/determinism.zyl`: map insertion order + JSON round-trip
+  + vec growth checksum byte-identical across runs and engines.
+
 ## Next
 
 - More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,

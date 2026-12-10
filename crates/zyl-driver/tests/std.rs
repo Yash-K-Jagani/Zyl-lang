@@ -16,6 +16,7 @@ fn std_agrees_across_engines() {
     assert_agrees("map");
     assert_agrees("string");
     assert_agrees("json");
+    assert_agrees("determinism");
 }
 
 /// `std::io` file wrappers are native-only (extern C calls); the
@@ -76,7 +77,7 @@ fn io_native_roundtrip() {
 /// stderr and exits 1 on both engines.
 #[test]
 fn main_error_prints_message() {
-    let program = std_dir().join("main_err.zyl");
+    let program = std_dir().join("../errors/main_err.zyl");
     let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
         .unwrap_or_else(|failure| match failure {
             zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {

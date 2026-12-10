@@ -6,6 +6,39 @@ fn zyl() -> Command {
 }
 
 #[test]
+fn test_command_runs_directory_programs() {
+    let dir = tempdir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ok.zyl"), "fn main() -> () { print(1); }\n").unwrap();
+    std::fs::write(
+        dir.join("bad.zyl"),
+        "fn main() -> () { let x: int = \"s\"; }\n",
+    )
+    .unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["test", "--engine=interp", "."])
+        .output()
+        .expect("run zyl test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("pass "), "{stdout}");
+    assert!(stdout.contains("FAIL "), "{stdout}");
+    assert!(stdout.contains("1 passed, 1 failed"), "{stdout}");
+
+    std::fs::remove_file(dir.join("bad.zyl")).unwrap();
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["test", "--engine=interp", "."])
+        .output()
+        .expect("run zyl test clean");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("1 passed, 0 failed"), "{stdout}");
+}
+
+#[test]
 fn doctor_reports_the_toolchain_and_exits_zero() {
     let output = zyl().arg("doctor").output().expect("run zyl doctor");
     let stdout = String::from_utf8_lossy(&output.stdout);
