@@ -306,6 +306,18 @@ impl<'p> Interpreter<'p> {
                     .collect();
                 self.eval_call(func, callee, &arg_values, args, ty, span)?
             }
+            Rvalue::BoxCast {
+                operand, vtable, ..
+            } => {
+                let data = Rc::new(RefCell::new(locals[operand.0 as usize].clone()));
+                match vtable {
+                    Some(vtable) => Value::Dyn {
+                        data,
+                        vtable: *vtable,
+                    },
+                    None => Value::Ref(data),
+                }
+            }
             Rvalue::DynCast { operand, vtable } => match &locals[operand.0 as usize] {
                 Value::Ref(cell) => Value::Dyn {
                     data: cell.clone(),

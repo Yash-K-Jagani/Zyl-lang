@@ -1245,6 +1245,12 @@ impl<'g> Checker<'g> {
         // be `&Self`, hence the peel.
         let bare_recv = match self.interner.get(recv_ty).clone() {
             Ty::Ref { inner, .. } => inner,
+            // `Box<dyn Trait>` receiver: dispatch like `&dyn Trait`.
+            Ty::Adt(id, args)
+                if Some(id) == self.prelude.get("Box").copied() && args.len() == 1 =>
+            {
+                args[0]
+            }
             _ => recv_ty,
         };
         if matches!(self.interner.get(bare_recv), Ty::Param(0))

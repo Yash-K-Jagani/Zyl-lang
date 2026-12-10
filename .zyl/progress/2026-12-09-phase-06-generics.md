@@ -117,8 +117,26 @@
   `E2015`, `E3018` (generic/by-value).
 - `crates/zyl-mir/tests/lower.rs`: dyn program round-trips print/parse.
 
+## Done - Box<dyn Trait>
+
+- `Box<T>` is the sixth prelude type (opaque). Layout: one heap
+  pointer for `Box<T>`, the fat (data, vtable) pair for
+  `Box<dyn Trait>`.
+- Construction is the cast `value as Box<dyn Trait>` (the value moves
+  to the heap via `zyl_alloc`); `&value as Box<dyn Trait>` is refused
+  (it would clone). Method calls on `Box<dyn>` dispatch through the
+  same vtable path as `&dyn`.
+- Known limits: box storage is not freed on drop yet (consistent with
+  `string` today; needs Box drop glue), and method autoderef on
+  `Box<Concrete>` is not supported (only `Box<dyn>` dispatch).
+
+## Tests (box slice)
+
+- `tests/generics/boxdyn.zyl`: interp and native agree byte-for-byte.
+- Sema: boxing cast compiles; boxing a reference is `E2009`.
+- MIR round-trip covers `box_dyn` casts.
+
 ## Next
 
-`Box<dyn Trait>` (needs a `Box<T>` prelude type with allocation);
-then the operator-trait set. Then the phase gate fixtures
+Operator-trait set (Task 4), then the phase gate fixtures
 (`stack.zyl`, `vec2.zyl`, `orphan.zyl`).

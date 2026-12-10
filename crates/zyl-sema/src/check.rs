@@ -17,7 +17,7 @@ use crate::ty::{AdtId, Ty};
 /// phase. Not part of the released code space; currently unused.
 pub const E_FEATURE: &str = "E0000";
 
-pub const PRELUDE: [&str; 5] = ["Option", "Result", "Vec", "Map", "Range"];
+pub const PRELUDE: [&str; 6] = ["Option", "Result", "Vec", "Map", "Range", "Box"];
 
 pub use crate::ty::TraitId;
 
@@ -481,12 +481,13 @@ pub fn check_graph(graph: &ModuleGraph) -> Vec<Diagnostic> {
 
 impl<'g> Checker<'g> {
     pub fn register_prelude(&mut self) {
-        let specs: [(&str, usize); 5] = [
+        let specs: [(&str, usize); 6] = [
             ("Option", 1),
             ("Result", 2),
             ("Vec", 1),
             ("Map", 2),
             ("Range", 1),
+            ("Box", 1),
         ];
         for (name, generics) in specs {
             let id = AdtId(self.adts.len() as u32);
@@ -1845,10 +1846,15 @@ impl<'g> Checker<'g> {
                     }
                 }
                 let args_node = syntax::first_child_of_kind(tree, node, NodeKind::GenericArgs);
+                // `dyn` arguments are at home inside `Box<...>` (the owning
+                // form); elsewhere they must sit behind a reference.
+                let in_box = segments
+                    .last()
+                    .is_some_and(|segment| segment.0 == "Box" && self.prelude.contains_key("Box"));
                 let mut args: Vec<TyId> = Vec::new();
                 if let Some(args_node) = args_node {
                     for child in syntax::child_nodes(tree, args_node) {
-                        args.push(self.resolve_ty(module, child, false));
+                        args.push(self.resolve_ty(module, child, in_box));
                     }
                 }
                 match self.resolve_path(module, &segments, true) {

@@ -34,7 +34,7 @@ The standard library is the first consumer. Building collections on non-generic 
 
 - [x] Object safety: no generic methods, no associated function returning `Self`, no by-value `self` receiver (implicit `Sized`).
 - [x] `dyn Trait` is a fat pointer (data + vtable); dispatch is explicit.
-- [ ] `Box<dyn Trait>` and `&dyn Trait` are the two forms; no implicit unsizing from `T` to `dyn Trait` without a cast site. (`&dyn`/`&mut dyn` done — cast site `&x as &dyn Trait`, implicit unsizing is `E2009`; `Box<dyn Trait>` pending a `Box<T>` prelude type.)
+- [x] `Box<dyn Trait>` and `&dyn Trait` are the two forms; no implicit unsizing from `T` to `dyn Trait` without a cast site. (Cast sites: `&x as &dyn Trait`, `value as Box<dyn Trait>`; implicit unsizing is `E2009`. Box storage is not freed on drop yet.)
 - [x] A non-object-safe trait used as `dyn` is `E3018` naming the offending method.
 
 ### Task 4: Operator traits

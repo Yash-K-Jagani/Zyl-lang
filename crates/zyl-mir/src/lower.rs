@@ -2262,6 +2262,27 @@ impl<'g> Lowerer<'g> {
             let ty_id = self.checker.resolve_ty(module, rhs_node, false);
             self.checker.current_module = self.graph.root;
             let ty = self.mir_ty(ty_id);
+            // Boxing cast: heap-allocate the concrete value.
+            if let MirTy::Adt { name, args, .. } = &ty
+                && name == "Box"
+                && args.len() == 1
+            {
+                let from_ty = builder.local_ty(from);
+                let vtable = match &args[0] {
+                    MirTy::Dyn { trait_id, .. } => Some(self.vtable_for(*trait_id, &from_ty)),
+                    _ => None,
+                };
+                return builder.assign_new(
+                    ty.clone(),
+                    Rvalue::BoxCast {
+                        operand: from,
+                        vtable,
+                        self_ty: from_ty,
+                        ty: ty.clone(),
+                    },
+                    span,
+                );
+            }
             // Unsizing cast to `dyn`: build the fat pointer (data + vtable).
             let target_is_dyn = matches!(ty, MirTy::Dyn { .. });
             if target_is_dyn {
@@ -2981,6 +3002,32 @@ impl<'g> Lowerer<'g> {
                     Place::Local(local)
                 });
             return builder.assign_new(MirTy::Int, Rvalue::Len(place), span);
+        }
+        // `Box<dyn Trait>` receiver: same vtable dispatch as `&dyn`.
+        if let MirTy::Adt {
+            name,
+            args: box_args,
+            ..
+        } = recv_ty.deref_ref().clone()
+            && name == "Box"
+            && box_args.len() == 1
+            && let MirTy::Dyn {
+                trait_id,
+                args: dyn_args,
+                ..
+            } = &box_args[0]
+        {
+            let (trait_id, dyn_args) = (*trait_id, dyn_args.clone());
+            return self.lower_dyn_call(
+                module,
+                builder,
+                recv_node,
+                &field_name,
+                trait_id,
+                &dyn_args,
+                args,
+                span,
+            );
         }
         // Trait-object receiver: indirect call through the vtable.
         if let MirTy::Dyn {

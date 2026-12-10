@@ -548,6 +548,7 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             }
         }
         Rvalue::DynCast { operand, .. } => out.push(Place::Local(*operand)),
+        Rvalue::BoxCast { operand, .. } => out.push(Place::Local(*operand)),
         Rvalue::CallDyn { recv, args, .. } => {
             out.push(Place::Local(*recv));
             for arg in args {
@@ -582,7 +583,9 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
 /// whose parameter types are not Copy).
 fn collect_moves(program: &Program, value: &Rvalue, out: &mut Vec<Place>) {
     match value {
-        Rvalue::Use(local) => out.push(Place::Local(*local)),
+        Rvalue::Use(local) | Rvalue::BoxCast { operand: local, .. } => {
+            out.push(Place::Local(*local))
+        }
         Rvalue::Field { place, index } => out.push(Place::Field(Box::new(place.clone()), *index)),
         Rvalue::Index { place, index } => out.push(Place::Index(Box::new(place.clone()), *index)),
         Rvalue::Deref(place) => out.push(Place::Deref(Box::new(place.clone()))),

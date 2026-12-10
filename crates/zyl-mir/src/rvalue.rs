@@ -199,6 +199,15 @@ pub enum Rvalue {
         operand: LocalId,
         vtable: usize,
     },
+    /// Heap-boxing cast: move the concrete `operand` value to the heap,
+    /// producing `Box<self_ty>` — or `Box<dyn Trait>` (fat) when a vtable
+    /// is present. `ty` is the destination `Box<...>` type.
+    BoxCast {
+        operand: LocalId,
+        vtable: Option<usize>,
+        self_ty: MirTy,
+        ty: MirTy,
+    },
     /// Indirect call through a `dyn` receiver's vtable. `args` excludes
     /// the receiver; `slot` indexes the trait's object-safe methods.
     CallDyn {
@@ -238,6 +247,15 @@ impl fmt::Display for Rvalue {
             Rvalue::DynCast { operand, vtable } => {
                 write!(f, "dyn_cast _{} as vtable {vtable}", operand.0)
             }
+            Rvalue::BoxCast {
+                operand,
+                vtable,
+                self_ty,
+                ..
+            } => match vtable {
+                Some(vtable) => write!(f, "box_dyn _{} as vtable {vtable} ({self_ty})", operand.0),
+                None => write!(f, "box _{} ({self_ty})", operand.0),
+            },
             Rvalue::CallDyn {
                 recv, slot, args, ..
             } => {

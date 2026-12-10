@@ -1,0 +1,23 @@
+trait Shape {
+    fn area(&self) -> float;
+}
+
+struct Circle { r: float }
+struct Rect { w: float, h: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { 3.14159 * self.r * self.r }
+}
+
+impl Shape for Rect {
+    fn area(&self) -> float { self.w * self.h }
+}
+
+fn show(s: Box<dyn Shape>) -> float { s.area() }
+
+fn main() -> () {
+    let c = Circle { r: 1.0 };
+    let r = Rect { w: 3.0, h: 4.0 };
+    print(show(c as Box<dyn Shape>));
+    print(show(r as Box<dyn Shape>));
+}

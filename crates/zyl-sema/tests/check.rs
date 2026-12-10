@@ -218,12 +218,12 @@ fn use_it() -> int {
 #[test]
 fn generic_methods_use_the_adts_parameters() {
     let source = "\
-struct Box<T> { v: T }
-impl<T> Box<T> {
+struct Wrap<T> { v: T }
+impl<T> Wrap<T> {
     fn get(&self) -> T { self.v }
 }
 fn use_it() -> int {
-    let b = Box { v: 3 };
+    let b = Wrap { v: 3 };
     b.get()
 }
 ";
@@ -366,6 +366,16 @@ impl Shape for Circle { fn area(&self) -> float { self.r } }
         "trait T { fn f(self) -> int; } struct S { } impl T for S { fn f(self) -> int { 2 } } fn g(s: &dyn T) -> int { 0 }",
         &["E3018"],
     );
+    // `Box<dyn Trait>` is the owning form; casting a value boxes it.
+    let boxed = format!(
+        "{prelude}fn show(s: Box<dyn Shape>) -> float {{ s.area() }}\nfn use_it() -> float {{ let c = Circle {{ r: 1.0 }}; show(c as Box<dyn Shape>) }}\n"
+    );
+    assert!(error_codes(&boxed).is_empty(), "{:?}", diagnostics(&boxed));
+    // A reference cannot be boxed (it would need to clone the value).
+    let bad_box = format!(
+        "{prelude}fn show(s: Box<dyn Shape>) -> float {{ s.area() }}\nfn use_it() -> float {{ let c = Circle {{ r: 1.0 }}; show(&c as Box<dyn Shape>) }}\n"
+    );
+    assert_codes(&bad_box, &["E2009"]);
 }
 
 #[test]

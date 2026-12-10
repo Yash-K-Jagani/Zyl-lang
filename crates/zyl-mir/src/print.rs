@@ -834,6 +834,37 @@ impl Parser {
             let vtable: usize = self.expect_num()?.parse().map_err(|_| "bad vtable index")?;
             return Ok(Rvalue::DynCast { operand, vtable });
         }
+        if self.eat_ident("box_dyn") {
+            let operand = self.parse_local_id()?;
+            if !self.eat_ident("as") {
+                return Err("expected `as` in box_dyn".to_string());
+            }
+            if !self.eat_ident("vtable") {
+                return Err("expected `vtable` in box_dyn".to_string());
+            }
+            let vtable: usize = self.expect_num()?.parse().map_err(|_| "bad vtable index")?;
+            self.expect_sym("(")?;
+            let self_ty = self.parse_ty()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::BoxCast {
+                operand,
+                vtable: Some(vtable),
+                self_ty,
+                ty: MirTy::Error,
+            });
+        }
+        if self.eat_ident("box") {
+            let operand = self.parse_local_id()?;
+            self.expect_sym("(")?;
+            let self_ty = self.parse_ty()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::BoxCast {
+                operand,
+                vtable: None,
+                self_ty,
+                ty: MirTy::Error,
+            });
+        }
         if self.eat_ident("call_dyn") {
             let recv = self.parse_local_id()?;
             self.expect_sym(".")?;

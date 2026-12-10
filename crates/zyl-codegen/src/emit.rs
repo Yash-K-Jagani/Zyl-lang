@@ -57,6 +57,7 @@ struct RuntimeFns {
     read_ints: (Function, Type),
     read_bytes: (Function, Type),
     read_text: (Function, Type),
+    alloc: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -166,6 +167,7 @@ impl<'p> Codegen<'p> {
                 read_ints: declare("zyl_read_ints", void, &[ptr])?,
                 read_bytes: declare("zyl_read_bytes", void, &[ptr])?,
                 read_text: declare("zyl_read_text", void, &[ptr])?,
+                alloc: declare("zyl_alloc", ptr, &[i64t, i64t])?,
             }
         };
         Ok(Self {
@@ -261,7 +263,15 @@ impl<'p> Codegen<'p> {
                 field_tys.iter().map(|field| self.ty(field)).collect()
             }
             zyl_mir::AdtKind::Opaque => {
-                if def.name == "Range" {
+                if def.name == "Box" {
+                    // `Box<T>` is one heap pointer; `Box<dyn Trait>` is the
+                    // fat (data, vtable) pair.
+                    let ptr = self.ctx.ptr_ty();
+                    match args.first() {
+                        Some(MirTy::Dyn { .. }) => vec![ptr, ptr],
+                        _ => vec![ptr],
+                    }
+                } else if def.name == "Range" {
                     let elem_ty = self.ty(args.first().unwrap_or(&MirTy::Int));
                     vec![elem_ty, elem_ty]
                 } else {
@@ -726,6 +736,12 @@ impl<'p> Codegen<'p> {
             Rvalue::DynCast { operand, vtable } => {
                 self.gen_dyn_cast(state, *operand, *vtable, span)?
             }
+            Rvalue::BoxCast {
+                operand,
+                vtable,
+                self_ty,
+                ty,
+            } => self.gen_box_cast(state, *operand, *vtable, self_ty, ty, span)?,
             Rvalue::CallDyn {
                 recv,
                 slot,
@@ -1425,6 +1441,40 @@ impl<'p> Codegen<'p> {
             args: Vec::new(),
         };
         self.build_aggregate(state, &dyn_ty, &[data, vtable_ptr], span)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gen_box_cast(
+        &mut self,
+        state: &mut FnState,
+        operand: LocalId,
+        vtable: Option<usize>,
+        self_ty: &MirTy,
+        dest_ty: &MirTy,
+        span: Span,
+    ) -> Result<Value, String> {
+        let value = self.gen_use(state, operand, span)?;
+        let self_llvm_ty = self.ty(self_ty);
+        let size = size_of_type(self.tm.data, self_llvm_ty);
+        let i64t = self.ctx.int64();
+        let size_val = self.ctx.const_int(i64t, size as u128, false);
+        let align_val = self.ctx.const_int(i64t, 16, false);
+        let (alloc_fn, alloc_ty) = self.runtime.alloc;
+        let heap = self
+            .builder
+            .call(alloc_ty, alloc_fn, &[size_val, align_val], "boxalloc");
+        self.builder.store(value, heap);
+        let ptr = self.ctx.ptr_ty();
+        match vtable {
+            Some(vtable) => {
+                let vtable_ptr = self.vtable_global(vtable);
+                self.build_aggregate(state, dest_ty, &[heap, vtable_ptr], span)
+            }
+            None => {
+                let data = self.builder.bitcast(heap, ptr, "boxptr");
+                self.build_aggregate(state, dest_ty, &[data], span)
+            }
+        }
     }
 
     fn gen_dyn_call(

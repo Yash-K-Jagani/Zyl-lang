@@ -45,6 +45,20 @@ impl<'g> Checker<'g> {
         {
             return self.bound_satisfied(trait_id, &trait_args, *from_inner, 0);
         }
+        // `value as Box<T>` (same type) and `value as Box<dyn Trait>`
+        // (value moves to the heap; the explicit cast is the site).
+        if let Ty::Adt(box_id, box_args) = &t
+            && Some(*box_id) == self.prelude.get("Box").copied()
+            && box_args.len() == 1
+            && !matches!(f, Ty::Ref { .. } | Ty::Dyn(_, _))
+        {
+            return match self.interner.get(box_args[0]).clone() {
+                Ty::Dyn(trait_id, trait_args) => {
+                    self.bound_satisfied(trait_id, &trait_args, from, 0)
+                }
+                _ => self.types_equal(from, box_args[0]),
+            };
+        }
         matches!((&f, &t), (Ty::Char, _) if t.is_integral())
             || (f.is_integral_no_char() && matches!(t, Ty::Char))
             || (matches!(f, Ty::Bool) && t.is_integral())

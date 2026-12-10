@@ -153,7 +153,7 @@ fn missing_module_file_is_e7004() {
 
 #[test]
 fn the_prelude_is_exactly_the_five_names() {
-    assert_eq!(PRELUDE, ["Option", "Result", "Vec", "Map", "Range"]);
+    assert_eq!(PRELUDE, ["Option", "Result", "Vec", "Map", "Range", "Box"]);
 }
 
 #[test]
