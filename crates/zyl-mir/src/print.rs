@@ -723,6 +723,18 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        if self.eat_ident("contract_check") {
+            let cond = self.parse_local_id()?;
+            let message = match self.next()? {
+                Tok::Str(value) => value,
+                other => return Err(format!("expected contract message, found {other:?}")),
+            };
+            return Ok(Stmt::ContractCheck {
+                cond,
+                message,
+                span: Span::default(),
+            });
+        }
         if self.eat_ident("free_arena") {
             let local = self.parse_local_id()?;
             return Ok(Stmt::FreeArena {

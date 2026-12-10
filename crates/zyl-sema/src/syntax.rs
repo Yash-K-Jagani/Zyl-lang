@@ -46,6 +46,68 @@ pub fn has_direct_kw(tree: &Tree, id: NodeId, keyword: Keyword) -> bool {
     has_direct_token(tree, id, TokenKind::Keyword(keyword))
 }
 
+/// The `@level(...)` value on an item, if present (`check`/`strict`/
+/// `prove`); semantics validates the word. Attributes are siblings
+/// preceding the item, so this finds the nearest preceding attribute
+/// with only trivia between it and the item.
+pub fn fn_level_raw(tree: &Tree, source: &str, id: NodeId) -> Option<String> {
+    let target_start =
+        first_significant_token(tree, id).map_or(tree.span(id).start, |(_, _, span)| span.start);
+    let mut attr: Option<NodeId> = None;
+    let mut attr_end = 0u32;
+    for index in 0..tree.node_count() as u32 {
+        let candidate = NodeId(index);
+        if tree.kind(candidate) != NodeKind::Attribute {
+            continue;
+        }
+        let span = tree.span(candidate);
+        if span.end > target_start || span.end < attr_end {
+            continue;
+        }
+        // Only trivia may intervene (no token of the previous item).
+        let blocked = tree.tokens().iter().any(|token| {
+            token.span.start >= span.end
+                && token.span.end <= target_start
+                && !token.kind.is_trivia()
+                && token.kind != TokenKind::Eof
+        });
+        if !blocked {
+            attr = Some(candidate);
+            attr_end = span.end;
+        }
+    }
+    let attr = attr?;
+    fn collect_idents(tree: &Tree, source: &str, node: NodeId, out: &mut Vec<String>) {
+        for element in sig_children(tree, node) {
+            match element {
+                Element::Token(t) => {
+                    let token = tree.token(t);
+                    if token.kind == TokenKind::Ident {
+                        out.push(token.text(source).to_string());
+                    }
+                }
+                Element::Node(child) => collect_idents(tree, source, child, out),
+            }
+        }
+    }
+    let mut idents = Vec::new();
+    collect_idents(tree, source, attr, &mut idents);
+    if idents.first().map(String::as_str) == Some("level") {
+        return idents.get(1).cloned();
+    }
+    None
+}
+
+/// Contract strictness for an item: 0 = check (default), 1 = strict,
+/// 2 = prove. Unknown words fall back to 0 and are diagnosed in sema.
+pub fn fn_level(tree: &Tree, source: &str, id: NodeId) -> u8 {
+    match fn_level_raw(tree, source, id).as_deref() {
+        Some("strict") => 1,
+        Some("prove") => 2,
+        _ => 0,
+    }
+}
+
 /// Whether a function-like item carries a `requires` contract clause.
 /// The words are contextual identifiers, so the check reads the first
 /// token of each direct `Contract` child.

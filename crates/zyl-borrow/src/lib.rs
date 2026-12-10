@@ -165,6 +165,13 @@ fn check_arenas(func: &Function, diagnostics: &mut Vec<Diagnostic>) {
                         }
                     }
                 }
+                Stmt::ContractCheck { cond, span, .. } => {
+                    if let Some(arena) = derived.get(cond)
+                        && freed.contains(arena)
+                    {
+                        escape(diagnostics, *span, false);
+                    }
+                }
                 Stmt::Nop { .. } => {}
             }
         }
@@ -832,6 +839,7 @@ fn stmt_read_locals(stmt: &Stmt) -> Vec<LocalId> {
         Stmt::Assign { value, .. } => rvalue_read_locals(value),
         Stmt::Drop { place, .. } => vec![place.root()],
         Stmt::FreeArena { local, .. } => vec![*local],
+        Stmt::ContractCheck { cond, .. } => vec![*cond],
         Stmt::Nop { .. } => Vec::new(),
     }
 }

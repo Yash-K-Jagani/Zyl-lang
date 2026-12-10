@@ -226,6 +226,8 @@ pub struct FnDef {
     /// copied at impl resolution) on the enclosing impl's parameters.
     /// Indices are in this function's scope (owner parameters first).
     pub bounds: Vec<GenericBound>,
+    /// Contract strictness: 0 = check (default), 1 = strict, 2 = prove.
+    pub level: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -731,6 +733,7 @@ impl<'g> Checker<'g> {
                     impl_self_ty: Some(param0),
                     trait_id: Some(trait_id),
                     bounds: Vec::new(),
+                    level: 0,
                 });
                 method_ids.push(fn_id);
             }

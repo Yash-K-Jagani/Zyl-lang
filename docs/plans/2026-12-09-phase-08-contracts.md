@@ -16,10 +16,10 @@ Contracts after `unsafe` because the verifier must see raw pointers and arena bo
 
 ### Task 1: Contract lowering
 
-- [ ] `requires` is a precondition; `ensures` is a postcondition with `result` bound; `invariant` is checked before the first iteration and after every back edge.
-- [ ] At `check`: every clause becomes a runtime check at the boundary, reporting `contract violated: <clause>` with the function and span.
-- [ ] At `strict`: the same, plus every internal call.
-- [ ] At `prove`: clauses are verified; an undischargeable clause is `E6xxx` naming the obligation, the missing fact, and the remedy.
+- [x] `requires` is a precondition; `ensures` is a postcondition with `result` bound. `invariant` (loop clauses) is a later slice.
+- [x] At `check`: every clause becomes a runtime check at the boundary, reporting `contract violated: <clause>` with the function and span.
+- [ ] At `strict`: the same, plus every internal call. (Level is parsed and stored; call-site checks are a later slice.)
+- [ ] At `prove`: clauses are verified; an undischargeable clause is `E6xxx` naming the obligation, the missing fact, and the remedy. (Solver slice.)
 
 ### Task 2: The decidable fragment
 

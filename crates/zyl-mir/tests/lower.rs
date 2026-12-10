@@ -57,6 +57,7 @@ fn printed_mir_reparses_to_the_same_text() {
         "trait Shape { fn area(&self) -> float; } struct C { r: float } impl Shape for C { fn area(&self) -> float { self.r } } fn f(s: &dyn Shape) -> float { s.area() } fn g() -> float { let c = C { r: 2.0 }; f(&c as &dyn Shape) }",
         "trait Shape { fn area(&self) -> float; } struct C { r: float } impl Shape for C { fn area(&self) -> float { self.r } } fn f(s: Box<dyn Shape>) -> float { s.area() } fn g() -> float { let c = C { r: 2.0 }; f(c as Box<dyn Shape>) }",
         "fn f() -> int { arena a { let x = new_in(&a, 40); let y = new_in(&a, 2); *x + *y } }",
+        "fn div(a: int, b: int) -> int requires b != 0 ensures result >= 0 { a / b } fn g() -> int { div(10, 2) }",
     ];
     for source in sources {
         let program = lower(source);

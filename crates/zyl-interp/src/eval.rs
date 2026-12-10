@@ -173,6 +173,20 @@ impl<'p> Interpreter<'p> {
     ) -> Result<Flow, Panic> {
         match stmt {
             Stmt::Nop { .. } => Ok(Flow::Continue),
+            Stmt::ContractCheck {
+                cond,
+                message,
+                span,
+            } => {
+                let ok = matches!(locals[cond.0 as usize], Value::Bool(true));
+                if !ok {
+                    return Err(Panic {
+                        message: message.clone(),
+                        span: *span,
+                    });
+                }
+                Ok(Flow::Continue)
+            }
             Stmt::FreeArena { local, .. } => {
                 if let Value::Arena(cells) = &locals[local.0 as usize] {
                     cells.borrow_mut().clear();
@@ -521,6 +535,22 @@ impl<'p> Interpreter<'p> {
         span: Span,
     ) -> Result<Value, Panic> {
         let _ = lhs_local;
+        // Pointer equality (raw pointers live as `Ref` cells here, and a
+        // forged pointer as bare bits): identity for two cells, and a
+        // cell is never the forged zero.
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && (matches!(lhs, Value::Ref(_)) || matches!(rhs, Value::Ref(_)))
+        {
+            let equal = match (lhs, rhs) {
+                (Value::Ref(a), Value::Ref(b)) => Rc::ptr_eq(a, b),
+                _ => false,
+            };
+            return Ok(Value::Bool(if matches!(op, BinOp::Eq) {
+                equal
+            } else {
+                !equal
+            }));
+        }
         // Floats first.
         if let (Value::Float(a), Value::Float(b)) = (lhs, rhs) {
             return Ok(match op {
@@ -773,6 +803,7 @@ fn stmt_span(stmt: &Stmt) -> Span {
         Stmt::Assign { span, .. }
         | Stmt::Drop { span, .. }
         | Stmt::FreeArena { span, .. }
+        | Stmt::ContractCheck { span, .. }
         | Stmt::Nop { span } => *span,
     }
 }
@@ -959,10 +990,10 @@ fn set_index(target: &Value, at: &Value, value: Value, span: Span) -> Result<(),
 }
 
 fn cast_value(value: &Value, from_ty: &MirTy, to_ty: &MirTy, span: Span) -> Result<Value, Panic> {
-    // Addresses are engine-specific; the interpreter has none to observe.
-    if matches!(from_ty, MirTy::RawPtr { .. }) && to_ty.is_integral()
-        || from_ty.is_integral() && matches!(to_ty, MirTy::RawPtr { .. })
-    {
+    // Observing an address is engine-specific; the interpreter has none
+    // to give. Forging one from an integer keeps the bits (null checks
+    // like `p != 0` evaluate correctly), so only ptr->int refuses.
+    if matches!(from_ty, MirTy::RawPtr { .. }) && to_ty.is_integral() {
         return Err(Panic {
             message: "raw pointer addresses are not available in the interpreter".to_string(),
             span,

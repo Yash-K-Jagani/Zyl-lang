@@ -1,0 +1,9 @@
+// Violating `requires` panics with the clause named, on both engines.
+fn div(a: int, b: int) -> int requires b != 0 {
+    a / b
+}
+
+fn main() -> () {
+    print(div(10, 2));
+    print(div(10, 0));
+}

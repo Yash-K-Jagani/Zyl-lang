@@ -470,6 +470,12 @@ fn unsafe_and_raw_pointers() {
     // Pointer<->integer casts are `unsafe`-only.
     assert_codes("fn f(p: *const int) -> int { p as int }", &["E5002"]);
     assert_codes("fn f(n: int) -> *const int { n as *const int }", &["E5002"]);
+    // But a raw pointer may be compared against the zero literal (the
+    // null check) and against another raw pointer of the same type.
+    assert!(error_codes("fn f(p: *const int) -> bool { p != 0 }").is_empty());
+    assert!(error_codes("fn f(p: *const int) -> bool { 0 == p }").is_empty());
+    assert!(error_codes("fn f(p: *const int, q: *const int) -> bool { p == q }").is_empty());
+    assert_codes("fn f(p: *const int, n: int) -> bool { p == n }", &["E2002"]);
     assert!(
         error_codes("unsafe fn g(p: *const int) -> int requires p != 0 { p as int }").is_empty()
     );
@@ -495,6 +501,23 @@ fn arena_allocations() {
     );
     // `to_owned` on a non-reference is a type error.
     assert_codes("fn f(x: int) -> int { x.to_owned() }", &["E2009"]);
+}
+
+#[test]
+fn contracts_are_checked() {
+    // Clauses must be `bool` propositions.
+    assert_codes("fn f(x: int) -> int requires x { x }", &["E6001"]);
+    assert_codes("fn f(x: int) -> int ensures result { 0 }", &["E6001"]);
+    // `result` is bound only in `ensures`.
+    assert!(error_codes("fn f() -> int ensures result >= 0 { 0 }").is_empty());
+    assert_codes("fn f() -> int requires result >= 0 { 0 }", &["E1002"]);
+    // Unknown contract levels are rejected; known ones parse.
+    assert_codes(
+        "@level(bogus)\nfn f() -> int requires true { 0 }",
+        &["E6002"],
+    );
+    assert!(error_codes("@level(prove)\nfn f() -> int requires true { 0 }").is_empty());
+    assert!(error_codes("@level(strict)\nfn f() -> int requires true { 0 }").is_empty());
 }
 
 #[test]

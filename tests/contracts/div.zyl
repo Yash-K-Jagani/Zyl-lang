@@ -1,0 +1,14 @@
+// Contracts are runtime-checked at the default level: `requires` at
+// entry, `ensures` (with `result` bound) before every return.
+fn div(a: int, b: int) -> int requires b != 0 ensures result >= 0 {
+    a / b
+}
+
+fn abs_value(x: int) -> int ensures result >= 0 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn main() -> () {
+    print(div(10, 2));
+    print(abs_value(0 - 7));
+}

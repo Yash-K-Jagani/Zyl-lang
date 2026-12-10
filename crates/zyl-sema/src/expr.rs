@@ -65,12 +65,93 @@ impl<'g> Checker<'g> {
             }
             let scope_names = self.fn_scope_names(index);
             let saved_scope = std::mem::replace(&mut self.type_param_scope, scope_names);
+            self.check_contracts(module, node, ret, &mut env);
             self.check_block(module, block, &mut env, Some(ret));
             self.type_param_scope = saved_scope;
         }
         self.current_fn = None;
         self.current_self_ty = None;
         self.current_module = self.graph.root;
+    }
+
+    /// Type-check a function's contract clauses. `requires` sees the
+    /// parameters; `ensures` additionally binds `result` to the return
+    /// type. Both must be `bool` (E6001). An unknown `@level` word is
+    /// E6002. Runtime/static enforcement lives in MIR lowering.
+    fn check_contracts(&mut self, module: ModuleId, node: NodeId, ret: TyId, env: &mut Env) {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        if let Some(word) = syntax::fn_level_raw(tree, source, node)
+            && !matches!(word.as_str(), "check" | "strict" | "prove")
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E6002",
+                    format!("unknown contract level `{word}`"),
+                    tree.span(node),
+                )
+                .with_primary_label("use `check`, `strict` or `prove`")
+                .with_help("write `@level(check)`, `@level(strict)` or `@level(prove)`"),
+            );
+        }
+        for child in syntax::child_nodes(tree, node) {
+            if tree.kind(child) != NodeKind::Contract {
+                continue;
+            }
+            let mut kind_word: Option<String> = None;
+            let mut expr: Option<NodeId> = None;
+            for element in syntax::sig_children(tree, child) {
+                match element {
+                    Element::Token(t) if kind_word.is_none() => {
+                        kind_word = Some(tree.token(t).text(source).to_string());
+                    }
+                    Element::Node(inner) if expr.is_none() => {
+                        expr = Some(inner);
+                    }
+                    _ => {}
+                }
+            }
+            let Some(expr) = expr else { continue };
+            let is_ensures = kind_word.as_deref() == Some("ensures");
+            if is_ensures {
+                env.push_scope();
+                let span = tree.span(expr);
+                self.bind_name(env, "result", span, ret, false);
+            }
+            let ty = self.infer_expr(module, expr, env, None);
+            if is_ensures {
+                env.pop_scope();
+            }
+            let bool_ty = self.interner.prim(Ty::Bool);
+            if !self.types_equal(ty, bool_ty)
+                && !matches!(self.interner.get(ty), Ty::Error | Ty::Never)
+            {
+                let word = kind_word.as_deref().unwrap_or("contract");
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E6001",
+                        format!(
+                            "a `{word}` clause must be `bool`, found `{}`",
+                            self.ty_name(ty)
+                        ),
+                        tree.span(expr),
+                    )
+                    .with_primary_label("contract clauses are propositions")
+                    .with_help("compare values: `requires b != 0`"),
+                );
+            }
+        }
+    }
+
+    /// Whether a node is the integer literal `0` (any base, no sign).
+    fn is_zero_literal(&self, module: ModuleId, node: NodeId) -> bool {
+        let tree = self.tree_of(module);
+        if tree.kind(node) != NodeKind::Literal {
+            return false;
+        }
+        let text = self.node_trimmed(module, node);
+        let digits = text.trim_start_matches("0x").trim_start_matches("0X");
+        !digits.is_empty() && digits.chars().all(|c| c == '0' || c == '_')
     }
 
     fn expr_after_eq(&self, module: ModuleId, node: NodeId) -> Option<NodeId> {
@@ -2111,11 +2192,26 @@ impl<'g> Checker<'g> {
             (lhs_ty, rhs_ty)
         } else if self.tree_of(module).kind(lhs) == NodeKind::Literal {
             let rhs_ty = self.infer_expr(module, rhs, env, None);
-            let lhs_ty = self.infer_expr(module, lhs, env, expected.or(Some(rhs_ty)));
+            let lhs_ty = if matches!(op_kind, TokenKind::EqEq | TokenKind::BangEq)
+                && matches!(self.interner.get(rhs_ty), Ty::RawPtr { .. })
+            {
+                // `0 == p`: the zero literal compares against the pointer.
+                self.infer_expr(module, lhs, env, None)
+            } else {
+                self.infer_expr(module, lhs, env, expected.or(Some(rhs_ty)))
+            };
             (lhs_ty, rhs_ty)
         } else {
             let lhs_ty = self.infer_expr(module, lhs, env, expected);
-            let rhs_ty = self.infer_expr(module, rhs, env, Some(lhs_ty));
+            let rhs_ty = if matches!(op_kind, TokenKind::EqEq | TokenKind::BangEq)
+                && matches!(self.interner.get(lhs_ty), Ty::RawPtr { .. })
+                && self.tree_of(module).kind(rhs) == NodeKind::Literal
+            {
+                // `p != 0`: the zero literal compares against the pointer.
+                self.infer_expr(module, rhs, env, None)
+            } else {
+                self.infer_expr(module, rhs, env, Some(lhs_ty))
+            };
             (lhs_ty, rhs_ty)
         };
         // Operator traits (closed set): `a + b` is `Add::add(a, b)` when
@@ -2167,7 +2263,13 @@ impl<'g> Checker<'g> {
                 bool_ty
             }
             TokenKind::EqEq | TokenKind::BangEq => {
-                if !self.types_equal(lhs_ty, rhs_ty) {
+                // Raw pointer vs the zero literal is the null check
+                // (`p != 0`, `0 == p`) — the one cross-type comparison.
+                let ptr_zero = (matches!(self.interner.get(lhs_ty), Ty::RawPtr { .. })
+                    && self.is_zero_literal(module, rhs))
+                    || (matches!(self.interner.get(rhs_ty), Ty::RawPtr { .. })
+                        && self.is_zero_literal(module, lhs));
+                if !self.types_equal(lhs_ty, rhs_ty) && !ptr_zero {
                     let lhs_span = first_token_span(self, module, lhs);
                     let line_col = self.graph.source_map.line_col(lhs_span);
                     self.binary_mismatch(

@@ -56,6 +56,7 @@ pub fn lower_graph_with_cap(
         vtables: Vec::new(),
         vtable_keys: HashMap::new(),
         arenas: Vec::new(),
+        current_fn: None,
     };
     let program = lowerer.lower_program();
     if let Some(diagnostic) = lowerer.overflow.take() {
@@ -103,6 +104,9 @@ struct Lowerer<'g> {
     /// Enclosing arenas of the function currently being lowered:
     /// `(name, handle local)`, innermost last.
     arenas: Vec<(String, LocalId)>,
+    /// Function currently being lowered (for contract clauses at
+    /// `return` sites).
+    current_fn: Option<usize>,
 }
 
 struct LocalBinding {
@@ -911,6 +915,7 @@ impl<'g> Lowerer<'g> {
     }
 
     fn lower_function_body(&mut self, fn_id: usize) -> Function {
+        self.current_fn = Some(fn_id);
         let (module, node, self_adt) = {
             let def = &self.checker.fns[fn_id];
             (def.module, def.node, def.self_adt)
@@ -960,8 +965,13 @@ impl<'g> Lowerer<'g> {
         let tree = self.checker.tree_of(module);
         let body =
             syntax::first_child_of_kind(tree, node, NodeKind::Block).expect("function has a body");
+        // `requires` clauses become runtime checks at entry (`check`
+        // level; `strict` also checks call sites and `prove` discharges
+        // statically — both later slices).
+        self.emit_contract_checks(module, &mut builder, node, false, None, &ret);
         let tail = self.lower_block(module, &mut builder, body, Some(ret.clone()));
         if !builder.terminated() {
+            self.emit_contract_checks(module, &mut builder, node, true, Some(tail), &ret);
             builder.terminate(Terminator::Return(Some(tail)));
         }
         Function {
@@ -1934,6 +1944,9 @@ impl<'g> Lowerer<'g> {
                     Some(expr) => self.lower_expr(module, builder, *expr, Some(ret.clone())),
                     None => self.unit_local(builder, span),
                 };
+                // `ensures` checks run on the return value, before the
+                // enclosing arenas are freed below.
+                self.emit_contract_checks(module, builder, node, true, Some(local), &ret);
                 // Free enclosing arenas on the return path too; returning
                 // an arena value itself is E4007 in the borrow checker.
                 for (_, handle) in self.arenas.clone() {
@@ -2716,18 +2729,45 @@ impl<'g> Lowerer<'g> {
                 };
             }
         }
-        let rhs_expected = if op_token.kind == TokenKind::EqEq
-            || op_token.kind == TokenKind::BangEq
-            || matches!(
-                op_token.kind,
-                TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq
-            ) {
-            // Comparisons: literal on either side takes the other's type.
-            Some(lhs_ty.clone())
+        let rhs_expected = if (op_token.kind == TokenKind::EqEq
+            || op_token.kind == TokenKind::BangEq)
+            && matches!(lhs_ty, MirTy::RawPtr { .. })
+        {
+            // `p != 0`: the zero literal stays an integer here; it is
+            // cast to the pointer type below.
+            None
         } else {
             Some(lhs_ty.clone())
         };
         let rhs = self.lower_expr(module, builder, rhs_node, rhs_expected);
+        let (lhs, rhs, lhs_ty) = if matches!(op_token.kind, TokenKind::EqEq | TokenKind::BangEq) {
+            let rhs_ty = builder.local_ty(rhs);
+            if matches!(lhs_ty, MirTy::RawPtr { .. }) && rhs_ty.is_integral() {
+                let casted = builder.assign_new(
+                    lhs_ty.clone(),
+                    Rvalue::Cast {
+                        operand: rhs,
+                        ty: lhs_ty.clone(),
+                    },
+                    span,
+                );
+                (lhs, casted, lhs_ty.clone())
+            } else if matches!(rhs_ty, MirTy::RawPtr { .. }) && lhs_ty.is_integral() {
+                let casted = builder.assign_new(
+                    rhs_ty.clone(),
+                    Rvalue::Cast {
+                        operand: lhs,
+                        ty: rhs_ty.clone(),
+                    },
+                    span,
+                );
+                (casted, rhs, rhs_ty)
+            } else {
+                (lhs, rhs, lhs_ty.clone())
+            }
+        } else {
+            (lhs, rhs, lhs_ty.clone())
+        };
         let op = binop_of(op_token.kind).unwrap_or(BinOp::Add);
         let result_ty = if op.is_comparison() {
             MirTy::Bool
@@ -3297,6 +3337,88 @@ impl<'g> Lowerer<'g> {
             },
             span,
         )
+    }
+
+    /// Emit runtime checks for one clause kind of the current function:
+    /// `requires` at entry (`ensures = false`), `ensures` at each return
+    /// with `result` bound to the return local.
+    fn emit_contract_checks(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        _site: NodeId,
+        ensures: bool,
+        result: Option<LocalId>,
+        ret: &MirTy,
+    ) {
+        let Some(fn_id) = self.current_fn else { return };
+        let (fn_node, fn_name) = {
+            let def = &self.checker.fns[fn_id];
+            (def.node, def.name.clone())
+        };
+        let fn_module = self.checker.fns[fn_id].module;
+        let tree = self.checker.tree_of(fn_module);
+        let source = self.checker.source_of(fn_module);
+        let clauses: Vec<(String, NodeId)> = syntax::child_nodes(tree, fn_node)
+            .into_iter()
+            .filter(|child| tree.kind(*child) == NodeKind::Contract)
+            .filter_map(|child| {
+                let mut word: Option<String> = None;
+                let mut expr: Option<NodeId> = None;
+                for element in syntax::sig_children(tree, child) {
+                    match element {
+                        Element::Token(t) if word.is_none() => {
+                            word = Some(tree.token(t).text(source).to_string());
+                        }
+                        Element::Node(inner) if expr.is_none() => expr = Some(inner),
+                        _ => {}
+                    }
+                }
+                match (word, expr) {
+                    (Some(word), Some(expr)) => Some((word, expr)),
+                    _ => None,
+                }
+            })
+            .collect();
+        for (word, expr) in clauses {
+            let is_ensures = word == "ensures";
+            if is_ensures != ensures {
+                continue;
+            }
+            let clause_text = syntax::node_text_owned(tree, source, expr);
+            let message = format!("contract violated: {word} {clause_text} in `{fn_name}`");
+            let span = tree.span(expr);
+            if is_ensures {
+                builder.push_scope();
+                if let Some(local) = result
+                    && let Some(scope) = builder.scopes.last_mut()
+                {
+                    // Direct insert: `result` must not join scope_locals
+                    // (scope exit would drop the return value).
+                    scope.insert(
+                        "result".to_string(),
+                        LocalBinding {
+                            local,
+                            ty: ret.clone(),
+                            mutable: false,
+                        },
+                    );
+                }
+            }
+            let cond = self.lower_expr(module, builder, expr, Some(MirTy::Bool));
+            if is_ensures {
+                builder.pop_scope();
+            }
+            if !builder.terminated() {
+                builder.blocks[builder.current.0 as usize]
+                    .stmts
+                    .push(Stmt::ContractCheck {
+                        cond,
+                        message,
+                        span,
+                    });
+            }
+        }
     }
 
     fn lower_builtin(

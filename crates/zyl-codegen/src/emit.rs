@@ -437,6 +437,19 @@ impl<'p> Codegen<'p> {
                         let (callee, ty) = self.runtime.arena_free;
                         self.builder.call(ty, callee, &[handle], "");
                     }
+                    Stmt::ContractCheck {
+                        cond,
+                        message,
+                        span,
+                    } => {
+                        let panic_block = self.panic_block_static(&mut state, message, *span);
+                        let ok_block = self.ctx.append_block(state.llvm_fn, "contract.ok");
+                        let value = self.gen_use(&state, *cond, *span)?;
+                        let zero = self.ctx.const_int(self.ctx.int1(), 0, false);
+                        let is_false = self.builder.icmp(ICMP_EQ, value, zero, "contract");
+                        self.builder.cond_br(is_false, panic_block, ok_block);
+                        self.set_builder(&mut state, ok_block);
+                    }
                     Stmt::Nop { .. } => {}
                 }
             }

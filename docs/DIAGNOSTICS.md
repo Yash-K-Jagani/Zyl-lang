@@ -199,6 +199,14 @@ restructuring (split the borrow, copy, pass a borrow, take ownership).
 | `E5010` | An `extern` declaration has a Zyl body (exported C-ABI definitions are not supported yet). |
 | `E5011` | `zyl bindgen` cannot represent a C declaration in the restricted subset. |
 
+## Contracts (`E6xxx`)
+
+| Code | Meaning |
+|---|---|
+| `E6001` | A contract clause is not a `bool` proposition. |
+| `E6002` | Unknown `@level(...)` value (expected `check`, `strict` or `prove`). |
+| `E6003` | A refinement literal is outside its range (Phase 8 refinement slice). |
+
 ### Module codes (E7xxx)
 
 | Code | Cause |

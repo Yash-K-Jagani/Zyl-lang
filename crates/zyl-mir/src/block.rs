@@ -29,6 +29,13 @@ pub enum Stmt {
         local: LocalId,
         span: Span,
     },
+    /// Runtime contract check (`check`/`strict` levels): if `cond` is
+    /// false, panic with `message` at `span`.
+    ContractCheck {
+        cond: LocalId,
+        message: String,
+        span: Span,
+    },
     Nop {
         span: Span,
     },
@@ -40,6 +47,9 @@ impl fmt::Display for Stmt {
             Stmt::Assign { place, value, .. } => write!(f, "{place} = {value}"),
             Stmt::Drop { place, .. } => write!(f, "drop {place}"),
             Stmt::FreeArena { local, .. } => write!(f, "free_arena _{}", local.0),
+            Stmt::ContractCheck { cond, message, .. } => {
+                write!(f, "contract_check _{cond} {message:?}", cond = cond.0)
+            }
             Stmt::Nop { .. } => write!(f, "nop"),
         }
     }
