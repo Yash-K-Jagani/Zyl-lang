@@ -859,6 +859,34 @@ impl Parser {
         if self.eat_ident("arena_new") {
             return Ok(Rvalue::ArenaNew);
         }
+        if self.eat_ident("vec_new") {
+            self.expect_sym("(")?;
+            let elem = self.parse_ty()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecNew { elem });
+        }
+        if self.eat_ident("vec_push") {
+            self.expect_sym("(")?;
+            let vec = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let value = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecPush { vec, value });
+        }
+        if self.eat_ident("vec_pop") {
+            self.expect_sym("(")?;
+            let vec = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecPop { vec });
+        }
+        if self.eat_ident("vec_with_len") {
+            self.expect_sym("(")?;
+            let vec = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let len = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecWithLen { vec, len });
+        }
         if self.eat_ident("arena_alloc") {
             self.expect_sym("(")?;
             let arena = self.parse_local_id()?;
@@ -1024,6 +1052,24 @@ impl Parser {
                 end,
                 inclusive,
                 elem: MirTy::Error,
+            });
+        }
+        // Binary before unary: `- _a, _b` (unchecked subtraction) must
+        // not be eaten as negation of `_a`. A comma after the first
+        // local operand is the binary tell (same for `*` vs deref).
+        if is_binop_start(self.peek())
+            && matches!(self.tokens.get(self.pos + 2), Some(Tok::Sym(value)) if value == ",")
+        {
+            let op = self.parse_binop()?;
+            let lhs = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let rhs = self.parse_local_id()?;
+            return Ok(Rvalue::Binary {
+                op,
+                lhs,
+                rhs,
+                checked: false,
+                ty: MirTy::Error,
             });
         }
         if self.eat_sym("-") || self.eat_sym("!") {

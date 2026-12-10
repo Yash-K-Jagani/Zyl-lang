@@ -1,0 +1,36 @@
+# Phase 9 progress — standard library
+
+**Started:** 2026-12-10
+
+## Done — Vec foundation (first slice)
+
+Discovery driving the scope: prelude `Vec` had no constructor, no
+methods, and associated-function calls (`Type::new()`) did not resolve
+at all. This slice builds the foundation both engines share:
+
+- Associated-function resolution in `resolve_path` (`Counter::new()`),
+  for inherent items without a receiver.
+- `Vec<T>` gets layout `(ptr, len, cap)` in codegen and intrinsic
+  methods registered in sema: `new` (associated), `push`, `pop`,
+  `len`, `is_empty`. Indexing (read/write) works with bounds checks.
+- MIR: `VecNew`/`VecPush`/`VecPop`/`VecWithLen` rvalues with
+  print/parse roundtrip. `pop` write-back is saturating
+  (`len - (len > 0)`) so popping empty is a no-op length-wise.
+- Runtime: `zyl_vec_ensure` (doubling growth, exact-size buffers) and
+  `zyl_vec_free`, wired into `Vec`'s drop path.
+- Interpreter: `Vec` values are shared arrays; `pop` peeks and the
+  `VecWithLen` write-back truncates.
+- `tests/std/vec.zyl`: basics + 10,000-element growth, byte-identical
+  across engines (`crates/zyl-driver/tests/std.rs`).
+
+Also fixed a pre-existing MIR-text ambiguity: unchecked `- _a, _b`
+was parsed as negation (comma-lookahead disambiguates, like `*`).
+
+## Next
+
+- More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,
+  `map`/`filter`/`fold` (closures), `new_in` arena growth strategy.
+- `Map` (insertion-ordered), `Set`, `Deque` intrinsics.
+- `std::io`/`std::string` Zyl modules over the platform wrappers;
+  `std::mem::size_of`/`align_of` intrinsics; `std::json`; `std::fmt`;
+  `zyl test` harness; doc catalogue (`zyl doc --check`).

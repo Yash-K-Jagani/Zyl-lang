@@ -246,7 +246,16 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*end);
         }
         Rvalue::ArenaAlloc { value: local, .. } => out.push(*local),
-        Rvalue::Const(_) | Rvalue::ArenaNew => {}
+        Rvalue::VecPush { vec, value } => {
+            out.push(*vec);
+            out.push(*value);
+        }
+        Rvalue::VecPop { vec } => out.push(*vec),
+        Rvalue::VecWithLen { vec, len } => {
+            out.push(*vec);
+            out.push(*len);
+        }
+        Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew => {}
     }
     out
 }
@@ -803,6 +812,16 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
         Rvalue::ArenaAlloc { arena, value } => {
             out.push(Place::Local(*arena));
             out.push(Place::Local(*value));
+        }
+        Rvalue::VecNew { .. } => {}
+        Rvalue::VecPush { vec, value } => {
+            out.push(Place::Local(*vec));
+            out.push(Place::Local(*value));
+        }
+        Rvalue::VecPop { vec } => out.push(Place::Local(*vec)),
+        Rvalue::VecWithLen { vec, len } => {
+            out.push(Place::Local(*vec));
+            out.push(Place::Local(*len));
         }
         Rvalue::ArenaNew | Rvalue::Const(_) => {}
     }

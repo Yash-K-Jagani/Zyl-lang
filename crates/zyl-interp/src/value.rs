@@ -160,6 +160,8 @@ pub fn default_value(program: &Program, ty: &MirTy, depth: usize) -> Value {
                             inclusive: false,
                             elem: args.first().cloned().unwrap_or(MirTy::Int),
                         }
+                    } else if def.name == "Vec" {
+                        Value::Array(Rc::new(RefCell::new(Vec::new())))
                     } else {
                         Value::Struct {
                             adt: *id,

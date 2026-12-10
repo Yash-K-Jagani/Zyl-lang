@@ -124,6 +124,7 @@ impl<'g> Checker<'g> {
             trait_id: None,
             bounds: Vec::new(),
             level: syntax::fn_level(tree, self.source_of(module), item, self.default_level),
+            intrinsic: false,
         });
         self.register_item(module, name, ItemDef::Fn(id), name_span, false);
     }
@@ -285,6 +286,7 @@ impl<'g> Checker<'g> {
                 trait_id: None,
                 bounds: Vec::new(),
                 level: syntax::fn_level(tree, self.source_of(module), member, self.default_level),
+                intrinsic: false,
             });
             methods.push(id);
         }
@@ -388,6 +390,7 @@ impl<'g> Checker<'g> {
                 trait_id: Some(id),
                 bounds: Vec::new(),
                 level: syntax::fn_level(tree, self.source_of(module), member, self.default_level),
+                intrinsic: false,
             });
             methods.push(fn_id);
         }
@@ -606,6 +609,15 @@ impl<'g> Checker<'g> {
                         }
                         return None;
                     }
+                    // Associated function on an ADT (`Counter::new()`):
+                    // an inherent item whose first parameter is a normal
+                    // parameter (or absent), i.e. not a method.
+                    if let ItemDef::Adt(adt_id) = def
+                        && index + 2 == segments.len()
+                        && let Some(fn_id) = self.assoc_fn(adt_id, &segments[index + 1].0)
+                    {
+                        return Some(Resolved::Fn(fn_id));
+                    }
                     if report {
                         let candidates = self.candidate_names(module);
                         self.report_unknown(
@@ -644,6 +656,11 @@ impl<'g> Checker<'g> {
                                 index: vindex,
                             });
                         }
+                        if index + 2 == segments.len()
+                            && let Some(fn_id) = self.assoc_fn(adt_id, &segments[index + 1].0)
+                        {
+                            return Some(Resolved::Fn(fn_id));
+                        }
                     }
                     if report {
                         let candidates = self.candidate_names(module);
@@ -653,6 +670,22 @@ impl<'g> Checker<'g> {
                 }
             }
         }
+    }
+
+    /// An inherent associated function of `adt` named `name`: an item
+    /// whose first parameter is not a `self` receiver.
+    pub fn assoc_fn(&self, adt: AdtId, name: &str) -> Option<usize> {
+        self.inherent_methods.get(&adt).and_then(|ids| {
+            ids.iter().copied().find(|id| {
+                let def = &self.fns[*id];
+                def.name == name
+                    && def
+                        .sig
+                        .params
+                        .first()
+                        .is_none_or(|p| p.kind == crate::check::ParamKind::Normal)
+            })
+        })
     }
 
     pub fn report_variant(&mut self, _module: ModuleId, adt: AdtId, name: &str, span: Span) {

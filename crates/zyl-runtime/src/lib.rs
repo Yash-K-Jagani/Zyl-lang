@@ -262,6 +262,72 @@ pub extern "C" fn zyl_arena_free(arena: *mut c_void) {
     }
 }
 
+/// Ensure capacity for a `Vec` buffer holding `needed` elements.
+/// Returns the (possibly new) buffer and writes the capacity to
+/// `out_cap`. Growth doubles capacity (minimum 4) so pushes are
+/// amortized O(1). The buffer is exactly `cap * max(elem_size, 1)`
+/// bytes, which is what makes the paired free exact.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)] // ABI: generated code passes all six.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffers come from zyl_vec_ensure.
+pub extern "C" fn zyl_vec_ensure(
+    ptr: *mut c_void,
+    len: usize,
+    cap: usize,
+    elem_size: usize,
+    elem_align: usize,
+    needed: usize,
+    out_cap: *mut usize,
+) -> *mut c_void {
+    if cap >= needed {
+        // SAFETY: out_cap is a valid out-pointer from generated code.
+        unsafe {
+            out_cap.write(cap);
+        }
+        return ptr;
+    }
+    let size = elem_size.max(1);
+    let new_cap = cap.saturating_mul(2).max(needed).max(4);
+    let Some(bytes) = new_cap.checked_mul(size) else {
+        return std::ptr::null_mut();
+    };
+    let new_ptr = zyl_alloc(bytes, elem_align.max(1));
+    if new_ptr.is_null() {
+        return new_ptr;
+    }
+    if !ptr.is_null() && len > 0 {
+        // SAFETY: both buffers hold `len` elements of `size` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr as *const u8, new_ptr as *mut u8, len * size);
+        }
+    }
+    if !ptr.is_null() && cap > 0 {
+        // SAFETY: `ptr` came from a previous ensure with `cap` capacity.
+        unsafe {
+            zyl_free(ptr, cap * size, elem_align.max(1));
+        }
+    }
+    // SAFETY: out_cap is a valid out-pointer from generated code.
+    unsafe {
+        out_cap.write(new_cap);
+    }
+    new_ptr
+}
+
+/// Free a `Vec` buffer and its capacity bookkeeping (drop path).
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffer from zyl_vec_ensure.
+pub extern "C" fn zyl_vec_free(ptr: *mut c_void, cap: usize, elem_size: usize, elem_align: usize) {
+    if ptr.is_null() || cap == 0 {
+        return;
+    }
+    let size = elem_size.max(1);
+    // SAFETY: buffer came from zyl_vec_ensure with this capacity.
+    unsafe {
+        zyl_free(ptr, cap * size, elem_align.max(1));
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn zyl_print_int(value: i64) {
     write_bytes(value.to_string().as_bytes());

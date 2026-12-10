@@ -178,6 +178,26 @@ pub enum Rvalue {
         arena: LocalId,
         value: LocalId,
     },
+    /// `Vec::new()`: the empty buffer value for `Vec<elem>`.
+    VecNew {
+        elem: MirTy,
+    },
+    /// `Vec::push`: the updated vector value after appending `value`
+    /// to `vec` (the caller writes it back to the receiver place).
+    VecPush {
+        vec: LocalId,
+        value: LocalId,
+    },
+    /// `Vec::pop`: `Option<T>` of the last element; length is unchanged
+    /// here — the caller writes back `VecWithLen`.
+    VecPop {
+        vec: LocalId,
+    },
+    /// The same vector with its length replaced (pop write-back).
+    VecWithLen {
+        vec: LocalId,
+        len: LocalId,
+    },
     Call {
         callee: Callee,
         args: Vec<LocalId>,
@@ -300,6 +320,14 @@ impl fmt::Display for Rvalue {
             Rvalue::ArenaNew => write!(f, "arena_new"),
             Rvalue::ArenaAlloc { arena, value } => {
                 write!(f, "arena_alloc(_{}, _{})", arena.0, value.0)
+            }
+            Rvalue::VecNew { elem } => write!(f, "vec_new({elem})"),
+            Rvalue::VecPush { vec, value } => {
+                write!(f, "vec_push(_{}, _{})", vec.0, value.0)
+            }
+            Rvalue::VecPop { vec } => write!(f, "vec_pop(_{})", vec.0),
+            Rvalue::VecWithLen { vec, len } => {
+                write!(f, "vec_with_len(_{}, _{})", vec.0, len.0)
             }
             Rvalue::Call { callee, args, .. } => {
                 write!(f, "call {callee}(")?;

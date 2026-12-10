@@ -1,0 +1,44 @@
+// Prelude Vec basics: construction, push/pop, len, indexing, growth.
+// Both engines must agree byte-for-byte.
+fn main() -> () {
+    let mut v: Vec<int> = Vec::new();
+    print(v.is_empty());
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    print(v.len());
+    print(v[0] + v[1] + v[2]);
+    v[1] = 99;
+    print(v[1]);
+    match v.pop() {
+        Option::Some(x) => print(x),
+        Option::None => print(0),
+    }
+    print(v.len());
+    match v.pop() {
+        Option::Some(x) => print(x),
+        Option::None => print(0),
+    }
+    match v.pop() {
+        Option::Some(x) => print(x),
+        Option::None => print(0),
+    }
+    match v.pop() {
+        Option::Some(x) => print(x),
+        Option::None => print(0),
+    }
+    // Growth far past the first allocation (4 -> ... -> 16384).
+    let mut big: Vec<int> = Vec::new();
+    let mut i = 0;
+    let mut total = 0;
+    while i < 10000 {
+        big.push(i);
+        i = i + 1;
+    }
+    let mut j = 0;
+    while j < big.len() {
+        total = total + big[j];
+        j = j + 1;
+    }
+    print(total);
+}

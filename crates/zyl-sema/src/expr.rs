@@ -1980,6 +1980,9 @@ impl<'g> Checker<'g> {
                 );
                 self.error_ty()
             }
+            Ty::Adt(id, args) if Some(id) == self.prelude.get("Vec").copied() => {
+                args.first().copied().unwrap_or_else(|| self.error_ty())
+            }
             Ty::Error => self.error_ty(),
             Ty::Adt(..) => {
                 // Trait indexing: `Index` for reads, `IndexMut` for writes.

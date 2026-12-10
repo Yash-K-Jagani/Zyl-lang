@@ -330,6 +330,61 @@ impl<'p> Interpreter<'p> {
                 self.eval_call(func, callee, &arg_values, args, ty, span)?
             }
             Rvalue::ArenaNew => Value::Arena(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::VecNew { .. } => Value::Array(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::VecPush { vec, value } => match &locals[vec.0 as usize] {
+                Value::Array(data) => {
+                    data.borrow_mut().push(locals[value.0 as usize].clone());
+                    Value::Array(data.clone())
+                }
+                _ => Value::Array(Rc::new(RefCell::new(Vec::new()))),
+            },
+            Rvalue::VecPop { vec } => {
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(zyl_sema::ty::AdtId(0));
+                match &locals[vec.0 as usize] {
+                    Value::Array(data) => {
+                        let popped = data.borrow().last().cloned();
+                        match popped {
+                            Some(v) => Value::Enum {
+                                adt: option_id,
+                                variant: 0,
+                                fields: Rc::new(RefCell::new(vec![v])),
+                            },
+                            None => Value::Enum {
+                                adt: option_id,
+                                variant: 1,
+                                fields: Rc::new(RefCell::new(Vec::new())),
+                            },
+                        }
+                    }
+                    _ => Value::Enum {
+                        adt: option_id,
+                        variant: 1,
+                        fields: Rc::new(RefCell::new(Vec::new())),
+                    },
+                }
+            }
+            Rvalue::VecWithLen { vec, len } => {
+                // The interpreter's vector length is derived from the
+                // shared buffer, so the write-back truncates it (the
+                // matching `VecPop` only peeks).
+                let new_len = match &locals[len.0 as usize] {
+                    Value::Int(bits) => *bits as usize,
+                    _ => 0,
+                };
+                match &locals[vec.0 as usize] {
+                    Value::Array(data) => {
+                        data.borrow_mut().truncate(new_len);
+                        Value::Array(data.clone())
+                    }
+                    other => other.clone(),
+                }
+            }
             Rvalue::ArenaAlloc { arena, value } => {
                 let cell = Rc::new(RefCell::new(locals[value.0 as usize].clone()));
                 if let Value::Arena(cells) = &locals[arena.0 as usize] {

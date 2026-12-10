@@ -228,6 +228,9 @@ pub struct FnDef {
     pub bounds: Vec<GenericBound>,
     /// Contract strictness: 0 = check (default), 1 = strict, 2 = prove.
     pub level: u8,
+    /// Compiler-provided method (prelude Vec/Map/String surface): no
+    /// body exists; MIR/codegen/interp lower calls by intrinsic name.
+    pub intrinsic: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -622,6 +625,97 @@ impl<'g> Checker<'g> {
             self.prelude.insert(name.to_string(), id);
         }
         self.register_prelude_traits();
+        self.register_vec_intrinsics();
+    }
+
+    /// Prelude `Vec<T>` surface as intrinsic methods (no bodies; MIR,
+    /// codegen, and the interpreter lower them by name — see
+    /// `docs/contracts.md` siblings in the stdlib plan). `new` is an
+    /// associated function; the rest are methods.
+    fn register_vec_intrinsics(&mut self) {
+        let Some(vec_id) = self.prelude.get("Vec").copied() else {
+            return;
+        };
+        let option_id = self.prelude.get("Option").copied();
+        let dummy = Span::empty(FileId(0), 0);
+        let t = self.interner.intern(Ty::Param(0));
+        let vec_t = self.interner.intern(Ty::Adt(vec_id, vec![t]));
+        let ref_vec = self.interner.intern(Ty::Ref {
+            mutable: false,
+            inner: vec_t,
+        });
+        let ref_mut_vec = self.interner.intern(Ty::Ref {
+            mutable: true,
+            inner: vec_t,
+        });
+        let option_t = option_id.map(|id| self.interner.intern(Ty::Adt(id, vec![t])));
+        let int_ty = self.interner.intern(Ty::Int);
+        let bool_ty = self.interner.intern(Ty::Bool);
+        let unit = self.unit_ty();
+        let param = |name: &str, ty: TyId, kind: ParamKind| ParamDef {
+            name: name.to_string(),
+            ty,
+            kind,
+            span: dummy,
+            ownership: None,
+        };
+        let specs: Vec<(&str, Vec<ParamDef>, TyId, bool)> = vec![
+            ("new", vec![], vec_t, false),
+            (
+                "push",
+                vec![
+                    param("self", ref_mut_vec, ParamKind::SelfMutRef),
+                    param("value", t, ParamKind::Normal),
+                ],
+                unit,
+                true,
+            ),
+            (
+                "pop",
+                vec![param("self", ref_mut_vec, ParamKind::SelfMutRef)],
+                option_t.unwrap_or(vec_t),
+                true,
+            ),
+            (
+                "len",
+                vec![param("self", ref_vec, ParamKind::SelfRef)],
+                int_ty,
+                true,
+            ),
+            (
+                "is_empty",
+                vec![param("self", ref_vec, ParamKind::SelfRef)],
+                bool_ty,
+                true,
+            ),
+        ];
+        let mut ids = Vec::new();
+        for (name, params, ret, is_method) in specs {
+            let id = self.fns.len();
+            self.fns.push(FnDef {
+                name: name.to_string(),
+                module: self.graph.root,
+                node: NodeId(0),
+                sig: FnSig { params, ret },
+                name_span: dummy,
+                is_method,
+                is_unsafe: false,
+                is_extern: false,
+                has_requires: false,
+                self_adt: Some(vec_id),
+                has_arrow: true,
+                sig_resolved: true,
+                generic_params: Vec::new(),
+                owner_generic_params: vec!["T".to_string()],
+                impl_self_ty: Some(vec_t),
+                trait_id: None,
+                bounds: Vec::new(),
+                level: 0,
+                intrinsic: true,
+            });
+            ids.push(id);
+        }
+        self.inherent_methods.insert(vec_id, ids);
     }
 
     /// Register the closed operator-trait set as prelude traits with
@@ -756,6 +850,7 @@ impl<'g> Checker<'g> {
                     trait_id: Some(trait_id),
                     bounds: Vec::new(),
                     level: 0,
+                    intrinsic: false,
                 });
                 method_ids.push(fn_id);
             }

@@ -482,6 +482,22 @@ fn unsafe_and_raw_pointers() {
 }
 
 #[test]
+fn associated_functions_resolve() {
+    // `Type::new()` resolves inherent associated functions (no receiver).
+    assert!(
+        error_codes(
+            "struct Counter { n: int } impl Counter { fn new() -> Counter { Counter { n: 0 } } } fn f() -> int { Counter::new().n }"
+        )
+        .is_empty()
+    );
+    // Methods are not associated functions.
+    assert_codes(
+        "struct Counter { n: int } impl Counter { fn get(&self) -> int { self.n } } fn f() -> int { Counter::get() }",
+        &["E1002"],
+    );
+}
+
+#[test]
 fn arena_allocations() {
     // A Drop type (owns heap data) cannot be arena-allocated.
     assert_codes(

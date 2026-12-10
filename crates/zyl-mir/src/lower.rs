@@ -371,6 +371,9 @@ impl<'g> Lowerer<'g> {
             {
                 continue;
             }
+            if self.checker.fns[index].intrinsic {
+                continue;
+            }
             let slot = self.functions.len();
             self.fn_map.insert(index, slot);
             self.functions.push(None);
@@ -1207,6 +1210,9 @@ impl<'g> Lowerer<'g> {
                     MirTy::Slice(elem) => (**elem).clone(),
                     MirTy::Array(elem, _) => (**elem).clone(),
                     MirTy::String => MirTy::U8,
+                    MirTy::Adt { name, args, .. } if name == "Vec" => {
+                        args.first().cloned().unwrap_or(MirTy::Error)
+                    }
                     _ => MirTy::Error,
                 }
             }
@@ -3300,6 +3306,25 @@ impl<'g> Lowerer<'g> {
                         .map(|param| self.mir_ty_clone(param.ty))
                         .collect();
                     let mut ret_ty = self.mir_ty_clone(sig.ret);
+                    // Intrinsic `Vec::new()`: no body to instantiate; the
+                    // element type comes from the expected type (the
+                    // annotation), falling back to the signature.
+                    if self.checker.fns[id].intrinsic && self.checker.fns[id].name == "new" {
+                        let whole = match &expected {
+                            Some(MirTy::Adt { args, .. }) if !args.is_empty() => {
+                                expected.clone().unwrap()
+                            }
+                            _ => ret_ty.clone(),
+                        };
+                        let elem = match &whole {
+                            MirTy::Adt { args, .. } => {
+                                args.first().cloned().unwrap_or(MirTy::Error)
+                            }
+                            _ => MirTy::Error,
+                        };
+                        let _ = &mut ret_ty;
+                        return builder.assign_new(whole, Rvalue::VecNew { elem }, span);
+                    }
                     let arg_locals = lower_arg_locals(self, module, builder, args, &param_tys);
                     let mir_index = if generic {
                         if !owns_body {
@@ -3917,6 +3942,126 @@ impl<'g> Lowerer<'g> {
             return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
         };
         let sig = self.checker.fns[method_id].sig.clone();
+        // Intrinsic prelude methods (`Vec::push` etc.): lowered directly
+        // to Vec rvalues against the receiver place.
+        if self.checker.fns[method_id].intrinsic {
+            let place = self
+                .lower_place(module, builder, recv_node)
+                .unwrap_or_else(|| {
+                    let local = self.lower_expr(module, builder, recv_node, None);
+                    Place::Local(local)
+                });
+            let vec_ty = self.place_ty(builder, &place);
+            let vec_local = self.copy_place(builder, &place, vec_ty.clone(), span);
+            return match field_name.as_str() {
+                "len" => builder.assign_new(MirTy::Int, Rvalue::Len(place), span),
+                "is_empty" => {
+                    let len_local = builder.assign_new(MirTy::Int, Rvalue::Len(place), span);
+                    let zero = self.int_const(builder, 0, MirTy::Int, span);
+                    builder.assign_new(
+                        MirTy::Bool,
+                        Rvalue::Binary {
+                            op: BinOp::Eq,
+                            lhs: len_local,
+                            rhs: zero,
+                            checked: false,
+                            ty: MirTy::Int,
+                        },
+                        span,
+                    )
+                }
+                "push" => {
+                    let elem_ty = match &sig.params.get(1) {
+                        Some(param) => self.mir_ty_clone(param.ty),
+                        None => MirTy::Error,
+                    };
+                    // The argument's concrete type comes from its own
+                    // lowering; the signature type is the template.
+                    let concrete_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(elem_ty);
+                    let arg_local = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(concrete_ty)),
+                        None => self.unit_local(builder, span),
+                    };
+                    for extra in args.iter().skip(1) {
+                        self.lower_expr(module, builder, *extra, None);
+                    }
+                    let updated = builder.assign_new(
+                        vec_ty.clone(),
+                        Rvalue::VecPush {
+                            vec: vec_local,
+                            value: arg_local,
+                        },
+                        span,
+                    );
+                    builder.emit(place, Rvalue::Use(updated), span);
+                    self.unit_local(builder, span)
+                }
+                "pop" => {
+                    let elem = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    let option_ty = match self.checker.prelude.get("Option").copied() {
+                        Some(id) => MirTy::Adt {
+                            id,
+                            name: "Option".to_string(),
+                            args: vec![elem],
+                        },
+                        None => self.mir_ty_clone(sig.ret),
+                    };
+                    let popped =
+                        builder.assign_new(option_ty, Rvalue::VecPop { vec: vec_local }, span);
+                    let len_local =
+                        builder.assign_new(MirTy::Int, Rvalue::Len(place.clone()), span);
+                    let zero = self.int_const(builder, 0, MirTy::Int, span);
+                    // Saturating: len - (len > 0), so popping empty is a no-op.
+                    let positive = builder.assign_new(
+                        MirTy::Bool,
+                        Rvalue::Binary {
+                            op: BinOp::Gt,
+                            lhs: len_local,
+                            rhs: zero,
+                            checked: false,
+                            ty: MirTy::Int,
+                        },
+                        span,
+                    );
+                    let positive_int = builder.assign_new(
+                        MirTy::Int,
+                        Rvalue::Cast {
+                            operand: positive,
+                            ty: MirTy::Int,
+                        },
+                        span,
+                    );
+                    let new_len = builder.assign_new(
+                        MirTy::Int,
+                        Rvalue::Binary {
+                            op: BinOp::Sub,
+                            lhs: len_local,
+                            rhs: positive_int,
+                            checked: false,
+                            ty: MirTy::Int,
+                        },
+                        span,
+                    );
+                    let updated = builder.assign_new(
+                        vec_ty.clone(),
+                        Rvalue::VecWithLen {
+                            vec: vec_local,
+                            len: new_len,
+                        },
+                        span,
+                    );
+                    builder.emit(place, Rvalue::Use(updated), span);
+                    popped
+                }
+                _ => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
+            };
+        }
         let self_param = sig.params.first();
         let self_kind = self_param.map(|param| param.kind);
         let recv_local = match self_kind {
