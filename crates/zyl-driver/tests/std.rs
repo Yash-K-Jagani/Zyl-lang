@@ -19,6 +19,7 @@ fn std_agrees_across_engines() {
     assert_agrees("determinism");
     assert_agrees("mem");
     assert_agrees("fmt");
+    assert_agrees("sort");
 }
 
 /// `std::io` file wrappers are native-only (extern C calls); the

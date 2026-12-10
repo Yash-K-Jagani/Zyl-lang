@@ -4704,6 +4704,63 @@ impl<'g> Lowerer<'g> {
                     // (generation updates the receiver place in place)
                     self.unit_local(builder, span)
                 }
+                ("Vec", "sort") => {
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    let cmp_fn = if matches!(elem_ty, MirTy::Adt { .. }) {
+                        match self.resolve_operator(&elem_ty, "Ord", "cmp") {
+                            Some((fn_id, trait_impl)) => {
+                                let sig = self.checker.fns[fn_id].sig.clone();
+                                let is_default = trait_impl
+                                    .map(|index| {
+                                        !self.checker.trait_impls[index].methods.contains_key("cmp")
+                                    })
+                                    .unwrap_or(false);
+                                if is_default {
+                                    self.instantiate_default_method(
+                                        fn_id,
+                                        trait_impl.unwrap(),
+                                        &elem_ty,
+                                        &sig,
+                                        std::slice::from_ref(&elem_ty),
+                                    )
+                                    .map(|(slot, _)| slot)
+                                } else if self.checker.fn_is_generic(fn_id) {
+                                    let templates: Vec<(zyl_sema::check::ParamKind, TyId)> = sig
+                                        .params
+                                        .iter()
+                                        .map(|param| (param.kind, param.ty))
+                                        .collect();
+                                    self.instantiate_call(
+                                        fn_id,
+                                        &templates,
+                                        sig.ret,
+                                        std::slice::from_ref(&elem_ty),
+                                        Some(&elem_ty),
+                                        true,
+                                    )
+                                    .map(|(slot, _)| slot)
+                                } else {
+                                    self.fn_map.get(&fn_id).copied()
+                                }
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    builder.assign_new(
+                        MirTy::Unit,
+                        Rvalue::VecSort {
+                            vec: place.clone(),
+                            cmp_fn,
+                        },
+                        span,
+                    );
+                    self.unit_local(builder, span)
+                }
                 ("Vec", "iter") => {
                     let elem_ty = recv_deref
                         .adt()

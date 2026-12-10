@@ -240,6 +240,13 @@ pub enum Rvalue {
     VecSlice {
         vec: Place,
     },
+    /// `Vec::sort`: stable sort in place; `cmp_fn` is the instantiated
+    /// `Ord::cmp` slot for ADT elements, `None` for scalar elements
+    /// (codegen generates a typed comparator).
+    VecSort {
+        vec: Place,
+        cmp_fn: Option<usize>,
+    },
     /// `string::push(char)`: the updated string.
     StrPushChar {
         string: Place,
@@ -444,6 +451,10 @@ impl fmt::Display for Rvalue {
                 write!(f, "map_remove({map}, _{})", key.0)
             }
             Rvalue::VecSlice { vec } => write!(f, "vec_slice({vec})"),
+            Rvalue::VecSort { vec, cmp_fn } => match cmp_fn {
+                Some(slot) => write!(f, "vec_sort_cmp({vec}, {slot})"),
+                None => write!(f, "vec_sort({vec})"),
+            },
             Rvalue::StrPushChar { string, ch } => {
                 write!(f, "str_push_char({string}, _{})", ch.0)
             }

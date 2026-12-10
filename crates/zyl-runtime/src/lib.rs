@@ -343,6 +343,57 @@ pub extern "C" fn zyl_bytes_eq(a: *const c_void, b: *const c_void, n: usize) -> 
 
 type MapCmp = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
 
+/// Lexicographic byte comparison returning -1/0/1 (string Ord).
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: string buffers from generated code.
+pub extern "C" fn zyl_bytes_cmp(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> i32 {
+    let a_slice = if a.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: valid byte ranges per the caller contract.
+        unsafe { std::slice::from_raw_parts(a, a_len) }
+    };
+    let b_slice = if b.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: valid byte ranges per the caller contract.
+        unsafe { std::slice::from_raw_parts(b, b_len) }
+    };
+    match a_slice.cmp(b_slice) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+/// Stable insertion sort over a raw element buffer (Vec::sort).
+/// `cmp` returns negative/zero/positive like `Ord::cmp`.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffer from generated code.
+pub extern "C" fn zyl_vec_sort(ptr: *mut c_void, len: usize, elem_size: usize, cmp: MapCmp) {
+    if ptr.is_null() || len < 2 || elem_size == 0 {
+        return;
+    }
+    // SAFETY: the whole ABI is the caller contract (generated code).
+    unsafe {
+        let base = ptr as *mut u8;
+        let mut tmp = vec![0u8; elem_size];
+        for i in 1..len {
+            std::ptr::copy_nonoverlapping(base.add(i * elem_size), tmp.as_mut_ptr(), elem_size);
+            let mut j = i;
+            while j > 0 {
+                let prev = base.add((j - 1) * elem_size);
+                if cmp(prev as *const c_void, tmp.as_ptr() as *const c_void) <= 0 {
+                    break;
+                }
+                std::ptr::copy_nonoverlapping(prev, base.add(j * elem_size), elem_size);
+                j -= 1;
+            }
+            std::ptr::copy_nonoverlapping(tmp.as_ptr(), base.add(j * elem_size), elem_size);
+        }
+    }
+}
+
 /// Insertion-ordered map insert: linear scan (the order guarantees
 /// are the contract; hashing is a later optimization). On a hit the
 /// old value is copied to `out_old` and `*out_replaced` set to 1.

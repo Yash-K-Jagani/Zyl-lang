@@ -84,6 +84,8 @@ struct RuntimeFns {
     format_float: (Function, Type),
     format_bool: (Function, Type),
     format_char: (Function, Type),
+    bytes_cmp: (Function, Type),
+    vec_sort: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -244,6 +246,8 @@ impl<'p> Codegen<'p> {
                 format_float: declare("zyl_format_float", void, &[ptr, double])?,
                 format_bool: declare("zyl_format_bool", void, &[ptr, i32t])?,
                 format_char: declare("zyl_format_char", void, &[ptr, i32t])?,
+                bytes_cmp: declare("zyl_bytes_cmp", i32t, &[ptr, i64t, ptr, i64t])?,
+                vec_sort: declare("zyl_vec_sort", void, &[ptr, i64t, i64t, ptr])?,
             }
         };
         Ok(Self {
@@ -1173,6 +1177,26 @@ impl<'p> Codegen<'p> {
                     self.build_aggregate(state, &vec_ty, &[new_ptr, needed, new_cap], span)?;
                 self.builder.store(built, vec_addr);
                 built
+            }
+            Rvalue::VecSort { vec, cmp_fn } => {
+                let (elem_ty, _addr, ptr, len, _cap) = self.vec_parts(state, vec, span)?;
+                let i64t = self.ctx.int64();
+                let elem_llvm = self.ty(&elem_ty);
+                let size = size_of_type(self.tm.data, elem_llvm).max(1);
+                let (cmp_fn_val, _cmp_ty) = self.ord_cmp(state, &elem_ty, *cmp_fn)?;
+                let (callee, ty) = self.runtime.vec_sort;
+                self.builder.call(
+                    ty,
+                    callee,
+                    &[
+                        ptr,
+                        len,
+                        self.ctx.const_int(i64t, size as u128, false),
+                        cmp_fn_val.as_value(),
+                    ],
+                    "",
+                );
+                self.ctx.undef(self.ctx.struct_ty(&[]))
             }
             Rvalue::VecSlice { vec } => {
                 let vec_ty = self.place_ty_of(state, vec);
@@ -2792,6 +2816,78 @@ impl<'p> Codegen<'p> {
             ],
             "fatslot",
         )
+    }
+
+    /// `(ptr, ptr) -> i32` Ord comparator for `Vec::sort`: wraps the
+    /// instantiated `Ord::cmp` method for ADT elements, or generates
+    /// typed scalar/string ordering otherwise.
+    fn ord_cmp(
+        &mut self,
+        state: &mut FnState,
+        elem_ty: &MirTy,
+        cmp_slot: Option<usize>,
+    ) -> Result<(Function, Type), String> {
+        let key = format!("ord|{elem_ty}|{cmp_slot:?}");
+        if let Some(found) = self.map_cmps.get(&key) {
+            return Ok(*found);
+        }
+        let ordinal = self.map_cmps.len();
+        let name = format!("zylordcmp{ordinal}_{}", sanitize(&key));
+        let ptr = self.ctx.ptr_ty();
+        let i32t = self.ctx.int32();
+        let fn_ty = self.ctx.fn_ty(i32t, &[ptr, ptr]);
+        let (func, params) = self.module.add_function(&name, fn_ty)?;
+        let saved = state.current;
+        let entry = self.ctx.append_block(func, "entry");
+        self.builder.position_at_end(entry);
+        let result = if let Some(slot) = cmp_slot {
+            let (method, method_ty, _) = self.functions[slot];
+            let ret = self
+                .builder
+                .call(method_ty, method, &[params[0], params[1]], "ordcall");
+            self.builder.trunc(ret, i32t, "ord32")
+        } else if matches!(elem_ty, MirTy::String) {
+            let elem_llvm = self.ty(elem_ty);
+            let load_triple = |p: Value| {
+                let loaded = self.builder.load(elem_llvm, p, "ordstr");
+                (
+                    self.builder.extract_value(loaded, 0, "ordptr"),
+                    self.builder.extract_value(loaded, 1, "ordlen"),
+                )
+            };
+            let (a_ptr, a_len) = load_triple(params[0]);
+            let (b_ptr, b_len) = load_triple(params[1]);
+            let (callee, ty) = self.runtime.bytes_cmp;
+            self.builder
+                .call(ty, callee, &[a_ptr, a_len, b_ptr, b_len], "ordstr")
+        } else {
+            let elem_llvm = self.ty(elem_ty);
+            let a = self.builder.load(elem_llvm, params[0], "orda");
+            let b = self.builder.load(elem_llvm, params[1], "ordb");
+            if elem_ty.is_float() {
+                let lt = self.builder.fcmp(OLT, a, b, "ordlt");
+                let gt = self.builder.fcmp(OGT, a, b, "ordgt");
+                let lt32 = self.builder.zext(lt, i32t, "ordlt32");
+                let gt32 = self.builder.zext(gt, i32t, "ordgt32");
+                self.builder.sub(gt32, lt32, "orddiff")
+            } else {
+                let signed = elem_ty.is_signed() || matches!(elem_ty, MirTy::Bool | MirTy::Char);
+                let (lt_kind, gt_kind) = if signed {
+                    (ICMP_SLT, ICMP_SGT)
+                } else {
+                    (ICMP_ULT, ICMP_UGT)
+                };
+                let lt = self.builder.icmp(lt_kind, a, b, "ordlt");
+                let gt = self.builder.icmp(gt_kind, a, b, "ordgt");
+                let lt32 = self.builder.zext(lt, i32t, "ordlt32");
+                let gt32 = self.builder.zext(gt, i32t, "ordgt32");
+                self.builder.sub(gt32, lt32, "orddiff")
+            }
+        };
+        self.builder.ret(result);
+        self.builder.position_at_end(saved);
+        self.map_cmps.insert(key, (func, fn_ty));
+        Ok((func, fn_ty))
     }
 
     fn gen_box_cast(

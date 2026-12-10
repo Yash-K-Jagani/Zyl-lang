@@ -490,6 +490,37 @@ impl<'p> Interpreter<'p> {
                     },
                 }
             }
+            Rvalue::VecSort { vec, cmp_fn } => {
+                let target = self.get_place(func, locals, vec, span)?;
+                if let Value::Array(data) = &target {
+                    let mut elems = data.borrow().clone();
+                    let mut i = 1;
+                    while i < elems.len() {
+                        let mut j = i;
+                        while j > 0 {
+                            let order = match cmp_fn {
+                                Some(slot) => {
+                                    let a = Value::Ref(Rc::new(RefCell::new(elems[j - 1].clone())));
+                                    let b = Value::Ref(Rc::new(RefCell::new(elems[j].clone())));
+                                    match self.call_function(*slot, vec![a, b], span)? {
+                                        Value::Int(bits) => sign_extend(bits, 64),
+                                        _ => 0,
+                                    }
+                                }
+                                None => scalar_cmp(&elems[j - 1], &elems[j]),
+                            };
+                            if order <= 0 {
+                                break;
+                            }
+                            elems.swap(j - 1, j);
+                            j -= 1;
+                        }
+                        i += 1;
+                    }
+                    *data.borrow_mut() = elems;
+                }
+                Value::Unit
+            }
             Rvalue::VecSlice { vec } => match &self.get_place(func, locals, vec, span)? {
                 Value::Array(data) => Value::Slice {
                     len: data.borrow().len(),
@@ -1428,6 +1459,25 @@ fn deref_str_value(v: &Value) -> String {
             _ => String::new(),
         },
         _ => String::new(),
+    }
+}
+
+/// Scalar ordering for `Vec::sort` in the interpreter.
+fn scalar_cmp(a: &Value, b: &Value) -> i128 {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => {
+            let (x, y) = (sign_extend(*x, 64), sign_extend(*y, 64));
+            x.cmp(&y) as i128
+        }
+        (Value::Float(x), Value::Float(y)) => match x.partial_cmp(y) {
+            Some(std::cmp::Ordering::Less) => -1,
+            Some(std::cmp::Ordering::Greater) => 1,
+            _ => 0,
+        },
+        (Value::Bool(x), Value::Bool(y)) => (*x as i128).cmp(&(*y as i128)) as i128,
+        (Value::Char(x), Value::Char(y)) => (*x as i128).cmp(&(*y as i128)) as i128,
+        (Value::Str(x), Value::Str(y)) => x.cmp(y) as i128,
+        _ => 0,
     }
 }
 

@@ -277,6 +277,7 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*key);
         }
         Rvalue::VecSlice { vec } => place_locals(vec, &mut out),
+        Rvalue::VecSort { vec, .. } => place_locals(vec, &mut out),
         Rvalue::StrPushChar { string, ch } => {
             place_locals(string, &mut out);
             out.push(*ch);
@@ -911,6 +912,7 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push(Place::Local(*key));
         }
         Rvalue::VecSlice { vec } => out.push((*vec).clone()),
+        Rvalue::VecSort { vec, .. } => out.push((*vec).clone()),
         Rvalue::StrPushChar { string, ch } => {
             out.push((*string).clone());
             out.push(Place::Local(*ch));

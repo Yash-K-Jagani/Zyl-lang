@@ -1,0 +1,55 @@
+// Vec::sort over ints, strings, and a user Ord type.
+struct Temp {
+    reading: int,
+}
+
+impl Ord for Temp {
+    fn cmp(&self, other: &Temp) -> int {
+        self.reading - other.reading
+    }
+}
+
+impl Eq for Temp {
+    fn eq(&self, other: &Temp) -> bool {
+        self.reading == other.reading
+    }
+}
+
+fn print_ints(v: &Vec<int>) -> () {
+    let mut i = 0;
+    while i < v.len() {
+        print(v[i]);
+        print(" ");
+        i = i + 1;
+    }
+}
+
+fn main() -> () {
+    let mut v: Vec<int> = Vec::new();
+    let seeds: [int; 8] = [5, 2, 9, 1, 7, 2, 8, 3];
+    let mut i = 0;
+    while i < 8 {
+        v.push(seeds[i]);
+        i = i + 1;
+    }
+    v.sort();
+    print_ints(&v);
+    let mut words: Vec<string> = Vec::new();
+    words.push("pear");
+    words.push("apple");
+    words.push("kiwi");
+    words.sort();
+    print(words[0]);
+    print(words[1]);
+    print(words[2]);
+    let mut temps: Vec<Temp> = Vec::new();
+    temps.push(Temp { reading: 30 });
+    temps.push(Temp { reading: 10 });
+    temps.push(Temp { reading: 20 });
+    temps.sort();
+    print(temps[0].reading);
+    print(temps[1].reading);
+    print(temps[2].reading);
+    let empty: Vec<int> = Vec::new();
+    print(empty.len());
+}

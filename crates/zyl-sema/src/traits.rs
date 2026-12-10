@@ -370,6 +370,21 @@ impl<'g> Checker<'g> {
                         .all(|(expected, actual)| expected == actual)
             });
         }
+        if let Ty::Ref { inner, .. } = self.interner.get(ty).clone() {
+            return self.bound_satisfied(trait_id, trait_args, inner, depth + 1);
+        }
+        // Primitive types implement Eq/Ord by builtin (their operators
+        // never dispatch through trait impls).
+        {
+            let eq_id = self.prelude_traits.get("Eq").copied();
+            let ord_id = self.prelude_traits.get("Ord").copied();
+            if Some(trait_id) == eq_id || Some(trait_id) == ord_id {
+                let bare = self.interner.get(ty).clone();
+                if bare.is_numeric() || matches!(bare, Ty::Bool | Ty::Char | Ty::String) {
+                    return true;
+                }
+            }
+        }
         let impls = self.trait_impls.clone();
         for imp in &impls {
             if imp.trait_id != trait_id {

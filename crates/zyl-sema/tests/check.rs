@@ -590,6 +590,23 @@ fn refinements_are_checked() {
 }
 
 #[test]
+fn sort_requires_ord() {
+    // `sort` requires `T: Ord`: primitives satisfy it by builtin,
+    // user types need the impl.
+    assert!(error_codes("fn f(v: Vec<int>) -> () { v.sort(); }").is_empty());
+    assert_codes(
+        "struct S { x: int } fn f(v: Vec<S>) -> () { v.sort(); }",
+        &["E3013"],
+    );
+    assert!(
+        error_codes(
+            "struct S { x: int } impl Ord for S { fn cmp(&self, other: &S) -> int { self.x - other.x } } fn f(v: Vec<S>) -> () { v.sort(); }"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn mem_layout_intrinsics() {
     assert!(error_codes("fn f() -> int { std::mem::size_of::<int>() }").is_empty());
     assert!(error_codes("fn f() -> int { std::mem::align_of::<string>() }").is_empty());

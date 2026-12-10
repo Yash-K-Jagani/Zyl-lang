@@ -148,6 +148,14 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
   `--check` exits 1 listing undocumented items. All std pub items
   documented (12 items).
 
+## Done — Vec::sort
+
+- `sort()` over any `T: Ord`: runtime insertion sort, generated
+  comparators for scalars/strings, instantiated `Ord::cmp` wrappers
+  for ADTs. Primitives satisfy Eq/Ord bounds by builtin.
+- `sort_by`/`map`/`filter`/`fold` remain blocked on closure
+  execution (lambda lifting is the next language slice).
+
 ## Next
 
 - More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,

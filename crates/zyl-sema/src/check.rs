@@ -851,6 +851,12 @@ impl<'g> Checker<'g> {
                 }),
                 true,
             ),
+            (
+                "sort",
+                vec![param("self", ref_mut_vec, ParamKind::SelfMutRef)],
+                unit,
+                true,
+            ),
         ];
         let mut ids = Vec::new();
         for (name, params, ret, is_method) in specs {
@@ -878,10 +884,21 @@ impl<'g> Checker<'g> {
             });
             ids.push(id);
         }
+        // `sort` requires `T: Ord`.
+        if let Some(ord_id) = self.prelude_traits.get("Ord").copied() {
+            for id in &ids {
+                if self.fns[*id].name == "sort" {
+                    self.fns[*id].bounds.push(GenericBound {
+                        param: 0,
+                        trait_id: ord_id,
+                        trait_args: Vec::new(),
+                        span: dummy,
+                    });
+                }
+            }
+        }
         self.inherent_methods.insert(vec_id, ids);
     }
-
-    /// Register the closed operator-trait set as prelude traits with
     /// synthetic (source-less, pre-resolved) method signatures.
     fn register_prelude_traits(&mut self) {
         let dummy_span = Span::empty(FileId(0), 0);

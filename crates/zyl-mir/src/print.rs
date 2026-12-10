@@ -894,6 +894,23 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Rvalue::VecPop { vec });
         }
+        if self.eat_ident("vec_sort") {
+            self.expect_sym("(")?;
+            let vec = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecSort { vec, cmp_fn: None });
+        }
+        if self.eat_ident("vec_sort_cmp") {
+            self.expect_sym("(")?;
+            let vec = self.parse_place()?;
+            self.expect_sym(",")?;
+            let slot: usize = self.expect_num()?.parse().map_err(|_| "bad cmp slot")?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecSort {
+                vec,
+                cmp_fn: Some(slot),
+            });
+        }
         if self.eat_ident("vec_slice") {
             self.expect_sym("(")?;
             let vec = self.parse_place()?;
