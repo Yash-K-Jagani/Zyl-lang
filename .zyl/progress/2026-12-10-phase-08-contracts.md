@@ -22,9 +22,22 @@
   may be compared with `==`/`!=` against the zero literal and against
   another pointer of the same type; anything else stays `E2002`.
 
+## Done — invariants and the strict level
+
+- Loop `invariant` clauses: sema bool-checks them (`E6001`); MIR lowers
+  them to `ContractCheck` at the statement point, so they run every
+  iteration (`tests/contracts/invariant.zyl`: prints `012`, panics at
+  `i = 3` on both engines).
+- `strict` level (and `prove` until discharge): caller-side `requires`
+  checks at free-fn and method call sites (`emit_caller_requires`),
+  parameters bound to argument locals. Generic callees keep entry
+  checks only. `tests/contracts/strict.zyl` proves the caller check
+  fires before the callee body (the second `in div` never prints).
+- Fixed a latent codegen bug this exposed: static panic blocks were
+  cached across functions by message+span; the key now includes the
+  function (LLVM blocks cannot cross functions).
+
 ## Next
 
-- `strict` level: caller-side `requires` checks at internal call sites.
-- Loop `invariant` clauses (grammar already has the statement form).
-- The decidable fragment + solver in `zyl-verify`, then `prove` and
-  refinement newtypes.
+- The decidable fragment + solver in `zyl-verify`, then `prove` discharge
+  and refinement newtypes.

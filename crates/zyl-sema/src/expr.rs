@@ -203,8 +203,29 @@ impl<'g> Checker<'g> {
                     }
                 }
                 NodeKind::Contract => {
-                    if let Some(expr) = syntax::child_nodes(tree, *stmt).first() {
-                        self.infer_expr(module, *expr, env, None);
+                    // Loop `invariant` (and any stray clause): the
+                    // proposition must be `bool`; enforcement is the
+                    // statement-point runtime check in MIR lowering.
+                    let children = syntax::child_nodes(tree, *stmt);
+                    if let Some(expr) = children.first().copied() {
+                        let ty = self.infer_expr(module, expr, env, None);
+                        let bool_ty = self.interner.prim(Ty::Bool);
+                        if !self.types_equal(ty, bool_ty)
+                            && !matches!(self.interner.get(ty), Ty::Error | Ty::Never)
+                        {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "E6001",
+                                    format!(
+                                        "an `invariant` clause must be `bool`, found `{}`",
+                                        self.ty_name(ty)
+                                    ),
+                                    tree.span(expr),
+                                )
+                                .with_primary_label("contract clauses are propositions")
+                                .with_help("compare values: `invariant i <= n`"),
+                            );
+                        }
                     }
                 }
                 _ => {

@@ -1361,6 +1361,31 @@ impl<'g> Lowerer<'g> {
                         }
                     }
                 }
+                NodeKind::Contract => {
+                    // Loop `invariant`: a runtime check at this statement
+                    // point, so it runs on every iteration (including the
+                    // first) at the default level.
+                    if let Some((word, expr)) = clause_parts(self, module, *stmt) {
+                        let fn_name = self
+                            .current_fn
+                            .map(|id| self.checker.fns[id].name.clone())
+                            .unwrap_or_default();
+                        let source = self.source(module);
+                        let text = syntax::node_text_owned(tree, source, expr);
+                        let message = format!("contract violated: {word} {text} in `{fn_name}`");
+                        let span = tree.span(expr);
+                        let cond = self.lower_expr(module, builder, expr, Some(MirTy::Bool));
+                        if !builder.terminated() {
+                            builder.blocks[builder.current.0 as usize].stmts.push(
+                                Stmt::ContractCheck {
+                                    cond,
+                                    message,
+                                    span,
+                                },
+                            );
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -2348,6 +2373,29 @@ fn first_ident_in(lowerer: &Lowerer, module: ModuleId, node: NodeId) -> Option<S
     None
 }
 
+/// Parse a `Contract` node into `(word, expr)`: word is the first
+/// significant token (`requires`/`ensures`/`invariant`), expr its first
+/// child expression.
+fn clause_parts(lowerer: &Lowerer, module: ModuleId, node: NodeId) -> Option<(String, NodeId)> {
+    let tree = lowerer.checker.tree_of(module);
+    let source = lowerer.checker.source_of(module);
+    let mut word: Option<String> = None;
+    let mut expr: Option<NodeId> = None;
+    for element in syntax::sig_children(tree, node) {
+        match element {
+            Element::Token(t) if word.is_none() => {
+                word = Some(tree.token(t).text(source).to_string());
+            }
+            Element::Node(inner) if expr.is_none() => expr = Some(inner),
+            _ => {}
+        }
+    }
+    match (word, expr) {
+        (Some(word), Some(expr)) => Some((word, expr)),
+        _ => None,
+    }
+}
+
 fn label_token(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> Option<String> {
     for element in syntax::sig_children(tree, node) {
         if let Element::Token(t) = element {
@@ -3254,6 +3302,9 @@ impl<'g> Lowerer<'g> {
                     } else {
                         self.fn_map.get(&id).copied()
                     };
+                    if mir_index.is_some() {
+                        self.emit_caller_requires(builder, id, &arg_locals);
+                    }
                     return match mir_index {
                         Some(index) => builder.assign_new(
                             ret_ty.clone(),
@@ -3337,6 +3388,82 @@ impl<'g> Lowerer<'g> {
             },
             span,
         )
+    }
+
+    /// `strict` (and `prove`, until discharge lands): check the callee's
+    /// `requires` clauses at the call site, with callee parameters bound
+    /// to the argument locals. Generic callees keep entry checks only.
+    fn emit_caller_requires(
+        &mut self,
+        builder: &mut Builder,
+        callee_id: usize,
+        arg_locals: &[LocalId],
+    ) {
+        let Some(caller_id) = self.current_fn else {
+            return;
+        };
+        if self.checker.fns[caller_id].level < 1 || self.checker.fn_is_generic(callee_id) {
+            return;
+        }
+        let (callee_module, callee_node, callee_name, params) = {
+            let def = &self.checker.fns[callee_id];
+            (
+                def.module,
+                def.node,
+                def.name.clone(),
+                def.sig.params.clone(),
+            )
+        };
+        let tree = self.checker.tree_of(callee_module);
+        let source = self.checker.source_of(callee_module);
+        let clauses: Vec<NodeId> = syntax::child_nodes(tree, callee_node)
+            .into_iter()
+            .filter(|child| tree.kind(*child) == NodeKind::Contract)
+            .filter(|child| {
+                clause_parts(self, callee_module, *child).is_some_and(|(w, _)| w == "requires")
+            })
+            .collect();
+        if clauses.is_empty() {
+            return;
+        }
+        builder.push_scope();
+        let bindings: Vec<(String, LocalId, MirTy, bool)> = params
+            .iter()
+            .zip(arg_locals.iter())
+            .filter(|(param, _)| !param.name.is_empty() && param.name != "_")
+            .map(|(param, local)| {
+                (
+                    param.name.clone(),
+                    *local,
+                    builder.local_ty(*local),
+                    param.kind == zyl_sema::check::ParamKind::SelfMutRef,
+                )
+            })
+            .collect();
+        if let Some(scope) = builder.scopes.last_mut() {
+            for (name, local, ty, mutable) in bindings {
+                scope.insert(name, LocalBinding { local, ty, mutable });
+            }
+        }
+        for clause in clauses {
+            let Some((word, expr)) = clause_parts(self, callee_module, clause) else {
+                continue;
+            };
+            let text = syntax::node_text_owned(tree, source, expr);
+            let message = format!("contract violated: {word} {text} in `{callee_name}`");
+            let span = tree.span(expr);
+            let cond = self.lower_expr(callee_module, builder, expr, Some(MirTy::Bool));
+            if !builder.terminated() {
+                builder.blocks[builder.current.0 as usize]
+                    .stmts
+                    .push(Stmt::ContractCheck {
+                        cond,
+                        message,
+                        span,
+                    });
+            }
+        }
+        builder.pop_scope();
     }
 
     /// Emit runtime checks for one clause kind of the current function:
@@ -3770,6 +3897,9 @@ impl<'g> Lowerer<'g> {
         } else {
             self.fn_map.get(&method_id).copied()
         };
+        if method_slot.is_some() {
+            self.emit_caller_requires(builder, method_id, &arg_locals);
+        }
         match method_slot {
             Some(index) => builder.assign_new(
                 ret_ty.clone(),

@@ -573,7 +573,9 @@ impl<'p> Codegen<'p> {
 
     fn panic_block_static(&mut self, state: &mut FnState, message: &str, span: Span) -> BasicBlock {
         let (file, line, col) = self.location(span);
-        let key = format!("static|{message}|{file}|{line}|{col}");
+        // Blocks are per-function: the same clause checked at entry and
+        // at a strict call site must not share one block.
+        let key = format!("static|{:p}|{message}|{file}|{line}|{col}", state.llvm_fn.0);
         if let Some(block) = self.panic_blocks.get(&key) {
             return *block;
         }
@@ -601,7 +603,7 @@ impl<'p> Codegen<'p> {
 
     fn check_bounds(&mut self, state: &mut FnState, index: Value, len: Value, span: Span) {
         let (file, line, col) = self.location(span);
-        let key = format!("bounds|{file}|{line}|{col}");
+        let key = format!("bounds|{:p}|{file}|{line}|{col}", state.llvm_fn.0);
         let panic_block = if let Some(block) = self.panic_blocks.get(&key) {
             *block
         } else {

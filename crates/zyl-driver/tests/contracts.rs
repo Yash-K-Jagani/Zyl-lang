@@ -19,6 +19,16 @@ fn contracts_agree_across_engines() {
         1,
         Some("contract violated: requires b != 0 in `div`"),
     );
+    assert_agrees(
+        "invariant",
+        1,
+        Some("contract violated: invariant i < 3 in `main`"),
+    );
+    assert_agrees(
+        "strict",
+        1,
+        Some("contract violated: requires b != 0 in `div`"),
+    );
 }
 
 fn assert_agrees(name: &str, exit_code: i32, panic_text: Option<&str>) {

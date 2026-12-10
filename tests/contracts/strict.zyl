@@ -1,0 +1,16 @@
+// `@level(strict)`: the caller re-checks the callee's `requires` at the
+// call site, before the callee body runs.
+fn div(a: int, b: int) -> int requires b != 0 {
+    print("in div ");
+    a / b
+}
+
+@level(strict)
+fn run() -> () {
+    print(div(10, 2));
+    print(div(10, 0));
+}
+
+fn main() -> () {
+    run();
+}

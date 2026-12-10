@@ -1,0 +1,10 @@
+// A loop invariant is checked at its statement point on every
+// iteration: `i < 3` holds for i = 0, 1, 2 and fails first at i = 3.
+fn main() -> () {
+    let mut i = 0;
+    while i < 5 {
+        invariant i < 3;
+        print(i);
+        i = i + 1;
+    }
+}
