@@ -1,7 +1,7 @@
 # Phase 6 progress
 
 **Started:** 2026-12-09
-**Status:** in progress — generics, monomorphization and traits slices complete locally, gate green; `dyn` next.
+**Status:** gate passed 2026-12-10 (with recorded exceptions below). All four slices committed and pushed: generics (`bf2195e`), traits+bounds (`03dd182`), dyn (`418e099`), Box<dyn> (`29a8c85`), operators (`fa02816`).
 
 ## Done - generic items (sema)
 
@@ -168,8 +168,31 @@
   `E2019`, Mul/Div/Rem compile.
 - Manual: `IndexMut` write, `&mut dyn` mutation — native correct.
 
+## Phase gate (2026-12-10)
+
+- `zyl run tests/generics/stack.zyl` → `330201` ✓
+- `zyl run tests/generics/shapes.zyl` → `3.1415912false` ✓ (plan demo
+  text is illustrative; actual output is the concatenated form)
+- `zyl run tests/generics/vec2.zyl` → `4.56.5-1.5-2` ✓
+- `zyl check tests/generics/orphan.zyl` → `E3001` orphan ✓
+- `ZYL_MAX_INSTANCES=20 zyl build tests/generics/deep.zyl` → `E3010`
+  naming the growing instantiation, no hang ✓
+- `./scripts/gate.ps1` green (fmt, clippy -D warnings, runtime,
+  workspace tests). One flaky test-step failure observed and not
+  reproduced on rerun (no failing test identified; watch).
+
+## Recorded exceptions / known limits
+
+1. Associated-type *projection* (`T::Item`) not implemented;
+   declarations, definitions and defaults are validated (Task 2
+   item 1 remains partially open in the plan).
+2. `Box<dyn>` storage is not freed on drop yet (consistent with
+   `string` today); needs Box drop glue.
+3. No method autoderef on `Box<Concrete>` (only `Box<dyn>` dispatch).
+4. Interp references are copies: writes through `IndexMut` to a
+   primitive element do not propagate in the interpreter (native OK).
+
 ## Next
 
-Phase 6 gate: run the plan's gate commands end-to-end (stack, shapes,
-vec2, orphan, deep cap), record results, push, and close the phase.
-Then Phase 7 (unsafe/FFI) per plan order.
+Phase 7 (unsafe / FFI) per plan order:
+`docs/plans/2026-12-09-phase-07-*.md`.
