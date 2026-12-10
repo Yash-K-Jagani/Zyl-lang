@@ -17,6 +17,9 @@ pub enum Value {
     Char(char),
     Str(String),
     Ref(Rc<RefCell<Value>>),
+    /// A bump arena's contents; allocations are `Ref` cells also kept here
+    /// so the block can free them wholesale at exit.
+    Arena(Rc<RefCell<Vec<Value>>>),
     Array(Rc<RefCell<Vec<Value>>>),
     Slice {
         data: Rc<RefCell<Vec<Value>>>,
@@ -74,6 +77,7 @@ impl Value {
             Value::Char(_) => "char",
             Value::Str(_) => "string",
             Value::Ref(_) => "reference",
+            Value::Arena(_) => "arena",
             Value::Array(_) => "array",
             Value::Slice { .. } => "slice",
             Value::Struct { .. } => "struct",

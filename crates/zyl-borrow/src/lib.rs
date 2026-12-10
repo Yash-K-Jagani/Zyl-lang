@@ -12,6 +12,11 @@
 //! - `E4004` shared borrow while mutably borrowed
 //! - `E4005` move out of borrowed content
 //! - `E4006` returning a borrow of a local
+//! - `E4007` arena value escapes its block (or is used after the arena
+//!   was freed)
+//! - `E4008` arena value freed individually (reserved: no per-value
+//!   free operation exists in the language yet)
+//! - `E4009` is reported by semantics at the allocation site.
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +31,8 @@ pub const E_MUTABLE_CONFLICT: &str = "E4003";
 pub const E_SHARED_CONFLICT: &str = "E4004";
 pub const E_MOVE_OUT_OF_BORROW: &str = "E4005";
 pub const E_RETURN_LOCAL_BORROW: &str = "E4006";
+pub const E_ARENA_ESCAPE: &str = "E4007";
+pub const E_ARENA_INDIVIDUAL_FREE: &str = "E4008";
 
 /// Types that are copied on use instead of moved (R8): scalars and
 /// shared references. Everything else moves.
@@ -48,6 +55,8 @@ pub fn is_copy(ty: &MirTy) -> bool {
         | MirTy::Unit
         | MirTy::Never
         | MirTy::Error => true,
+        // Raw pointers are `Copy` and carry no ownership.
+        MirTy::RawPtr { .. } => true,
         MirTy::Ref { mutable: false, .. } => true,
         // A fat `&dyn` pointer is a shared reference: copied on use.
         MirTy::Dyn { .. } => true,
@@ -66,8 +75,173 @@ pub fn check_program(program: &Program) -> Vec<Diagnostic> {
         };
         checker.check_moves();
         checker.check_loans();
+        check_arenas(func, &mut diagnostics);
     }
     diagnostics
+}
+
+/// Arena discipline (tier 2): a value allocated by `new_in` may be used
+/// only inside its arena block. Lowering frees the arena at block exit
+/// (and before `return`), so any later read — including returning the
+/// value or storing it into an outer object — is `E4007`. Copy
+/// propagation through locals is tracked; `to_owned()` copies out
+/// through a `Deref` read, which ends derivation (the copy is owned).
+fn check_arenas(func: &Function, diagnostics: &mut Vec<Diagnostic>) {
+    // derived local -> arena handle local
+    let mut derived: HashMap<LocalId, LocalId> = HashMap::new();
+    let mut freed: HashSet<LocalId> = HashSet::new();
+    let escape = |diagnostics: &mut Vec<Diagnostic>, span: Span, returned: bool| {
+        let message = if returned {
+            "arena value cannot escape its block by return"
+        } else {
+            "arena value used after its arena was freed"
+        };
+        diagnostics.push(
+            Diagnostic::error(E_ARENA_ESCAPE, message.to_string(), span)
+                .with_primary_label("allocated in an arena that is already gone")
+                .with_help("copy it out with `to_owned()` inside the arena block"),
+        );
+    };
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::FreeArena { local, .. } => {
+                    freed.insert(*local);
+                }
+                Stmt::Drop { place, span } => {
+                    if let Place::Local(local) = place
+                        && derived.contains_key(local)
+                    {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                E_ARENA_INDIVIDUAL_FREE,
+                                "arena values are freed by the block, never individually",
+                                *span,
+                            )
+                            .with_primary_label("the arena owns this allocation")
+                            .with_help("remove the individual free; the block frees wholesale"),
+                        );
+                    }
+                }
+                Stmt::Assign { place, value, span } => {
+                    // Use-after-free: reading a derived local whose arena
+                    // is freed. `Deref` reads (to_owned copies) of a live
+                    // arena value are the sanctioned escape hatch.
+                    let reads = rvalue_locals(value);
+                    for read in &reads {
+                        if let Some(arena) = derived.get(read)
+                            && freed.contains(arena)
+                        {
+                            escape(diagnostics, *span, false);
+                            break;
+                        }
+                    }
+                    // Storing a derived value into a non-derived place
+                    // (field/index/deref of an outer object) escapes.
+                    if !matches!(place, Place::Local(_)) {
+                        let root = place_root(place);
+                        let stored_derived = reads.iter().any(|read| derived.contains_key(read));
+                        if stored_derived && !derived.contains_key(&root) {
+                            escape(diagnostics, *span, false);
+                        }
+                    }
+                    // Propagation.
+                    if let Place::Local(dest) = place {
+                        match value {
+                            Rvalue::ArenaAlloc { arena, .. } => {
+                                derived.insert(*dest, *arena);
+                            }
+                            Rvalue::Use(src) => {
+                                if let Some(arena) = derived.get(src) {
+                                    derived.insert(*dest, *arena);
+                                }
+                            }
+                            Rvalue::Cast { operand, .. } => {
+                                if let Some(arena) = derived.get(operand) {
+                                    derived.insert(*dest, *arena);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Stmt::Nop { .. } => {}
+            }
+        }
+        if let Some(Terminator::Return(Some(local))) = &block.terminator
+            && derived.contains_key(local)
+        {
+            // Returning an arena value: the block already freed in the
+            // lowering before this terminator, or it escapes outright.
+            let span = func
+                .locals
+                .iter()
+                .find(|item| item.id == *local)
+                .map_or(Span::default(), |item| item.span);
+            escape(diagnostics, span, true);
+        }
+    }
+}
+
+fn place_root(place: &Place) -> LocalId {
+    match place {
+        Place::Local(local) => *local,
+        Place::Field(base, _) | Place::Index(base, _) | Place::Deref(base) => place_root(base),
+    }
+}
+
+/// Locals read by an rvalue (for arena derivation tracking).
+fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
+    fn place_locals(place: &Place, out: &mut Vec<LocalId>) {
+        match place {
+            Place::Local(local) => out.push(*local),
+            Place::Field(base, _) => place_locals(base, out),
+            Place::Index(base, index) => {
+                place_locals(base, out);
+                out.push(*index);
+            }
+            Place::Deref(base) => place_locals(base, out),
+        }
+    }
+    let mut out = Vec::new();
+    match value {
+        Rvalue::Use(local)
+        | Rvalue::EnumTag(local)
+        | Rvalue::Cast { operand: local, .. }
+        | Rvalue::DynCast { operand: local, .. }
+        | Rvalue::BoxCast { operand: local, .. } => out.push(*local),
+        Rvalue::Unary { operand, .. } => out.push(*operand),
+        Rvalue::Binary { lhs, rhs, .. } => {
+            out.push(*lhs);
+            out.push(*rhs);
+        }
+        Rvalue::Ref { place, .. }
+        | Rvalue::Deref(place)
+        | Rvalue::Field { place, .. }
+        | Rvalue::Len(place)
+        | Rvalue::MakeSlice { place, .. } => place_locals(place, &mut out),
+        Rvalue::Index { place, index } => {
+            place_locals(place, &mut out);
+            out.push(*index);
+        }
+        Rvalue::EnumPayload { value: local, .. } => out.push(*local),
+        Rvalue::Call { args, .. } => out.extend(args.iter().copied()),
+        Rvalue::CallDyn { recv, args, .. } => {
+            out.push(*recv);
+            out.extend(args.iter().copied());
+        }
+        Rvalue::Tuple(elems) | Rvalue::Array(elems) => out.extend(elems.iter().copied()),
+        Rvalue::Struct { fields, .. } | Rvalue::Variant { fields, .. } => {
+            out.extend(fields.iter().copied())
+        }
+        Rvalue::Range { start, end, .. } => {
+            out.push(*start);
+            out.push(*end);
+        }
+        Rvalue::ArenaAlloc { value: local, .. } => out.push(*local),
+        Rvalue::Const(_) | Rvalue::ArenaNew => {}
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -147,24 +321,49 @@ impl<'p> FunctionChecker<'p> {
                 })
                 .collect()
         };
+        // Optimistic seeding (top = Init) for non-entry blocks: a
+        // pessimistic Uninit seed poisons loop headers forever when the
+        // loop body never reassigns a local assigned before the loop.
+        // The entry's pinned initial state propagates real `Uninit`
+        // downward through predecessor joins, so a local missing on one
+        // merge path is still caught.
+        let top_state = |checker: &FunctionChecker| -> State {
+            checker
+                .func
+                .locals
+                .iter()
+                .map(|local| (Place::Local(local.id), Status::Init))
+                .collect()
+        };
         let mut in_states: HashMap<BlockId, State> = HashMap::new();
         let mut out_states: HashMap<BlockId, State> = HashMap::new();
         for block in &self.func.blocks {
-            in_states.insert(block.id, init_state(self));
-            out_states.insert(block.id, init_state(self));
+            in_states.insert(block.id, top_state(self));
+            out_states.insert(block.id, top_state(self));
         }
         // Entry block starts from params initialized.
         in_states.insert(self.func.entry, init_state(self));
 
+        // Reachable blocks from the entry. Lowering can leave orphan
+        // blocks (an `if` without `else` whose merge block is only
+        // reachable through the fallthrough); an unreachable predecessor
+        // must not pollute the join with its initial state.
+        let reachable = reachable_blocks(self.func);
         // Reverse postorder-ish iteration to a fixpoint (bounded).
         let order: Vec<BlockId> = self.func.blocks.iter().map(|b| b.id).collect();
         for _round in 0..64 {
             let mut changed = false;
             for block_id in &order {
+                if !reachable.contains(block_id) {
+                    continue;
+                }
                 let block = self.func.block(*block_id);
                 // Join predecessors.
                 let mut joined: Option<State> = None;
                 for pred in &self.func.blocks {
+                    if !reachable.contains(&pred.id) {
+                        continue;
+                    }
                     let Some(term) = &pred.terminator else {
                         continue;
                     };
@@ -199,6 +398,9 @@ impl<'p> FunctionChecker<'p> {
         }
         // Final reporting pass with converged states (diagnostics on).
         for block in &self.func.blocks {
+            if !reachable.contains(&block.id) {
+                continue;
+            }
             let Some(mut state) = in_states.get(&block.id).cloned() else {
                 continue;
             };
@@ -517,6 +719,23 @@ fn successors(term: &Terminator) -> Vec<BlockId> {
     }
 }
 
+/// Blocks reachable from the entry (for move analysis joins).
+fn reachable_blocks(func: &Function) -> HashSet<BlockId> {
+    let mut seen: HashSet<BlockId> = HashSet::new();
+    let mut stack = vec![func.entry];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Some(block) = func.blocks.iter().find(|b| b.id == id)
+            && let Some(term) = &block.terminator
+        {
+            stack.extend(successors(term));
+        }
+    }
+    seen
+}
+
 /// Places an rvalue reads (whole-place reads count for their root).
 fn read_places(value: &Rvalue) -> Vec<Place> {
     let mut out = Vec::new();
@@ -574,7 +793,11 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push(Place::Local(*start));
             out.push(Place::Local(*end));
         }
-        Rvalue::Const(_) => {}
+        Rvalue::ArenaAlloc { arena, value } => {
+            out.push(Place::Local(*arena));
+            out.push(Place::Local(*value));
+        }
+        Rvalue::ArenaNew | Rvalue::Const(_) => {}
     }
     out
 }
@@ -608,6 +831,7 @@ fn stmt_read_locals(stmt: &Stmt) -> Vec<LocalId> {
     match stmt {
         Stmt::Assign { value, .. } => rvalue_read_locals(value),
         Stmt::Drop { place, .. } => vec![place.root()],
+        Stmt::FreeArena { local, .. } => vec![*local],
         Stmt::Nop { .. } => Vec::new(),
     }
 }

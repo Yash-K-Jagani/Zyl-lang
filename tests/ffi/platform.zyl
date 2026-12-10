@@ -1,0 +1,106 @@
+// Platform layer (Phase 7 Task 4): the only `unsafe` sits inside these
+// safe wrappers. Each wrapper checks the C return value and reports
+// failure through `Result` — no sentinel values cross the boundary.
+//
+// The stdlib has no Zyl source loader yet (arrives with the Phase 10
+// stdlib), so these wrappers live in the fixture where the pattern is
+// proven; they move into stdlib unchanged when it lands.
+extern "C" {
+    fn fopen(path: borrowed *const u8, mode: borrowed *const u8) -> *mut u8;
+    fn fwrite(ptr: borrowed *const u8, size: u64, n: u64, stream: borrowed *mut u8) -> u64;
+    fn fread(ptr: out *mut u8, size: u64, n: u64, stream: borrowed *mut u8) -> u64;
+    fn fclose(stream: owned *mut u8) -> i32;
+    fn time(t: out *mut i64) -> i64;
+    fn getenv(name: borrowed *const u8) -> *const u8;
+}
+
+fn is_null(p: *const u8) -> bool {
+    unsafe { p as int == 0 }
+}
+
+/// Write `data` to `path` (both NUL-terminated byte strings by caller
+/// convention). `Err(code)` carries the failing call's tally.
+fn write_file(path: &[u8], data: &[u8]) -> Result<(), int> {
+    let mode_wb: [u8; 3] = [119, 98, 0];
+    let stream = unsafe { fopen(&path[0] as *const u8, &mode_wb[0] as *const u8) };
+    if is_null(stream as *const u8) {
+        return Result::Err(1);
+    }
+    let written = unsafe { fwrite(&data[0] as *const u8, 1, data.len() as u64, stream) };
+    let closed = unsafe { fclose(stream) };
+    if written != data.len() as u64 {
+        return Result::Err(2);
+    }
+    if closed != 0 {
+        return Result::Err(3);
+    }
+    Result::Ok(())
+}
+
+/// Read up to `buf.len()` bytes from `path`; `Ok(n)` bytes landed in `buf`.
+fn read_file(path: &[u8], buf: &mut [u8]) -> Result<int, int> {
+    let mode_rb: [u8; 3] = [114, 98, 0];
+    let stream = unsafe { fopen(&path[0] as *const u8, &mode_rb[0] as *const u8) };
+    if is_null(stream as *const u8) {
+        return Result::Err(1);
+    }
+    let n = unsafe { fread(&mut buf[0] as *mut u8, 1, buf.len() as u64, stream) };
+    let _closed = unsafe { fclose(stream) };
+    Result::Ok(n as int)
+}
+
+fn now() -> int {
+    let mut t: i64 = 0;
+    let r = unsafe { time(&mut t as *mut i64) };
+    if r == 0 {
+        return 0;
+    }
+    t as int
+}
+
+fn env_present(name: &[u8]) -> bool {
+    let value = unsafe { getenv(&name[0] as *const u8) };
+    !is_null(value)
+}
+
+fn main() -> () {
+    let path: [u8; 23] = [
+        112, 108, 97, 116, 102, 111, 114, 109, 95, 114, 111, 117, 110, 100, 116, 114, 105, 112,
+        46, 116, 120, 116, 0,
+    ];
+    let message: [u8; 15] = [
+        104, 101, 108, 108, 111, 32, 112, 108, 97, 116, 102, 111, 114, 109, 33,
+    ];
+    match write_file(&path, &message) {
+        Result::Ok(_) => print("written "),
+        Result::Err(code) => {
+            print("write failed ");
+            print(code);
+            return ();
+        }
+    }
+    let mut buf: [u8; 32] = [0; 32];
+    match read_file(&path, &mut buf) {
+        Result::Ok(n) => {
+            print(n);
+            print(" ");
+            let mut i = 0;
+            while i < n {
+                print(buf[i] as char);
+                i = i + 1;
+            }
+        }
+        Result::Err(code) => {
+            print("read failed ");
+            print(code);
+            return ();
+        }
+    }
+    if now() > 0 {
+        print(" time-ok");
+    }
+    let home: [u8; 5] = [80, 65, 84, 72, 0];
+    if env_present(&home) {
+        print(" env-ok");
+    }
+}

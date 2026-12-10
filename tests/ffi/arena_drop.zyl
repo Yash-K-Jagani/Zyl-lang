@@ -1,0 +1,7 @@
+// A `Drop` type cannot be arena-allocated: this is `E4009`.
+fn main() -> () {
+    arena a {
+        let s = new_in(&a, "owned text");
+        print(1);
+    }
+}

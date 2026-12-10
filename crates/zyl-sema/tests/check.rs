@@ -476,6 +476,28 @@ fn unsafe_and_raw_pointers() {
 }
 
 #[test]
+fn arena_allocations() {
+    // A Drop type (owns heap data) cannot be arena-allocated.
+    assert_codes(
+        "fn f() -> () { arena a { let s = new_in(&a, \"text\"); } }",
+        &["E4009"],
+    );
+    assert_codes(
+        "fn f(v: Vec<int>) -> () { arena a { let s = new_in(&a, v); } }",
+        &["E4009"],
+    );
+    // The arena name must be bound by an enclosing `arena` block.
+    assert_codes("fn f() -> () { let x = new_in(&nope, 42); }", &["E4010"]);
+    // Plain data allocates fine, and `to_owned()` copies out.
+    assert!(
+        error_codes("fn f() -> int { arena a { let x = new_in(&a, 42); x.to_owned() } }")
+            .is_empty()
+    );
+    // `to_owned` on a non-reference is a type error.
+    assert_codes("fn f(x: int) -> int { x.to_owned() }", &["E2009"]);
+}
+
+#[test]
 fn extern_declarations_and_calls() {
     // A foreign call is unsafe-only.
     assert_codes(

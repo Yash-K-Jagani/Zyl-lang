@@ -173,6 +173,12 @@ impl<'p> Interpreter<'p> {
     ) -> Result<Flow, Panic> {
         match stmt {
             Stmt::Nop { .. } => Ok(Flow::Continue),
+            Stmt::FreeArena { local, .. } => {
+                if let Value::Arena(cells) = &locals[local.0 as usize] {
+                    cells.borrow_mut().clear();
+                }
+                Ok(Flow::Continue)
+            }
             Stmt::Drop { place, span } => {
                 let value = self.get_place(func, locals, place, *span)?;
                 let adt = match &value {
@@ -308,6 +314,14 @@ impl<'p> Interpreter<'p> {
                     .map(|arg| locals[arg.0 as usize].clone())
                     .collect();
                 self.eval_call(func, callee, &arg_values, args, ty, span)?
+            }
+            Rvalue::ArenaNew => Value::Arena(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::ArenaAlloc { arena, value } => {
+                let cell = Rc::new(RefCell::new(locals[value.0 as usize].clone()));
+                if let Value::Arena(cells) = &locals[arena.0 as usize] {
+                    cells.borrow_mut().push(Value::Ref(cell.clone()));
+                }
+                Value::Ref(cell)
             }
             Rvalue::BoxCast {
                 operand, vtable, ..
@@ -756,7 +770,10 @@ impl<'p> Interpreter<'p> {
 
 fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
-        Stmt::Assign { span, .. } | Stmt::Drop { span, .. } | Stmt::Nop { span } => *span,
+        Stmt::Assign { span, .. }
+        | Stmt::Drop { span, .. }
+        | Stmt::FreeArena { span, .. }
+        | Stmt::Nop { span } => *span,
     }
 }
 
@@ -1022,6 +1039,7 @@ pub fn format_value(program: &Program, value: &Value) -> String {
         Value::Float(f) => f.to_string(),
         Value::Char(ch) => ch.to_string(),
         Value::Str(text) => text.clone(),
+        Value::Arena(_) => "<arena>".to_string(),
         Value::Ref(cell) => format_value(program, &cell.borrow().clone()),
         Value::Dyn { data, .. } => format_value(program, &data.borrow().clone()),
         Value::Array(data) => {

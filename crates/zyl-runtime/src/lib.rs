@@ -158,6 +158,110 @@ pub unsafe extern "C" fn zyl_free(ptr: *mut c_void, size: usize, align: usize) {
     }
 }
 
+/// Bump-arena handle. Layout is private to this file: a chain of chunks,
+/// each headed by `(prev_ptr, cap)` words, bump-allocated until full.
+/// Freeing walks the chain once — O(chunks), no per-object bookkeeping.
+#[repr(C)]
+struct Arena {
+    current: *mut u8,
+    used: usize,
+    cap: usize,
+    first: *mut u8,
+}
+
+const ARENA_FIRST_CHUNK: usize = 64 * 1024;
+const ARENA_HEADER: usize = 24;
+
+/// Create an empty arena. Returns null on allocation failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_arena_new() -> *mut c_void {
+    let ptr = zyl_alloc(std::mem::size_of::<Arena>(), 8);
+    if ptr.is_null() {
+        return ptr;
+    }
+    // SAFETY: fresh allocation of the right size.
+    unsafe {
+        std::ptr::write(
+            ptr as *mut Arena,
+            Arena {
+                current: std::ptr::null_mut(),
+                used: 0,
+                cap: 0,
+                first: std::ptr::null_mut(),
+            },
+        );
+    }
+    ptr
+}
+
+/// Bump-allocate `size` bytes with alignment `align` from `arena`.
+/// Returns null on failure. The block owns the memory: free the arena,
+/// never the object.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: arena comes from zyl_arena_new.
+pub extern "C" fn zyl_arena_alloc(arena: *mut c_void, size: usize, align: usize) -> *mut c_void {
+    if arena.is_null() {
+        return std::ptr::null_mut();
+    }
+    let align = align.max(1).next_power_of_two();
+    // SAFETY: arena was created by zyl_arena_new and not yet freed.
+    let arena = unsafe { &mut *(arena as *mut Arena) };
+    let needed = ARENA_HEADER + size;
+    let aligned_used = (arena.used + align - 1) & !(align - 1);
+    if arena.current.is_null() || aligned_used + needed > arena.cap {
+        let cap = needed.max(ARENA_FIRST_CHUNK);
+        let chunk = zyl_alloc(cap, align.max(8));
+        if chunk.is_null() {
+            return std::ptr::null_mut();
+        }
+        // Header: previous chunk pointer, capacity, chunk alignment.
+        // SAFETY: chunk is a fresh allocation of `cap` bytes, aligned >= 8.
+        unsafe {
+            (chunk as *mut *mut u8).write(arena.first);
+            (chunk as *mut usize).add(1).write(cap);
+            (chunk as *mut usize).add(2).write(align.max(8));
+        }
+        arena.first = chunk as *mut u8;
+        arena.current = chunk as *mut u8;
+        arena.cap = cap;
+        arena.used = ARENA_HEADER;
+    }
+    let aligned_used = (arena.used + align - 1) & !(align - 1);
+    let ptr = unsafe { arena.current.add(aligned_used) };
+    arena.used = aligned_used + size;
+    ptr as *mut c_void
+}
+
+/// Free every allocation in `arena` (the struct and all chunks) at once.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: arena comes from zyl_arena_new.
+pub extern "C" fn zyl_arena_free(arena: *mut c_void) {
+    if arena.is_null() {
+        return;
+    }
+    // SAFETY: arena was created by zyl_arena_new and not yet freed.
+    let arena = unsafe { &mut *(arena as *mut Arena) };
+    let mut chunk = arena.first;
+    while !chunk.is_null() {
+        // SAFETY: chunk headers were written by zyl_arena_alloc.
+        unsafe {
+            let prev = (chunk as *const *mut u8).read();
+            let cap = (chunk as *const usize).add(1).read();
+            let align = (chunk as *const usize).add(2).read();
+            zyl_free(chunk as *mut c_void, cap, align);
+            chunk = prev;
+        }
+    }
+    // SAFETY: the struct allocation came from zyl_arena_new via zyl_alloc.
+    unsafe {
+        zyl_free(
+            std::ptr::from_mut(arena) as *mut c_void,
+            std::mem::size_of::<Arena>(),
+            8,
+        );
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn zyl_print_int(value: i64) {
     write_bytes(value.to_string().as_bytes());

@@ -723,6 +723,13 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        if self.eat_ident("free_arena") {
+            let local = self.parse_local_id()?;
+            return Ok(Stmt::FreeArena {
+                local,
+                span: Span::default(),
+            });
+        }
         if self.eat_ident("drop") {
             let place = self.parse_place()?;
             return Ok(Stmt::Drop {
@@ -836,6 +843,17 @@ impl Parser {
                 checked: true,
                 ty: MirTy::Error,
             });
+        }
+        if self.eat_ident("arena_new") {
+            return Ok(Rvalue::ArenaNew);
+        }
+        if self.eat_ident("arena_alloc") {
+            self.expect_sym("(")?;
+            let arena = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let value = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ArenaAlloc { arena, value });
         }
         if self.eat_ident("cast") {
             let operand = self.parse_local_id()?;
@@ -1012,17 +1030,23 @@ impl Parser {
             });
         }
         if is_binop_start(self.peek()) {
-            let op = self.parse_binop()?;
-            let lhs = self.parse_local_id()?;
-            self.expect_sym(",")?;
-            let rhs = self.parse_local_id()?;
-            return Ok(Rvalue::Binary {
-                op,
-                lhs,
-                rhs,
-                checked: false,
-                ty: MirTy::Error,
-            });
+            // `*` is ambiguous: multiplication `* _a, _b` vs deref `*_a`.
+            // A comma after the first local means multiplication.
+            let star_is_mul = matches!(self.peek(), Some(Tok::Sym(value)) if value == "*")
+                && matches!(self.tokens.get(self.pos + 2), Some(Tok::Sym(value)) if value == ",");
+            if !matches!(self.peek(), Some(Tok::Sym(value)) if value == "*") || star_is_mul {
+                let op = self.parse_binop()?;
+                let lhs = self.parse_local_id()?;
+                self.expect_sym(",")?;
+                let rhs = self.parse_local_id()?;
+                return Ok(Rvalue::Binary {
+                    op,
+                    lhs,
+                    rhs,
+                    checked: false,
+                    ty: MirTy::Error,
+                });
+            }
         }
         let place = self.parse_place()?;
         Ok(match place {

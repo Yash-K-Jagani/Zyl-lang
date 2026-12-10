@@ -18,8 +18,8 @@ use zyl_sema::ty::AdtId;
 use crate::capi::{
     BasicBlock, Builder, Context, Function, ICMP_EQ, ICMP_NE, ICMP_SGE, ICMP_SGT, ICMP_SLE,
     ICMP_SLT, ICMP_UGE, ICMP_UGT, ICMP_ULE, ICMP_ULT, Module, OEQ, OGE, OGT, OLE, OLT, ONE,
-    OptLevel, TargetMachine, Type, Value, const_bitcast, create_target_machine, data_layout_string,
-    default_triple, size_of_type, struct_set_body,
+    OptLevel, TargetMachine, Type, Value, align_of_type, const_bitcast, create_target_machine,
+    data_layout_string, default_triple, size_of_type, struct_set_body,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,6 +58,9 @@ struct RuntimeFns {
     read_bytes: (Function, Type),
     read_text: (Function, Type),
     alloc: (Function, Type),
+    arena_new: (Function, Type),
+    arena_alloc: (Function, Type),
+    arena_free: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -168,6 +171,9 @@ impl<'p> Codegen<'p> {
                 read_bytes: declare("zyl_read_bytes", void, &[ptr])?,
                 read_text: declare("zyl_read_text", void, &[ptr])?,
                 alloc: declare("zyl_alloc", ptr, &[i64t, i64t])?,
+                arena_new: declare("zyl_arena_new", ptr, &[])?,
+                arena_alloc: declare("zyl_arena_alloc", ptr, &[ptr, i64t, i64t])?,
+                arena_free: declare("zyl_arena_free", void, &[ptr])?,
             }
         };
         Ok(Self {
@@ -425,6 +431,11 @@ impl<'p> Codegen<'p> {
                     }
                     Stmt::Drop { place, span } => {
                         self.gen_drop(&mut state, place, *span)?;
+                    }
+                    Stmt::FreeArena { local, .. } => {
+                        let handle = self.gen_use(&state, *local, func.span)?;
+                        let (callee, ty) = self.runtime.arena_free;
+                        self.builder.call(ty, callee, &[handle], "");
                     }
                     Stmt::Nop { .. } => {}
                 }
@@ -737,6 +748,30 @@ impl<'p> Codegen<'p> {
                 .also(field_ty)
             }
             Rvalue::Call { callee, args, ty } => self.gen_call(state, callee, args, ty, span)?,
+            Rvalue::ArenaNew => {
+                let (callee, ty) = self.runtime.arena_new;
+                self.builder.call(ty, callee, &[], "arena_new")
+            }
+            Rvalue::ArenaAlloc { arena, value } => {
+                let handle = self.gen_use(state, *arena, span)?;
+                let value_ty = state.func.local_ty(*value);
+                let llvm_ty = self.ty(&value_ty);
+                let size = size_of_type(self.tm.data, llvm_ty);
+                let align = align_of_type(self.tm.data, llvm_ty) as u64;
+                let i64t = self.ctx.int64();
+                let size_value = self.ctx.const_int(i64t, size as u128, false);
+                let align_value = self.ctx.const_int(i64t, align as u128, false);
+                let (callee, ty) = self.runtime.arena_alloc;
+                let ptr = self.builder.call(
+                    ty,
+                    callee,
+                    &[handle, size_value, align_value],
+                    "arena_alloc",
+                );
+                let concrete = self.gen_use(state, *value, span)?;
+                self.builder.store(concrete, ptr);
+                ptr
+            }
             Rvalue::DynCast { operand, vtable } => {
                 self.gen_dyn_cast(state, *operand, *vtable, span)?
             }

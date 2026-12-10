@@ -420,6 +420,8 @@ pub struct Env {
     /// Nesting depth of `unsafe` blocks. Inside an `unsafe fn` the body
     /// starts at 1; everything that needs `unsafe` checks `> 0`.
     pub unsafe_depth: u32,
+    /// Enclosing arena names, innermost last (`arena a { ... }`).
+    pub arenas: Vec<String>,
 }
 
 impl Env {
@@ -430,6 +432,7 @@ impl Env {
             fn_ret,
             self_adt,
             unsafe_depth: 0,
+            arenas: Vec::new(),
         }
     }
 
@@ -2015,6 +2018,40 @@ impl<'g> Checker<'g> {
                 ),
             );
         }
+    }
+
+    /// Whether a type owns heap data and therefore needs a destructor
+    /// (`Drop`): `string`, `Vec`/`Map`/`Box`, `dyn`, and aggregates
+    /// containing them. Arena data may not have one (E4009); the owned
+    /// tier inserts the `Drop` at scope exit.
+    pub fn is_drop_type(&self, ty: TyId) -> bool {
+        fn owns(checker: &Checker, ty: TyId, depth: usize) -> bool {
+            if depth > 8 {
+                return false;
+            }
+            match checker.interner.get(ty) {
+                Ty::String | Ty::Dyn(_, _) => true,
+                Ty::Adt(id, args) => {
+                    let def = &checker.adts[id.0 as usize];
+                    if def.prelude && matches!(def.name.as_str(), "Vec" | "Map" | "Box") {
+                        return true;
+                    }
+                    def.fields
+                        .iter()
+                        .any(|field| owns(checker, field.ty, depth + 1))
+                        || def
+                            .variants
+                            .iter()
+                            .flat_map(|variant| variant.fields.iter())
+                            .any(|field| owns(checker, field.ty, depth + 1))
+                        || args.iter().any(|arg| owns(checker, *arg, depth + 1))
+                }
+                Ty::Tuple(elems) => elems.iter().any(|elem| owns(checker, *elem, depth + 1)),
+                Ty::Array(elem, _) => owns(checker, *elem, depth + 1),
+                _ => false,
+            }
+        }
+        owns(self, ty, 0)
     }
 
     /// Whether a type may cross the C boundary by value/pointer at all.

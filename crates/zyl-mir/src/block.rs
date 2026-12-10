@@ -24,6 +24,11 @@ pub enum Stmt {
         place: Place,
         span: Span,
     },
+    /// Free every allocation in the arena held by `local`, wholesale.
+    FreeArena {
+        local: LocalId,
+        span: Span,
+    },
     Nop {
         span: Span,
     },
@@ -34,6 +39,7 @@ impl fmt::Display for Stmt {
         match self {
             Stmt::Assign { place, value, .. } => write!(f, "{place} = {value}"),
             Stmt::Drop { place, .. } => write!(f, "drop {place}"),
+            Stmt::FreeArena { local, .. } => write!(f, "free_arena _{}", local.0),
             Stmt::Nop { .. } => write!(f, "nop"),
         }
     }

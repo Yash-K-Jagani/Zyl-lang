@@ -181,6 +181,7 @@ restructuring (split the borrow, copy, pass a borrow, take ownership).
 | `E4007` | An arena value escapes its block by reference (copy with `to_owned()`/`into_owned()`). |
 | `E4008` | An arena value is freed individually; the block owns it. |
 | `E4009` | A type with `Drop` cannot be arena-allocated. |
+| `E4010` | `new_in` names an arena that does not enclose the call. |
 
 ### `unsafe` and FFI codes (E5xxx)
 

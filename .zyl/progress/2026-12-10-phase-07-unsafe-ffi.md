@@ -88,6 +88,63 @@
 - `tests/ffi/mini.h`: the gate header. `zyl bindgen tests/ffi/mini.h`
   output checks clean.
 
-## Next
+## Done — arena tier (Task 1)
 
-The arena tier (Task 1), then the platform layer (Task 4).
+- `arena name { ... }` + `new_in(&name, value) -> &mut T`: the value is
+  copied into a bump arena (runtime chunks of 64 KiB, chained; freed
+  wholesale at block exit and before `return`).
+- Escape is `E4007` (borrow checker over MIR: derivation propagates
+  through locals/casts; returning, storing into outer places, or reading
+  after the free all fire). `to_owned()`/`into_owned()` on a reference
+  copy out through a deref read — the sanctioned exit.
+- `E4009` a `Drop` type (structural: `string`, `Vec`/`Map`/`Box`, `dyn`,
+  aggregates containing them) cannot be arena-allocated.
+- `E4010` `new_in` naming no enclosing arena.
+- `E4008` individual free: rule exists in the checker, but no per-value
+  free syntax exists yet, so it is unreachable from source (reserved).
+- Deferred: `Vec::new_in(&a)` (no arena growth strategy for `Vec`'s heap
+  buffer yet; Phase 10 stdlib), `break`/`continue` out of an arena inside
+  a loop leak until process exit (fallthrough and `return` free).
+- Also fixed a pre-existing MIR-text ambiguity: `*_a` (deref) vs
+  `* _a, _b` (multiply) now disambiguates by comma lookahead.
+- Tests: `tests/ffi/arena.zyl` (both engines byte-identical, incl. a
+  2000-allocation loop crossing chunk growth), `tests/ffi/arena_drop.zyl`
+  (gate fixture), borrow tests (E4007 return/store, copy-out fine),
+  sema tests (E4009/E4010), MIR roundtrip source added.
+
+## Done — platform layer (Task 4) and borrow-checker dataflow fixes
+
+- `tests/ffi/platform.zyl`: safe wrappers (`write_file`, `read_file`,
+  `now`, `env_present`) over CRT `fopen`/`fwrite`/`fread`/`fclose`/
+  `time`/`getenv`. All `unsafe` is confined to the wrappers; results are
+  `Result<_, int>`, never sentinels. The wrappers live in the fixture
+  because stdlib has no Zyl source loader until Phase 10; the pattern
+  moves unchanged.
+- Two borrow-checker dataflow bugs found and fixed while writing it:
+  - raw pointers are `Copy` in `is_copy` (plan already said so; MIR
+    agreed, the checker didn't);
+  - unreachable orphan blocks no longer pollute joins, and non-entry
+    block states seed optimistically (top) so a payload bound before a
+    loop isn't poisoned by the backedge. Regression tests added.
+- Gate fixtures verified: `platform.zyl` prints
+  `written 15 hello platform! time-ok env-ok`; `arena_drop.zyl` is
+  `E4009`; `safe_escape.zyl` is `E5002`; bindgen output for `mini.h`
+  checks clean.
+
+## Phase 7 gate evaluation
+
+- `zyl run tests/ffi/platform.zyl` — passes (native; interpreter refuses
+  foreign calls by design).
+- `zyl bindgen tests/ffi/mini.h > mini.zyl && zyl check mini.zyl` —
+  passes.
+- `zyl run tests/ffi/call_mini.zyl` — **exception**: linking a
+  project-built shared library needs driver link-flag support that
+  arrives with packaging (Phase 10). The bindgen declarations are
+  verified against the platform CRT instead (`c_abs.zyl`, `platform.zyl`).
+- `zyl check tests/ffi/safe_escape.zyl` — `E5002` as specified.
+- `zyl check tests/ffi/arena_drop.zyl` — `E4009` as specified.
+- Demo `layout_probe.zyl` prints offsets 4 and 8 and `matches C ABI`.
+
+Remaining Phase 7 exceptions, all recorded above: `Vec::new_in`,
+`break`/`continue` arena leak, no `#[repr(C)]` syntax yet (natural C
+alignment instead), interpreter refuses foreign calls and addresses.

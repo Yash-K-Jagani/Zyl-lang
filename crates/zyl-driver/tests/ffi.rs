@@ -9,6 +9,47 @@ fn read(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
+/// Platform layer: safe wrappers over CRT calls (file write/read, time,
+/// env) — native only, like the other foreign-call tests.
+#[test]
+fn platform_wrappers_native() {
+    let program = ffi_dir().join("platform.zyl");
+    let expected = b"written 15 hello platform! time-ok env-ok";
+    let scratch = ffi_dir().join("platform_roundtrip.txt");
+    let _ = std::fs::remove_file(&scratch);
+
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping native platform check: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping native platform check: runtime archive not built");
+        return;
+    }
+    let exe = ffi_dir().join("platform-test.exe");
+    let built = zyl_driver::run::build_path(
+        &program,
+        zyl_driver::run::EmitMode::Binary,
+        Some(exe.clone()),
+        false,
+        None,
+    );
+    built.unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("platform failed to build: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("platform build: {message}"),
+    });
+    let output = Command::new(&exe)
+        .current_dir(ffi_dir())
+        .output()
+        .unwrap_or_else(|error| panic!("run platform: {error}"));
+    assert_eq!(output.status.code(), Some(0), "platform native exit");
+    assert_eq!(output.stdout, expected, "platform native output");
+    let _ = std::fs::remove_file(&exe);
+    let _ = std::fs::remove_file(&scratch);
+}
+
 /// Field offsets must match the C ABI. Native-only: addresses are not
 /// observable in the interpreter (asserted).
 #[test]
@@ -62,6 +103,7 @@ fn layout_probe_matches_c_abi() {
 #[test]
 fn ffi_agree_across_engines() {
     assert_agrees("raw");
+    assert_agrees("arena");
 }
 
 /// A real C call (`abs`, `puts`) runs on the native engine. The

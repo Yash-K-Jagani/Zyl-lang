@@ -55,6 +55,7 @@ pub fn lower_graph_with_cap(
         overflow: None,
         vtables: Vec::new(),
         vtable_keys: HashMap::new(),
+        arenas: Vec::new(),
     };
     let program = lowerer.lower_program();
     if let Some(diagnostic) = lowerer.overflow.take() {
@@ -99,6 +100,9 @@ struct Lowerer<'g> {
     vtables: Vec<VTableDef>,
     /// `(trait, self type, trait args)` → vtable index.
     vtable_keys: HashMap<String, usize>,
+    /// Enclosing arenas of the function currently being lowered:
+    /// `(name, handle local)`, innermost last.
+    arenas: Vec<(String, LocalId)>,
 }
 
 struct LocalBinding {
@@ -1930,6 +1934,16 @@ impl<'g> Lowerer<'g> {
                     Some(expr) => self.lower_expr(module, builder, *expr, Some(ret.clone())),
                     None => self.unit_local(builder, span),
                 };
+                // Free enclosing arenas on the return path too; returning
+                // an arena value itself is E4007 in the borrow checker.
+                for (_, handle) in self.arenas.clone() {
+                    builder.blocks[builder.current.0 as usize]
+                        .stmts
+                        .push(Stmt::FreeArena {
+                            local: handle,
+                            span,
+                        });
+                }
                 builder.terminate(Terminator::Return(Some(local)));
                 self.unit_local(builder, span)
             }
@@ -1948,10 +1962,35 @@ impl<'g> Lowerer<'g> {
                 Rvalue::Const(Constant::Unit),
                 span,
             ),
-            NodeKind::UnsafeBlock | NodeKind::ArenaBlock => match block_child(tree, node) {
+            NodeKind::UnsafeBlock => match block_child(tree, node) {
                 Some(block) => self.lower_block(module, builder, block, expected),
                 None => self.unit_local(builder, span),
             },
+            NodeKind::ArenaBlock => {
+                // `arena name { ... }`: create the arena, lower the block
+                // with the name bound, then free everything wholesale.
+                let handle_ty = MirTy::RawPtr {
+                    mutable: true,
+                    inner: Box::new(MirTy::U8),
+                };
+                let handle = builder.assign_new(handle_ty, Rvalue::ArenaNew, span);
+                let name = arena_local_name(self, module, node);
+                self.arenas.push((name, handle));
+                let result = match block_child(tree, node) {
+                    Some(block) => self.lower_block(module, builder, block, expected),
+                    None => self.unit_local(builder, span),
+                };
+                self.arenas.pop();
+                if !builder.terminated() {
+                    builder.blocks[builder.current.0 as usize]
+                        .stmts
+                        .push(Stmt::FreeArena {
+                            local: handle,
+                            span,
+                        });
+                }
+                result
+            }
             NodeKind::UncheckedBlock => {
                 let previous = builder.unchecked;
                 builder.unchecked = true;
@@ -2256,6 +2295,44 @@ fn block_child(tree: &zyl_parser::Tree, node: NodeId) -> Option<NodeId> {
     syntax::child_nodes(tree, node)
         .into_iter()
         .find(|child| tree.kind(*child) == NodeKind::Block)
+}
+
+/// The name in `arena name { ... }` (first identifier child), for MIR
+/// lookup of `new_in(&name, ...)`.
+fn arena_local_name(lowerer: &Lowerer, module: ModuleId, node: NodeId) -> String {
+    let tree = lowerer.checker.tree_of(module);
+    let source = lowerer.checker.source_of(module);
+    for element in syntax::sig_children(tree, node) {
+        if let Element::Token(t) = element {
+            let token = tree.token(t);
+            if token.kind == TokenKind::Ident {
+                return token.text(source).to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// First identifier token in a subtree (for `new_in(&arena, ...)`).
+fn first_ident_in(lowerer: &Lowerer, module: ModuleId, node: NodeId) -> Option<String> {
+    let tree = lowerer.checker.tree_of(module);
+    let source = lowerer.checker.source_of(module);
+    for element in syntax::sig_children(tree, node) {
+        match element {
+            Element::Token(t) => {
+                let token = tree.token(t);
+                if token.kind == TokenKind::Ident {
+                    return Some(token.text(source).to_string());
+                }
+            }
+            Element::Node(child) => {
+                if let Some(found) = first_ident_in(lowerer, module, child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn label_token(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> Option<String> {
@@ -3247,6 +3324,38 @@ impl<'g> Lowerer<'g> {
                     span,
                 )
             }
+            "new_in" => {
+                // `new_in(&arena, value)`: the first argument names the
+                // arena (checked in sema); the value is copied in.
+                let arena_name = args
+                    .first()
+                    .and_then(|arg| first_ident_in(self, module, *arg))
+                    .unwrap_or_default();
+                let handle = self
+                    .arenas
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| *name == arena_name)
+                    .map(|(_, local)| *local);
+                let value = match args.get(1) {
+                    Some(arg_node) => self.lower_expr(module, builder, *arg_node, None),
+                    None => self.unit_local(builder, span),
+                };
+                match handle {
+                    Some(arena) => {
+                        let inner = builder.locals[value.0 as usize].ty.clone();
+                        builder.assign_new(
+                            MirTy::Ref {
+                                mutable: true,
+                                inner: Box::new(inner),
+                            },
+                            Rvalue::ArenaAlloc { arena, value },
+                            span,
+                        )
+                    }
+                    None => self.unit_local(builder, span),
+                }
+            }
             "read_ints" => {
                 let elem = MirTy::Int;
                 let ty = MirTy::Slice(Box::new(elem));
@@ -3369,6 +3478,23 @@ impl<'g> Lowerer<'g> {
                     Place::Local(local)
                 });
             return builder.assign_new(MirTy::Int, Rvalue::Len(place), span);
+        }
+        // Intrinsic copy-out (mirrors sema): `(&x).to_owned()` copies the
+        // pointee into the owned tier — the arena escape hatch.
+        if matches!(field_name.as_str(), "to_owned" | "into_owned")
+            && matches!(recv_ty, MirTy::Ref { .. })
+        {
+            for arg in args {
+                self.lower_expr(module, builder, *arg, None);
+            }
+            let place = self
+                .lower_place(module, builder, recv_node)
+                .unwrap_or_else(|| {
+                    let local = self.lower_expr(module, builder, recv_node, None);
+                    Place::Local(local)
+                });
+            let inner = recv_ty.deref_ref().clone();
+            return builder.assign_new(inner, Rvalue::Deref(place), span);
         }
         // `Box<dyn Trait>` receiver: same vtable dispatch as `&dyn`.
         if let MirTy::Adt {
@@ -3812,7 +3938,10 @@ fn variant_index_of(def: &zyl_sema::check::AdtDef, name: &str) -> Option<usize> 
 }
 
 fn is_builtin_name(name: &str) -> bool {
-    matches!(name, "print" | "read_ints" | "read_bytes" | "read_text")
+    matches!(
+        name,
+        "print" | "read_ints" | "read_bytes" | "read_text" | "new_in"
+    )
 }
 
 fn binop_of(kind: TokenKind) -> Option<BinOp> {

@@ -629,10 +629,10 @@ impl Parser {
         if let Some(tag) = &tag {
             self.register_name(tag, Ty::Named(zyl_name.clone()))?;
         }
-        if let Some(alias) = &alias {
-            if Some(alias) != tag.as_ref() {
-                self.register_name(alias, Ty::Named(zyl_name))?;
-            }
+        if let Some(alias) = &alias
+            && Some(alias) != tag.as_ref()
+        {
+            self.register_name(alias, Ty::Named(zyl_name))?;
         }
         Ok(())
     }

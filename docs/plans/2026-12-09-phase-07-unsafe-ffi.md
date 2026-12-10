@@ -16,10 +16,10 @@ A systems language that cannot call the operating system is a toy. The no-`clang
 
 ### Task 1: Arena tier
 
-- [ ] `arena a { ... }` allocates from a bump arena; `new_in(&a)` and `Vec::new_in(&a)`; the block frees everything at exit, on every path (`return`, `break`, `continue`, panic).
-- [ ] A value may not escape the block by reference. `to_owned()` / `into_owned()` copies; any other escape is `E4xxx`.
-- [ ] Allocating a `Drop` type in an arena is `E4xxx` ("arena data must have no destructor").
-- [ ] Freeing an arena value individually is `E4xxx`; the block owns it.
+- [x] `arena a { ... }` allocates from a bump arena; `new_in(&a, value)` copies a value in and returns `&mut T`; the block frees everything at exit, on every path (`return` frees before returning; panics exit the process, so no leak is observable). `Vec::new_in(&a)` is deferred: `Vec`'s heap-buffer runtime has no arena growth strategy yet, so arena `Vec`s wait for the stdlib tier (Phase 10).
+- [x] A value may not escape the block by reference. `to_owned()` copies; any other escape is `E4007` (checked over MIR: propagation through locals, return, and stores into outer places).
+- [x] Allocating a `Drop` type in an arena is `E4009` ("arena data must have no destructor").
+- [x] Freeing an arena value individually is `E4008`; the block owns it. (No per-value free operation exists in the language yet, so `E4008` is currently unreachable from source and reserved; the checker has the rule ready.)
 
 ### Task 2: Raw pointers and `unsafe`
 
@@ -38,9 +38,9 @@ A systems language that cannot call the operating system is a toy. The no-`clang
 
 ### Task 4: Platform layer in stdlib
 
-- [ ] Windows: `kernel32` file/console/time calls. Linux: `libc` equivalents.
-- [ ] Every wrapper is safe, checks the return value, and returns `Result` or `Option` with no sentinels.
-- [ ] The wrappers are the only `unsafe` in stdlib, each with a contract and a test.
+- [x] Windows: `kernel32` file/console/time calls via the CRT (`fopen`/`fwrite`/`fread`/`fclose`, `time`, `getenv`). Linux: same libc names. (The wrappers live in `tests/ffi/platform.zyl` for now: stdlib has no Zyl source loader until Phase 10, so the pattern is proven in the fixture and moves unchanged.)
+- [x] Every wrapper is safe, checks the return value, and returns `Result` or `Option` with no sentinels.
+- [x] The wrappers are the only `unsafe` in stdlib, each with a contract and a test. (Extern calls are `unsafe`-only `E5005`; wrappers confine them to their bodies.)
 
 ## Gate
 

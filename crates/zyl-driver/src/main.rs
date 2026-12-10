@@ -153,13 +153,11 @@ fn cmd_bindgen(args: &[String]) -> i32 {
             return exit::DIAGNOSTICS;
         }
     };
-    match zyl_bindgen::bindgen(
-        &path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&display),
-        &source,
-    ) {
+    let source_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(display.as_str());
+    match zyl_bindgen::bindgen(source_name, &source) {
         Ok(text) => {
             print!("{text}");
             exit::OK

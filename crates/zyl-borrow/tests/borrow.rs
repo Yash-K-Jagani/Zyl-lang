@@ -192,6 +192,92 @@ fn f() -> int {
 }
 
 #[test]
+fn bound_payload_read_in_a_loop_is_initialized() {
+    // Regression: a match payload bound before a loop must not poison
+    // the loop header's join (the backedge never reassigns it).
+    let source = "\
+fn f(r: Result<int, int>) -> int {
+    match r {
+        Result::Ok(n) => {
+            let mut i = 0;
+            let mut total = 0;
+            while i < n {
+                total = total + i;
+                i = i + 1;
+            }
+            total
+        }
+        Result::Err(_) => 0,
+    }
+}
+";
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+}
+
+#[test]
+fn arena_return_escape_is_e4007() {
+    let source = "\
+fn escape() -> &mut int {
+    arena a {
+        let x = new_in(&a, 42);
+        x
+    }
+}
+";
+    assert!(
+        codes(source).contains(&"E4007".to_string()),
+        "{:?}",
+        borrow_diags(source)
+    );
+}
+
+#[test]
+fn arena_use_after_block_is_e4007() {
+    let source = "\
+fn f() -> int {
+    let mut held = 0;
+    arena a {
+        let x = new_in(&a, 42);
+        held = *x;
+    }
+    held
+}
+";
+    // Reading through the copy (`*x`) inside the block is fine; the
+    // value must not be read after the block frees the arena.
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+
+    let after = "\
+fn f() -> int {
+    let mut slot: &mut int = &mut 0;
+    let _u = arena a {
+        let x = new_in(&a, 42);
+        slot = x;
+    };
+    *slot
+}
+";
+    assert!(
+        codes(after).contains(&"E4007".to_string()),
+        "{:?}",
+        borrow_diags(after)
+    );
+}
+
+#[test]
+fn arena_copy_out_with_to_owned_is_fine() {
+    let source = "\
+fn f() -> int {
+    arena a {
+        let x = new_in(&a, 42);
+        x.to_owned()
+    }
+}
+";
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+}
+
+#[test]
 fn unsafe_does_not_disable_the_borrow_checker() {
     let source = "\
 fn f(text: string) -> int {

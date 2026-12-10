@@ -361,11 +361,23 @@ impl<'g> Checker<'g> {
                 env.unsafe_depth -= 1;
                 ty
             }
-            NodeKind::UncheckedBlock | NodeKind::ArenaBlock => {
-                match self.block_child(module, node) {
+            NodeKind::UncheckedBlock => match self.block_child(module, node) {
+                Some(block) => self.check_block(module, block, env, expected),
+                None => self.error_ty(),
+            },
+            NodeKind::ArenaBlock => {
+                let name = arena_name(self, module, node);
+                if let Some(name) = &name {
+                    env.arenas.push(name.clone());
+                }
+                let ty = match self.block_child(module, node) {
                     Some(block) => self.check_block(module, block, env, expected),
                     None => self.error_ty(),
+                };
+                if name.is_some() {
+                    env.arenas.pop();
                 }
+                ty
             }
             NodeKind::Error => self.error_ty(),
             _ => self.error_ty(),
@@ -570,7 +582,10 @@ impl<'g> Checker<'g> {
 }
 
 fn is_builtin_name(name: &str) -> bool {
-    matches!(name, "print" | "read_ints" | "read_bytes" | "read_text")
+    matches!(
+        name,
+        "print" | "read_ints" | "read_bytes" | "read_text" | "new_in"
+    )
 }
 
 /// Span of a node's first significant token (node spans can include
@@ -593,6 +608,39 @@ fn first_ident(checker: &Checker, module: ModuleId, node: NodeId) -> Option<(Str
         }
     }
     None
+}
+
+/// The name in `arena name { ... }` (the first identifier child).
+fn arena_name(checker: &Checker, module: ModuleId, node: NodeId) -> Option<String> {
+    first_ident(checker, module, node).map(|(name, _)| name)
+}
+
+/// Every identifier token in a subtree, in source order.
+fn ident_tokens(checker: &Checker, module: ModuleId, node: NodeId) -> Vec<(String, Span)> {
+    use zyl_parser::Element;
+    let tree = checker.tree_of(module);
+    let source = checker.source_of(module);
+    let mut out = Vec::new();
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        let mut children: Vec<NodeId> = Vec::new();
+        for element in tree.children(current) {
+            match element {
+                Element::Token(t) => {
+                    let token = tree.token(*t);
+                    if token.kind == TokenKind::Ident {
+                        out.push((token.text(source).to_string(), token.span));
+                    }
+                }
+                Element::Node(child) => children.push(*child),
+            }
+        }
+        // Push reversed so identifiers come out in source order.
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
 }
 
 impl<'g> Checker<'g> {
@@ -813,6 +861,9 @@ impl<'g> Checker<'g> {
         let error = self.error_ty();
         Some(match name {
             "print" => self.interner.intern(Ty::Fn(vec![error], unit)),
+            // `new_in(&arena, value) -> &mut T`; types are checked in
+            // `call_builtin`, like `print`.
+            "new_in" => self.interner.intern(Ty::Fn(vec![error, error], error)),
             "read_ints" => {
                 let int = self.interner.int_ty();
                 let slice = self.interner.intern(Ty::Slice(int));
@@ -843,6 +894,66 @@ impl<'g> Checker<'g> {
         let tree = self.tree_of(module);
         let unit = self.unit_ty();
         match name {
+            "new_in" => {
+                if args.len() != 2 {
+                    self.diag(
+                        "E2006",
+                        format!("expected 2 arguments, found {}", args.len()),
+                        span,
+                    );
+                    self.infer_args_discarded(module, args, env);
+                    return self.error_ty();
+                }
+                // First argument: `&<arena>` naming an enclosing arena.
+                let first_tokens = ident_tokens(self, module, args[0]);
+                let arena_ref_ok = syntax::first_significant_token(tree, args[0])
+                    .is_some_and(|(_, kind, _)| kind == TokenKind::Amp);
+                match first_tokens.first() {
+                    Some((arena, name_span)) if arena_ref_ok => {
+                        if !env.arenas.iter().any(|a| a == arena) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "E4010",
+                                    format!("no enclosing arena named `{arena}`"),
+                                    *name_span,
+                                )
+                                .with_primary_label("arena names are bound by `arena name { ... }`")
+                                .with_help(
+                                    "write `new_in(&<arena>, value)` inside that arena's block",
+                                ),
+                            );
+                        }
+                    }
+                    _ => {
+                        self.diag(
+                            "E4010",
+                            "expected `&<arena>` as the first argument to `new_in`".to_string(),
+                            tree.span(args[0]),
+                        );
+                    }
+                }
+                let value_ty = self.infer_expr(module, args[1], env, None);
+                if self.is_drop_type(value_ty) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E4009",
+                            format!(
+                                "a type with `Drop` cannot be arena-allocated: `{}`",
+                                self.ty_name(value_ty)
+                            ),
+                            tree.span(args[1]),
+                        )
+                        .with_primary_label("this type owns heap data and needs a destructor")
+                        .with_help(
+                            "copy the value out with `to_owned()`, or allocate it in the owned tier",
+                        ),
+                    );
+                }
+                self.interner.intern(Ty::Ref {
+                    inner: value_ty,
+                    mutable: true,
+                })
+            }
             "print" => {
                 if args.len() != 1 {
                     self.diag(
@@ -1271,6 +1382,36 @@ impl<'g> Checker<'g> {
                 self.infer_args_discarded(module, args, env);
                 return self.interner.int_ty();
             }
+        }
+        // Intrinsic copy-out: `x.to_owned()` / `x.into_owned()` on a
+        // reference copies the pointee into the owned tier. This is the
+        // only way an arena value leaves its block (E4007 otherwise).
+        if matches!(field_name.as_str(), "to_owned" | "into_owned") {
+            if let Ty::Ref { inner, .. } = self.interner.get(recv_ty).clone() {
+                if !args.is_empty() {
+                    self.diag(
+                        "E2006",
+                        format!("expected 0 arguments, found {}", args.len()),
+                        field_span,
+                    );
+                }
+                self.infer_args_discarded(module, args, env);
+                return inner;
+            }
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E2009",
+                    format!(
+                        "`{}` needs a borrowed receiver, found `{}`",
+                        field_name,
+                        self.ty_name(recv_ty)
+                    ),
+                    field_span,
+                )
+                .with_primary_label("copy out through a reference: `(&value).to_owned()`"),
+            );
+            self.infer_args_discarded(module, args, env);
+            return self.error_ty();
         }
         // `Self` receiver inside a trait default method: dispatch through
         // the trait's own (or an inherited) declaration. The receiver may

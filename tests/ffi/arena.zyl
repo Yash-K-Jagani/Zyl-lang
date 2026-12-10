@@ -1,0 +1,32 @@
+// Arena tier: values live in the bump arena until the block exits;
+// `to_owned()` is the only way out. Both engines must agree.
+struct Point {
+    x: int,
+    y: int,
+}
+
+fn main() -> () {
+    arena a {
+        let x = new_in(&a, 40);
+        let y = new_in(&a, 2);
+        print(*x + *y);
+        *x = 41;
+        print(*x);
+        let p = new_in(&a, Point { x: 3, y: 4 });
+        print(p.x + p.y);
+        let copied = x.to_owned();
+        print(copied);
+    }
+    // Many allocations: the arena grows past its first chunk.
+    arena b {
+        let mut total = 0;
+        let mut i = 0;
+        while i < 2000 {
+            let v = new_in(&b, i);
+            total = total + *v;
+            i = i + 1;
+        }
+        print(total);
+    }
+    print(9);
+}

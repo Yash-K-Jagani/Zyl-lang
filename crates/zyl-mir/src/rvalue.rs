@@ -169,6 +169,15 @@ pub enum Rvalue {
         variant: usize,
         index: usize,
     },
+    /// Create a fresh bump arena. The result is an opaque handle local
+    /// consumed by `ArenaAlloc` and freed by `Stmt::FreeArena`.
+    ArenaNew,
+    /// Copy `value` into `arena`, producing `&mut T` pointing at the copy.
+    /// The copy is freed wholesale when the arena is freed.
+    ArenaAlloc {
+        arena: LocalId,
+        value: LocalId,
+    },
     Call {
         callee: Callee,
         args: Vec<LocalId>,
@@ -287,6 +296,10 @@ impl fmt::Display for Rvalue {
                 index,
             } => {
                 write!(f, "payload _{}.{variant}.{index}", value.0)
+            }
+            Rvalue::ArenaNew => write!(f, "arena_new"),
+            Rvalue::ArenaAlloc { arena, value } => {
+                write!(f, "arena_alloc(_{}, _{})", arena.0, value.0)
             }
             Rvalue::Call { callee, args, .. } => {
                 write!(f, "call {callee}(")?;
