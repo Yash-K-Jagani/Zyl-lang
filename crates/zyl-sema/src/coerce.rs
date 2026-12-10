@@ -12,20 +12,40 @@ use crate::intern::TyId;
 use crate::ty::Ty;
 
 impl<'g> Checker<'g> {
-    /// Whether `from as to` is a legal explicit cast in Phase 3:
-    /// numeric↔numeric, char→integral, integral→char, bool→integral.
-    pub fn cast_is_valid(&self, from: TyId, to: TyId) -> bool {
+    /// Whether `from as to` is a legal explicit cast:
+    /// numeric↔numeric, char→integral, integral→char, bool→integral, and
+    /// `&T as &dyn Trait` / `&mut T as &mut dyn Trait` when `T` implements
+    /// the trait (the one unsizing cast site — never implicit).
+    pub fn cast_is_valid(&mut self, from: TyId, to: TyId) -> bool {
         if self.types_equal(from, to) {
             return true;
         }
-        let (f, t) = (self.interner.get(from), self.interner.get(to));
+        let (f, t) = (
+            self.interner.get(from).clone(),
+            self.interner.get(to).clone(),
+        );
         if f.is_error() || t.is_error() {
             return true;
         }
         if f.is_numeric() && t.is_numeric() {
             return true;
         }
-        matches!((f, t), (Ty::Char, _) if t.is_integral())
+        if let (
+            Ty::Ref {
+                mutable: from_mut,
+                inner: from_inner,
+            },
+            Ty::Ref {
+                mutable: to_mut,
+                inner: to_inner,
+            },
+        ) = (&f, &t)
+            && from_mut == to_mut
+            && let Ty::Dyn(trait_id, trait_args) = self.interner.get(*to_inner).clone()
+        {
+            return self.bound_satisfied(trait_id, &trait_args, *from_inner, 0);
+        }
+        matches!((&f, &t), (Ty::Char, _) if t.is_integral())
             || (f.is_integral_no_char() && matches!(t, Ty::Char))
             || (matches!(f, Ty::Bool) && t.is_integral())
     }

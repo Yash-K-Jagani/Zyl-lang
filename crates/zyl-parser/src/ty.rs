@@ -30,7 +30,9 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Dyn) => {
                 self.builder.start_node(NodeKind::DynType);
                 self.bump();
-                self.parse_path();
+                self.builder.start_node(NodeKind::PathType);
+                self.parse_path_inner(true);
+                self.builder.finish_node();
                 while self.eat(TokenKind::Plus) {
                     self.parse_bound();
                 }

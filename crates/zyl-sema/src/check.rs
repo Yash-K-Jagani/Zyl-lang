@@ -13,14 +13,13 @@ use crate::module::{ModuleGraph, ModuleId};
 use crate::syntax;
 use crate::ty::{AdtId, Ty};
 
-/// Development-only code for features that arrive in a later phase
-/// (`dyn`). Not part of the released code space.
+/// Development-only code reserved for features that arrive in a later
+/// phase. Not part of the released code space; currently unused.
 pub const E_FEATURE: &str = "E0000";
 
 pub const PRELUDE: [&str; 5] = ["Option", "Result", "Vec", "Map", "Range"];
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
-pub struct TraitId(pub u32);
+pub use crate::ty::TraitId;
 
 /// One declared bound (`T: Ord`, from an inline bound or a `where`
 /// predicate). `param` indexes the declaring item's type-parameter scope.
@@ -259,6 +258,10 @@ pub struct Checker<'g> {
     /// or body, so a bare `Self` in type position resolves to it (in trait
     /// declarations `Self` is simply parameter 0 of the scope).
     pub current_self_ty: Option<TyId>,
+    /// Traits named by a `dyn Trait` type anywhere in the crate.
+    pub used_dyn_traits: HashSet<TraitId>,
+    /// (`TraitId` as u32, method) pairs already reported object-unsafe.
+    pub dyn_safety_reported: HashSet<(u32, String)>,
     pub prelude: HashMap<String, AdtId>,
     pub diagnostics: Vec<Diagnostic>,
     /// Unknown (module, name) pairs already reported, for one-error-per-cause.
@@ -291,6 +294,8 @@ impl<'g> Checker<'g> {
             pending_impls: Vec::new(),
             current_fn: None,
             current_self_ty: None,
+            used_dyn_traits: HashSet::new(),
+            dyn_safety_reported: HashSet::new(),
             prelude: HashMap::new(),
             diagnostics: Vec::new(),
             reported_unknown: HashSet::new(),
@@ -447,6 +452,7 @@ fn run_checks(graph: &ModuleGraph) -> (Checker<'_>, Vec<Diagnostic>) {
     checker.process_imports();
     checker.resolve_impl_self_types();
     checker.resolve_signatures();
+    checker.check_dyn_object_safety();
     checker.check_bodies();
 
     let mut diagnostics = graph.load_diagnostics.clone();
@@ -579,6 +585,18 @@ impl<'g> Checker<'g> {
                         .map(|arg| self.ty_name_depth(*arg, depth + 1))
                         .collect();
                     format!("{name}<{}>", parts.join(", "))
+                }
+            }
+            Ty::Dyn(trait_id, args) => {
+                let name = self.trait_name(*trait_id).to_string();
+                if args.is_empty() {
+                    format!("dyn {name}")
+                } else {
+                    let parts: Vec<String> = args
+                        .iter()
+                        .map(|arg| self.ty_name_depth(*arg, depth + 1))
+                        .collect();
+                    format!("dyn {name}<{}>", parts.join(", "))
                 }
             }
             Ty::Tuple(elems) => {
@@ -1510,7 +1528,7 @@ impl<'g> Checker<'g> {
             }
             Ty::Array(elem, _) | Ty::Slice(elem) => self.mark_params(*elem, used),
             Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => self.mark_params(*inner, used),
-            Ty::Adt(_, args) => {
+            Ty::Adt(_, args) | Ty::Dyn(_, args) => {
                 for arg in args {
                     self.mark_params(*arg, used);
                 }
@@ -1932,8 +1950,87 @@ impl<'g> Checker<'g> {
             }
             NodeKind::UnitType => self.unit_ty(),
             NodeKind::DynType => {
-                self.feature("dyn", tree.span(node));
-                self.error_ty()
+                let children = syntax::child_nodes(tree, node);
+                let Some(path_node) = children
+                    .iter()
+                    .copied()
+                    .find(|child| tree.kind(*child) == NodeKind::PathType)
+                else {
+                    return self.error_ty();
+                };
+                let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, path_node)
+                    .into_iter()
+                    .map(|(text, span, _)| (text, span))
+                    .collect();
+                let trait_id = match self.resolve_path(module, &segments, false) {
+                    Some(crate::resolve::Resolved::Trait(id)) => Some(id),
+                    _ => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E3019",
+                                format!(
+                                    "expected a trait after `dyn`, found `{}`",
+                                    segments.first().map(|s| s.0.as_str()).unwrap_or("?")
+                                ),
+                                tree.span(path_node),
+                            )
+                            .with_primary_label("not a trait"),
+                        );
+                        None
+                    }
+                };
+                if children
+                    .iter()
+                    .any(|child| tree.kind(*child) == NodeKind::Bound)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E3019",
+                            "`dyn` takes exactly one trait".to_string(),
+                            tree.span(node),
+                        )
+                        .with_primary_label("multiple traits in `dyn`"),
+                    );
+                }
+                let Some(trait_id) = trait_id else {
+                    return self.error_ty();
+                };
+                let mut args: Vec<TyId> = Vec::new();
+                if let Some(args_node) =
+                    syntax::first_child_of_kind(tree, path_node, NodeKind::GenericArgs)
+                {
+                    for child in syntax::child_nodes(tree, args_node) {
+                        args.push(self.resolve_ty(module, child, false));
+                    }
+                }
+                let expected = self.traits[trait_id.0 as usize].generic_params.len();
+                if args.len() != expected {
+                    let trait_name = self.trait_name(trait_id).to_string();
+                    self.diag(
+                        "E2013",
+                        format!(
+                            "`{trait_name}` takes {expected} generic argument{}, found {}",
+                            if expected == 1 { "" } else { "s" },
+                            args.len()
+                        ),
+                        tree.span(path_node),
+                    );
+                }
+                if !behind_ref {
+                    let trait_name = self.trait_name(trait_id).to_string();
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E2015",
+                            format!("`dyn {trait_name}` is unsized and cannot be used by value"),
+                            tree.span(node),
+                        )
+                        .with_primary_label("unsized type used by value")
+                        .with_help(format!("write `&dyn {trait_name}` instead")),
+                    );
+                }
+                self.used_dyn_traits.insert(trait_id);
+                self.check_dyn_generic_methods(trait_id, tree.span(node));
+                self.interner.intern(Ty::Dyn(trait_id, args))
             }
             NodeKind::Type => {
                 // A wrapper node (not produced by today's parser): resolve
@@ -2082,6 +2179,10 @@ impl<'g> Checker<'g> {
                 let args: Vec<TyId> = args.iter().map(|arg| self.substitute(*arg, subs)).collect();
                 self.interner.intern(Ty::Adt(id, args))
             }
+            Ty::Dyn(trait_id, args) => {
+                let args: Vec<TyId> = args.iter().map(|arg| self.substitute(*arg, subs)).collect();
+                self.interner.intern(Ty::Dyn(trait_id, args))
+            }
             Ty::Fn(params, ret) => {
                 let params: Vec<TyId> = params
                     .iter()
@@ -2102,6 +2203,7 @@ impl<'g> Checker<'g> {
             Ty::Array(elem, _) | Ty::Slice(elem) => self.contains_param(*elem),
             Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => self.contains_param(*inner),
             Ty::Adt(_, args) => args.iter().any(|arg| self.contains_param(*arg)),
+            Ty::Dyn(_, args) => args.iter().any(|arg| self.contains_param(*arg)),
             Ty::Fn(params, ret) => {
                 params.iter().any(|param| self.contains_param(*param)) || self.contains_param(*ret)
             }

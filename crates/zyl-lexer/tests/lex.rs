@@ -381,7 +381,7 @@ fn corpus_inputs() -> Vec<(String, String)> {
 #[test]
 fn every_corpus_file_round_trips_through_the_token_stream() {
     let inputs = corpus_inputs();
-    assert_eq!(inputs.len(), 33);
+    assert_eq!(inputs.len(), 32);
     for (name, source) in inputs {
         let (tokens, _) = lex(&source, file());
         assert_eq!(

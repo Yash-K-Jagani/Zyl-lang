@@ -1272,6 +1272,19 @@ impl<'g> Checker<'g> {
                 }
             }
         }
+        // `dyn Trait` receiver: dispatch through the trait declaration;
+        // MIR emits the vtable call. Trait arguments seed the result.
+        if let Ty::Dyn(trait_id, trait_args) = self.interner.get(bare_recv).clone()
+            && let Some(fn_id) = self.trait_method_in_chain(trait_id, &field_name)
+        {
+            let result = self.call_fn(module, node, fn_id, args, env, true, Some(recv_ty));
+            let mut seed: std::collections::HashMap<u32, TyId> = std::collections::HashMap::new();
+            seed.insert(0, bare_recv);
+            for (index, arg) in trait_args.iter().enumerate() {
+                seed.insert(index as u32 + 1, *arg);
+            }
+            return self.substitute(result, &seed);
+        }
         match self.lookup_method(recv_ty, &field_name) {
             MethodLookup::Found { fn_id, .. } => {
                 return self.call_fn(module, node, fn_id, args, env, true, Some(recv_ty));

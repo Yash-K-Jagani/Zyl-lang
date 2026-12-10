@@ -10,6 +10,9 @@ use crate::intern::TyId;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct AdtId(pub u32);
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct TraitId(pub u32);
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     Bool,
@@ -44,6 +47,9 @@ pub enum Ty {
         inner: TyId,
     },
     Adt(AdtId, Vec<TyId>),
+    /// `dyn Trait<args>` — a fat pointer (data + vtable); only sensibly
+    /// used behind a reference.
+    Dyn(TraitId, Vec<TyId>),
     /// The i-th type parameter of the enclosing generic item.
     Param(u32),
     Fn(Vec<TyId>, TyId),

@@ -14,7 +14,7 @@ pub mod ty;
 
 pub use block::{
     AdtDef, AdtKind, BasicBlock, BlockId, FieldDef, Function, Param, ParamKind, Program, Stmt,
-    Terminator, VariantDef,
+    Terminator, VTableDef, VariantDef,
 };
 pub use lower::{lower_graph, lower_graph_with_cap};
 pub use place::{LocalDef, LocalId, Place};

@@ -335,6 +335,40 @@ struct Rock { }
 }
 
 #[test]
+fn dyn_dispatch_and_object_safety() {
+    let prelude = "\
+trait Shape { fn area(&self) -> float; }
+struct Circle { r: float }
+impl Shape for Circle { fn area(&self) -> float { self.r } }
+";
+    // Explicit cast + dispatch compiles clean.
+    let ok = format!(
+        "{prelude}fn show(s: &dyn Shape) -> float {{ s.area() }}\nfn use_it() -> float {{ let c = Circle {{ r: 1.0 }}; show(&c as &dyn Shape) }}\n"
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", diagnostics(&ok));
+    // Unsizing is never implicit.
+    let implicit = format!(
+        "{prelude}fn show(s: &dyn Shape) -> float {{ s.area() }}\nfn use_it() -> float {{ let c = Circle {{ r: 1.0 }}; show(&c) }}\n"
+    );
+    assert_codes(&implicit, &["E2009"]);
+    // Bare `dyn` by value is unsized.
+    assert_codes(
+        "trait T { fn f(&self) -> int; } fn g(x: dyn T) -> int { 0 }",
+        &["E2015"],
+    );
+    // Generic method: not object-safe.
+    assert_codes(
+        "trait T { fn pick<T>(&self, x: T) -> int; fn f(&self) -> int; } struct S { } impl T for S { fn pick<T>(&self, x: T) -> int { 1 } fn f(&self) -> int { 2 } } fn g(s: &dyn T) -> int { s.f() }",
+        &["E3018"],
+    );
+    // By-value receiver: not object-safe.
+    assert_codes(
+        "trait T { fn f(self) -> int; } struct S { } impl T for S { fn f(self) -> int { 2 } } fn g(s: &dyn T) -> int { 0 }",
+        &["E3018"],
+    );
+}
+
+#[test]
 fn unused_type_parameters_are_e3011() {
     assert_codes("fn f<T>() -> int { 0 }", &["E3011"]);
     assert_codes("struct S<T> { x: int }", &["E3011"]);

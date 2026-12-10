@@ -173,12 +173,25 @@ impl AdtDef {
     }
 }
 
+/// One vtable: the method table of a trait for one concrete self type.
+/// `slots[i]` is the function implementing the i-th object-safe trait
+/// method (declaration order) for `self_ty`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct VTableDef {
+    pub trait_id: zyl_sema::ty::TraitId,
+    pub trait_name: String,
+    pub self_ty: MirTy,
+    pub slots: Vec<usize>,
+}
+
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Program {
     pub adts: Vec<AdtDef>,
     pub functions: Vec<Function>,
     /// Index of the user's `main` function, if any.
     pub entry: Option<usize>,
+    /// Trait-object vtables created by `dyn` casts during lowering.
+    pub vtables: Vec<VTableDef>,
 }
 
 impl Program {

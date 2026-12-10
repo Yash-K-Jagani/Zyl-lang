@@ -19,6 +19,14 @@ pub struct Type(pub Raw);
 pub struct Value(pub Raw);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Function(pub Raw);
+
+impl Function {
+    /// The same raw value as a plain `Value` (for indirect calls and
+    /// constant tables such as vtables).
+    pub fn as_value(&self) -> Value {
+        Value(self.0)
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BasicBlock(pub Raw);
 
@@ -278,6 +286,12 @@ impl Context {
     pub fn const_real(&self, ty: Type, value: f64) -> Value {
         Value(unsafe { ffi::LLVMConstReal(ty.0, value) })
     }
+    pub fn const_array(&self, elem_ty: Type, values: &[Value]) -> Value {
+        let raw: Vec<*mut c_void> = values.iter().map(|value| value.0).collect();
+        Value(unsafe {
+            ffi::LLVMConstArray(elem_ty.0, raw.as_ptr(), raw.len() as std::ffi::c_uint)
+        })
+    }
     pub fn const_string(&self, bytes: &[u8]) -> Value {
         Value(unsafe {
             ffi::LLVMConstStringInContext(
@@ -529,6 +543,10 @@ impl Builder {
         }
     }
     pub fn call(&self, ty: Type, func: Function, args: &[Value], label: &str) -> Value {
+        self.call_value(ty, func.as_value(), args, label)
+    }
+    /// Indirect call through a function-pointer `Value` (vtable dispatch).
+    pub fn call_value(&self, ty: Type, func: Value, args: &[Value], label: &str) -> Value {
         // Void calls must not carry a result name.
         let is_void = unsafe {
             let ret = ffi::LLVMGetReturnType(ty.0);
@@ -785,6 +803,11 @@ mod ffi {
             dont_null_terminate: c_int,
         ) -> *mut c_void;
         pub fn LLVMConstBitCast(val: *mut c_void, ty: *mut c_void) -> *mut c_void;
+        pub fn LLVMConstArray(
+            ty: *mut c_void,
+            vals: *const *mut c_void,
+            len: c_uint,
+        ) -> *mut c_void;
         pub fn LLVMGetUndef(ty: *mut c_void) -> *mut c_void;
 
         pub fn LLVMBuildAlloca(b: *mut c_void, ty: *mut c_void, name: *const c_char)

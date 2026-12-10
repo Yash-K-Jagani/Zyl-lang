@@ -1,7 +1,0 @@
-trait Speaker {
-    fn speak(&self) -> int;
-}
-
-fn shout(s: &dyn Speaker) -> int { 0 }
-
-fn main() -> () {}

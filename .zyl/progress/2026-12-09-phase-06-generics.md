@@ -90,7 +90,35 @@
   cross-scope generic trait-method calls may be loose in sema (MIR
   always resolves concretely).
 
+## Done - dyn (&dyn forms)
+
+- `dyn Trait` is a fat pointer (data + vtable) in both engines; the
+  only unsizing site is the explicit cast `&x as &dyn Trait`
+  (implicit unsizing is a type error). `&mut dyn` works, mutations
+  through it are visible to the owner.
+- `Ty::Dyn(TraitId, args)` in sema, `MirTy::Dyn` in MIR (`&dyn` *is*
+  the fat pointer; no extra reference layer). `Rvalue::DynCast` /
+  `Rvalue::CallDyn`, `Program::vtables` built at cast sites in slot
+  order (`Checker::dyn_slots`: own methods, then supertraits).
+- Object safety `E3018`: generic methods, associated functions
+  returning `Self`, and by-value `self` receivers (implicit `Sized`)
+  are rejected when a trait is used as `dyn`. Bare `dyn T` by value
+  is `E2015`.
+- Parser: the `dyn` path is now a `PathType` with generic arguments.
+- `E0000` machinery retired (no remaining callers): corpus cases and
+  `docs/errors/E0000.md` removed, code reserved in `DIAGNOSTICS.md`.
+- MIR text format round-trips dyn casts/calls and vtable tables.
+
+## Tests (dyn slice)
+
+- `tests/generics/shapes.zyl` (plan gate demo) and
+  `tests/generics/dynmut.zyl`: interp and native agree byte-for-byte.
+- `crates/zyl-sema/tests/check.rs`: explicit-cast requirement,
+  `E2015`, `E3018` (generic/by-value).
+- `crates/zyl-mir/tests/lower.rs`: dyn program round-trips print/parse.
+
 ## Next
 
-`dyn` + object safety; then the operator-trait set. Then the phase gate
-fixtures (`stack.zyl`, `shapes.zyl`, `vec2.zyl`, `orphan.zyl`).
+`Box<dyn Trait>` (needs a `Box<T>` prelude type with allocation);
+then the operator-trait set. Then the phase gate fixtures
+(`stack.zyl`, `vec2.zyl`, `orphan.zyl`).

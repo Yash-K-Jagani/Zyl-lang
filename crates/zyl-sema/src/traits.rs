@@ -40,6 +40,133 @@ impl<'g> Checker<'g> {
         None
     }
 
+    /// Object safety, part 1 (checked at each `dyn` use): a trait with a
+    /// generic method cannot be a trait object (`E3018`, once per method).
+    pub fn check_dyn_generic_methods(&mut self, trait_id: TraitId, span: Span) {
+        let trait_name = self.trait_name(trait_id).to_string();
+        let methods = self.traits[trait_id.0 as usize].methods.clone();
+        for fn_id in methods {
+            let def = self.fns[fn_id].clone();
+            if def.generic_params.is_empty() {
+                continue;
+            }
+            if !self
+                .dyn_safety_reported
+                .insert((trait_id.0, def.name.clone()))
+            {
+                continue;
+            }
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E3018",
+                    format!(
+                        "trait `{trait_name}` is not object-safe: method `{}` is generic",
+                        def.name
+                    ),
+                    span,
+                )
+                .with_primary_label("generic method in trait object")
+                .with_help("remove the method's type parameters, or dispatch statically"),
+            );
+        }
+    }
+
+    /// Object safety, part 2 (checked after signatures resolve): an
+    /// associated function (no `self` receiver) returning `Self`, or a
+    /// method taking `self` by value (an implicit `Sized` requirement),
+    /// cannot be called through a vtable (`E3018`).
+    pub fn check_dyn_object_safety(&mut self) {
+        let used: Vec<TraitId> = self.used_dyn_traits.iter().copied().collect();
+        for trait_id in used {
+            let trait_name = self.trait_name(trait_id).to_string();
+            let methods = self.traits[trait_id.0 as usize].methods.clone();
+            for fn_id in methods {
+                let def = &self.fns[fn_id];
+                let receiver_kind = def.sig.params.first().map(|param| param.kind);
+                if receiver_kind == Some(crate::check::ParamKind::SelfValue) {
+                    if self
+                        .dyn_safety_reported
+                        .insert((trait_id.0, def.name.clone()))
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E3018",
+                                format!(
+                                    "trait `{trait_name}` is not object-safe: method `{}` takes `self` by value",
+                                    def.name
+                                ),
+                                def.name_span,
+                            )
+                            .with_primary_label("by-value receiver in trait object")
+                            .with_help(
+                                "take `&self` or `&mut self`, or dispatch statically",
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                let has_receiver = receiver_kind.is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        crate::check::ParamKind::SelfRef | crate::check::ParamKind::SelfMutRef
+                    )
+                });
+                if has_receiver {
+                    continue;
+                }
+                let returns_self = matches!(self.interner.get(def.sig.ret), Ty::Param(0));
+                if !returns_self {
+                    continue;
+                }
+                if !self
+                    .dyn_safety_reported
+                    .insert((trait_id.0, def.name.clone()))
+                {
+                    continue;
+                }
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E3018",
+                        format!(
+                            "trait `{trait_name}` is not object-safe: method `{}` returns `Self` without a receiver",
+                            def.name
+                        ),
+                        def.name_span,
+                    )
+                    .with_primary_label("associated function returning `Self`")
+                    .with_help("give the method a receiver, or dispatch statically"),
+                );
+            }
+        }
+    }
+
+    /// The object-safe method chain of a trait, in vtable slot order:
+    /// the trait's own non-generic methods in declaration order, then
+    /// each supertrait's, deduplicated by name (first wins).
+    pub fn dyn_slots(&self, trait_id: TraitId) -> Vec<usize> {
+        fn collect(
+            checker: &Checker<'_>,
+            id: TraitId,
+            seen: &mut Vec<String>,
+            out: &mut Vec<usize>,
+        ) {
+            for fn_id in checker.traits[id.0 as usize].methods.clone() {
+                let def = &checker.fns[fn_id];
+                if !def.generic_params.is_empty() || seen.contains(&def.name) {
+                    continue;
+                }
+                seen.push(def.name.clone());
+                out.push(fn_id);
+            }
+            for supertrait in checker.traits[id.0 as usize].supertraits.clone() {
+                collect(checker, supertrait, seen, out);
+            }
+        }
+        let mut out: Vec<usize> = Vec::new();
+        collect(self, trait_id, &mut Vec::new(), &mut out);
+        out
+    }
+
     /// Whether a trait method has a body (a default method).
     pub fn trait_method_has_default(&self, fn_id: usize) -> bool {
         let def = &self.fns[fn_id];
@@ -337,7 +464,9 @@ impl<'g> Checker<'g> {
             Ty::Tuple(elems) => elems.iter().any(|elem| self.mentions_params(*elem)),
             Ty::Array(elem, _) | Ty::Slice(elem) => self.mentions_params(*elem),
             Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => self.mentions_params(*inner),
-            Ty::Adt(_, args) => args.iter().any(|arg| self.mentions_params(*arg)),
+            Ty::Adt(_, args) | Ty::Dyn(_, args) => {
+                args.iter().any(|arg| self.mentions_params(*arg))
+            }
             Ty::Fn(params, ret) => {
                 params.iter().any(|param| self.mentions_params(*param))
                     || self.mentions_params(*ret)

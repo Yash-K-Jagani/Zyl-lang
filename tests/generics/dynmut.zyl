@@ -1,0 +1,22 @@
+trait Counter {
+    fn bump(&mut self) -> int;
+    fn describe(&self) -> int { self.bump() * 10 }
+}
+
+struct Up { n: int }
+
+impl Counter for Up {
+    fn bump(&mut self) -> int {
+        self.n = self.n + 1;
+        self.n
+    }
+}
+
+fn use_it(c: &mut dyn Counter) -> int { c.describe() }
+
+fn main() -> () {
+    let mut u = Up { n: 4 };
+    let d = &mut u as &mut dyn Counter;
+    print(use_it(d));
+    print(u.n);
+}

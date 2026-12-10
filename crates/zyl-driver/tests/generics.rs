@@ -14,6 +14,8 @@ fn read(path: &Path) -> Vec<u8> {
 fn generics_agree_across_engines() {
     assert_agrees("basics");
     assert_agrees("traits");
+    assert_agrees("shapes");
+    assert_agrees("dynmut");
 }
 
 fn assert_agrees(name: &str) {

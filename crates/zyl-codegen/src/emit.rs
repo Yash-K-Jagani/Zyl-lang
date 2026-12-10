@@ -66,6 +66,7 @@ pub struct Codegen<'p> {
     functions: Vec<(Function, Type, Vec<Value>)>,
     runtime: RuntimeFns,
     globals: HashMap<String, Value>,
+    vtable_globals: HashMap<usize, Value>,
     panic_blocks: HashMap<String, BasicBlock>,
     intrinsics: HashMap<String, (Function, Type)>,
     // Drop order (declaration order): builder, module, machine, ctx.
@@ -174,6 +175,7 @@ impl<'p> Codegen<'p> {
             functions: Vec::new(),
             runtime,
             globals: HashMap::new(),
+            vtable_globals: HashMap::new(),
             panic_blocks: HashMap::new(),
             intrinsics: HashMap::new(),
             builder,
@@ -224,6 +226,11 @@ impl<'p> Codegen<'p> {
                 self.ctx.struct_ty(&[ptr, i64t, i64t])
             }
             MirTy::Ref { .. } | MirTy::RawPtr { .. } => self.ctx.ptr_ty(),
+            // Fat pointer: (data, vtable), both opaque pointers.
+            MirTy::Dyn { .. } => {
+                let ptr = self.ctx.ptr_ty();
+                self.ctx.struct_ty(&[ptr, ptr])
+            }
             MirTy::Fn(params, ret) => {
                 let ret_ty = self.ty(ret);
                 let param_tys: Vec<Type> = params.iter().map(|param| self.ty(param)).collect();
@@ -716,6 +723,15 @@ impl<'p> Codegen<'p> {
                 .also(field_ty)
             }
             Rvalue::Call { callee, args, ty } => self.gen_call(state, callee, args, ty, span)?,
+            Rvalue::DynCast { operand, vtable } => {
+                self.gen_dyn_cast(state, *operand, *vtable, span)?
+            }
+            Rvalue::CallDyn {
+                recv,
+                slot,
+                args,
+                ty,
+            } => self.gen_dyn_call(state, *recv, *slot, args, ty, span)?,
             Rvalue::Tuple(elems) => {
                 let values: Vec<Value> = elems
                     .iter()
@@ -1369,6 +1385,75 @@ impl<'p> Codegen<'p> {
             });
         }
         Ok(value)
+    }
+
+    /// The global array for vtable `index`, created on first use: an
+    /// `[N x ptr]` constant of the slot functions, bitcast to `ptr`.
+    fn vtable_global(&mut self, index: usize) -> Value {
+        if let Some(existing) = self.vtable_globals.get(&index) {
+            return *existing;
+        }
+        let def = &self.program.vtables[index];
+        let ptr = self.ctx.ptr_ty();
+        let arr_ty = self.ctx.array_ty(ptr, def.slots.len() as u64);
+        let name = format!("zytv{}", sanitize(&def.self_ty.to_string()));
+        let global = self.module.declare_global(arr_ty, &name);
+        let values: Vec<Value> = def
+            .slots
+            .iter()
+            .map(|fn_index| const_bitcast(self.functions[*fn_index].0.as_value(), ptr))
+            .collect();
+        let init = self.ctx.const_array(ptr, &values);
+        self.module.set_initializer(global, init);
+        self.vtable_globals.insert(index, global);
+        global
+    }
+
+    fn gen_dyn_cast(
+        &mut self,
+        state: &mut FnState,
+        operand: LocalId,
+        vtable: usize,
+        span: Span,
+    ) -> Result<Value, String> {
+        let data = self.gen_use(state, operand, span)?;
+        let vtable_ptr = self.vtable_global(vtable);
+        let def = &self.program.vtables[vtable];
+        let dyn_ty = MirTy::Dyn {
+            trait_id: def.trait_id,
+            name: def.trait_name.clone(),
+            args: Vec::new(),
+        };
+        self.build_aggregate(state, &dyn_ty, &[data, vtable_ptr], span)
+    }
+
+    fn gen_dyn_call(
+        &mut self,
+        state: &mut FnState,
+        recv: LocalId,
+        slot: u32,
+        args: &[LocalId],
+        ty: &MirTy,
+        span: Span,
+    ) -> Result<Value, String> {
+        let fat = self.gen_use(state, recv, span)?;
+        let data = self.builder.extract_value(fat, 0, "dyndata");
+        let vtable = self.builder.extract_value(fat, 1, "dynvt");
+        let ptr = self.ctx.ptr_ty();
+        let slot_index = self.ctx.const_int(self.ctx.int64(), slot as u128, false);
+        let slot_addr = self.builder.gep(ptr, vtable, &[slot_index], "dynslotaddr");
+        let fn_ptr = self.builder.load(ptr, slot_addr, "dynfn");
+        let ret_ty = self.ty(ty);
+        let mut param_tys: Vec<Type> = vec![ptr];
+        for local in args {
+            param_tys.push(self.ty(&state.func.local_ty(*local)));
+        }
+        let fn_ty = self.ctx.fn_ty(ret_ty, &param_tys);
+        let mut values: Vec<Value> = vec![data];
+        for local in args {
+            values.push(self.gen_use(state, *local, span)?);
+        }
+        Ok(self.builder.call_value(fn_ty, fn_ptr, &values, "dyncall"))
     }
 
     fn gen_call(

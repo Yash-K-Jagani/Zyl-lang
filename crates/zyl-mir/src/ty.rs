@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use zyl_sema::ty::AdtId;
+use zyl_sema::ty::{AdtId, TraitId};
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum MirTy {
@@ -45,6 +45,12 @@ pub enum MirTy {
         args: Vec<MirTy>,
     },
     Fn(Vec<MirTy>, Box<MirTy>),
+    /// `dyn Trait<args>` — a fat pointer (data + vtable).
+    Dyn {
+        trait_id: TraitId,
+        name: String,
+        args: Vec<MirTy>,
+    },
     /// The i-th type parameter of the enclosing generic item. Only appears
     /// in templates used for inference at call sites; instantiated MIR
     /// never contains one.
@@ -174,6 +180,15 @@ impl MirTy {
                 params.iter().map(|param| param.substitute(subst)).collect(),
                 Box::new(ret.substitute(subst)),
             ),
+            MirTy::Dyn {
+                trait_id,
+                name,
+                args,
+            } => MirTy::Dyn {
+                trait_id: *trait_id,
+                name: name.clone(),
+                args: args.iter().map(|arg| arg.substitute(subst)).collect(),
+            },
             other => other.clone(),
         }
     }
@@ -187,6 +202,7 @@ impl MirTy {
             MirTy::Ref { inner, .. } | MirTy::RawPtr { inner, .. } => inner.has_param(),
             MirTy::Adt { args, .. } => args.iter().any(MirTy::has_param),
             MirTy::Fn(params, ret) => params.iter().any(MirTy::has_param) || ret.has_param(),
+            MirTy::Dyn { args, .. } => args.iter().any(MirTy::has_param),
             _ => false,
         }
     }
@@ -260,6 +276,24 @@ impl fmt::Display for MirTy {
                     write!(f, "{param}")?;
                 }
                 write!(f, ") -> {ret}")
+            }
+            MirTy::Dyn {
+                trait_id,
+                name,
+                args,
+            } => {
+                write!(f, "dyn {name}@{}", trait_id.0)?;
+                if !args.is_empty() {
+                    write!(f, "<")?;
+                    for (index, arg) in args.iter().enumerate() {
+                        if index > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{arg}")?;
+                    }
+                    write!(f, ">")?;
+                }
+                Ok(())
             }
             MirTy::Param(index) => write!(f, "${index}"),
         }

@@ -49,6 +49,8 @@ pub fn is_copy(ty: &MirTy) -> bool {
         | MirTy::Never
         | MirTy::Error => true,
         MirTy::Ref { mutable: false, .. } => true,
+        // A fat `&dyn` pointer is a shared reference: copied on use.
+        MirTy::Dyn { .. } => true,
         MirTy::Tuple(elems) => elems.iter().all(is_copy),
         _ => false,
     }
@@ -541,6 +543,13 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
         Rvalue::EnumTag(local) => out.push(Place::Local(*local)),
         Rvalue::EnumPayload { value, .. } => out.push(Place::Local(*value)),
         Rvalue::Call { args, .. } => {
+            for arg in args {
+                out.push(Place::Local(*arg));
+            }
+        }
+        Rvalue::DynCast { operand, .. } => out.push(Place::Local(*operand)),
+        Rvalue::CallDyn { recv, args, .. } => {
+            out.push(Place::Local(*recv));
             for arg in args {
                 out.push(Place::Local(*arg));
             }

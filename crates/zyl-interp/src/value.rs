@@ -39,6 +39,12 @@ pub enum Value {
         inclusive: bool,
         elem: MirTy,
     },
+    /// A trait object: the concrete value's cell plus a vtable index
+    /// into `Program::vtables`.
+    Dyn {
+        data: Rc<RefCell<Value>>,
+        vtable: usize,
+    },
 }
 
 impl Value {
@@ -74,6 +80,7 @@ impl Value {
             Value::Tuple(_) => "tuple",
             Value::Enum { .. } => "enum",
             Value::Range { .. } => "range",
+            Value::Dyn { .. } => "trait object",
         }
     }
 }

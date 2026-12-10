@@ -100,7 +100,7 @@ in the token stream, so the tree remains lossless and `zyl fmt` can still run.
 
 | Code | Cause |
 |---|---|
-| `E0000` | A construct the parser accepts but semantics does not yet implement (traits, `dyn`). Phase 6 replaces these with the real E3xxx codes; `E0000` is not part of the released code space. |
+| `E0000` | A construct the parser accepts but semantics does not yet implement. Development-only; not part of the released code space (currently unused). |
 
 ### Name codes (E1xxx)
 
@@ -157,6 +157,8 @@ in the token stream, so the tree remains lossless and `zyl fmt` can still run.
 | `E3015` | A required associated type is not defined by the impl. |
 | `E3016` | An associated type is defined that no trait declares (or it sits in an inherent impl). |
 | `E3017` | An associated type is declared or defined twice. |
+| `E3018` | A trait used as `dyn` is not object-safe (the offending method is named). |
+| `E3019` | `dyn` was followed by a non-trait, or by more than one trait. |
 
 ### Ownership codes (E4xxx)
 

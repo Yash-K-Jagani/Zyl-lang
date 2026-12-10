@@ -171,7 +171,7 @@ fn corpus_inputs() -> Vec<(String, String)> {
 #[test]
 fn every_prefix_of_every_corpus_file_parses_losslessly() {
     let inputs = corpus_inputs();
-    assert_eq!(inputs.len(), 33);
+    assert_eq!(inputs.len(), 32);
     for (name, source) in &inputs {
         for (offset, _) in source.char_indices() {
             let (tree, _) = parse(&source[..offset], FileId(0));

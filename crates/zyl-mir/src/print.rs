@@ -105,6 +105,20 @@ impl fmt::Display for Program {
             }
             writeln!(f, "}}")?;
         }
+        for vtable in &self.vtables {
+            write!(
+                f,
+                "vtable {}@{} {} [",
+                vtable.trait_name, vtable.trait_id.0, vtable.self_ty
+            )?;
+            for (index, slot) in vtable.slots.iter().enumerate() {
+                if index > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{slot}")?;
+            }
+            writeln!(f, "]")?;
+        }
         Ok(())
     }
 }
@@ -380,6 +394,28 @@ impl Parser {
             } else if self.eat_ident("fn") {
                 let func = self.parse_function()?;
                 program.functions.push(func);
+            } else if self.eat_ident("vtable") {
+                let trait_name = self.expect_ident()?;
+                self.expect_sym("@")?;
+                let trait_id: u32 = self.expect_num()?.parse().map_err(|_| "bad trait id")?;
+                let self_ty = self.parse_ty()?;
+                self.expect_sym("[")?;
+                let mut slots: Vec<usize> = Vec::new();
+                if !self.eat_sym("]") {
+                    loop {
+                        slots.push(self.expect_num()?.parse().map_err(|_| "bad vtable slot")?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    self.expect_sym("]")?;
+                }
+                program.vtables.push(crate::block::VTableDef {
+                    trait_id: zyl_sema::ty::TraitId(trait_id),
+                    trait_name,
+                    self_ty,
+                    slots,
+                });
             } else {
                 return Err(format!("expected `adt` or `fn`, found {:?}", self.peek()));
             }
@@ -787,6 +823,29 @@ impl Parser {
             let ty = self.parse_ty()?;
             return Ok(Rvalue::Cast { operand, ty });
         }
+        if self.eat_ident("dyn_cast") {
+            let operand = self.parse_local_id()?;
+            if !self.eat_ident("as") {
+                return Err("expected `as` in dyn_cast".to_string());
+            }
+            if !self.eat_ident("vtable") {
+                return Err("expected `vtable` in dyn_cast".to_string());
+            }
+            let vtable: usize = self.expect_num()?.parse().map_err(|_| "bad vtable index")?;
+            return Ok(Rvalue::DynCast { operand, vtable });
+        }
+        if self.eat_ident("call_dyn") {
+            let recv = self.parse_local_id()?;
+            self.expect_sym(".")?;
+            let slot: u32 = self.expect_num()?.parse().map_err(|_| "bad dyn slot")?;
+            let args = self.parse_local_list("(", ")")?;
+            return Ok(Rvalue::CallDyn {
+                recv,
+                slot,
+                args,
+                ty: MirTy::Error,
+            });
+        }
         if self.eat_sym("&") {
             let mutable = self.eat_ident("mut");
             let place = self.parse_place()?;
@@ -1030,6 +1089,26 @@ impl Parser {
         }
         if self.eat_sym("!") {
             return Ok(MirTy::Never);
+        }
+        if self.eat_ident("dyn") {
+            let trait_name = self.expect_ident()?;
+            self.expect_sym("@")?;
+            let trait_id: u32 = self.expect_num()?.parse().map_err(|_| "bad trait id")?;
+            let mut args = Vec::new();
+            if self.eat_sym("<") {
+                loop {
+                    args.push(self.parse_ty()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(">")?;
+            }
+            return Ok(MirTy::Dyn {
+                trait_id: zyl_sema::ty::TraitId(trait_id),
+                name: trait_name,
+                args,
+            });
         }
         let name = self.expect_ident()?;
         let ty = match name.as_str() {

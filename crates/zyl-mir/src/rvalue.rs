@@ -193,6 +193,20 @@ pub enum Rvalue {
         inclusive: bool,
         elem: MirTy,
     },
+    /// Unsizing cast: build a fat `dyn` pointer from a reference local
+    /// (the concrete value's address) and a vtable index.
+    DynCast {
+        operand: LocalId,
+        vtable: usize,
+    },
+    /// Indirect call through a `dyn` receiver's vtable. `args` excludes
+    /// the receiver; `slot` indexes the trait's object-safe methods.
+    CallDyn {
+        recv: LocalId,
+        slot: u32,
+        args: Vec<LocalId>,
+        ty: MirTy,
+    },
 }
 
 impl fmt::Display for Rvalue {
@@ -221,6 +235,21 @@ impl fmt::Display for Rvalue {
                 write!(f, "{sym}_{}", operand.0)
             }
             Rvalue::Cast { operand, ty } => write!(f, "cast _{} as {ty}", operand.0),
+            Rvalue::DynCast { operand, vtable } => {
+                write!(f, "dyn_cast _{} as vtable {vtable}", operand.0)
+            }
+            Rvalue::CallDyn {
+                recv, slot, args, ..
+            } => {
+                write!(f, "call_dyn _{}.{slot}(", recv.0)?;
+                for (index, arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "_{}", arg.0)?;
+                }
+                write!(f, ")")
+            }
             Rvalue::Ref { place, mutable } => {
                 if *mutable {
                     write!(f, "&mut {place}")

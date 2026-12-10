@@ -306,6 +306,55 @@ impl<'p> Interpreter<'p> {
                     .collect();
                 self.eval_call(func, callee, &arg_values, args, ty, span)?
             }
+            Rvalue::DynCast { operand, vtable } => match &locals[operand.0 as usize] {
+                Value::Ref(cell) => Value::Dyn {
+                    data: cell.clone(),
+                    vtable: *vtable,
+                },
+                other => Value::Dyn {
+                    data: Rc::new(RefCell::new(other.clone())),
+                    vtable: *vtable,
+                },
+            },
+            Rvalue::CallDyn {
+                recv, slot, args, ..
+            } => {
+                let Value::Dyn { data, vtable } = &locals[recv.0 as usize] else {
+                    return Err(Panic {
+                        message: "call through a non-trait-object value".to_string(),
+                        span,
+                    });
+                };
+                let (data, vtable) = (data.clone(), *vtable);
+                let Some(vtable_def) = self.program.vtables.get(vtable) else {
+                    return Err(Panic {
+                        message: "trait-object vtable out of range".to_string(),
+                        span,
+                    });
+                };
+                let Some(fn_index) = vtable_def.slots.get(*slot as usize).copied() else {
+                    return Err(Panic {
+                        message: "trait-object method slot out of range".to_string(),
+                        span,
+                    });
+                };
+                let callee = &self.program.functions[fn_index];
+                let receiver = match callee
+                    .params
+                    .first()
+                    .map(|param| self.program.functions[fn_index].local_ty(param.local))
+                {
+                    Some(MirTy::Ref { .. }) => Value::Ref(data),
+                    _ => data.borrow().clone(),
+                };
+                let mut arg_values: Vec<Value> = vec![receiver];
+                arg_values.extend(
+                    args.iter()
+                        .map(|arg| locals[arg.0 as usize].clone())
+                        .collect::<Vec<_>>(),
+                );
+                self.call_function(fn_index, arg_values, span)?
+            }
             Rvalue::Tuple(elems) => Value::Tuple(Rc::new(RefCell::new(
                 elems
                     .iter()
@@ -939,6 +988,7 @@ pub fn format_value(program: &Program, value: &Value) -> String {
         Value::Char(ch) => ch.to_string(),
         Value::Str(text) => text.clone(),
         Value::Ref(cell) => format_value(program, &cell.borrow().clone()),
+        Value::Dyn { data, .. } => format_value(program, &data.borrow().clone()),
         Value::Array(data) => {
             let parts: Vec<String> = data
                 .borrow()

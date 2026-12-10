@@ -14,11 +14,11 @@ use zyl_sema::intern::TyId;
 use zyl_sema::module::{ModuleGraph, ModuleId};
 use zyl_sema::resolve::Resolved;
 use zyl_sema::syntax;
-use zyl_sema::ty::{AdtId, Ty as SemaTy};
+use zyl_sema::ty::{AdtId, TraitId, Ty as SemaTy};
 
 use crate::block::{
     AdtDef, AdtKind, BasicBlock, BlockId, FieldDef, Function, Param, ParamKind, Program, Stmt,
-    Terminator, VariantDef,
+    Terminator, VTableDef, VariantDef,
 };
 use crate::place::{LocalDef, LocalId, Place};
 use crate::rvalue::{BinOp, Callee, Constant, Rvalue, UnOp};
@@ -53,6 +53,8 @@ pub fn lower_graph_with_cap(
         subst: Vec::new(),
         max_instances,
         overflow: None,
+        vtables: Vec::new(),
+        vtable_keys: HashMap::new(),
     };
     let program = lowerer.lower_program();
     if let Some(diagnostic) = lowerer.overflow.take() {
@@ -93,6 +95,10 @@ struct Lowerer<'g> {
     /// Set once when the cap is exceeded; lowering finishes so callers get
     /// a diagnostic instead of a hang.
     overflow: Option<Diagnostic>,
+    /// Vtables created by `dyn` casts, in creation order.
+    vtables: Vec<VTableDef>,
+    /// `(trait, self type, trait args)` → vtable index.
+    vtable_keys: HashMap<String, usize>,
 }
 
 struct LocalBinding {
@@ -324,6 +330,7 @@ impl<'g> Lowerer<'g> {
             adts: self.convert_adts(),
             functions: Vec::new(),
             entry: None,
+            vtables: Vec::new(),
         };
         // Seed one instance for every non-generic function that has a body.
         // Generic functions are instantiated on demand from call sites and
@@ -357,6 +364,7 @@ impl<'g> Lowerer<'g> {
             .drain(..)
             .map(|slot| slot.expect("filled"))
             .collect();
+        program.vtables = std::mem::take(&mut self.vtables);
         program.entry = self
             .checker
             .fns
@@ -618,6 +626,96 @@ impl<'g> Lowerer<'g> {
         Some((slot, ret_ty))
     }
 
+    /// The vtable index for `(trait_id, concrete)`, building the table on
+    /// first use. Slots follow `Checker::dyn_slots` order; each slot is
+    /// resolved exactly like a static method call on the concrete type.
+    fn vtable_for(&mut self, trait_id: TraitId, concrete: &MirTy) -> usize {
+        let key = format!("{}|{concrete}", trait_id.0);
+        if let Some(index) = self.vtable_keys.get(&key) {
+            return *index;
+        }
+        let slot_decls = self.checker.dyn_slots(trait_id);
+        let mut slots: Vec<usize> = Vec::new();
+        for decl_id in slot_decls {
+            let name = self.checker.fns[decl_id].name.clone();
+            let slot = self
+                .resolve_call_method(concrete, &name)
+                .and_then(|(fn_id, trait_impl)| {
+                    self.slot_for_method(fn_id, trait_impl, concrete, &name)
+                })
+                .unwrap_or(0);
+            slots.push(slot);
+        }
+        let index = self.vtables.len();
+        self.vtables.push(VTableDef {
+            trait_id,
+            trait_name: self.checker.trait_name(trait_id).to_string(),
+            self_ty: concrete.clone(),
+            slots,
+        });
+        self.vtable_keys.insert(key, index);
+        index
+    }
+
+    /// Instance slot for one concrete method implementation (impl method
+    /// or trait default) at receiver type `concrete`.
+    fn slot_for_method(
+        &mut self,
+        fn_id: usize,
+        trait_impl: Option<usize>,
+        concrete: &MirTy,
+        name: &str,
+    ) -> Option<usize> {
+        let sig = self.checker.fns[fn_id].sig.clone();
+        let is_default = trait_impl
+            .map(|index| !self.checker.trait_impls[index].methods.contains_key(name))
+            .unwrap_or(false);
+        if is_default {
+            let imp_index = trait_impl?;
+            let imp = self.checker.trait_impls[imp_index].clone();
+            let impl_subst = self.impl_bindings(&imp, concrete)?;
+            // Expected argument types for the default: trait-scope
+            // templates with Self/trait args substituted.
+            let mut seed: Vec<MirTy> = vec![concrete.clone()];
+            for arg in &imp.trait_args {
+                seed.push(self.mir_ty_template(*arg).substitute(&impl_subst));
+            }
+            let arg_tys: Vec<MirTy> = sig
+                .params
+                .iter()
+                .filter(|param| param.kind == zyl_sema::check::ParamKind::Normal)
+                .map(|param| self.mir_ty_template(param.ty).substitute(&seed))
+                .collect();
+            self.instantiate_default_method(fn_id, imp_index, concrete, &sig, &arg_tys)
+                .map(|(slot, _)| slot)
+        } else if self.checker.fn_is_generic(fn_id) {
+            let templates: Vec<(zyl_sema::check::ParamKind, TyId)> = sig
+                .params
+                .iter()
+                .map(|param| (param.kind, param.ty))
+                .collect();
+            let imp_subst = trait_impl.and_then(|index| {
+                self.impl_bindings(&self.checker.trait_impls[index].clone(), concrete)
+            });
+            let arg_tys: Vec<MirTy> = sig
+                .params
+                .iter()
+                .filter(|param| param.kind == zyl_sema::check::ParamKind::Normal)
+                .map(|param| {
+                    let converted = self.mir_ty_template(param.ty);
+                    match &imp_subst {
+                        Some(subst) => converted.substitute(subst),
+                        None => converted,
+                    }
+                })
+                .collect();
+            self.instantiate_call(fn_id, &templates, sig.ret, &arg_tys, Some(concrete), true)
+                .map(|(slot, _)| slot)
+        } else {
+            self.fn_map.get(&fn_id).copied()
+        }
+    }
+
     fn convert_adts(&mut self) -> Vec<AdtDef> {
         let mut out = Vec::new();
         for (index, def) in self.checker.adts.clone().iter().enumerate() {
@@ -730,10 +828,18 @@ impl<'g> Lowerer<'g> {
             }
             SemaTy::Array(elem, count) => MirTy::Array(Box::new(self.mir_ty(elem)), count),
             SemaTy::Slice(elem) => MirTy::Slice(Box::new(self.mir_ty(elem))),
-            SemaTy::Ref { mutable, inner } => MirTy::Ref {
-                mutable,
-                inner: Box::new(self.mir_ty(inner)),
-            },
+            SemaTy::Ref { mutable, inner } => {
+                // `&dyn Trait` *is* the fat pointer in MIR (no extra layer).
+                let inner_ty = self.mir_ty(inner);
+                if matches!(inner_ty, MirTy::Dyn { .. }) {
+                    inner_ty
+                } else {
+                    MirTy::Ref {
+                        mutable,
+                        inner: Box::new(inner_ty),
+                    }
+                }
+            }
             SemaTy::RawPtr { mutable, inner } => MirTy::RawPtr {
                 mutable,
                 inner: Box::new(self.mir_ty(inner)),
@@ -752,6 +858,11 @@ impl<'g> Lowerer<'g> {
                     params.iter().map(|param| self.mir_ty(*param)).collect();
                 MirTy::Fn(rendered_params, Box::new(self.mir_ty(ret)))
             }
+            SemaTy::Dyn(trait_id, args) => MirTy::Dyn {
+                trait_id,
+                name: self.checker.trait_name(trait_id).to_string(),
+                args: args.iter().map(|arg| self.mir_ty(*arg)).collect(),
+            },
             // Handled by the subst lookup above.
             SemaTy::Param(_) => MirTy::Error,
         }
@@ -906,10 +1017,17 @@ impl<'g> Lowerer<'g> {
                 MirTy::Array(Box::new(self.mir_ty_template(*elem)), *count)
             }
             SemaTy::Slice(elem) => MirTy::Slice(Box::new(self.mir_ty_template(*elem))),
-            SemaTy::Ref { mutable, inner } => MirTy::Ref {
-                mutable: *mutable,
-                inner: Box::new(self.mir_ty_template(*inner)),
-            },
+            SemaTy::Ref { mutable, inner } => {
+                let inner_ty = self.mir_ty_template(*inner);
+                if matches!(inner_ty, MirTy::Dyn { .. }) {
+                    inner_ty
+                } else {
+                    MirTy::Ref {
+                        mutable: *mutable,
+                        inner: Box::new(inner_ty),
+                    }
+                }
+            }
             SemaTy::RawPtr { mutable, inner } => MirTy::RawPtr {
                 mutable: *mutable,
                 inner: Box::new(self.mir_ty_template(*inner)),
@@ -926,6 +1044,11 @@ impl<'g> Lowerer<'g> {
                     .collect(),
                 Box::new(self.mir_ty_template(*ret)),
             ),
+            SemaTy::Dyn(trait_id, args) => MirTy::Dyn {
+                trait_id: *trait_id,
+                name: self.checker.trait_name(*trait_id).to_string(),
+                args: args.iter().map(|arg| self.mir_ty_template(*arg)).collect(),
+            },
         }
     }
 
@@ -963,10 +1086,17 @@ impl<'g> Lowerer<'g> {
             }
             SemaTy::Array(elem, count) => MirTy::Array(Box::new(self.mir_ty_clone(*elem)), *count),
             SemaTy::Slice(elem) => MirTy::Slice(Box::new(self.mir_ty_clone(*elem))),
-            SemaTy::Ref { mutable, inner } => MirTy::Ref {
-                mutable: *mutable,
-                inner: Box::new(self.mir_ty_clone(*inner)),
-            },
+            SemaTy::Ref { mutable, inner } => {
+                let inner_ty = self.mir_ty_clone(*inner);
+                if matches!(inner_ty, MirTy::Dyn { .. }) {
+                    inner_ty
+                } else {
+                    MirTy::Ref {
+                        mutable: *mutable,
+                        inner: Box::new(inner_ty),
+                    }
+                }
+            }
             SemaTy::RawPtr { mutable, inner } => MirTy::RawPtr {
                 mutable: *mutable,
                 inner: Box::new(self.mir_ty_clone(*inner)),
@@ -983,6 +1113,11 @@ impl<'g> Lowerer<'g> {
                     .collect(),
                 Box::new(self.mir_ty_clone(*ret)),
             ),
+            SemaTy::Dyn(trait_id, args) => MirTy::Dyn {
+                trait_id: *trait_id,
+                name: self.checker.trait_name(*trait_id).to_string(),
+                args: args.iter().map(|arg| self.mir_ty_clone(*arg)).collect(),
+            },
             // Handled by the subst lookup above.
             SemaTy::Param(_) => MirTy::Error,
         }
@@ -2127,6 +2262,25 @@ impl<'g> Lowerer<'g> {
             let ty_id = self.checker.resolve_ty(module, rhs_node, false);
             self.checker.current_module = self.graph.root;
             let ty = self.mir_ty(ty_id);
+            // Unsizing cast to `dyn`: build the fat pointer (data + vtable).
+            let target_is_dyn = matches!(ty, MirTy::Dyn { .. });
+            if target_is_dyn {
+                let MirTy::Dyn { trait_id, .. } = &ty else {
+                    unreachable!()
+                };
+                let trait_id = *trait_id;
+                let from_ty = builder.local_ty(from);
+                let concrete = from_ty.deref_ref().clone();
+                let vtable = self.vtable_for(trait_id, &concrete);
+                return builder.assign_new(
+                    ty.clone(),
+                    Rvalue::DynCast {
+                        operand: from,
+                        vtable,
+                    },
+                    span,
+                );
+            }
             return builder.assign_new(ty.clone(), Rvalue::Cast { operand: from, ty }, span);
         }
 
@@ -2828,6 +2982,24 @@ impl<'g> Lowerer<'g> {
                 });
             return builder.assign_new(MirTy::Int, Rvalue::Len(place), span);
         }
+        // Trait-object receiver: indirect call through the vtable.
+        if let MirTy::Dyn {
+            trait_id,
+            args: dyn_args,
+            ..
+        } = recv_ty.deref_ref().clone()
+        {
+            return self.lower_dyn_call(
+                module,
+                builder,
+                recv_node,
+                &field_name,
+                trait_id,
+                &dyn_args,
+                args,
+                span,
+            );
+        }
         let Some((adt, _)) = recv_ty.deref_ref().adt() else {
             for arg in args {
                 self.lower_expr(module, builder, *arg, None);
@@ -2948,6 +3120,64 @@ impl<'g> Lowerer<'g> {
             ),
             None => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
         }
+    }
+
+    /// Lower a method call on a `dyn` receiver to a vtable call. The slot
+    /// is the method's position in `Checker::dyn_slots` for the trait.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_dyn_call(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        recv_node: NodeId,
+        field_name: &str,
+        trait_id: TraitId,
+        dyn_args: &[MirTy],
+        args: &[NodeId],
+        span: Span,
+    ) -> LocalId {
+        let Some(decl_id) = self.checker.trait_method_in_chain(trait_id, field_name) else {
+            for arg in args {
+                self.lower_expr(module, builder, *arg, None);
+            }
+            return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
+        };
+        let slot = self
+            .checker
+            .dyn_slots(trait_id)
+            .iter()
+            .position(|candidate| *candidate == decl_id)
+            .map(|position| position as u32);
+        let Some(slot) = slot else {
+            for arg in args {
+                self.lower_expr(module, builder, *arg, None);
+            }
+            return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
+        };
+        let sig = self.checker.fns[decl_id].sig.clone();
+        // Trait-scope substitution seed: index 0 is `Self` (unknown here —
+        // the concrete type lives behind the vtable), 1.. are trait args.
+        let mut seed: Vec<MirTy> = vec![MirTy::Error];
+        seed.extend(dyn_args.iter().cloned());
+        let param_tys: Vec<MirTy> = sig
+            .params
+            .iter()
+            .filter(|param| param.kind == zyl_sema::check::ParamKind::Normal)
+            .map(|param| self.mir_ty_template(param.ty).substitute(&seed))
+            .collect();
+        let ret_ty = self.mir_ty_template(sig.ret).substitute(&seed);
+        let recv_local = self.lower_expr(module, builder, recv_node, None);
+        let arg_locals = lower_arg_locals(self, module, builder, args, &param_tys);
+        builder.assign_new(
+            ret_ty.clone(),
+            Rvalue::CallDyn {
+                recv: recv_local,
+                slot,
+                args: arg_locals,
+                ty: ret_ty,
+            },
+            span,
+        )
     }
 
     /// Instantiate an ADT's type arguments from an expected type and from

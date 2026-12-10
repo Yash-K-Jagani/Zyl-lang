@@ -139,7 +139,7 @@ fn corpus_inputs() -> Vec<(String, String)> {
 #[test]
 fn every_corpus_file_is_lossless_even_when_malformed() {
     let inputs = corpus_inputs();
-    assert_eq!(inputs.len(), 33);
+    assert_eq!(inputs.len(), 32);
     for (name, source) in inputs {
         let (tokens, _) = lex(&source, FileId(0));
         let tree = Tree::flat(tokens);
