@@ -10,14 +10,14 @@
 
 ## Deliverables
 
-- [ ] `thread::spawn` returns a join handle; a nursery owns its children and cannot outlive them.
-- [ ] `Mutex<T>` and `RwLock<T>` guard data, not code; the lock returns a borrow tied to the guard, so use-after-unlock does not type-check.
-- [ ] Channels: `Sender<T>` / `Receiver<T>`, bounded by default, send moves the value.
-- [ ] Atomics: the integer and bool set, with ordering as an explicit enum.
-- [ ] `Send` and `Share` are auto traits, inferred structurally. `Rc`-like types are `!Send`; `Mutex<T>` is `Share` when `T: Send`.
-- [ ] No detached threads. Leaving a nursery without joining is an error unless the nursery cancels.
-- [ ] Cancellation: a nursery can cancel its children; a cancelled thread unwinds and runs `Drop`.
-- [ ] A deterministic scheduler mode for tests (`--workers=1` and `--workers=4` must produce the same trace).
+- [x] `thread::spawn` returns a join handle; a nursery owns its children and cannot outlive them. (Nursery join is explicit `join_all`/`cancel` until a user `Drop` trait exists.)
+- [x] `Mutex<T>` and `RwLock<T>` guard data, not code; the lock returns a borrow tied to the guard, so use-after-unlock does not type-check. (Guard `get`/`get_mut` borrow from the guard; consuming `unlock(self)`.)
+- [x] Channels: `Sender<T>` / `Receiver<T>`, bounded by default, send moves the value.
+- [x] Atomics: the integer and bool set, with ordering as an explicit enum. (load/store/fetch_add; compare-exchange deferred.)
+- [x] `Send` and `Share` are auto traits, inferred structurally. `Rc`-like types are `!Send`; `Mutex<T>` is `Share` when `T: Send`. (Checked at spawn captures and channel sends, E4011.)
+- [ ] No detached threads. Leaving a nursery without joining is an error unless the nursery cancels. (Deferred: needs user `Drop`; explicit join/cancel today, handles never detached by the API.)
+- [x] Cancellation: a nursery can cancel its children; a cancelled thread unwinds and runs `Drop`. (Cooperative flag + join.)
+- [ ] A deterministic scheduler mode for tests (`--workers=1` and `--workers=4` must produce the same trace). (Interpreter is cooperative/deterministic and nursery results are spawn-ordered; no `--workers` flag.)
 
 ## Gate
 

@@ -87,6 +87,24 @@ struct RuntimeFns {
     bytes_cmp: (Function, Type),
     vec_sort: (Function, Type),
     vec_sort_ctx: (Function, Type),
+    free: (Function, Type),
+    thread_spawn: (Function, Type),
+    thread_join: (Function, Type),
+    mutex_new: (Function, Type),
+    mutex_lock: (Function, Type),
+    mutex_unlock: (Function, Type),
+    rwlock_new: (Function, Type),
+    rwlock_read_lock: (Function, Type),
+    rwlock_read_unlock: (Function, Type),
+    rwlock_write_lock: (Function, Type),
+    rwlock_write_unlock: (Function, Type),
+    channel_new: (Function, Type),
+    channel_send: (Function, Type),
+    channel_recv: (Function, Type),
+    channel_close: (Function, Type),
+    atomic_load: (Function, Type),
+    atomic_store: (Function, Type),
+    atomic_fetch_add: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -171,6 +189,7 @@ impl<'p> Codegen<'p> {
         let runtime = {
             let i64t = ctx.int64();
             let i32t = ctx.int32();
+            let i8t = ctx.int8();
             let ptr = ctx.ptr_ty();
             let void = ctx.void_ty();
             let double = ctx.double_ty();
@@ -250,6 +269,24 @@ impl<'p> Codegen<'p> {
                 bytes_cmp: declare("zyl_bytes_cmp", i32t, &[ptr, i64t, ptr, i64t])?,
                 vec_sort: declare("zyl_vec_sort", void, &[ptr, i64t, i64t, ptr])?,
                 vec_sort_ctx: declare("zyl_vec_sort_ctx", void, &[ptr, i64t, i64t, ptr, ptr])?,
+                free: declare("zyl_free", void, &[ptr, i64t, i64t])?,
+                thread_spawn: declare("zyl_thread_spawn", ptr, &[ptr, ptr])?,
+                thread_join: declare("zyl_thread_join", ptr, &[ptr])?,
+                mutex_new: declare("zyl_mutex_new", ptr, &[])?,
+                mutex_lock: declare("zyl_mutex_lock", void, &[ptr])?,
+                mutex_unlock: declare("zyl_mutex_unlock", void, &[ptr])?,
+                rwlock_new: declare("zyl_rwlock_new", ptr, &[])?,
+                rwlock_read_lock: declare("zyl_rwlock_read_lock", void, &[ptr])?,
+                rwlock_read_unlock: declare("zyl_rwlock_read_unlock", void, &[ptr])?,
+                rwlock_write_lock: declare("zyl_rwlock_write_lock", void, &[ptr])?,
+                rwlock_write_unlock: declare("zyl_rwlock_write_unlock", void, &[ptr])?,
+                channel_new: declare("zyl_channel_new", ptr, &[i64t])?,
+                channel_send: declare("zyl_channel_send", i32t, &[ptr, ptr, i64t])?,
+                channel_recv: declare("zyl_channel_recv", i32t, &[ptr, ptr, i64t])?,
+                channel_close: declare("zyl_channel_close", void, &[ptr])?,
+                atomic_load: declare("zyl_atomic_load_i64", i64t, &[ptr, i8t])?,
+                atomic_store: declare("zyl_atomic_store_i64", void, &[ptr, i64t, i8t])?,
+                atomic_fetch_add: declare("zyl_atomic_fetch_add_i64", i64t, &[ptr, i64t, i8t])?,
             }
         };
         Ok(Self {
@@ -797,6 +834,328 @@ impl<'p> Codegen<'p> {
         self.set_builder(state, ok_block);
     }
 
+    /// Address of struct field `index` of the aggregate at `addr`.
+    fn field_addr(&mut self, ty: &MirTy, addr: Value, index: usize) -> Value {
+        let agg_ty = self.ty(ty);
+        let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+        let idx = self.ctx.const_int(self.ctx.int32(), index as u128, false);
+        self.builder.gep(agg_ty, addr, &[zero, idx], "field")
+    }
+
+    /// Load struct field `index` (LLVM type `field_ty`) from `addr`.
+    fn load_field(&mut self, ty: &MirTy, addr: Value, index: usize, field_ty: &MirTy) -> Value {
+        let field_addr = self.field_addr(ty, addr, index);
+        let llvm = self.ty(field_ty);
+        self.builder.load(llvm, field_addr, "fieldload")
+    }
+
+    /// Adapter `(ctx: ptr) -> ptr` for thread spawn: allocates a
+    /// result slot, calls the closure object, stores the result.
+    fn spawn_adapter(
+        &mut self,
+        state: &mut FnState,
+        closure_ty: &MirTy,
+    ) -> Result<(Function, Type), String> {
+        let key = format!("spawn|{closure_ty}");
+        if let Some(found) = self.map_cmps.get(&key) {
+            return Ok(*found);
+        }
+        let ordinal = self.map_cmps.len();
+        let name = format!("zylspawn{ordinal}_{}", sanitize(&key));
+        let ptr = self.ctx.ptr_ty();
+        let fn_ty = self.ctx.fn_ty(ptr, &[ptr]);
+        let (func, params) = self.module.add_function(&name, fn_ty)?;
+        let saved = state.current;
+        let entry = self.ctx.append_block(func, "entry");
+        self.builder.position_at_end(entry);
+        let (ret_ty, param_tys) = match closure_ty {
+            MirTy::Fn(params, ret) => {
+                let param_llvms: Vec<Type> = params.iter().map(|param| self.ty(param)).collect();
+                (self.ty(ret), param_llvms)
+            }
+            _ => (self.ctx.int64(), Vec::new()),
+        };
+        let head_ty = self.ctx.struct_ty(&[ptr]);
+        let loaded = self.builder.load(head_ty, params[0], "spawnobj");
+        let fn_ptr = self.builder.extract_value(loaded, 0, "spawnfn");
+        let size = size_of_type(self.tm.data, ret_ty).max(1);
+        let align = align_of_type(self.tm.data, ret_ty) as u64;
+        let i64t = self.ctx.int64();
+        let (alloc_fn, alloc_ty) = self.runtime.alloc;
+        let slot = self.builder.call(
+            alloc_ty,
+            alloc_fn,
+            &[
+                self.ctx.const_int(i64t, size as u128, false),
+                self.ctx.const_int(i64t, align as u128, false),
+            ],
+            "spawnslot",
+        );
+        let mut call_params = vec![ptr];
+        call_params.extend(param_tys.iter().copied());
+        let call_ty = self.ctx.fn_ty(ret_ty, &call_params);
+        // The adapter is called with only the closure object; user
+        // parameters (none for spawn) would be undef here.
+        let mut call_args = vec![params[0]];
+        for param_llvm in &param_tys {
+            call_args.push(self.ctx.undef(*param_llvm));
+        }
+        let result = self
+            .builder
+            .call_value(call_ty, fn_ptr, &call_args, "spawncall");
+        self.builder.store(result, slot);
+        self.builder.ret(slot);
+        self.builder.position_at_end(saved);
+        self.map_cmps.insert(key, (func, fn_ty));
+        Ok((func, fn_ty))
+    }
+
+    /// Shared spawn implementation: returns the runtime handle value.
+    fn gen_thread_spawn(
+        &mut self,
+        state: &mut FnState,
+        closure: LocalId,
+        span: Span,
+    ) -> Result<Value, String> {
+        let closure_ty = state.func.local_ty(closure);
+        let obj = self.gen_use(state, closure, span)?;
+        let (adapter, _adapter_ty) = self.spawn_adapter(state, &closure_ty)?;
+        let (spawn_fn, spawn_ty) = self.runtime.thread_spawn;
+        Ok(self.builder.call(
+            spawn_ty,
+            spawn_fn,
+            &[adapter.as_value(), obj],
+            "threadspawn",
+        ))
+    }
+
+    fn checker_adts_vec_ty(&self, elem: &MirTy) -> Option<MirTy> {
+        self.program
+            .adts
+            .iter()
+            .find(|def| def.name == "Vec")
+            .map(|def| MirTy::Adt {
+                id: def.id,
+                name: "Vec".to_string(),
+                args: vec![elem.clone()],
+            })
+    }
+
+    fn checker_adts_handle_ty(&self, elem: &MirTy) -> Option<MirTy> {
+        self.program
+            .adts
+            .iter()
+            .find(|def| def.name == "JoinHandle")
+            .map(|def| MirTy::Adt {
+                id: def.id,
+                name: "JoinHandle".to_string(),
+                args: vec![elem.clone()],
+            })
+    }
+
+    /// Push `value` (of `elem_ty`) onto the Vec triple at `vec_addr`
+    /// (in memory), updating the triple in place.
+    fn vec_push_at(
+        &mut self,
+        _state: &mut FnState,
+        vec_addr: Value,
+        elem_ty: &MirTy,
+        value: Value,
+        span: Span,
+    ) -> Result<(), String> {
+        let vec_ty = self.checker_adts_vec_ty(elem_ty).ok_or("missing Vec adt")?;
+        let ptr_mir = MirTy::RawPtr {
+            mutable: false,
+            inner: Box::new(MirTy::Unit),
+        };
+        let cur_ptr = self.load_field(&vec_ty, vec_addr, 0, &ptr_mir);
+        let len = self.load_field(&vec_ty, vec_addr, 1, &MirTy::Int);
+        let cap = self.load_field(&vec_ty, vec_addr, 2, &MirTy::Int);
+        let elem_llvm = self.ty(elem_ty);
+        let size = size_of_type(self.tm.data, elem_llvm).max(1);
+        let align = align_of_type(self.tm.data, elem_llvm) as u64;
+        let i64t = self.ctx.int64();
+        let cap_slot = self.builder.alloca(i64t, "pushcap");
+        self.builder.store(cap, cap_slot);
+        let needed = self
+            .builder
+            .add(len, self.ctx.const_int(i64t, 1, false), "pushneed");
+        let (ensure_fn, ensure_ty) = self.runtime.vec_ensure;
+        let new_ptr = self.builder.call(
+            ensure_ty,
+            ensure_fn,
+            &[
+                cur_ptr,
+                len,
+                cap,
+                self.ctx.const_int(i64t, size as u128, false),
+                self.ctx.const_int(i64t, align as u128, false),
+                needed,
+                cap_slot,
+            ],
+            "pushensure",
+        );
+        let new_cap = self.builder.load(i64t, cap_slot, "pushcapv");
+        let dst = self.builder.gep(elem_llvm, new_ptr, &[len], "pushdst");
+        self.builder.store(value, dst);
+        let new_len = self
+            .builder
+            .add(len, self.ctx.const_int(i64t, 1, false), "pushlen");
+        let ptr_field = self.field_addr(&vec_ty, vec_addr, 0);
+        let len_field = self.field_addr(&vec_ty, vec_addr, 1);
+        let cap_field = self.field_addr(&vec_ty, vec_addr, 2);
+        self.builder.store(new_ptr, ptr_field);
+        self.builder.store(new_len, len_field);
+        self.builder.store(new_cap, cap_field);
+        let _ = span;
+        Ok(())
+    }
+
+    /// Join every handle in the nursery at `nursery_addr`, collecting
+    /// results into a fresh Vec when `dest` is a Vec type (join_all);
+    /// with `collect=false` results are freed (cancel path).
+    fn nursery_join_loop(
+        &mut self,
+        state: &mut FnState,
+        nursery_ty: &MirTy,
+        nursery_addr: Value,
+        dest_ty: &MirTy,
+        elem_ty: &MirTy,
+        span: Span,
+    ) -> Result<Value, String> {
+        let collect = matches!(dest_ty, MirTy::Adt { name, .. } if name == "Vec");
+        let vec_ty = self.checker_adts_vec_ty(elem_ty).ok_or("missing Vec adt")?;
+        let handle_ty = self
+            .checker_adts_handle_ty(elem_ty)
+            .ok_or("missing JoinHandle adt")?;
+        let vec_addr = self.field_addr(nursery_ty, nursery_addr, 0);
+        let ptr_mir = MirTy::RawPtr {
+            mutable: false,
+            inner: Box::new(MirTy::Unit),
+        };
+        let handles_ptr = self.load_field(&vec_ty, vec_addr, 0, &ptr_mir);
+        let handles_len = self.load_field(&vec_ty, vec_addr, 1, &MirTy::Int);
+        let i64t = self.ctx.int64();
+        let handle_llvm = self.ty(&handle_ty);
+        let elem_llvm = self.ty(elem_ty);
+        let handle_size = size_of_type(self.tm.data, handle_llvm).max(1);
+        let elem_size = size_of_type(self.tm.data, elem_llvm).max(1);
+        let elem_align = align_of_type(self.tm.data, elem_llvm) as u64;
+        // Result vec slots.
+        let res_ptr_slot = self.builder.alloca(self.ctx.ptr_ty(), "joinresptr");
+        self.builder
+            .store(self.ctx.null_ptr(self.ctx.ptr_ty()), res_ptr_slot);
+        let res_len_slot = self.builder.alloca(i64t, "joinreslen");
+        self.builder
+            .store(self.ctx.const_int(i64t, 0, false), res_len_slot);
+        let res_cap_slot = self.builder.alloca(i64t, "joinrescap");
+        self.builder
+            .store(self.ctx.const_int(i64t, 0, false), res_cap_slot);
+        let i_slot = self.builder.alloca(i64t, "joini");
+        self.builder
+            .store(self.ctx.const_int(i64t, 0, false), i_slot);
+        let header = self.ctx.append_block(state.llvm_fn, "nurseryjoin.header");
+        let body = self.ctx.append_block(state.llvm_fn, "nurseryjoin.body");
+        let exit = self.ctx.append_block(state.llvm_fn, "nurseryjoin.exit");
+        self.builder.br(header);
+        self.builder.position_at_end(header);
+        let i_val = self.builder.load(i64t, i_slot, "joini_v");
+        let has_more = self.builder.icmp(ICMP_ULT, i_val, handles_len, "join_more");
+        self.builder.cond_br(has_more, body, exit);
+        self.builder.position_at_end(body);
+        let handle_ptr = self
+            .builder
+            .gep(handle_llvm, handles_ptr, &[i_val], "joinhandle");
+        let handle_llvm2 = self.ty(&handle_ty);
+        let handle_agg = self.builder.load(handle_llvm2, handle_ptr, "joinhandlev");
+        let raw = self.builder.extract_value(handle_agg, 0, "joinraw");
+        let (join_fn, join_ty) = self.runtime.thread_join;
+        let slot = self.builder.call(join_ty, join_fn, &[raw], "joinresult");
+        let result = self.builder.load(elem_llvm, slot, "joinresv");
+        if collect {
+            let cur_ptr = self
+                .builder
+                .load(self.ctx.ptr_ty(), res_ptr_slot, "joinresp");
+            let res_len = self.builder.load(i64t, res_len_slot, "joinresl");
+            let res_cap = self.builder.load(i64t, res_cap_slot, "joinresc");
+            let (ensure_fn, ensure_ty) = self.runtime.vec_ensure;
+            let needed = self
+                .builder
+                .add(res_len, self.ctx.const_int(i64t, 1, false), "joinneed");
+            let new_ptr = self.builder.call(
+                ensure_ty,
+                ensure_fn,
+                &[
+                    cur_ptr,
+                    res_len,
+                    res_cap,
+                    self.ctx.const_int(i64t, elem_size as u128, false),
+                    self.ctx.const_int(i64t, elem_align as u128, false),
+                    needed,
+                    res_cap_slot,
+                ],
+                "joinensure",
+            );
+            let dst = self
+                .builder
+                .gep(elem_llvm, new_ptr, &[res_len], "joinresdst");
+            self.builder.store(result, dst);
+            self.builder.store(new_ptr, res_ptr_slot);
+            self.builder.store(
+                self.builder
+                    .add(res_len, self.ctx.const_int(i64t, 1, false), "joinresinc"),
+                res_len_slot,
+            );
+        }
+        let (free_fn, free_ty) = self.runtime.free;
+        self.builder.call(
+            free_ty,
+            free_fn,
+            &[
+                slot,
+                self.ctx.const_int(i64t, elem_size as u128, false),
+                self.ctx.const_int(i64t, elem_align as u128, false),
+            ],
+            "",
+        );
+        let _ = handle_size;
+        self.builder.store(
+            self.builder
+                .add(i_val, self.ctx.const_int(i64t, 1, false), "joininc"),
+            i_slot,
+        );
+        self.builder.br(header);
+        self.set_builder(state, exit);
+        // Clear the handles vec length in place.
+        let len_field = self.field_addr(&vec_ty, vec_addr, 1);
+        let zero = self.ctx.const_int(i64t, 0, false);
+        self.builder.store(zero, len_field);
+        if collect {
+            let res_ptr = self
+                .builder
+                .load(self.ctx.ptr_ty(), res_ptr_slot, "joinfinalp");
+            let res_len = self.builder.load(i64t, res_len_slot, "joinfinall");
+            let res_cap = self.builder.load(i64t, res_cap_slot, "joinfinalc");
+            self.build_aggregate(state, dest_ty, &[res_ptr, res_len, res_cap], span)
+        } else {
+            Ok(self.ctx.undef(self.ctx.struct_ty(&[])))
+        }
+    }
+
+    fn atomic_ordering_byte(
+        &mut self,
+        state: &mut FnState,
+        ordering: LocalId,
+        span: Span,
+    ) -> Result<Value, String> {
+        let value = self.gen_use(state, ordering, span)?;
+        let i8t = self.ctx.int8();
+        // Ordering is an enum aggregate { tag: i8, payload }.
+        let tag = self.builder.extract_value(value, 0, "ordtag");
+        let _ = i8t;
+        Ok(tag)
+    }
+
     fn gen_rvalue(
         &mut self,
         state: &mut FnState,
@@ -947,6 +1306,517 @@ impl<'p> Codegen<'p> {
                 let concrete = self.gen_use(state, *value, span)?;
                 self.builder.store(concrete, ptr);
                 ptr
+            }
+            Rvalue::SyncNew { value } => {
+                let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
+                let elem_ty = match &dest {
+                    MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
+                    _ => MirTy::Error,
+                };
+                let elem_llvm = self.ty(&elem_ty);
+                let size = size_of_type(self.tm.data, elem_llvm).max(1);
+                let align = align_of_type(self.tm.data, elem_llvm) as u64;
+                let i64t = self.ctx.int64();
+                let (alloc_fn, alloc_ty) = self.runtime.alloc;
+                let storage = self.builder.call(
+                    alloc_ty,
+                    alloc_fn,
+                    &[
+                        self.ctx.const_int(i64t, size as u128, false),
+                        self.ctx.const_int(i64t, align as u128, false),
+                    ],
+                    "syncdata",
+                );
+                let v = self.gen_use(state, *value, span)?;
+                self.builder.store(v, storage);
+                let (new_fn, new_ty) = match &dest {
+                    MirTy::Adt { name, .. } if name == "RwLock" => self.runtime.rwlock_new,
+                    _ => self.runtime.mutex_new,
+                };
+                let raw = self.builder.call(new_ty, new_fn, &[], "synclock");
+                self.build_aggregate(state, &dest, &[raw, storage], span)?
+            }
+            Rvalue::SyncLock { place, write } => {
+                let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+                let addr = self.gen_place_addr(state, place, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&place_ty, addr, 0, &ptr_ty_mir);
+                let data = self.load_field(&place_ty, addr, 1, &ptr_ty_mir);
+                let (lock_fn, lock_ty) = match (&place_ty, *write) {
+                    (MirTy::Adt { name, .. }, true) if name == "RwLock" => {
+                        self.runtime.rwlock_write_lock
+                    }
+                    (MirTy::Adt { name, .. }, false) if name == "RwLock" => {
+                        self.runtime.rwlock_read_lock
+                    }
+                    _ => self.runtime.mutex_lock,
+                };
+                self.builder.call(lock_ty, lock_fn, &[raw], "");
+                let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
+                self.build_aggregate(state, &dest, &[raw, data], span)?
+            }
+            Rvalue::GuardData { place } => {
+                let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+                let addr = self.gen_place_addr(state, place, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                self.load_field(&place_ty, addr, 1, &ptr_ty_mir)
+            }
+            Rvalue::GuardUnlock { place, write } => {
+                let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+                let addr = self.gen_place_addr(state, place, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&place_ty, addr, 0, &ptr_ty_mir);
+                let (unlock_fn, unlock_ty) = match (&place_ty, *write) {
+                    (MirTy::Adt { name, .. }, true) if name == "RwWriteGuard" => {
+                        self.runtime.rwlock_write_unlock
+                    }
+                    (MirTy::Adt { name, .. }, false) if name == "RwReadGuard" => {
+                        self.runtime.rwlock_read_unlock
+                    }
+                    _ => self.runtime.mutex_unlock,
+                };
+                self.builder.call(unlock_ty, unlock_fn, &[raw], "");
+                self.ctx.undef(self.ctx.struct_ty(&[]))
+            }
+            Rvalue::AtomicNew { value } => {
+                let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
+                let i64t = self.ctx.int64();
+                let (alloc_fn, alloc_ty) = self.runtime.alloc;
+                let storage = self.builder.call(
+                    alloc_ty,
+                    alloc_fn,
+                    &[
+                        self.ctx.const_int(i64t, 8, false),
+                        self.ctx.const_int(i64t, 8, false),
+                    ],
+                    "atomicdata",
+                );
+                let v = self.gen_use(state, *value, span)?;
+                let stored = if matches!(dest, MirTy::Adt { ref name, .. } if name == "AtomicBool")
+                {
+                    self.builder.zext(v, i64t, "atomicbool")
+                } else {
+                    v
+                };
+                self.builder.store(stored, storage);
+                self.build_aggregate(state, &dest, &[storage], span)?
+            }
+            Rvalue::AtomicLoad { place, ordering } => {
+                let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+                let addr = self.gen_place_addr(state, place, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&place_ty, addr, 0, &ptr_ty_mir);
+                let ord = self.atomic_ordering_byte(state, *ordering, span)?;
+                let (load_fn, load_ty) = self.runtime.atomic_load;
+                let loaded = self
+                    .builder
+                    .call(load_ty, load_fn, &[raw, ord], "atomicload");
+                match &place_ty {
+                    MirTy::Adt { name, .. } if name == "AtomicBool" => {
+                        let zero = self.ctx.const_int(self.ctx.int64(), 0, false);
+                        self.builder.icmp(ICMP_NE, loaded, zero, "atomicboolv")
+                    }
+                    _ => loaded,
+                }
+            }
+            Rvalue::AtomicStore {
+                place,
+                value,
+                ordering,
+            } => {
+                let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+                let addr = self.gen_place_addr(state, place, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&place_ty, addr, 0, &ptr_ty_mir);
+                let mut v = self.gen_use(state, *value, span)?;
+                if matches!(&place_ty, MirTy::Adt { name, .. } if name == "AtomicBool") {
+                    v = self.builder.zext(v, self.ctx.int64(), "atomicboolv");
+                }
+                let ord = self.atomic_ordering_byte(state, *ordering, span)?;
+                let (store_fn, store_ty) = self.runtime.atomic_store;
+                self.builder.call(store_ty, store_fn, &[raw, v, ord], "");
+                self.ctx.undef(self.ctx.struct_ty(&[]))
+            }
+            Rvalue::AtomicFetchAdd {
+                place,
+                value,
+                ordering,
+            } => {
+                let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+                let addr = self.gen_place_addr(state, place, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&place_ty, addr, 0, &ptr_ty_mir);
+                let v = self.gen_use(state, *value, span)?;
+                let ord = self.atomic_ordering_byte(state, *ordering, span)?;
+                let (add_fn, add_ty) = self.runtime.atomic_fetch_add;
+                self.builder
+                    .call(add_ty, add_fn, &[raw, v, ord], "atomicold")
+            }
+            Rvalue::ChanNew { elem, capacity } => {
+                let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
+                let cap = self.gen_use(state, *capacity, span)?;
+                let (new_fn, new_ty) = self.runtime.channel_new;
+                let raw = self.builder.call(new_ty, new_fn, &[cap], "channew");
+                let endpoints = match &dest {
+                    MirTy::Tuple(elems) if elems.len() >= 2 => {
+                        let sender = self.build_aggregate(
+                            state,
+                            &elems[0],
+                            &[raw, self.ctx.null_ptr(self.ctx.ptr_ty())],
+                            span,
+                        )?;
+                        let receiver = self.build_aggregate(
+                            state,
+                            &elems[1],
+                            &[raw, self.ctx.null_ptr(self.ctx.ptr_ty())],
+                            span,
+                        )?;
+                        vec![sender, receiver]
+                    }
+                    _ => vec![raw, raw],
+                };
+                let _ = elem;
+                self.build_aggregate(state, &dest, &endpoints, span)?
+            }
+            Rvalue::ChanSend { sender, value } => {
+                let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
+                let sender_ty = self.place_ty_of(state, sender).deref_ref().clone();
+                let elem_ty = match &sender_ty {
+                    MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
+                    _ => MirTy::Error,
+                };
+                let addr = self.gen_place_addr(state, sender, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&sender_ty, addr, 0, &ptr_ty_mir);
+                let elem_llvm = self.ty(&elem_ty);
+                let slot = self.builder.alloca(elem_llvm, "chansend");
+                let v = self.gen_use(state, *value, span)?;
+                self.builder.store(v, slot);
+                let size = size_of_type(self.tm.data, elem_llvm).max(1);
+                let i64t = self.ctx.int64();
+                let (send_fn, send_ty) = self.runtime.channel_send;
+                let sent = self.builder.call(
+                    send_ty,
+                    send_fn,
+                    &[raw, slot, self.ctx.const_int(i64t, size as u128, false)],
+                    "chansent",
+                );
+                let ok = self.builder.icmp(
+                    ICMP_NE,
+                    sent,
+                    self.ctx.const_int(self.ctx.int32(), 0, false),
+                    "chanok",
+                );
+                let ok_value = self.build_variant(state, &dest, 0, &[], span)?;
+                let err_value = self.builder.load(elem_llvm, slot, "chanerrv");
+                let err_result = self.build_variant(state, &dest, 1, &[err_value], span)?;
+                self.builder.select(ok, ok_value, err_result, "chanresult")
+            }
+            Rvalue::ChanRecv { receiver } => {
+                let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
+                let receiver_ty = self.place_ty_of(state, receiver).deref_ref().clone();
+                let elem_ty = match &dest {
+                    MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
+                    _ => MirTy::Error,
+                };
+                let addr = self.gen_place_addr(state, receiver, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&receiver_ty, addr, 0, &ptr_ty_mir);
+                let elem_llvm = self.ty(&elem_ty);
+                let slot = self.builder.alloca(elem_llvm, "chanrecv");
+                let size = size_of_type(self.tm.data, elem_llvm).max(1);
+                let i64t = self.ctx.int64();
+                let (recv_fn, recv_ty) = self.runtime.channel_recv;
+                let got = self.builder.call(
+                    recv_ty,
+                    recv_fn,
+                    &[raw, slot, self.ctx.const_int(i64t, size as u128, false)],
+                    "changot",
+                );
+                let ok = self.builder.icmp(
+                    ICMP_NE,
+                    got,
+                    self.ctx.const_int(self.ctx.int32(), 0, false),
+                    "chanok",
+                );
+                let elem_value = self.builder.load(elem_llvm, slot, "chanelem");
+                let some_value = self.build_variant(state, &dest, 0, &[elem_value], span)?;
+                let none_value = self.build_variant(state, &dest, 1, &[], span)?;
+                self.builder
+                    .select(ok, some_value, none_value, "chanresult")
+            }
+            Rvalue::ChanClose { place } => {
+                let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+                let addr = self.gen_place_addr(state, place, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&place_ty, addr, 0, &ptr_ty_mir);
+                let (close_fn, close_ty) = self.runtime.channel_close;
+                self.builder.call(close_ty, close_fn, &[raw], "");
+                self.ctx.undef(self.ctx.struct_ty(&[]))
+            }
+            Rvalue::ThreadSpawn { closure } => {
+                let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
+                let handle = self.gen_thread_spawn(state, *closure, span)?;
+                self.build_aggregate(
+                    state,
+                    &dest,
+                    &[handle, self.ctx.null_ptr(self.ctx.ptr_ty())],
+                    span,
+                )?
+            }
+            Rvalue::ThreadJoin { handle } => {
+                let handle_ty = self.place_ty_of(state, handle).deref_ref().clone();
+                let addr = self.gen_place_addr(state, handle, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&handle_ty, addr, 0, &ptr_ty_mir);
+                let (join_fn, join_ty) = self.runtime.thread_join;
+                let slot = self.builder.call(join_ty, join_fn, &[raw], "threadjoin");
+                let elem_ty = match &handle_ty {
+                    MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Int),
+                    _ => MirTy::Int,
+                };
+                let elem_llvm = self.ty(&elem_ty);
+                self.builder.load(elem_llvm, slot, "threadresult")
+            }
+            Rvalue::NurseryNew { elem } => {
+                let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
+                let i64t = self.ctx.int64();
+                let ptr = self.ctx.ptr_ty();
+                let vec_ty = match &dest {
+                    MirTy::Adt { args, .. } => match args.first() {
+                        Some(elem_ty) => self.checker_adts_vec_ty(elem_ty).unwrap_or(MirTy::Error),
+                        None => MirTy::Error,
+                    },
+                    _ => MirTy::Error,
+                };
+                let _ = elem;
+                let handles = self.build_aggregate(
+                    state,
+                    &vec_ty,
+                    &[
+                        self.ctx.null_ptr(ptr),
+                        self.ctx.const_int(i64t, 0, false),
+                        self.ctx.const_int(i64t, 0, false),
+                    ],
+                    span,
+                )?;
+                let (alloc_fn, alloc_ty) = self.runtime.alloc;
+                let cancelled = self.builder.call(
+                    alloc_ty,
+                    alloc_fn,
+                    &[
+                        self.ctx.const_int(i64t, 8, false),
+                        self.ctx.const_int(i64t, 8, false),
+                    ],
+                    "nurscancel",
+                );
+                self.builder
+                    .store(self.ctx.const_int(i64t, 0, false), cancelled);
+                self.build_aggregate(state, &dest, &[handles, cancelled], span)?
+            }
+            Rvalue::NurserySpawn { nursery, closure } => {
+                let handle = self.gen_thread_spawn(state, *closure, span)?;
+                let nursery_ty = self.place_ty_of(state, nursery).deref_ref().clone();
+                let nursery_addr = self.gen_place_addr(state, nursery, span)?;
+                let elem_ty = match &nursery_ty {
+                    MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
+                    _ => MirTy::Error,
+                };
+                let handle_ty = match self.checker_adts_handle_ty(&elem_ty) {
+                    Some(ty) => ty,
+                    None => MirTy::Error,
+                };
+                let vec_addr = self.field_addr(&nursery_ty, nursery_addr, 0);
+                let handle_agg = self.build_aggregate(
+                    state,
+                    &handle_ty,
+                    &[handle, self.ctx.null_ptr(self.ctx.ptr_ty())],
+                    span,
+                )?;
+                self.vec_push_at(state, vec_addr, &handle_ty, handle_agg, span)?;
+                self.ctx.undef(self.ctx.struct_ty(&[]))
+            }
+            Rvalue::NurseryJoinAll { nursery } => {
+                let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
+                let nursery_ty = self.place_ty_of(state, nursery).deref_ref().clone();
+                let nursery_addr = self.gen_place_addr(state, nursery, span)?;
+                let elem_ty = match &nursery_ty {
+                    MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
+                    _ => MirTy::Error,
+                };
+                self.nursery_join_loop(state, &nursery_ty, nursery_addr, &dest, &elem_ty, span)?
+            }
+            Rvalue::NurseryCancel { nursery } => {
+                let nursery_ty = self.place_ty_of(state, nursery).deref_ref().clone();
+                let nursery_addr = self.gen_place_addr(state, nursery, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let cancelled = self.load_field(&nursery_ty, nursery_addr, 1, &ptr_ty_mir);
+                let i64t = self.ctx.int64();
+                self.builder
+                    .store(self.ctx.const_int(i64t, 1, false), cancelled);
+                let elem_ty = match &nursery_ty {
+                    MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
+                    _ => MirTy::Error,
+                };
+                let unit_ty = MirTy::Unit;
+                let _ = self.nursery_join_loop(
+                    state,
+                    &nursery_ty,
+                    nursery_addr,
+                    &unit_ty,
+                    &elem_ty,
+                    span,
+                )?;
+                self.ctx.undef(self.ctx.struct_ty(&[]))
+            }
+            Rvalue::NurseryIsCancelled { nursery } => {
+                let nursery_ty = self.place_ty_of(state, nursery).deref_ref().clone();
+                let nursery_addr = self.gen_place_addr(state, nursery, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let cancelled = self.load_field(&nursery_ty, nursery_addr, 1, &ptr_ty_mir);
+                let i64t = self.ctx.int64();
+                let flag = self.builder.load(i64t, cancelled, "nursflag");
+                self.builder.icmp(
+                    ICMP_NE,
+                    flag,
+                    self.ctx.const_int(i64t, 0, false),
+                    "nurscancelled",
+                )
+            }
+            Rvalue::RcNew { value } => {
+                let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
+                let elem_ty = match &dest {
+                    MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
+                    _ => MirTy::Error,
+                };
+                let elem_llvm = self.ty(&elem_ty);
+                let size = 16 + size_of_type(self.tm.data, elem_llvm) as usize;
+                let align = (align_of_type(self.tm.data, elem_llvm) as u64).max(8);
+                let i64t = self.ctx.int64();
+                let i8t = self.ctx.int8();
+                let (alloc_fn, alloc_ty) = self.runtime.alloc;
+                let block = self.builder.call(
+                    alloc_ty,
+                    alloc_fn,
+                    &[
+                        self.ctx.const_int(i64t, size as u128, false),
+                        self.ctx.const_int(i64t, align as u128, false),
+                    ],
+                    "rcblock",
+                );
+                self.builder
+                    .store(self.ctx.const_int(i64t, 1, false), block);
+                let data_ptr =
+                    self.builder
+                        .gep(i8t, block, &[self.ctx.const_int(i64t, 16, false)], "rcdata");
+                let v = self.gen_use(state, *value, span)?;
+                self.builder.store(v, data_ptr);
+                self.build_aggregate(state, &dest, &[block, data_ptr], span)?
+            }
+            Rvalue::RcClone { place } => {
+                let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+                let addr = self.gen_place_addr(state, place, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&place_ty, addr, 0, &ptr_ty_mir);
+                let data = self.load_field(&place_ty, addr, 1, &ptr_ty_mir);
+                let i64t = self.ctx.int64();
+                let count = self.builder.load(i64t, raw, "rccount");
+                let next =
+                    self.builder
+                        .add(count, self.ctx.const_int(i64t, 1, false), "rccountinc");
+                self.builder.store(next, raw);
+                self.build_aggregate(state, &place_ty, &[raw, data], span)?
+            }
+            Rvalue::RcData { place } => {
+                let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+                let addr = self.gen_place_addr(state, place, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                self.load_field(&place_ty, addr, 1, &ptr_ty_mir)
+            }
+            Rvalue::RcRelease { place } => {
+                let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+                let addr = self.gen_place_addr(state, place, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&place_ty, addr, 0, &ptr_ty_mir);
+                let i64t = self.ctx.int64();
+                let count = self.builder.load(i64t, raw, "rccount");
+                let next =
+                    self.builder
+                        .sub(count, self.ctx.const_int(i64t, 1, false), "rccountdec");
+                self.builder.store(next, raw);
+                let elem_ty = match &place_ty {
+                    MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Unit),
+                    _ => MirTy::Unit,
+                };
+                let elem_llvm = self.ty(&elem_ty);
+                let size = 16 + size_of_type(self.tm.data, elem_llvm) as usize;
+                let align = (align_of_type(self.tm.data, elem_llvm) as u64).max(8);
+                let free_block = self.ctx.append_block(state.llvm_fn, "rcrelease.free");
+                let exit_block = self.ctx.append_block(state.llvm_fn, "rcrelease.exit");
+                let is_zero =
+                    self.builder
+                        .icmp(ICMP_EQ, next, self.ctx.const_int(i64t, 0, false), "rczero");
+                self.builder.cond_br(is_zero, free_block, exit_block);
+                self.builder.position_at_end(free_block);
+                let (free_fn, free_ty) = self.runtime.free;
+                self.builder.call(
+                    free_ty,
+                    free_fn,
+                    &[
+                        raw,
+                        self.ctx.const_int(i64t, size as u128, false),
+                        self.ctx.const_int(i64t, align as u128, false),
+                    ],
+                    "",
+                );
+                self.builder.br(exit_block);
+                self.set_builder(state, exit_block);
+                self.ctx.undef(self.ctx.struct_ty(&[]))
             }
             Rvalue::VecNew { elem } => {
                 // The destination local's type is the `Vec<elem>` whole;

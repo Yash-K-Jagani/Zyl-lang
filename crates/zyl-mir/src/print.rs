@@ -969,6 +969,186 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Rvalue::StrFind { string, needle });
         }
+        if self.eat_ident("sync_new") {
+            self.expect_sym("(")?;
+            let value = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::SyncNew { value });
+        }
+        if self.eat_ident("sync_lock_read") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::SyncLock {
+                place,
+                write: false,
+            });
+        }
+        if self.eat_ident("sync_lock_write") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::SyncLock { place, write: true });
+        }
+        if self.eat_ident("guard_data") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::GuardData { place });
+        }
+        if self.eat_ident("guard_unlock_read") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::GuardUnlock {
+                place,
+                write: false,
+            });
+        }
+        if self.eat_ident("guard_unlock_write") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::GuardUnlock { place, write: true });
+        }
+        if self.eat_ident("atomic_new") {
+            self.expect_sym("(")?;
+            let value = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::AtomicNew { value });
+        }
+        if self.eat_ident("atomic_load") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(",")?;
+            let ordering = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::AtomicLoad { place, ordering });
+        }
+        if self.eat_ident("atomic_store") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(",")?;
+            let value = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let ordering = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::AtomicStore {
+                place,
+                value,
+                ordering,
+            });
+        }
+        if self.eat_ident("atomic_fetch_add") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(",")?;
+            let value = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let ordering = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::AtomicFetchAdd {
+                place,
+                value,
+                ordering,
+            });
+        }
+        if self.eat_ident("chan_new") {
+            self.expect_sym("(")?;
+            let elem = self.parse_ty()?;
+            self.expect_sym(",")?;
+            let capacity = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ChanNew { elem, capacity });
+        }
+        if self.eat_ident("chan_send") {
+            self.expect_sym("(")?;
+            let sender = self.parse_place()?;
+            self.expect_sym(",")?;
+            let value = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ChanSend { sender, value });
+        }
+        if self.eat_ident("chan_recv") {
+            self.expect_sym("(")?;
+            let receiver = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ChanRecv { receiver });
+        }
+        if self.eat_ident("chan_close") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ChanClose { place });
+        }
+        if self.eat_ident("thread_spawn") {
+            self.expect_sym("(")?;
+            let closure = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ThreadSpawn { closure });
+        }
+        if self.eat_ident("thread_join") {
+            self.expect_sym("(")?;
+            let handle = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ThreadJoin { handle });
+        }
+        if self.eat_ident("nursery_new") {
+            self.expect_sym("(")?;
+            let elem = self.parse_ty()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::NurseryNew { elem });
+        }
+        if self.eat_ident("nursery_spawn") {
+            self.expect_sym("(")?;
+            let nursery = self.parse_place()?;
+            self.expect_sym(",")?;
+            let closure = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::NurserySpawn { nursery, closure });
+        }
+        if self.eat_ident("nursery_join_all") {
+            self.expect_sym("(")?;
+            let nursery = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::NurseryJoinAll { nursery });
+        }
+        if self.eat_ident("nursery_cancel") {
+            self.expect_sym("(")?;
+            let nursery = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::NurseryCancel { nursery });
+        }
+        if self.eat_ident("nursery_is_cancelled") {
+            self.expect_sym("(")?;
+            let nursery = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::NurseryIsCancelled { nursery });
+        }
+        if self.eat_ident("rc_new") {
+            self.expect_sym("(")?;
+            let value = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::RcNew { value });
+        }
+        if self.eat_ident("rc_clone") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::RcClone { place });
+        }
+        if self.eat_ident("rc_data") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::RcData { place });
+        }
+        if self.eat_ident("rc_release") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::RcRelease { place });
+        }
         if self.eat_ident("vec_map") {
             self.expect_sym("(")?;
             let vec = self.parse_place()?;

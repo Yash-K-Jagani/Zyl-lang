@@ -20,5 +20,17 @@ pub fn sources() -> Vec<(Vec<String>, &'static str)> {
             vec!["std".to_string(), "mem".to_string()],
             include_str!("mem.zyl"),
         ),
+        (
+            vec!["std".to_string(), "sync".to_string()],
+            include_str!("sync.zyl"),
+        ),
+        (
+            vec!["std".to_string(), "thread".to_string()],
+            include_str!("thread.zyl"),
+        ),
+        (
+            vec!["std".to_string(), "rc".to_string()],
+            include_str!("rc.zyl"),
+        ),
     ]
 }

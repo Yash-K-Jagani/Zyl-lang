@@ -338,6 +338,108 @@ pub enum Rvalue {
         vec: Place,
         closure: LocalId,
     },
+    /// `Mutex::new(v)` / `RwLock::new(v)`: allocate storage + lock.
+    SyncNew {
+        value: LocalId,
+    },
+    /// `Mutex::lock(&self)`: acquire and produce the guard aggregate.
+    SyncLock {
+        place: Place,
+        write: bool,
+    },
+    /// `MutexGuard::get(&self)` / `get_mut`: the guarded `&T`/`&mut T`.
+    GuardData {
+        place: Place,
+    },
+    /// `MutexGuard::unlock(self)`: release the lock.
+    GuardUnlock {
+        place: Place,
+        write: bool,
+    },
+    /// `AtomicInt::new(v)` / `AtomicBool::new(v)`: allocate storage.
+    AtomicNew {
+        value: LocalId,
+    },
+    /// `AtomicInt::load(&self, ordering)`.
+    AtomicLoad {
+        place: Place,
+        ordering: LocalId,
+    },
+    /// `AtomicInt::store(&mut self, value, ordering)`.
+    AtomicStore {
+        place: Place,
+        value: LocalId,
+        ordering: LocalId,
+    },
+    /// `AtomicInt::fetch_add(&mut self, value, ordering)`.
+    AtomicFetchAdd {
+        place: Place,
+        value: LocalId,
+        ordering: LocalId,
+    },
+    /// `std::sync::channel(cap)`: `(Sender<T>, Receiver<T>)` pair.
+    ChanNew {
+        elem: MirTy,
+        capacity: LocalId,
+    },
+    /// `Sender::send(&self, v) -> Result<(), T>`.
+    ChanSend {
+        sender: Place,
+        value: LocalId,
+    },
+    /// `Receiver::recv(&self) -> Option<T>`.
+    ChanRecv {
+        receiver: Place,
+    },
+    /// `Sender::close` / `Receiver::close`.
+    ChanClose {
+        place: Place,
+    },
+    /// `std::thread::spawn(f)`: detached-into-handle thread.
+    ThreadSpawn {
+        closure: LocalId,
+    },
+    /// `JoinHandle::join(self)`: result value.
+    ThreadJoin {
+        handle: Place,
+    },
+    /// `Nursery::new()`.
+    NurseryNew {
+        elem: MirTy,
+    },
+    /// `Nursery::spawn(&mut self, f)`: spawn + register with nursery.
+    NurserySpawn {
+        nursery: Place,
+        closure: LocalId,
+    },
+    /// `Nursery::join_all(&mut self) -> Vec<R>`.
+    NurseryJoinAll {
+        nursery: Place,
+    },
+    /// `Nursery::cancel(&mut self)`: set the flag, then join all.
+    NurseryCancel {
+        nursery: Place,
+    },
+    /// `Nursery::is_cancelled(&self) -> bool`.
+    NurseryIsCancelled {
+        nursery: Place,
+    },
+    /// `Rc::new(v)`: allocate `[count | T]` block.
+    RcNew {
+        value: LocalId,
+    },
+    /// `Rc::clone(&self)`: increment the count.
+    RcClone {
+        place: Place,
+    },
+    /// `Rc::get(&self) -> &T`.
+    RcData {
+        place: Place,
+    },
+    /// `Rc::release(self)`: decrement; free at zero.
+    RcRelease {
+        place: Place,
+    },
     Call {
         callee: Callee,
         args: Vec<LocalId>,
@@ -540,6 +642,65 @@ impl fmt::Display for Rvalue {
             Rvalue::VecSortBy { vec, closure } => {
                 write!(f, "vec_sort_by({vec}, _{})", closure.0)
             }
+            Rvalue::SyncNew { value } => write!(f, "sync_new(_{})", value.0),
+            Rvalue::SyncLock { place, write } => {
+                write!(
+                    f,
+                    "sync_lock{}({place})",
+                    if *write { "_write" } else { "_read" }
+                )
+            }
+            Rvalue::GuardData { place } => write!(f, "guard_data({place})"),
+            Rvalue::GuardUnlock { place, write } => {
+                write!(
+                    f,
+                    "guard_unlock{}({place})",
+                    if *write { "_write" } else { "_read" }
+                )
+            }
+            Rvalue::AtomicNew { value } => write!(f, "atomic_new(_{})", value.0),
+            Rvalue::AtomicLoad { place, ordering } => {
+                write!(f, "atomic_load({place}, _{})", ordering.0)
+            }
+            Rvalue::AtomicStore {
+                place,
+                value,
+                ordering,
+            } => write!(f, "atomic_store({place}, _{}, _{})", value.0, ordering.0),
+            Rvalue::AtomicFetchAdd {
+                place,
+                value,
+                ordering,
+            } => write!(
+                f,
+                "atomic_fetch_add({place}, _{}, _{})",
+                value.0, ordering.0
+            ),
+            Rvalue::ChanNew { elem, capacity } => {
+                write!(f, "chan_new({elem}, _{})", capacity.0)
+            }
+            Rvalue::ChanSend { sender, value } => {
+                write!(f, "chan_send({sender}, _{})", value.0)
+            }
+            Rvalue::ChanRecv { receiver } => write!(f, "chan_recv({receiver})"),
+            Rvalue::ChanClose { place } => write!(f, "chan_close({place})"),
+            Rvalue::ThreadSpawn { closure } => {
+                write!(f, "thread_spawn(_{})", closure.0)
+            }
+            Rvalue::ThreadJoin { handle } => write!(f, "thread_join({handle})"),
+            Rvalue::NurseryNew { elem } => write!(f, "nursery_new({elem})"),
+            Rvalue::NurserySpawn { nursery, closure } => {
+                write!(f, "nursery_spawn({nursery}, _{})", closure.0)
+            }
+            Rvalue::NurseryJoinAll { nursery } => write!(f, "nursery_join_all({nursery})"),
+            Rvalue::NurseryCancel { nursery } => write!(f, "nursery_cancel({nursery})"),
+            Rvalue::NurseryIsCancelled { nursery } => {
+                write!(f, "nursery_is_cancelled({nursery})")
+            }
+            Rvalue::RcNew { value } => write!(f, "rc_new(_{})", value.0),
+            Rvalue::RcClone { place } => write!(f, "rc_clone({place})"),
+            Rvalue::RcData { place } => write!(f, "rc_data({place})"),
+            Rvalue::RcRelease { place } => write!(f, "rc_release({place})"),
             Rvalue::Call { callee, args, .. } => {
                 write!(f, "call {callee}(")?;
                 for (index, arg) in args.iter().enumerate() {

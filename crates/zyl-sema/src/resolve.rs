@@ -462,6 +462,9 @@ impl<'g> Checker<'g> {
             return false;
         };
         let node = match def {
+            // Compiler-synthesized intrinsics (std::thread::spawn) have
+            // no source node; they are public by construction.
+            ItemDef::Fn(id) if self.fns[id].intrinsic && self.fns[id].node.0 == 0 => return true,
             ItemDef::Fn(id) => Some(self.fns[id].node),
             ItemDef::Adt(id) => self.adts[id.0 as usize].node,
             ItemDef::Const(id) => Some(self.consts[id].node),

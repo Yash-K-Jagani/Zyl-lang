@@ -666,6 +666,30 @@ fn package_flow_new_add_lock_audit_and_drift() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn rc_capture_across_threads_is_e4011() {
+    let dir = tempdir();
+    let file = dir.join("race.zyl");
+    std::fs::write(
+        &file,
+        "fn main() -> () {\n    let rc = std::rc::Rc::new(41);\n    let h = std::thread::spawn(|| *rc.get());\n    print(h.join());\n}\n",
+    )
+    .unwrap();
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["check", "race.zyl"])
+        .output()
+        .expect("run check race");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("E4011"), "{stdout}");
+    assert!(
+        stdout.contains("cannot be sent between threads"),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn tempdir() -> PathBuf {
     let base = std::env::temp_dir().join(format!(
         "zyl-test-{}-{}",

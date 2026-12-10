@@ -1,0 +1,56 @@
+// Mutex, atomics, threads, nurseries, and channels.
+fn main() -> () {
+    let m = std::sync::Mutex::new(0);
+    let g = m.lock();
+    let r = g.get_mut();
+    *r = *g.get() + 41;
+    print(*g.get());
+    g.unlock();
+    let a = std::sync::AtomicInt::new(10);
+    print(a.fetch_add(5, std::sync::Ordering::SeqCst));
+    print(a.load(std::sync::Ordering::SeqCst));
+    let b = std::sync::AtomicBool::new(false);
+    b.store(true, std::sync::Ordering::Relaxed);
+    print(b.load(std::sync::Ordering::Relaxed));
+    let h = std::thread::spawn(|| 42);
+    print(h.join());
+    let mut n: std::thread::Nursery<int> = std::thread::Nursery::new();
+    n.spawn(|| 1);
+    n.spawn(|| 2);
+    let results = n.join_all();
+    print(results.len());
+    print(results[0] + results[1]);
+    let (tx, rx) = std::sync::channel::<int>(2);
+    match tx.send(7) {
+        Result::Ok(()) => print(1),
+        Result::Err(_) => print(0),
+    }
+    match rx.recv() {
+        Option::Some(v) => print(v),
+        Option::None => print(0),
+    }
+    print(n.is_cancelled());
+    n.cancel();
+    print(n.is_cancelled());
+    let rw = std::sync::RwLock::new(5);
+    let rg = rw.read();
+    print(*rg.get());
+    rg.unlock();
+    let wg = rw.write();
+    let wr = wg.get_mut();
+    *wr = *wr + 1;
+    print(*wg.get());
+    wg.unlock();
+    let (tx2, rx2) = std::sync::channel::<int>(4);
+    let mut n2: std::thread::Nursery<int> = std::thread::Nursery::new();
+    n2.spawn(|| match rx2.recv() {
+        Option::Some(v) => v * 2,
+        Option::None => 0,
+    });
+    match tx2.send(21) {
+        Result::Ok(()) => {}
+        Result::Err(_) => print(9),
+    }
+    let doubled = n2.join_all();
+    print(doubled[0]);
+}

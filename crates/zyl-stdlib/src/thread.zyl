@@ -1,0 +1,18 @@
+// std::thread — structured concurrency: nurseries own their
+// children, and there is no detached spawn. `spawn` is a compiler
+// intrinsic (like `Vec::map`): it takes a closure whose captures
+// must be `Send` (checked at lowering, E4011).
+
+/// Handle to a spawned thread; join by consuming it.
+pub struct JoinHandle<R> {
+    raw: *mut u8,
+    data: *mut R,
+}
+
+/// A nursery: owns every thread it spawns. Leaving the nursery
+/// scope requires `join_all` or `cancel` (both join); handles are
+/// never detached.
+pub struct Nursery<R> {
+    handles: Vec<JoinHandle<R>>,
+    cancelled: *mut u8,
+}

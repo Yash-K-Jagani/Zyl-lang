@@ -22,6 +22,7 @@ fn std_agrees_across_engines() {
     assert_agrees("sort");
     assert_agrees("closures");
     assert_agrees("higher");
+    assert_agrees("sync");
 }
 
 /// `std::io` file wrappers are native-only (extern C calls); the

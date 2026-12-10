@@ -1,0 +1,77 @@
+// std::sync — mutual exclusion, rwlocks, channels, and atomics.
+//
+// The operations are compiler intrinsics (like Vec/Map): the types
+// below are the Zyl surface, and MIR lowers each method to the
+// runtime primitives in `zyl-runtime`. Guards carry the borrow:
+// `get`/`get_mut` borrow from the guard, and `unlock(self)`
+// consumes it, so use-after-unlock does not type-check. (There is
+// no user `Drop` trait yet, so unlocking is explicit consumption.)
+
+/// A mutual-exclusion lock guarding a `T`.
+pub struct Mutex<T> {
+    raw: *mut u8,
+    data: *mut T,
+}
+
+/// The locked state of a `Mutex`; unlock by consuming it.
+pub struct MutexGuard<T> {
+    raw: *mut u8,
+    data: *mut T,
+}
+
+/// A readers-writer lock guarding a `T`.
+pub struct RwLock<T> {
+    raw: *mut u8,
+    data: *mut T,
+}
+
+/// A shared (read) lock guard.
+pub struct RwReadGuard<T> {
+    raw: *mut u8,
+    data: *mut T,
+}
+
+/// An exclusive (write) lock guard.
+pub struct RwWriteGuard<T> {
+    raw: *mut u8,
+    data: *mut T,
+}
+
+/// Memory ordering for atomics, made explicit at every operation.
+pub enum Ordering {
+    /// No synchronization.
+    Relaxed,
+    /// Load operations pair with a release store.
+    Acquire,
+    /// Store operations pair with an acquire load.
+    Release,
+    /// Total order across all atomics.
+    SeqCst,
+}
+
+/// An atomic `int`.
+pub struct AtomicInt {
+    raw: *mut u8,
+}
+
+/// An atomic `bool`.
+pub struct AtomicBool {
+    raw: *mut u8,
+}
+
+/// The sending end of a bounded channel. Sending moves the value.
+pub struct Sender<T> {
+    raw: *mut u8,
+    data: *mut T,
+}
+
+/// The receiving end of a bounded channel.
+pub struct Receiver<T> {
+    raw: *mut u8,
+    data: *mut T,
+}
+
+/// Create a bounded channel with the given capacity (minimum 1).
+pub fn channel<T>(capacity: int) -> (Sender<T>, Receiver<T>) {
+    Sender::channel(capacity)
+}

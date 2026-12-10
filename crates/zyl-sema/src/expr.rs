@@ -1746,6 +1746,21 @@ impl<'g> Checker<'g> {
             let actual = peel(self, recv);
             self.unify(formal, actual, &mut subs);
         }
+        // Turbofish type arguments (`f::<T>()`) seed the function's
+        // own parameters (owner parameters come first in scope).
+        {
+            let callee = syntax::child_nodes(tree, node).first().copied();
+            let generic_args = callee.and_then(|callee| {
+                syntax::first_child_of_kind(tree, callee, NodeKind::GenericArgs)
+            });
+            if let Some(ga) = generic_args {
+                let owner_offset = self.fns[fn_id].owner_generic_params.len() as u32;
+                for (index, type_node) in syntax::child_nodes(tree, ga).into_iter().enumerate() {
+                    let ty = self.resolve_ty(module, type_node, false);
+                    subs.entry(owner_offset + index as u32).or_insert(ty);
+                }
+            }
+        }
         let mut arg_tys: Vec<TyId> = Vec::new();
         for (arg, param_ty) in args.iter().zip(params.iter()) {
             // Against a still-generic formal, infer neutrally (literals

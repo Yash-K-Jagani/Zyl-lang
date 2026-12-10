@@ -569,6 +569,17 @@ impl Builder {
             ffi::LLVMBuildExtractValue(self.0, value.0, index, Self::label_ptr(label).as_ptr())
         })
     }
+    pub fn select(&self, cond: Value, then_value: Value, else_value: Value, label: &str) -> Value {
+        Value(unsafe {
+            ffi::LLVMBuildSelect(
+                self.0,
+                cond.0,
+                then_value.0,
+                else_value.0,
+                Self::label_ptr(label).as_ptr(),
+            )
+        })
+    }
     pub fn insert_value(&self, value: Value, elem: Value, index: u32, label: &str) -> Value {
         Value(unsafe {
             ffi::LLVMBuildInsertValue(
@@ -887,6 +898,13 @@ mod ffi {
             agg: *mut c_void,
             elem: *mut c_void,
             index: c_uint,
+            name: *const c_char,
+        ) -> *mut c_void;
+        pub fn LLVMBuildSelect(
+            b: *mut c_void,
+            cond: *mut c_void,
+            then_value: *mut c_void,
+            else_value: *mut c_void,
             name: *const c_char,
         ) -> *mut c_void;
         pub fn LLVMBuildSExt(

@@ -319,6 +319,50 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*closure);
             out.push(*init);
         }
+        Rvalue::SyncNew { value }
+        | Rvalue::AtomicNew { value }
+        | Rvalue::ThreadSpawn { closure: value }
+        | Rvalue::RcNew { value } => out.push(*value),
+        Rvalue::SyncLock { place, .. }
+        | Rvalue::GuardData { place }
+        | Rvalue::GuardUnlock { place, .. }
+        | Rvalue::ChanRecv { receiver: place }
+        | Rvalue::ChanClose { place }
+        | Rvalue::ThreadJoin { handle: place }
+        | Rvalue::NurseryJoinAll { nursery: place }
+        | Rvalue::NurseryCancel { nursery: place }
+        | Rvalue::NurseryIsCancelled { nursery: place }
+        | Rvalue::RcClone { place }
+        | Rvalue::RcData { place }
+        | Rvalue::RcRelease { place } => place_locals(place, &mut out),
+        Rvalue::AtomicLoad { place, ordering } => {
+            place_locals(place, &mut out);
+            out.push(*ordering);
+        }
+        Rvalue::AtomicStore {
+            place,
+            value,
+            ordering,
+        }
+        | Rvalue::AtomicFetchAdd {
+            place,
+            value,
+            ordering,
+        } => {
+            place_locals(place, &mut out);
+            out.push(*value);
+            out.push(*ordering);
+        }
+        Rvalue::ChanNew { capacity, .. } => out.push(*capacity),
+        Rvalue::ChanSend { sender, value } => {
+            place_locals(sender, &mut out);
+            out.push(*value);
+        }
+        Rvalue::NurseryNew { .. } => {}
+        Rvalue::NurserySpawn { nursery, closure } => {
+            place_locals(nursery, &mut out);
+            out.push(*closure);
+        }
         Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew => {}
     }
     out
@@ -931,6 +975,50 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push((*vec).clone());
             out.push(Place::Local(*closure));
             out.push(Place::Local(*init));
+        }
+        Rvalue::SyncNew { value }
+        | Rvalue::AtomicNew { value }
+        | Rvalue::ThreadSpawn { closure: value }
+        | Rvalue::RcNew { value } => out.push(Place::Local(*value)),
+        Rvalue::SyncLock { place, .. }
+        | Rvalue::GuardData { place }
+        | Rvalue::GuardUnlock { place, .. }
+        | Rvalue::ChanRecv { receiver: place }
+        | Rvalue::ChanClose { place }
+        | Rvalue::ThreadJoin { handle: place }
+        | Rvalue::NurseryJoinAll { nursery: place }
+        | Rvalue::NurseryCancel { nursery: place }
+        | Rvalue::NurseryIsCancelled { nursery: place }
+        | Rvalue::RcClone { place }
+        | Rvalue::RcData { place }
+        | Rvalue::RcRelease { place } => out.push((*place).clone()),
+        Rvalue::AtomicLoad { place, ordering } => {
+            out.push((*place).clone());
+            out.push(Place::Local(*ordering));
+        }
+        Rvalue::AtomicStore {
+            place,
+            value,
+            ordering,
+        }
+        | Rvalue::AtomicFetchAdd {
+            place,
+            value,
+            ordering,
+        } => {
+            out.push((*place).clone());
+            out.push(Place::Local(*value));
+            out.push(Place::Local(*ordering));
+        }
+        Rvalue::ChanNew { capacity, .. } => out.push(Place::Local(*capacity)),
+        Rvalue::ChanSend { sender, value } => {
+            out.push((*sender).clone());
+            out.push(Place::Local(*value));
+        }
+        Rvalue::NurseryNew { .. } => {}
+        Rvalue::NurserySpawn { nursery, closure } => {
+            out.push((*nursery).clone());
+            out.push(Place::Local(*closure));
         }
         Rvalue::MapInsert { map, key, value } => {
             out.push((*map).clone());

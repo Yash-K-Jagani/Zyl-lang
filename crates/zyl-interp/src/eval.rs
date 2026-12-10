@@ -3,6 +3,7 @@
 //! bug until proven otherwise.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use zyl_common::Span;
@@ -39,6 +40,40 @@ pub struct Interpreter<'p> {
     stderr: String,
     steps: u64,
     step_limit: u64,
+    /// Cooperative thread tasks (spawned closures not yet run).
+    tasks: Vec<TaskState>,
+    /// Mutex/rwlock side tables keyed by handle id.
+    mutexes: HashMap<i64, MutexState>,
+    /// Channel side tables keyed by handle id.
+    channels: HashMap<i64, ChanState>,
+    /// Rc side tables keyed by handle id.
+    rcs: HashMap<i64, RcState>,
+    next_id: i64,
+    task_depth: usize,
+}
+
+struct TaskState {
+    closure: Value,
+    done: bool,
+    result: Value,
+}
+
+#[derive(Clone)]
+struct MutexState {
+    writer: bool,
+    readers: u32,
+    data: Rc<RefCell<Value>>,
+}
+
+struct ChanState {
+    queue: VecDeque<Value>,
+    capacity: usize,
+    closed: bool,
+}
+
+struct RcState {
+    count: i64,
+    data: Rc<RefCell<Value>>,
 }
 
 const DEFAULT_STEP_LIMIT: u64 = 100_000_000;
@@ -53,6 +88,12 @@ impl<'p> Interpreter<'p> {
             stderr: String::new(),
             steps: 0,
             step_limit: DEFAULT_STEP_LIMIT,
+            tasks: Vec::new(),
+            mutexes: HashMap::new(),
+            channels: HashMap::new(),
+            rcs: HashMap::new(),
+            next_id: 1,
+            task_depth: 0,
         }
     }
 
@@ -248,6 +289,100 @@ impl<'p> Interpreter<'p> {
                 Ok(Flow::Continue)
             }
         }
+    }
+
+    fn adt_id_named(&self, name: &str) -> AdtId {
+        self.program
+            .adts
+            .iter()
+            .find(|def| def.name == name)
+            .map(|def| def.id)
+            .unwrap_or(AdtId(0))
+    }
+
+    fn struct_named(&self, name: &str, fields: Vec<Value>) -> Value {
+        Value::Struct {
+            adt: self.adt_id_named(name),
+            fields: Rc::new(RefCell::new(fields)),
+        }
+    }
+
+    fn fresh_id(&mut self) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn place_field(
+        &self,
+        func: &zyl_mir::Function,
+        locals: &[Value],
+        place: &Place,
+        index: usize,
+        span: Span,
+    ) -> Result<Value, Panic> {
+        let field_place = Place::Field(Box::new(place.clone()), index);
+        self.get_place(func, locals, &field_place, span)
+    }
+
+    fn handle_id_of(value: Value) -> i64 {
+        match value {
+            Value::Int(bits) => sign_extend(bits, 64) as i64,
+            _ => 0,
+        }
+    }
+
+    /// Run one cooperative task to completion (its closure).
+    fn run_task(&mut self, task_id: usize, span: Span) -> Result<Value, Panic> {
+        if self.tasks[task_id].done {
+            return Ok(self.tasks[task_id].result.clone());
+        }
+        let closure = self.tasks[task_id].closure.clone();
+        self.task_depth += 1;
+        let result = match &closure {
+            Value::Closure { func, .. } => self.call_function(*func, vec![closure], span),
+            _ => Ok(Value::Unit),
+        };
+        self.task_depth -= 1;
+        let result = result?;
+        self.tasks[task_id].done = true;
+        self.tasks[task_id].result = result.clone();
+        Ok(result)
+    }
+
+    /// Run every pending task, in spawn order. Re-entrant calls (from
+    /// inside a task) return immediately; the outer loop continues.
+    fn run_pending(&mut self, span: Span) -> Result<(), Panic> {
+        if self.task_depth > 0 {
+            return Ok(());
+        }
+        for _ in 0..1000 {
+            let pending: Vec<usize> = self
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, task)| !task.done)
+                .map(|(index, _)| index)
+                .collect();
+            if pending.is_empty() {
+                return Ok(());
+            }
+            for id in pending {
+                if !self.tasks[id].done {
+                    self.run_task(id, span)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_task(&mut self, closure: Value) -> usize {
+        self.tasks.push(TaskState {
+            closure,
+            done: false,
+            result: Value::Unit,
+        });
+        self.tasks.len() - 1
     }
 
     fn eval_rvalue(
@@ -865,6 +1000,371 @@ impl<'p> Interpreter<'p> {
                     }
                     _ => Value::Unit,
                 }
+            }
+            Rvalue::SyncNew { value } => {
+                let id = self.fresh_id();
+                let data = Rc::new(RefCell::new(locals[value.0 as usize].clone()));
+                self.mutexes.insert(
+                    id,
+                    MutexState {
+                        writer: false,
+                        readers: 0,
+                        data: data.clone(),
+                    },
+                );
+                Value::Struct {
+                    adt: self.adt_id_named("Mutex"),
+                    fields: Rc::new(RefCell::new(vec![
+                        Value::Int(id as i128 as u128),
+                        Value::Ref(data),
+                    ])),
+                }
+            }
+            Rvalue::SyncLock { place, write } => {
+                let base = self.get_place(func, locals, place, span)?;
+                let id = Self::handle_id_of(self.place_field(func, locals, place, 0, span)?);
+                let name = match &base {
+                    Value::Struct { adt, .. } => self
+                        .program
+                        .adts
+                        .iter()
+                        .find(|def| def.id == *adt)
+                        .map(|def| def.name.clone())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let contested = {
+                    let state = self.mutexes.entry(id).or_insert_with(|| MutexState {
+                        writer: false,
+                        readers: 0,
+                        data: Rc::new(RefCell::new(Value::Unit)),
+                    });
+                    if *write {
+                        state.writer || state.readers > 0
+                    } else {
+                        state.writer
+                    }
+                };
+                if contested {
+                    self.run_pending(span)?;
+                }
+                let data = {
+                    let state = self.mutexes.get(&id).expect("mutex state");
+                    if *write && (state.writer || state.readers > 0) {
+                        return Err(Panic {
+                            message: "deadlock: mutex is held (interpreter)".to_string(),
+                            span,
+                        });
+                    }
+                    if !*write && state.writer {
+                        return Err(Panic {
+                            message: "deadlock: mutex is held (interpreter)".to_string(),
+                            span,
+                        });
+                    }
+                    state.data.clone()
+                };
+                {
+                    let state = self.mutexes.get_mut(&id).expect("mutex state");
+                    if *write {
+                        state.writer = true;
+                    } else {
+                        state.readers += 1;
+                    }
+                }
+                let guard_name = if name == "RwLock" {
+                    if *write {
+                        "RwWriteGuard"
+                    } else {
+                        "RwReadGuard"
+                    }
+                } else {
+                    "MutexGuard"
+                };
+                self.struct_named(
+                    guard_name,
+                    vec![Value::Int(id as i128 as u128), Value::Ref(data)],
+                )
+            }
+            Rvalue::GuardData { place } => self.place_field(func, locals, place, 1, span)?,
+            Rvalue::GuardUnlock { place, write } => {
+                let id = Self::handle_id_of(self.place_field(func, locals, place, 0, span)?);
+                if let Some(state) = self.mutexes.get_mut(&id) {
+                    if *write {
+                        state.writer = false;
+                    } else if state.readers > 0 {
+                        state.readers -= 1;
+                    } else {
+                        state.writer = false;
+                    }
+                }
+                Value::Unit
+            }
+            Rvalue::AtomicNew { value } => {
+                let cell = Rc::new(RefCell::new(locals[value.0 as usize].clone()));
+                Value::Struct {
+                    adt: self.adt_id_named("AtomicInt"),
+                    fields: Rc::new(RefCell::new(vec![Value::Ref(cell)])),
+                }
+            }
+            Rvalue::AtomicLoad { place, .. } => {
+                let raw = self.place_field(func, locals, place, 0, span)?;
+                match &raw {
+                    Value::Ref(cell) => cell.borrow().clone(),
+                    other => other.clone(),
+                }
+            }
+            Rvalue::AtomicStore { place, value, .. } => {
+                let raw = self.place_field(func, locals, place, 0, span)?;
+                if let Value::Ref(cell) = &raw {
+                    *cell.borrow_mut() = locals[value.0 as usize].clone();
+                }
+                Value::Unit
+            }
+            Rvalue::AtomicFetchAdd { place, value, .. } => {
+                let raw = self.place_field(func, locals, place, 0, span)?;
+                let addend = match &locals[value.0 as usize] {
+                    Value::Int(bits) => sign_extend(*bits, 64),
+                    _ => 0,
+                };
+                match &raw {
+                    Value::Ref(cell) => {
+                        let old = match &*cell.borrow() {
+                            Value::Int(bits) => sign_extend(*bits, 64),
+                            _ => 0,
+                        };
+                        *cell.borrow_mut() = Value::Int(old.wrapping_add(addend) as u128);
+                        Value::Int(old as u128)
+                    }
+                    other => other.clone(),
+                }
+            }
+            Rvalue::ChanNew { capacity, .. } => {
+                let id = self.fresh_id();
+                let cap = match &locals[capacity.0 as usize] {
+                    Value::Int(bits) => sign_extend(*bits, 64).max(1) as usize,
+                    _ => 1,
+                };
+                self.channels.insert(
+                    id,
+                    ChanState {
+                        queue: VecDeque::new(),
+                        capacity: cap,
+                        closed: false,
+                    },
+                );
+                let sender = self.struct_named("Sender", vec![Value::Int(id as i128 as u128)]);
+                let receiver = self.struct_named("Receiver", vec![Value::Int(id as i128 as u128)]);
+                Value::Tuple(Rc::new(RefCell::new(vec![sender, receiver])))
+            }
+            Rvalue::ChanSend { sender, value } => {
+                let result_id = self.adt_id_named("Result");
+                let id = Self::handle_id_of(self.place_field(func, locals, sender, 0, span)?);
+                if self
+                    .channels
+                    .get(&id)
+                    .is_some_and(|state| state.closed || state.queue.len() >= state.capacity)
+                {
+                    self.run_pending(span)?;
+                }
+                let sent_value = locals[value.0 as usize].clone();
+                match self.channels.get_mut(&id) {
+                    Some(state) if !state.closed && state.queue.len() < state.capacity => {
+                        state.queue.push_back(sent_value);
+                        Value::Enum {
+                            adt: result_id,
+                            variant: 0,
+                            fields: Rc::new(RefCell::new(Vec::new())),
+                        }
+                    }
+                    _ => Value::Enum {
+                        adt: result_id,
+                        variant: 1,
+                        fields: Rc::new(RefCell::new(vec![sent_value])),
+                    },
+                }
+            }
+            Rvalue::ChanRecv { receiver } => {
+                let option_id = self.adt_id_named("Option");
+                let id = Self::handle_id_of(self.place_field(func, locals, receiver, 0, span)?);
+                if self
+                    .channels
+                    .get(&id)
+                    .is_some_and(|state| state.queue.is_empty() && !state.closed)
+                {
+                    self.run_pending(span)?;
+                }
+                match self
+                    .channels
+                    .get_mut(&id)
+                    .and_then(|state| state.queue.pop_front())
+                {
+                    Some(value) => Value::Enum {
+                        adt: option_id,
+                        variant: 0,
+                        fields: Rc::new(RefCell::new(vec![value])),
+                    },
+                    None => Value::Enum {
+                        adt: option_id,
+                        variant: 1,
+                        fields: Rc::new(RefCell::new(Vec::new())),
+                    },
+                }
+            }
+            Rvalue::ChanClose { place } => {
+                let id = Self::handle_id_of(self.place_field(func, locals, place, 0, span)?);
+                if let Some(state) = self.channels.get_mut(&id) {
+                    state.closed = true;
+                }
+                Value::Unit
+            }
+            Rvalue::ThreadSpawn { closure } => {
+                let task_id = self.spawn_task(locals[closure.0 as usize].clone());
+                self.struct_named("JoinHandle", vec![Value::Int(task_id as i128 as u128)])
+            }
+            Rvalue::ThreadJoin { handle } => {
+                let raw = self.place_field(func, locals, handle, 0, span)?;
+                let task_id = Self::handle_id_of(raw) as usize;
+                if task_id < self.tasks.len() {
+                    self.run_task(task_id, span)?
+                } else {
+                    Value::Unit
+                }
+            }
+            Rvalue::NurseryNew { .. } => Value::Struct {
+                adt: self.adt_id_named("Nursery"),
+                fields: Rc::new(RefCell::new(vec![
+                    Value::Array(Rc::new(RefCell::new(Vec::new()))),
+                    Value::Ref(Rc::new(RefCell::new(Value::Int(0)))),
+                ])),
+            },
+            Rvalue::NurserySpawn { nursery, closure } => {
+                let task_id = self.spawn_task(locals[closure.0 as usize].clone());
+                let handle =
+                    self.struct_named("JoinHandle", vec![Value::Int(task_id as i128 as u128)]);
+                let handles = self.place_field(func, locals, nursery, 0, span)?;
+                if let Value::Array(items) = handles {
+                    items.borrow_mut().push(handle);
+                }
+                Value::Unit
+            }
+            Rvalue::NurseryJoinAll { nursery } => {
+                let handles = self.place_field(func, locals, nursery, 0, span)?;
+                let ids: Vec<usize> = match &handles {
+                    Value::Array(items) => items
+                        .borrow()
+                        .iter()
+                        .map(|handle| match handle {
+                            Value::Struct { fields, .. } => {
+                                Self::handle_id_of(fields.borrow()[0].clone())
+                            }
+                            _ => 0,
+                        })
+                        .map(|id| id.max(0) as usize)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let mut results = Vec::new();
+                for id in ids {
+                    if id < self.tasks.len() {
+                        results.push(self.run_task(id, span)?);
+                    } else {
+                        results.push(Value::Unit);
+                    }
+                }
+                if let Value::Array(items) = &handles {
+                    items.borrow_mut().clear();
+                }
+                Value::Array(Rc::new(RefCell::new(results)))
+            }
+            Rvalue::NurseryCancel { nursery } => {
+                if let Value::Ref(cell) = self.place_field(func, locals, nursery, 1, span)? {
+                    *cell.borrow_mut() = Value::Int(1);
+                }
+                let handles = self.place_field(func, locals, nursery, 0, span)?;
+                let ids: Vec<usize> = match &handles {
+                    Value::Array(items) => items
+                        .borrow()
+                        .iter()
+                        .map(|handle| match handle {
+                            Value::Struct { fields, .. } => {
+                                Self::handle_id_of(fields.borrow()[0].clone())
+                            }
+                            _ => 0,
+                        })
+                        .map(|id| id.max(0) as usize)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for id in ids {
+                    if id < self.tasks.len() {
+                        let _ = self.run_task(id, span)?;
+                    }
+                }
+                if let Value::Array(items) = &handles {
+                    items.borrow_mut().clear();
+                }
+                Value::Unit
+            }
+            Rvalue::NurseryIsCancelled { nursery } => {
+                match self.place_field(func, locals, nursery, 1, span)? {
+                    Value::Ref(cell) => match &*cell.borrow() {
+                        Value::Int(bits) => Value::Bool(*bits != 0),
+                        _ => Value::Bool(false),
+                    },
+                    _ => Value::Bool(false),
+                }
+            }
+            Rvalue::RcNew { value } => {
+                let id = self.fresh_id();
+                let data = Rc::new(RefCell::new(locals[value.0 as usize].clone()));
+                self.rcs.insert(
+                    id,
+                    RcState {
+                        count: 1,
+                        data: data.clone(),
+                    },
+                );
+                Value::Struct {
+                    adt: self.adt_id_named("Rc"),
+                    fields: Rc::new(RefCell::new(vec![
+                        Value::Int(id as i128 as u128),
+                        Value::Ref(data),
+                    ])),
+                }
+            }
+            Rvalue::RcClone { place } => {
+                let id = Self::handle_id_of(self.place_field(func, locals, place, 0, span)?);
+                let data = self
+                    .rcs
+                    .get_mut(&id)
+                    .map(|state| {
+                        state.count += 1;
+                        state.data.clone()
+                    })
+                    .unwrap_or_else(|| Rc::new(RefCell::new(Value::Unit)));
+                Value::Struct {
+                    adt: self.adt_id_named("Rc"),
+                    fields: Rc::new(RefCell::new(vec![
+                        Value::Int(id as i128 as u128),
+                        Value::Ref(data),
+                    ])),
+                }
+            }
+            Rvalue::RcData { place } => self.place_field(func, locals, place, 1, span)?,
+            Rvalue::RcRelease { place } => {
+                let id = Self::handle_id_of(self.place_field(func, locals, place, 0, span)?);
+                let exhausted = match self.rcs.get_mut(&id) {
+                    Some(state) => {
+                        state.count -= 1;
+                        state.count <= 0
+                    }
+                    None => false,
+                };
+                if exhausted {
+                    self.rcs.remove(&id);
+                }
+                Value::Unit
             }
             Rvalue::VecNew { .. } => Value::Array(Rc::new(RefCell::new(Vec::new()))),
             Rvalue::VecPush { vec, value } => match &self.get_place(func, locals, vec, span)? {

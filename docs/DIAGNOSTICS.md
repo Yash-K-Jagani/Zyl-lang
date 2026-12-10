@@ -192,6 +192,7 @@ restructuring (split the borrow, copy, pass a borrow, take ownership).
 | `E4008` | An arena value is freed individually; the block owns it. |
 | `E4009` | A type with `Drop` cannot be arena-allocated. |
 | `E4010` | `new_in` names an arena that does not enclose the call. |
+| `E4011` | A non-`Send` value (e.g. `Rc<T>`, a raw pointer, a nursery) is captured by a spawned thread or sent through a channel. |
 
 ### `unsafe` and FFI codes (E5xxx)
 

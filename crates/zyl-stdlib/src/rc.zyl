@@ -1,0 +1,12 @@
+// std::rc — single-threaded reference-counted ownership.
+//
+// `Rc<T>` is `!Send`: it cannot be captured by a spawned thread or
+// sent through a channel (E4011). Use `std::sync` types across
+// threads. Release is explicit consumption until a user `Drop`
+// trait exists.
+
+/// A reference-counted `T` for single-threaded code.
+pub struct Rc<T> {
+    raw: *mut u8,
+    data: *mut T,
+}

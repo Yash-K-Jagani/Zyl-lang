@@ -93,8 +93,13 @@ fn lower_checked_inner(
         arenas: Vec::new(),
         current_fn: None,
         capture_refs: std::collections::HashSet::new(),
+        last_closure_captures: Vec::new(),
+        send_errors: Vec::new(),
     };
     let program = lowerer.lower_program();
+    if !lowerer.send_errors.is_empty() {
+        return Err(std::mem::take(&mut lowerer.send_errors));
+    }
     if let Some(diagnostic) = lowerer.overflow.take() {
         return Err(vec![diagnostic]);
     }
@@ -162,6 +167,12 @@ struct Lowerer<'g> {
     /// Names captured by reference in the closure body currently being
     /// lowered (bare reads/writes deref through them).
     capture_refs: std::collections::HashSet<String>,
+    /// Capture types of the most recently lifted closure literal
+    /// (for `Send` checks at spawn/send sites).
+    last_closure_captures: Vec<MirTy>,
+    /// `Send` violations found while lowering (E4011), returned as
+    /// lowering errors.
+    send_errors: Vec<Diagnostic>,
 }
 
 struct LocalBinding {
@@ -191,6 +202,139 @@ struct Builder {
     ret: MirTy,
     self_adt: Option<AdtId>,
     unchecked: bool,
+}
+
+impl<'g> Lowerer<'g> {
+    /// Substitute `MirTy::Param(i)` with `args[i]` (ADT type args).
+    fn subst_mir_params(ty: &MirTy, args: &[MirTy]) -> MirTy {
+        match ty {
+            MirTy::Param(index) => args.get(*index as usize).cloned().unwrap_or(MirTy::Error),
+            MirTy::Ref { mutable, inner } => MirTy::Ref {
+                mutable: *mutable,
+                inner: Box::new(Self::subst_mir_params(inner, args)),
+            },
+            MirTy::RawPtr { mutable, inner } => MirTy::RawPtr {
+                mutable: *mutable,
+                inner: Box::new(Self::subst_mir_params(inner, args)),
+            },
+            MirTy::Tuple(elems) => MirTy::Tuple(
+                elems
+                    .iter()
+                    .map(|elem| Self::subst_mir_params(elem, args))
+                    .collect(),
+            ),
+            MirTy::Array(elem, len) => {
+                MirTy::Array(Box::new(Self::subst_mir_params(elem, args)), *len)
+            }
+            MirTy::Slice(elem) => MirTy::Slice(Box::new(Self::subst_mir_params(elem, args))),
+            MirTy::Adt {
+                id,
+                name,
+                args: inner,
+            } => MirTy::Adt {
+                id: *id,
+                name: name.clone(),
+                args: inner
+                    .iter()
+                    .map(|arg| Self::subst_mir_params(arg, args))
+                    .collect(),
+            },
+            MirTy::Fn(params, ret) => MirTy::Fn(
+                params
+                    .iter()
+                    .map(|param| Self::subst_mir_params(param, args))
+                    .collect(),
+                Box::new(Self::subst_mir_params(ret, args)),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// Structural `Send`/`Share` inference (Phase 12): primitives and
+    /// heap containers of `Send` types are `Send`; `Mutex<T>` /
+    /// `RwLock<T>` are `Send`/`Share` iff `T: Send`; `Rc<T>`, raw
+    /// pointers, and nurseries are never `Send`.
+    fn mir_is_send(&self, ty: &MirTy, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        match ty {
+            MirTy::Bool
+            | MirTy::I8
+            | MirTy::I16
+            | MirTy::I32
+            | MirTy::Int
+            | MirTy::I128
+            | MirTy::U8
+            | MirTy::U16
+            | MirTy::U32
+            | MirTy::U64
+            | MirTy::U128
+            | MirTy::Float
+            | MirTy::F32
+            | MirTy::Char
+            | MirTy::Unit
+            | MirTy::Never
+            | MirTy::Error
+            | MirTy::Param(_)
+            | MirTy::Str
+            | MirTy::String
+            | MirTy::Fn(..) => true,
+            MirTy::RawPtr { .. } => false,
+            MirTy::Ref { inner, .. } => self.mir_is_send(inner, depth + 1),
+            MirTy::Tuple(elems) => elems.iter().all(|elem| self.mir_is_send(elem, depth + 1)),
+            MirTy::Array(elem, _) | MirTy::Slice(elem) => self.mir_is_send(elem, depth + 1),
+            MirTy::Adt { id, name, args } => match name.as_str() {
+                "Rc" | "Nursery" => false,
+                "Mutex" | "RwLock" | "Sender" | "Receiver" | "Vec" | "Map" | "Box" | "Option"
+                | "Result" => args.iter().all(|arg| self.mir_is_send(arg, depth + 1)),
+                "AtomicInt" | "AtomicBool" | "JoinHandle" => true,
+                _ => {
+                    let def = &self.checker.adts[id.0 as usize];
+                    def.fields.iter().all(|field| {
+                        let field_ty =
+                            Self::subst_mir_params(&self.mir_ty_template(field.ty), args);
+                        self.mir_is_send(&field_ty, depth + 1)
+                    }) && def.variants.iter().all(|variant| {
+                        variant.fields.iter().all(|field| {
+                            let field_ty =
+                                Self::subst_mir_params(&self.mir_ty_template(field.ty), args);
+                            self.mir_is_send(&field_ty, depth + 1)
+                        })
+                    })
+                }
+            },
+            MirTy::Dyn { .. } => false,
+        }
+    }
+
+    /// Record an E4011 if any capture (or the value) is not `Send`.
+    fn check_send(&mut self, ty: &MirTy, span: Span, what: &str) {
+        if !self.mir_is_send(ty, 0) {
+            self.send_errors.push(
+                Diagnostic::error(
+                    "E4011",
+                    format!("{ty} cannot be sent between threads ({what})"),
+                    span,
+                )
+                .with_primary_label("not `Send`")
+                .with_help(
+                    "capture only `Send` values across threads; `Rc`, raw pointers, and nurseries are `!Send`",
+                ),
+            );
+        }
+    }
+
+    /// Send-check the captures of a just-lowered closure literal.
+    fn check_closure_send(&mut self, node: NodeId, module: ModuleId, span: Span) {
+        let tree = self.checker.tree_of(module);
+        if tree.kind(node) != NodeKind::Closure {
+            return;
+        }
+        for capture_ty in self.last_closure_captures.clone() {
+            self.check_send(&capture_ty, span, "spawned closure capture");
+        }
+    }
 }
 
 fn mir_is_copy(ty: &MirTy) -> bool {
@@ -1183,6 +1327,7 @@ impl<'g> Lowerer<'g> {
         let slot_hint = self.functions.len();
         let symbol = format!("{parent_symbol}.$closure{slot_hint}");
         let all_tys: Vec<MirTy> = param_infos.iter().map(|(_, ty, _)| ty.clone()).collect();
+        self.last_closure_captures = captures.iter().map(|(_, ty)| ty.clone()).collect();
         let info = ClosureInfo {
             node,
             module,
@@ -4137,6 +4282,197 @@ impl<'g> Lowerer<'g> {
                         .map(|param| self.mir_ty_clone(param.ty))
                         .collect();
                     let mut ret_ty = self.mir_ty_clone(sig.ret);
+                    // Sync/thread/rc intrinsics: associated constructors
+                    // (`Mutex::new`, `Nursery::new`, `Sender::channel`)
+                    // and the free `channel`/`spawn` intrinsics.
+                    if self.checker.fns[id].intrinsic {
+                        let fn_name = self.checker.fns[id].name.clone();
+                        let adt_name = self.checker.fns[id]
+                            .self_adt
+                            .map(|adt| self.checker.adts[adt.0 as usize].name.clone())
+                            .unwrap_or_default();
+                        let module_path: Vec<String> = self
+                            .graph
+                            .modules
+                            .get(self.checker.fns[id].module.0 as usize)
+                            .map(|module| module.path.clone())
+                            .unwrap_or_default();
+                        let expected_args: Vec<MirTy> = match &expected {
+                            Some(MirTy::Adt { args, .. }) => args.clone(),
+                            _ => Vec::new(),
+                        };
+                        let turbo: Vec<MirTy> =
+                            match syntax::first_child_of_kind(tree, *callee, NodeKind::GenericArgs)
+                            {
+                                Some(ga) => syntax::child_nodes(tree, ga)
+                                    .iter()
+                                    .map(|type_node| {
+                                        self.checker.current_module = module;
+                                        let ty_id =
+                                            self.checker.resolve_ty(module, *type_node, false);
+                                        self.checker.current_module = self.graph.root;
+                                        self.mir_ty(ty_id)
+                                    })
+                                    .collect(),
+                                None => Vec::new(),
+                            };
+                        let instantiate = |template: &MirTy, elem: &MirTy| -> MirTy {
+                            match template {
+                                MirTy::Adt { id, name, .. } => MirTy::Adt {
+                                    id: *id,
+                                    name: name.clone(),
+                                    args: vec![elem.clone()],
+                                },
+                                other => other.clone(),
+                            }
+                        };
+                        match (adt_name.as_str(), fn_name.as_str()) {
+                            ("Mutex", "new") | ("RwLock", "new") | ("Rc", "new") => {
+                                let value = match args.first() {
+                                    Some(arg) => self.lower_expr(
+                                        module,
+                                        builder,
+                                        *arg,
+                                        expected_args.first().cloned(),
+                                    ),
+                                    None => self.unit_local(builder, span),
+                                };
+                                let elem = expected_args
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| builder.local_ty(value));
+                                let ret_ty = expected
+                                    .clone()
+                                    .unwrap_or_else(|| instantiate(&ret_ty, &elem));
+                                let rvalue = if adt_name == "Rc" {
+                                    Rvalue::RcNew { value }
+                                } else {
+                                    Rvalue::SyncNew { value }
+                                };
+                                return builder.assign_new(ret_ty, rvalue, span);
+                            }
+                            ("AtomicInt", "new") | ("AtomicBool", "new") => {
+                                let value = match args.first() {
+                                    Some(arg) => self.lower_expr(module, builder, *arg, None),
+                                    None => self.unit_local(builder, span),
+                                };
+                                let ret_ty = expected.clone().unwrap_or_else(|| ret_ty.clone());
+                                return builder.assign_new(
+                                    ret_ty,
+                                    Rvalue::AtomicNew { value },
+                                    span,
+                                );
+                            }
+                            ("Nursery", "new") => {
+                                let elem = expected_args.first().cloned().unwrap_or(MirTy::Error);
+                                let ret_ty = expected
+                                    .clone()
+                                    .unwrap_or_else(|| instantiate(&ret_ty, &elem));
+                                return builder.assign_new(
+                                    ret_ty,
+                                    Rvalue::NurseryNew { elem },
+                                    span,
+                                );
+                            }
+                            ("Sender", "channel") => {
+                                let elem = match &expected {
+                                    Some(MirTy::Tuple(elems)) => elems
+                                        .first()
+                                        .and_then(|first| match first {
+                                            MirTy::Adt { args, .. } => args.first().cloned(),
+                                            _ => None,
+                                        })
+                                        .unwrap_or_else(|| {
+                                            turbo.first().cloned().unwrap_or(MirTy::Error)
+                                        }),
+                                    _ => turbo.first().cloned().unwrap_or(MirTy::Error),
+                                };
+                                let capacity = match args.first() {
+                                    Some(arg) => {
+                                        self.lower_expr(module, builder, *arg, Some(MirTy::Int))
+                                    }
+                                    None => self.unit_local(builder, span),
+                                };
+                                let ret_ty = expected.clone().unwrap_or_else(|| match &ret_ty {
+                                    MirTy::Tuple(elems) => MirTy::Tuple(
+                                        elems
+                                            .iter()
+                                            .map(|elem_ty| instantiate(elem_ty, &elem))
+                                            .collect(),
+                                    ),
+                                    other => other.clone(),
+                                });
+                                return builder.assign_new(
+                                    ret_ty,
+                                    Rvalue::ChanNew { elem, capacity },
+                                    span,
+                                );
+                            }
+                            _ => {}
+                        }
+                        if fn_name == "channel"
+                            && module_path.iter().map(String::as_str).collect::<Vec<_>>()
+                                == ["std", "sync"]
+                        {
+                            let elem = match &expected {
+                                Some(MirTy::Tuple(elems)) => elems
+                                    .first()
+                                    .and_then(|first| match first {
+                                        MirTy::Adt { args, .. } => args.first().cloned(),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(|| {
+                                        turbo.first().cloned().unwrap_or(MirTy::Error)
+                                    }),
+                                _ => turbo.first().cloned().unwrap_or(MirTy::Error),
+                            };
+                            let capacity = match args.first() {
+                                Some(arg) => {
+                                    self.lower_expr(module, builder, *arg, Some(MirTy::Int))
+                                }
+                                None => self.unit_local(builder, span),
+                            };
+                            let ret_ty = expected.clone().unwrap_or_else(|| match &ret_ty {
+                                MirTy::Tuple(elems) => MirTy::Tuple(
+                                    elems
+                                        .iter()
+                                        .map(|elem_ty| instantiate(elem_ty, &elem))
+                                        .collect(),
+                                ),
+                                other => other.clone(),
+                            });
+                            return builder.assign_new(
+                                ret_ty,
+                                Rvalue::ChanNew { elem, capacity },
+                                span,
+                            );
+                        }
+                        if fn_name == "spawn"
+                            && module_path.iter().map(String::as_str).collect::<Vec<_>>()
+                                == ["std", "thread"]
+                        {
+                            let closure = match args.first() {
+                                Some(arg) => {
+                                    let local = self.lower_expr(module, builder, *arg, None);
+                                    self.check_closure_send(*arg, module, span);
+                                    local
+                                }
+                                None => self.unit_local(builder, span),
+                            };
+                            let elem = match builder.local_ty(closure) {
+                                MirTy::Fn(_, ret) => *ret,
+                                _ => MirTy::Error,
+                            };
+                            let ret_ty = expected
+                                .clone()
+                                .unwrap_or_else(|| instantiate(&ret_ty, &elem));
+                            return builder.assign_new(
+                                ret_ty,
+                                Rvalue::ThreadSpawn { closure },
+                                span,
+                            );
+                        }
+                    }
                     // Intrinsic `Vec::new()`: no body to instantiate; the
                     // element type comes from the expected type (the
                     // annotation), falling back to the signature.
@@ -5491,6 +5827,274 @@ impl<'g> Lowerer<'g> {
                     );
                     // (generation updates the receiver place in place)
                     removed
+                }
+                ("Mutex", "lock") | ("RwLock", "read") | ("RwLock", "write") => {
+                    let write = field_name == "write";
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    let ret_ty = match self.mir_ty_clone(sig.ret) {
+                        MirTy::Adt { id, name, .. } => MirTy::Adt {
+                            id,
+                            name,
+                            args: vec![elem_ty],
+                        },
+                        other => other,
+                    };
+                    builder.assign_new(
+                        ret_ty,
+                        Rvalue::SyncLock {
+                            place: place.clone(),
+                            write,
+                        },
+                        span,
+                    )
+                }
+                ("MutexGuard", "get")
+                | ("MutexGuard", "get_mut")
+                | ("RwReadGuard", "get")
+                | ("RwWriteGuard", "get")
+                | ("RwWriteGuard", "get_mut") => {
+                    let mutable = field_name == "get_mut";
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    builder.assign_new(
+                        MirTy::Ref {
+                            mutable,
+                            inner: Box::new(elem_ty),
+                        },
+                        Rvalue::GuardData {
+                            place: place.clone(),
+                        },
+                        span,
+                    )
+                }
+                ("MutexGuard", "unlock")
+                | ("RwReadGuard", "unlock")
+                | ("RwWriteGuard", "unlock") => {
+                    builder.assign_new(
+                        MirTy::Unit,
+                        Rvalue::GuardUnlock {
+                            place: place.clone(),
+                            write: recv_adt_name == "RwWriteGuard",
+                        },
+                        span,
+                    );
+                    self.unit_local(builder, span)
+                }
+                ("AtomicInt", "load") | ("AtomicBool", "load") => {
+                    let ordering = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    let ret_ty = if recv_adt_name == "AtomicBool" {
+                        MirTy::Bool
+                    } else {
+                        MirTy::Int
+                    };
+                    builder.assign_new(
+                        ret_ty,
+                        Rvalue::AtomicLoad {
+                            place: place.clone(),
+                            ordering,
+                        },
+                        span,
+                    )
+                }
+                ("AtomicInt", "store") | ("AtomicBool", "store") => {
+                    let value = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    let ordering = match args.get(1) {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    builder.assign_new(
+                        MirTy::Unit,
+                        Rvalue::AtomicStore {
+                            place: place.clone(),
+                            value,
+                            ordering,
+                        },
+                        span,
+                    );
+                    self.unit_local(builder, span)
+                }
+                ("AtomicInt", "fetch_add") => {
+                    let value = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(MirTy::Int)),
+                        None => self.unit_local(builder, span),
+                    };
+                    let ordering = match args.get(1) {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    builder.assign_new(
+                        MirTy::Int,
+                        Rvalue::AtomicFetchAdd {
+                            place: place.clone(),
+                            value,
+                            ordering,
+                        },
+                        span,
+                    )
+                }
+                ("Sender", "send") => {
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    self.check_send(&elem_ty, span, "channel send");
+                    let value = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(elem_ty.clone())),
+                        None => self.unit_local(builder, span),
+                    };
+                    let result_ty = match self.checker.prelude.get("Result").copied() {
+                        Some(id) => MirTy::Adt {
+                            id,
+                            name: "Result".to_string(),
+                            args: vec![MirTy::Unit, elem_ty],
+                        },
+                        None => MirTy::Error,
+                    };
+                    builder.assign_new(
+                        result_ty,
+                        Rvalue::ChanSend {
+                            sender: place.clone(),
+                            value,
+                        },
+                        span,
+                    )
+                }
+                ("Sender", "close") | ("Receiver", "close") => {
+                    builder.assign_new(
+                        MirTy::Unit,
+                        Rvalue::ChanClose {
+                            place: place.clone(),
+                        },
+                        span,
+                    );
+                    self.unit_local(builder, span)
+                }
+                ("Receiver", "recv") => {
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    builder.assign_new(
+                        option_of(elem_ty),
+                        Rvalue::ChanRecv {
+                            receiver: place.clone(),
+                        },
+                        span,
+                    )
+                }
+                ("JoinHandle", "join") => {
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    builder.assign_new(
+                        elem_ty,
+                        Rvalue::ThreadJoin {
+                            handle: place.clone(),
+                        },
+                        span,
+                    )
+                }
+                ("Nursery", "spawn") => {
+                    let closure = match args.first() {
+                        Some(arg) => {
+                            let local = self.lower_expr(module, builder, *arg, None);
+                            self.check_closure_send(*arg, module, span);
+                            local
+                        }
+                        None => self.unit_local(builder, span),
+                    };
+                    builder.assign_new(
+                        MirTy::Unit,
+                        Rvalue::NurserySpawn {
+                            nursery: place.clone(),
+                            closure,
+                        },
+                        span,
+                    );
+                    self.unit_local(builder, span)
+                }
+                ("Nursery", "join_all") => {
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    let ret_ty = match self.checker.prelude.get("Vec").copied() {
+                        Some(id) => MirTy::Adt {
+                            id,
+                            name: "Vec".to_string(),
+                            args: vec![elem_ty],
+                        },
+                        None => MirTy::Error,
+                    };
+                    builder.assign_new(
+                        ret_ty,
+                        Rvalue::NurseryJoinAll {
+                            nursery: place.clone(),
+                        },
+                        span,
+                    )
+                }
+                ("Nursery", "cancel") => {
+                    builder.assign_new(
+                        MirTy::Unit,
+                        Rvalue::NurseryCancel {
+                            nursery: place.clone(),
+                        },
+                        span,
+                    );
+                    self.unit_local(builder, span)
+                }
+                ("Nursery", "is_cancelled") => builder.assign_new(
+                    MirTy::Bool,
+                    Rvalue::NurseryIsCancelled {
+                        nursery: place.clone(),
+                    },
+                    span,
+                ),
+                ("Rc", "clone") => builder.assign_new(
+                    vec_ty.clone(),
+                    Rvalue::RcClone {
+                        place: place.clone(),
+                    },
+                    span,
+                ),
+                ("Rc", "get") => {
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    builder.assign_new(
+                        MirTy::Ref {
+                            mutable: false,
+                            inner: Box::new(elem_ty),
+                        },
+                        Rvalue::RcData {
+                            place: place.clone(),
+                        },
+                        span,
+                    )
+                }
+                ("Rc", "release") => {
+                    builder.assign_new(
+                        MirTy::Unit,
+                        Rvalue::RcRelease {
+                            place: place.clone(),
+                        },
+                        span,
+                    );
+                    self.unit_local(builder, span)
                 }
                 _ => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
             };

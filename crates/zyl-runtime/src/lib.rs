@@ -1077,9 +1077,441 @@ pub extern "C" fn zyl_cstr_len(ptr: *const c_char) -> usize {
     unsafe { CStr::from_ptr(ptr) }.to_bytes().len()
 }
 
+/// Wrapper so raw pointers can cross the thread boundary;
+/// generated code guarantees the adapter contract.
+struct SendPtr(*mut c_void);
+// SAFETY: the adapter (generated code) owns the marshalled value.
+unsafe impl Send for SendPtr {}
+
+fn run_adapter(f: unsafe extern "C" fn(*mut c_void) -> *mut c_void, ctx: SendPtr) -> SendPtr {
+    // SAFETY: `f`/`ctx` are the generated adapter contract.
+    SendPtr(unsafe { f(ctx.0) })
+}
+
+/// Spawn a thread running `f(ctx)`; returns an opaque handle for
+/// [`zyl_thread_join`]. `f` is a generated adapter (the Zyl closure
+/// call convention is marshalled by generated code).
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_thread_spawn(
+    f: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    ctx: *mut c_void,
+) -> *mut c_void {
+    let ctx = SendPtr(ctx);
+    let handle = std::thread::spawn(move || run_adapter(f, ctx));
+    Box::into_raw(Box::new(handle)) as *mut c_void
+}
+
+/// Join a thread from [`zyl_thread_spawn`], returning its result
+/// pointer (ownership passes to the caller) and freeing the handle.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: handle from zyl_thread_spawn.
+pub extern "C" fn zyl_thread_join(handle: *mut c_void) -> *mut c_void {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: handle came from zyl_thread_spawn and is consumed once.
+    let boxed = unsafe { Box::from_raw(handle as *mut std::thread::JoinHandle<SendPtr>) };
+    match boxed.join() {
+        Ok(result) => result.0,
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Spinlock state behind mutex handles. (std MutexGuard cannot be
+/// unlocked by handle; the generated code locks/unlocks by handle,
+/// so an AtomicBool spinlock matches the ABI exactly.)
+#[repr(C)]
+struct SpinState {
+    locked: std::sync::atomic::AtomicBool,
+}
+
+impl SpinState {
+    fn lock(&self) {
+        use std::sync::atomic::Ordering;
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::thread::yield_now();
+        }
+    }
+    fn unlock(&self) {
+        self.locked
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Create a mutex (opaque handle). Pair with [`zyl_mutex_lock`].
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_mutex_new() -> *mut c_void {
+    Box::into_raw(Box::new(SpinState {
+        locked: std::sync::atomic::AtomicBool::new(false),
+    })) as *mut c_void
+}
+
+/// Lock a mutex handle, blocking (spinning) until acquired.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_mutex_lock(handle: *mut c_void) {
+    if !handle.is_null() {
+        // SAFETY: handle from zyl_mutex_new.
+        unsafe { (*(handle as *const SpinState)).lock() };
+    }
+}
+
+/// Unlock a mutex handle.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_mutex_unlock(handle: *mut c_void) {
+    if !handle.is_null() {
+        // SAFETY: handle from zyl_mutex_new.
+        unsafe { (*(handle as *const SpinState)).unlock() };
+    }
+}
+
+/// Destroy a mutex handle from [`zyl_mutex_new`].
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_mutex_destroy(handle: *mut c_void) {
+    if !handle.is_null() {
+        // SAFETY: handle from zyl_mutex_new, consumed once.
+        unsafe {
+            let _ = Box::from_raw(handle as *mut SpinState);
+        }
+    }
+}
+
+struct RwState {
+    inner: std::sync::Mutex<(u32, bool)>,
+    available: std::sync::Condvar,
+}
+
+/// Create an rwlock (opaque handle).
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_rwlock_new() -> *mut c_void {
+    Box::into_raw(Box::new(RwState {
+        inner: std::sync::Mutex::new((0, false)),
+        available: std::sync::Condvar::new(),
+    })) as *mut c_void
+}
+
+fn rwlock(handle: *mut c_void) -> &'static RwState {
+    // SAFETY: handle from zyl_rwlock_new, leaked into the handle.
+    unsafe { &*(handle as *const RwState) }
+}
+
+/// Take a read lock (shared).
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_rwlock_read_lock(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
+    let state = rwlock(handle);
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.1 {
+        guard = state
+            .available
+            .wait(guard)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    guard.0 += 1;
+}
+
+/// Release a read lock.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_rwlock_read_unlock(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
+    let state = rwlock(handle);
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0 = guard.0.saturating_sub(1);
+    if guard.0 == 0 {
+        state.available.notify_all();
+    }
+}
+
+/// Take the write lock (exclusive).
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_rwlock_write_lock(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
+    let state = rwlock(handle);
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.1 || guard.0 > 0 {
+        guard = state
+            .available
+            .wait(guard)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    guard.1 = true;
+}
+
+/// Release the write lock.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_rwlock_write_unlock(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
+    let state = rwlock(handle);
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    guard.1 = false;
+    state.available.notify_all();
+}
+
+/// Destroy an rwlock handle.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_rwlock_destroy(handle: *mut c_void) {
+    if !handle.is_null() {
+        // SAFETY: handle from zyl_rwlock_new, consumed once.
+        unsafe {
+            let _ = Box::from_raw(handle as *mut RwState);
+        }
+    }
+}
+
+struct ChanState {
+    inner: std::sync::Mutex<ChanInner>,
+    not_empty: std::sync::Condvar,
+    not_full: std::sync::Condvar,
+}
+
+struct ChanInner {
+    queue: std::collections::VecDeque<Vec<u8>>,
+    capacity: usize,
+    closed: bool,
+    refs: usize,
+}
+
+/// Create a bounded channel (one state, two endpoint handles share
+/// the returned pointer via refcounted [`zyl_channel_release`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_channel_new(capacity: usize) -> *mut c_void {
+    Box::into_raw(Box::new(ChanState {
+        inner: std::sync::Mutex::new(ChanInner {
+            queue: std::collections::VecDeque::new(),
+            capacity: capacity.max(1),
+            closed: false,
+            refs: 2,
+        }),
+        not_empty: std::sync::Condvar::new(),
+        not_full: std::sync::Condvar::new(),
+    })) as *mut c_void
+}
+
+fn chan(handle: *mut c_void) -> &'static ChanState {
+    // SAFETY: handle from zyl_channel_new.
+    unsafe { &*(handle as *const ChanState) }
+}
+
+/// Send one element (copied from `elem`, `elem_size` bytes).
+/// Blocks while full. Returns false when the channel is closed.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_channel_send(
+    handle: *mut c_void,
+    elem: *const c_void,
+    elem_size: usize,
+) -> bool {
+    if handle.is_null() || elem.is_null() {
+        return false;
+    }
+    // SAFETY: elem is a live value of elem_size bytes (generated code).
+    let bytes = unsafe { std::slice::from_raw_parts(elem as *const u8, elem_size) }.to_vec();
+    let state = chan(handle);
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.queue.len() >= guard.capacity && !guard.closed {
+        guard = state
+            .not_full
+            .wait(guard)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    if guard.closed {
+        return false;
+    }
+    guard.queue.push_back(bytes);
+    state.not_empty.notify_one();
+    true
+}
+
+/// Receive one element into `out` (`elem_size` bytes). Blocks while
+/// empty. Returns false when closed and drained.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_channel_recv(
+    handle: *mut c_void,
+    out: *mut c_void,
+    elem_size: usize,
+) -> bool {
+    if handle.is_null() || out.is_null() {
+        return false;
+    }
+    let state = chan(handle);
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.queue.is_empty() && !guard.closed {
+        guard = state
+            .not_empty
+            .wait(guard)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    match guard.queue.pop_front() {
+        Some(bytes) => {
+            // SAFETY: out is a live slot of elem_size bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out as *mut u8,
+                    elem_size.min(bytes.len()),
+                );
+            }
+            state.not_full.notify_one();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Close a channel: blocked senders/receivers wake; receivers drain
+/// what remains, then report closed.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_channel_close(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
+    let state = chan(handle);
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    guard.closed = true;
+    state.not_empty.notify_all();
+    state.not_full.notify_all();
+}
+
+/// Release one endpoint reference; frees the channel at zero.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_channel_release(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
+    let state = chan(handle);
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    guard.refs = guard.refs.saturating_sub(1);
+    let last = guard.refs == 0;
+    drop(guard);
+    if last {
+        // SAFETY: last reference (refcount reached zero).
+        unsafe {
+            let _ = Box::from_raw(handle as *mut ChanState);
+        }
+    }
+}
+
+fn ordering_from(byte: u8) -> std::sync::atomic::Ordering {
+    use std::sync::atomic::Ordering;
+    match byte {
+        0 => Ordering::Relaxed,
+        1 => Ordering::Acquire,
+        2 => Ordering::Release,
+        _ => Ordering::SeqCst,
+    }
+}
+
+/// Atomic load of an i64 storage slot.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_atomic_load_i64(ptr: *const c_void, ordering: u8) -> i64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: ptr is an i64 allocation (generated code).
+    unsafe { (*(ptr as *const std::sync::atomic::AtomicI64)).load(ordering_from(ordering)) }
+}
+
+/// Atomic store to an i64 storage slot.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_atomic_store_i64(ptr: *mut c_void, value: i64, ordering: u8) {
+    if !ptr.is_null() {
+        // SAFETY: ptr is an i64 allocation (generated code).
+        unsafe {
+            (*(ptr as *mut std::sync::atomic::AtomicI64)).store(value, ordering_from(ordering))
+        };
+    }
+}
+
+/// Atomic fetch-add on an i64 storage slot; returns the old value.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_atomic_fetch_add_i64(ptr: *mut c_void, value: i64, ordering: u8) -> i64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: ptr is an i64 allocation (generated code).
+    unsafe {
+        (*(ptr as *mut std::sync::atomic::AtomicI64)).fetch_add(value, ordering_from(ordering))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_spawn_join_round_trip() {
+        unsafe extern "C" fn answer(_ctx: *mut c_void) -> *mut c_void {
+            Box::into_raw(Box::new(42i64)) as *mut c_void
+        }
+        let handle = zyl_thread_spawn(answer, std::ptr::null_mut());
+        assert!(!handle.is_null());
+        let result = zyl_thread_join(handle);
+        assert!(!result.is_null());
+        // SAFETY: result slot came from the adapter above.
+        let value = unsafe { *(result as *const i64) };
+        assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn mutex_excludes_and_channel_moves_values() {
+        let mutex = zyl_mutex_new();
+        zyl_mutex_lock(mutex);
+        zyl_mutex_unlock(mutex);
+        zyl_mutex_destroy(mutex);
+
+        let channel = zyl_channel_new(2);
+        let value = 7i64;
+        assert!(zyl_channel_send(
+            channel,
+            &value as *const i64 as *const c_void,
+            8
+        ));
+        let mut out = 0i64;
+        assert!(zyl_channel_recv(
+            channel,
+            &mut out as *mut i64 as *mut c_void,
+            8
+        ));
+        assert_eq!(out, 7);
+        zyl_channel_close(channel);
+        assert!(!zyl_channel_send(
+            channel,
+            &value as *const i64 as *const c_void,
+            8
+        ));
+        assert!(!zyl_channel_recv(
+            channel,
+            &mut out as *mut i64 as *mut c_void,
+            8
+        ));
+        zyl_channel_release(channel);
+        zyl_channel_release(channel);
+    }
 
     #[test]
     fn alloc_free_round_trip() {
