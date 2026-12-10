@@ -1,0 +1,19 @@
+// std::io::read_line reads one line at a time from stdin.
+fn main() -> () {
+    match std::io::read_line() {
+        Option::Some(line) => print(line),
+        Option::None => print("eof"),
+    }
+    match std::io::read_line() {
+        Option::Some(line) => print(line),
+        Option::None => print("eof"),
+    }
+    match std::io::read_line() {
+        Option::Some(line) => print(line),
+        Option::None => print("eof"),
+    }
+    match std::io::read_line() {
+        Option::Some(line) => print(line),
+        Option::None => print("eof"),
+    }
+}

@@ -62,7 +62,7 @@ pub enum Failure {
 }
 
 fn load_and_lower(path: &Path) -> Result<(ModuleGraph, Program), Failure> {
-    let (graph, _load_diagnostics) = zyl_sema::load(path);
+    let (graph, _load_diagnostics) = zyl_sema::load_with_std(path, &zyl_stdlib::sources());
     match lower_graph(&graph) {
         Ok(program) => Ok((graph, program)),
         Err(diagnostics) => Err(Failure::Diagnostics(graph.source_map.clone(), diagnostics)),
@@ -111,11 +111,10 @@ pub fn run_path(
             };
             let mut interp = zyl_interp::Interpreter::new(&program, &input);
             let outcome = interp.run_entry();
-            let stderr = outcome
-                .panic
-                .as_ref()
-                .map(|panic| format_panic(&graph, panic))
-                .unwrap_or_default();
+            let mut stderr = outcome.stderr.clone();
+            if let Some(panic) = outcome.panic.as_ref() {
+                stderr.push_str(&format_panic(&graph, panic));
+            }
             Ok(Outcome {
                 exit_code: outcome.exit_code,
                 stdout: Some(outcome.stdout),

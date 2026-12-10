@@ -818,7 +818,6 @@ fn leak_slice_u8(mut buf: Vec<u8>) -> Slice {
 }
 
 /// Read all of stdin as bytes; the buffer is intentionally leaked (the
-/// process is short-lived and generated code has no drop story yet).
 /// The result is written through `out` (never returned by value: struct
 /// returns differ between the Rust and LLVM ABIs on Windows).
 #[unsafe(no_mangle)]
@@ -856,6 +855,97 @@ pub extern "C" fn zyl_read_ints(out: *mut Slice) {
 #[unsafe(no_mangle)]
 pub extern "C" fn zyl_read_text(out: *mut Slice) {
     write_slice(out, leak_slice_u8(read_all_stdin()));
+}
+
+/// Buffered stdin for line reads (persisted across calls so buffered
+/// bytes are never lost between `zyl_read_line` calls).
+static STDIN_BUFFER: std::sync::LazyLock<Mutex<std::io::BufReader<std::io::Stdin>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::io::BufReader::new(std::io::stdin())));
+
+fn read_line_bytes() -> Vec<u8> {
+    use std::io::BufRead;
+    let mut guard = STDIN_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut buf = Vec::new();
+    let _ = guard.read_until(b'\n', &mut buf);
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    buf
+}
+
+/// Read one line (without its terminator) from stdin. At EOF writes a
+/// null slice, which generated code turns into `Option::None`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_read_line(out: *mut Slice) {
+    let line = read_line_bytes();
+    if line.is_empty() {
+        write_slice(
+            out,
+            Slice {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+            },
+        );
+    } else {
+        write_slice(out, leak_slice_u8(line));
+    }
+}
+
+/// Validate UTF-8 bytes and copy them into a fresh string buffer.
+/// Returns null on invalid UTF-8. Length/capacity go to the outs.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffers from generated code.
+pub extern "C" fn zyl_str_from_bytes(
+    ptr: *const c_void,
+    len: usize,
+    out_len: *mut usize,
+    out_cap: *mut usize,
+) -> *mut c_void {
+    if ptr.is_null() && len > 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: valid byte range per the caller contract.
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }
+    };
+    if std::str::from_utf8(bytes).is_err() {
+        return std::ptr::null_mut();
+    }
+    let buf = zyl_alloc(len.max(1), 1);
+    if !buf.is_null() && len > 0 {
+        // SAFETY: fresh buffer of the right size.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, len);
+        }
+    }
+    // SAFETY: outs are valid out-pointers from generated code.
+    unsafe {
+        out_len.write(len);
+        out_cap.write(len.max(1));
+    }
+    buf
+}
+
+/// `eprint` sink: integers and text to stderr, unbuffered.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_eprint_int(value: i64) {
+    let _ = writeln!(std::io::stderr().lock(), "{value}");
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: generated code passes valid UTF-8 views.
+pub extern "C" fn zyl_eprint_str(ptr: *const u8, len: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: forwarded from the caller contract.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let _ = std::io::stderr().lock().write_all(bytes);
 }
 
 /// Length in bytes of a NUL-free C string argument (argv/env helpers for

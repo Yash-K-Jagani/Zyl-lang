@@ -75,6 +75,10 @@ struct RuntimeFns {
     str_replace: (Function, Type),
     str_split: (Function, Type),
     str_chars: (Function, Type),
+    eprint_int: (Function, Type),
+    eprint_str: (Function, Type),
+    read_line: (Function, Type),
+    str_from_bytes: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -226,6 +230,10 @@ impl<'p> Codegen<'p> {
                 )?,
                 str_split: declare("zyl_str_split", ptr, &[ptr, i64t, ptr, i64t, ptr, ptr, ptr])?,
                 str_chars: declare("zyl_str_chars", ptr, &[ptr, i64t, ptr, ptr, ptr])?,
+                eprint_int: declare("zyl_eprint_int", void, &[i64t])?,
+                eprint_str: declare("zyl_eprint_str", void, &[ptr, i64t])?,
+                read_line: declare("zyl_read_line", void, &[ptr])?,
+                str_from_bytes: declare("zyl_str_from_bytes", ptr, &[ptr, i64t, ptr, ptr])?,
             }
         };
         Ok(Self {
@@ -366,10 +374,33 @@ impl<'p> Codegen<'p> {
     }
 
     fn generate_all(&mut self) -> Result<(), String> {
+        // Extern declarations dedupe by symbol + signature: the same C
+        // function declared twice (user code + std::io) is one symbol.
+        let mut externs: HashMap<String, (Function, Type, Vec<Value>)> = HashMap::new();
         for func in &self.program.functions {
             let ret_ty = self.ty(&func.ret);
             let param_tys: Vec<Type> = func.params.iter().map(|param| self.ty(&param.ty)).collect();
             let fn_ty = self.ctx.fn_ty(ret_ty, &param_tys);
+            if func.is_extern {
+                let key = format!(
+                    "{}|{}|{}",
+                    func.symbol,
+                    func.ret,
+                    func.params
+                        .iter()
+                        .map(|param| param.ty.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                if let Some(found) = externs.get(&key) {
+                    self.functions.push(found.clone());
+                    continue;
+                }
+                let (function, params) = self.module.add_function(&func.symbol, fn_ty)?;
+                externs.insert(key, (function, fn_ty, params.clone()));
+                self.functions.push((function, fn_ty, params));
+                continue;
+            }
             let (function, params) = self.module.add_function(&func.symbol, fn_ty)?;
             self.functions.push((function, fn_ty, params));
         }
@@ -438,12 +469,12 @@ impl<'p> Codegen<'p> {
                 allocas: &empty_allocas,
                 current: err_block,
             };
-            self.gen_print(&mut state, field, &first_ty, func.span);
+            self.gen_print(&mut state, field, &first_ty, func.span, true);
             let (nl_ptr, nl_len) = self.global_str_ptr("\n");
             let len_val = self.ctx.const_int(self.ctx.int64(), nl_len as u128, false);
             self.builder.call(
-                self.runtime.print_str.1,
-                self.runtime.print_str.0,
+                self.runtime.eprint_str.1,
+                self.runtime.eprint_str.0,
                 &[nl_ptr, len_val],
                 "printnl",
             );
@@ -1300,6 +1331,54 @@ impl<'p> Codegen<'p> {
                 let new_len = self.builder.load(i64t, out_len, "newlen");
                 let new_cap = self.builder.load(i64t, out_cap, "newcap");
                 self.build_aggregate(state, &MirTy::String, &[new_ptr, new_len, new_cap], span)?
+            }
+            Rvalue::StrFromBytes { src } => {
+                let (ptr, len) = self.slice_arg_parts(state, *src, span)?;
+                let i64t = self.ctx.int64();
+                let out_len = self.builder.alloca(i64t, "fb_len");
+                let out_cap = self.builder.alloca(i64t, "fb_cap");
+                let (callee, ty) = self.runtime.str_from_bytes;
+                let new_ptr =
+                    self.builder
+                        .call(ty, callee, &[ptr, len, out_len, out_cap], "frombytes");
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(0));
+                let whole = MirTy::Adt {
+                    id: option_id,
+                    name: "Option".to_string(),
+                    args: vec![MirTy::String],
+                };
+                let whole_llvm = self.ty(&whole);
+                let slot = self.builder.alloca(whole_llvm, "fbslot");
+                let is_none = self.builder.icmp(
+                    ICMP_EQ,
+                    new_ptr,
+                    self.ctx.null_ptr(self.ctx.ptr_ty()),
+                    "fb_none",
+                );
+                let then_block = self.ctx.append_block(state.llvm_fn, "fb.none");
+                let else_block = self.ctx.append_block(state.llvm_fn, "fb.some");
+                let join_block = self.ctx.append_block(state.llvm_fn, "fb.join");
+                self.builder.cond_br(is_none, then_block, else_block);
+                self.builder.position_at_end(then_block);
+                let none_val = self.build_variant(state, &whole, 1, &[], span)?;
+                self.builder.store(none_val, slot);
+                self.builder.br(join_block);
+                self.builder.position_at_end(else_block);
+                let fb_len = self.builder.load(i64t, out_len, "fblen");
+                let fb_cap = self.builder.load(i64t, out_cap, "fbcap");
+                let string_val =
+                    self.build_aggregate(state, &MirTy::String, &[new_ptr, fb_len, fb_cap], span)?;
+                let some_val = self.build_variant(state, &whole, 0, &[string_val], span)?;
+                self.builder.store(some_val, slot);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                self.builder.load(whole_llvm, slot, "fbresult")
             }
             Rvalue::MapNew { key, val } => {
                 let map_id = self
@@ -2426,12 +2505,27 @@ impl<'p> Codegen<'p> {
         local: LocalId,
         span: Span,
     ) -> Result<(Value, Value, Value), String> {
-        let value = self.gen_use(state, local, span)?;
-        Ok((
-            self.builder.extract_value(value, 0, "strptr"),
-            self.builder.extract_value(value, 1, "strlen"),
-            self.builder.extract_value(value, 2, "strcap"),
-        ))
+        let ty = state.func.local_ty(local);
+        // `&str`/`&string` receivers: load the fat/triple through the ref.
+        let value = match &ty {
+            MirTy::Ref { inner, .. } => {
+                let addr = self.gen_use(state, local, span)?;
+                let fat_ty = self.ty(inner);
+                self.builder.load(fat_ty, addr, "strfat")
+            }
+            _ => self.gen_use(state, local, span)?,
+        };
+        let ptr = self.builder.extract_value(value, 0, "strptr");
+        let len = self.builder.extract_value(value, 1, "strlen");
+        // `&str` fats have no capacity word: report len (push ops are
+        // rejected for &str receivers in sema, so cap is unread there).
+        let derefed = ty.deref_ref();
+        let cap = if matches!(derefed, MirTy::Str) {
+            len
+        } else {
+            self.builder.extract_value(value, 2, "strcap")
+        };
+        Ok((ptr, len, cap))
     }
 
     /// `(ptr, len)` of an `&str` argument local (fat value or ref to it).
@@ -2460,6 +2554,44 @@ impl<'p> Codegen<'p> {
                 ))
             }
             _ => Err(format!("expected `&str` argument, found `{ty}`")),
+        }
+    }
+
+    /// `(ptr, len)` of a slice-shaped argument local: slice value,
+    /// reference to a slice temp, or reference to an array.
+    fn slice_arg_parts(
+        &mut self,
+        state: &mut FnState,
+        local: LocalId,
+        span: Span,
+    ) -> Result<(Value, Value), String> {
+        let ty = state.func.local_ty(local);
+        let i64t = self.ctx.int64();
+        match &ty {
+            MirTy::Slice(_) => {
+                let value = self.gen_use(state, local, span)?;
+                Ok((
+                    self.builder.extract_value(value, 0, "argptr"),
+                    self.builder.extract_value(value, 1, "arglen"),
+                ))
+            }
+            MirTy::Ref { inner, .. } => match &**inner {
+                MirTy::Slice(_) => {
+                    let addr = self.gen_use(state, local, span)?;
+                    let fat_ty = self.ty(inner);
+                    let value = self.builder.load(fat_ty, addr, "argfat");
+                    Ok((
+                        self.builder.extract_value(value, 0, "argptr"),
+                        self.builder.extract_value(value, 1, "arglen"),
+                    ))
+                }
+                MirTy::Array(_, count) => {
+                    let ptr = self.gen_use(state, local, span)?;
+                    Ok((ptr, self.ctx.const_int(i64t, *count as u128, false)))
+                }
+                _ => Err(format!("expected slice argument, found `{ty}`")),
+            },
+            _ => Err(format!("expected slice argument, found `{ty}`")),
         }
     }
 
@@ -2552,7 +2684,16 @@ impl<'p> Codegen<'p> {
                 };
                 let arg_ty = state.func.local_ty(arg_local);
                 let value = self.gen_use(state, arg_local, span)?;
-                self.gen_print(state, value, &arg_ty, span);
+                self.gen_print(state, value, &arg_ty, span, false);
+                Ok(self.ctx.undef(self.ctx.struct_ty(&[])))
+            }
+            Callee::Eprint => {
+                let Some(arg_local) = args.first().copied() else {
+                    return Ok(self.ctx.undef(self.ctx.struct_ty(&[])));
+                };
+                let arg_ty = state.func.local_ty(arg_local);
+                let value = self.gen_use(state, arg_local, span)?;
+                self.gen_print(state, value, &arg_ty, span, true);
                 Ok(self.ctx.undef(self.ctx.struct_ty(&[])))
             }
             Callee::ReadInts | Callee::ReadBytes => {
@@ -2590,17 +2731,62 @@ impl<'p> Codegen<'p> {
                 string = self.builder.insert_value(string, len, 2, "rt2");
                 Ok(string)
             }
+            Callee::ReadLine => {
+                let (func, fn_ty) = self.runtime.read_line;
+                let slice_ret = self.ctx.struct_ty(&[self.ctx.ptr_ty(), self.ctx.int64()]);
+                let slot = self.builder.alloca(slice_ret, "readlineslot");
+                self.builder.call(fn_ty, func, &[slot], "readline");
+                let result = self.builder.load(slice_ret, slot, "readload");
+                let ptr = self.builder.extract_value(result, 0, "lineptr");
+                let len = self.builder.extract_value(result, 1, "linelen");
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(0));
+                let whole = MirTy::Adt {
+                    id: option_id,
+                    name: "Option".to_string(),
+                    args: vec![MirTy::String],
+                };
+                let whole_llvm = self.ty(&whole);
+                let opt_slot = self.builder.alloca(whole_llvm, "lineoptslot");
+                let is_none = self.builder.icmp(
+                    ICMP_EQ,
+                    ptr,
+                    self.ctx.null_ptr(self.ctx.ptr_ty()),
+                    "line_eof",
+                );
+                let then_block = self.ctx.append_block(state.llvm_fn, "line.none");
+                let else_block = self.ctx.append_block(state.llvm_fn, "line.some");
+                let join_block = self.ctx.append_block(state.llvm_fn, "line.join");
+                self.builder.cond_br(is_none, then_block, else_block);
+                self.builder.position_at_end(then_block);
+                let none_val = self.build_variant(state, &whole, 1, &[], span)?;
+                self.builder.store(none_val, opt_slot);
+                self.builder.br(join_block);
+                self.builder.position_at_end(else_block);
+                let string_val =
+                    self.build_aggregate(state, &MirTy::String, &[ptr, len, len], span)?;
+                let some_val = self.build_variant(state, &whole, 0, &[string_val], span)?;
+                self.builder.store(some_val, opt_slot);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                Ok(self.builder.load(whole_llvm, opt_slot, "lineresult"))
+            }
         }
     }
 
-    fn gen_print(&mut self, _state: &mut FnState, value: Value, ty: &MirTy, span: Span) {
+    fn gen_print(&mut self, _state: &mut FnState, value: Value, ty: &MirTy, span: Span, err: bool) {
         let _ = span;
         // References print through: load the pointee first (the
         // `deref_ref` match below would extract from the pointer).
         if let MirTy::Ref { inner, .. } = ty {
             let inner_ty = self.ty(inner);
             let loaded = self.builder.load(inner_ty, value, "printderef");
-            self.gen_print(_state, loaded, inner, span);
+            self.gen_print(_state, loaded, inner, span, err);
             return;
         }
         match ty.deref_ref() {
@@ -2643,17 +2829,17 @@ impl<'p> Codegen<'p> {
             MirTy::Str | MirTy::String => {
                 let ptr = self.builder.extract_value(value, 0, "printptr");
                 let len = self.builder.extract_value(value, 1, "printlen");
-                self.builder.call(
-                    self.runtime.print_str.1,
-                    self.runtime.print_str.0,
-                    &[ptr, len],
-                    "print",
-                );
+                let (func, fn_ty) = if err {
+                    self.runtime.eprint_str
+                } else {
+                    self.runtime.print_str
+                };
+                self.builder.call(fn_ty, func, &[ptr, len], "print");
             }
             MirTy::Ref { inner, .. } => {
                 let inner_ty = self.ty(inner);
                 let loaded = self.builder.load(inner_ty, value, "printderef");
-                self.gen_print(_state, loaded, inner, span);
+                self.gen_print(_state, loaded, inner, span, err);
             }
             MirTy::Unit | MirTy::Never => {}
             ty if ty.is_integral_no_char() => {
@@ -2669,7 +2855,9 @@ impl<'p> Codegen<'p> {
                 } else {
                     value
                 };
-                let (func, fn_ty) = if ty.is_signed() {
+                let (func, fn_ty) = if err && ty.is_signed() {
+                    self.runtime.eprint_int
+                } else if ty.is_signed() {
                     self.runtime.print_int
                 } else {
                     self.runtime.print_uint

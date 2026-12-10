@@ -3839,7 +3839,7 @@ impl<'g> Lowerer<'g> {
         span: Span,
     ) -> LocalId {
         match name {
-            "print" => {
+            "print" | "eprint" => {
                 let arg = args.first().copied();
                 let arg_local = match arg {
                     Some(arg_node) => self.lower_expr(module, builder, arg_node, None),
@@ -3848,9 +3848,56 @@ impl<'g> Lowerer<'g> {
                 builder.assign_new(
                     MirTy::Unit,
                     Rvalue::Call {
-                        callee: Callee::Print,
+                        callee: if name == "print" {
+                            Callee::Print
+                        } else {
+                            Callee::Eprint
+                        },
                         args: vec![arg_local],
                         ty: MirTy::Unit,
+                    },
+                    span,
+                )
+            }
+            "from_bytes" => {
+                let slice_ty = MirTy::Slice(Box::new(MirTy::U8));
+                let src = match args.first() {
+                    Some(arg_node) => self.lower_expr(
+                        module,
+                        builder,
+                        *arg_node,
+                        Some(MirTy::Ref {
+                            mutable: false,
+                            inner: Box::new(slice_ty),
+                        }),
+                    ),
+                    None => self.unit_local(builder, span),
+                };
+                let option_ty = match self.checker.prelude.get("Option").copied() {
+                    Some(id) => MirTy::Adt {
+                        id,
+                        name: "Option".to_string(),
+                        args: vec![MirTy::String],
+                    },
+                    None => MirTy::Error,
+                };
+                builder.assign_new(option_ty, Rvalue::StrFromBytes { src }, span)
+            }
+            "read_line_raw" => {
+                let option_ty = match self.checker.prelude.get("Option").copied() {
+                    Some(id) => MirTy::Adt {
+                        id,
+                        name: "Option".to_string(),
+                        args: vec![MirTy::String],
+                    },
+                    None => MirTy::Error,
+                };
+                builder.assign_new(
+                    option_ty.clone(),
+                    Rvalue::Call {
+                        callee: Callee::ReadLine,
+                        args: Vec::new(),
+                        ty: option_ty,
                     },
                     span,
                 )
@@ -4029,7 +4076,7 @@ impl<'g> Lowerer<'g> {
         }
         // Intrinsic `string` methods: lowered to string rvalues on the
         // receiver place (mirrors the sema branch).
-        if matches!(recv_ty.deref_ref(), MirTy::String)
+        if matches!(recv_ty.deref_ref(), MirTy::String | MirTy::Str)
             && matches!(
                 field_name.as_str(),
                 "is_empty"
@@ -4049,7 +4096,7 @@ impl<'g> Lowerer<'g> {
                     let local = self.lower_expr(module, builder, recv_node, None);
                     Place::Local(local)
                 });
-            let str_local = self.copy_place(builder, &place, MirTy::String, span);
+            let str_local = self.copy_place(builder, &place, self.place_ty(builder, &place), span);
             let ref_str_ty = MirTy::Ref {
                 mutable: false,
                 inner: Box::new(MirTy::Str),
@@ -4963,7 +5010,14 @@ fn variant_index_of(def: &zyl_sema::check::AdtDef, name: &str) -> Option<usize> 
 fn is_builtin_name(name: &str) -> bool {
     matches!(
         name,
-        "print" | "read_ints" | "read_bytes" | "read_text" | "new_in"
+        "print"
+            | "eprint"
+            | "read_ints"
+            | "read_bytes"
+            | "read_text"
+            | "read_line_raw"
+            | "from_bytes"
+            | "new_in"
     )
 }
 

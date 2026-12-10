@@ -31,7 +31,7 @@ pub fn check_path(path: &Path) -> (SourceMap, Vec<Diagnostic>) {
 /// `check_path` with a CLI-imposed default contract level
 /// (`zyl check --level=prove`).
 pub fn check_path_level(path: &Path, level: Option<u8>) -> (SourceMap, Vec<Diagnostic>) {
-    let (graph, _) = zyl_sema::load(path);
+    let (graph, _) = zyl_sema::load_with_std(path, &zyl_stdlib::sources());
     let checked = zyl_sema::check_retain_level(&graph, level);
     if checked.diagnostics.iter().any(|d| d.is_error()) {
         return (graph.source_map.clone(), checked.diagnostics);

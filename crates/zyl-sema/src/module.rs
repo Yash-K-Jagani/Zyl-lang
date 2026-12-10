@@ -195,6 +195,59 @@ fn discover_inline_modules(graph: &mut ModuleGraph, parent: ModuleId) {
     }
 }
 
+/// `load` plus synthetic standard-library modules (embedded Zyl
+/// sources under paths like `["std", "io"]`). Intermediate path
+/// segments get empty files. Diagnostics from std sources surface in
+/// `load_diagnostics` like any other module's.
+pub fn load_with_std(
+    root: &Path,
+    std_sources: &[(Vec<String>, &str)],
+) -> (ModuleGraph, Vec<Diagnostic>) {
+    let (mut graph, diagnostics) = load(root);
+    graph.add_std_modules(std_sources);
+    (graph, diagnostics)
+}
+
+impl ModuleGraph {
+    pub fn add_std_modules(&mut self, sources: &[(Vec<String>, &str)]) {
+        for (segments, source) in sources {
+            for depth in 1..segments.len() {
+                self.ensure_std_module(&segments[..depth], None);
+            }
+            self.ensure_std_module(segments, Some(source));
+        }
+    }
+
+    fn ensure_std_module(&mut self, segments: &[String], source: Option<&str>) {
+        if self.find_by_path(segments).is_some() {
+            return;
+        }
+        let display = format!("std/{}.zyl", segments.join("/"));
+        let text = source.unwrap_or("").to_string();
+        let file_id = self.source_map.add(display.clone(), &text);
+        let (tree, parse_diagnostics) = zyl_parser::parse(&text, file_id);
+        self.load_diagnostics.extend(parse_diagnostics);
+        let file_index = self.files.len();
+        self.files.push(ModuleFile {
+            path: PathBuf::from(&display),
+            display,
+            file_id,
+            source: text,
+            tree,
+        });
+        let id = ModuleId(self.modules.len() as u32);
+        self.modules.push(Module {
+            id,
+            path: segments.to_vec(),
+            kind: ModuleKind::File {
+                file: file_index,
+                dir: PathBuf::new(),
+            },
+            name_span: None,
+        });
+    }
+}
+
 /// Load the crate whose root is `root` (a directory, or a `.zyl` file).
 /// Returns the graph and the load diagnostics; semantic checking is a
 /// separate pass (`crate::check`).

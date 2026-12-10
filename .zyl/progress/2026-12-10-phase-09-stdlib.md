@@ -63,6 +63,24 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
 - `tests/std/map.zyl` (string + int keys, replace/remove semantics,
   100-entry growth) byte-identical across engines.
 
+## Done — std module loader and `std::io`
+
+- Synthetic modules: the driver loads embedded Zyl sources from
+  `zyl-stdlib` as `std::*` modules (`ModuleGraph::add_std_modules`,
+  wired into `load_with_std` used by check/run/build). `std::io::*`
+  resolves from user code by path.
+- `std::io` in Zyl: `write_file`/`read_file` (safe wrappers over CRT
+  `fopen`/`fread`/`fwrite`/`fclose`, `Result<_, int>` codes) and
+  `read_line` over a new buffered runtime line reader. `eprint`
+  builtin added (stderr sink; `main -> Result` errors now also go to
+  stderr natively).
+- `from_bytes` builtin validates UTF-8 → `Option<string>`.
+- Fixes: `&str` literal lowering (fat temp + ref), `gen_print` loads
+  through references, `str_parts` derefs `&str` receivers, chained
+  call receivers type correctly in MIR.
+- Tests: `tests/std/io.zyl` native round-trip (interp refusal
+  asserted); `tests/std/read_line.zyl` differential over stdin.
+
 ## Next
 
 - More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,

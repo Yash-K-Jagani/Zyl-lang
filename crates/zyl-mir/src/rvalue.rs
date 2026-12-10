@@ -98,9 +98,13 @@ pub enum Callee {
     Local(LocalId),
     /// `print(x)` — dispatch is by argument type in codegen/interp.
     Print,
+    /// `eprint(x)` — same dispatch, stderr sink.
+    Eprint,
     ReadInts,
     ReadBytes,
     ReadText,
+    /// `read_line_raw() -> Option<string>`.
+    ReadLine,
 }
 
 impl fmt::Display for Callee {
@@ -109,9 +113,11 @@ impl fmt::Display for Callee {
             Callee::Fn(index) => write!(f, "@{index}"),
             Callee::Local(id) => write!(f, "_{}", id.0),
             Callee::Print => write!(f, "print"),
+            Callee::Eprint => write!(f, "eprint"),
             Callee::ReadInts => write!(f, "read_ints"),
             Callee::ReadBytes => write!(f, "read_bytes"),
             Callee::ReadText => write!(f, "read_text"),
+            Callee::ReadLine => write!(f, "read_line_raw"),
         }
     }
 }
@@ -271,6 +277,10 @@ pub enum Rvalue {
         string: LocalId,
         from: LocalId,
         to: LocalId,
+    },
+    /// `from_bytes(&[u8])`: `Option<string>` (None on invalid UTF-8).
+    StrFromBytes {
+        src: LocalId,
     },
     Call {
         callee: Callee,
@@ -436,6 +446,7 @@ impl fmt::Display for Rvalue {
             Rvalue::StrReplace { string, from, to } => {
                 write!(f, "str_replace(_{}, _{}, _{})", string.0, from.0, to.0)
             }
+            Rvalue::StrFromBytes { src } => write!(f, "str_from_bytes(_{})", src.0),
             Rvalue::Call { callee, args, .. } => {
                 write!(f, "call {callee}(")?;
                 for (index, arg) in args.iter().enumerate() {

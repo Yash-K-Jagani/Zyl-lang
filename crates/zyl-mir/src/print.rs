@@ -935,6 +935,12 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Rvalue::StrFind { string, needle });
         }
+        if self.eat_ident("str_from_bytes") {
+            self.expect_sym("(")?;
+            let src = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::StrFromBytes { src });
+        }
         if self.eat_ident("str_replace") {
             self.expect_sym("(")?;
             let string = self.parse_local_id()?;
@@ -1112,9 +1118,11 @@ impl Parser {
             } else {
                 match self.expect_ident()?.as_str() {
                     "print" => Callee::Print,
+                    "eprint" => Callee::Eprint,
                     "read_ints" => Callee::ReadInts,
                     "read_bytes" => Callee::ReadBytes,
                     "read_text" => Callee::ReadText,
+                    "read_line_raw" => Callee::ReadLine,
                     other => return Err(format!("unknown callee `{other}`")),
                 }
             };

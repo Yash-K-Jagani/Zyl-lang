@@ -22,6 +22,7 @@ pub struct Panic {
 #[derive(Clone, Debug, Default)]
 pub struct Outcome {
     pub stdout: String,
+    pub stderr: String,
     pub exit_code: i32,
     pub panic: Option<Panic>,
 }
@@ -35,6 +36,7 @@ pub struct Interpreter<'p> {
     input: Vec<u8>,
     input_pos: usize,
     output: String,
+    stderr: String,
     steps: u64,
     step_limit: u64,
 }
@@ -48,6 +50,7 @@ impl<'p> Interpreter<'p> {
             input: input.to_vec(),
             input_pos: 0,
             output: String::new(),
+            stderr: String::new(),
             steps: 0,
             step_limit: DEFAULT_STEP_LIMIT,
         }
@@ -57,6 +60,7 @@ impl<'p> Interpreter<'p> {
         let Some(entry) = self.program.entry else {
             return Outcome {
                 stdout: self.output.clone(),
+                stderr: self.stderr.clone(),
                 exit_code: 3,
                 panic: Some(Panic {
                     message: "no `main` function".to_string(),
@@ -69,12 +73,14 @@ impl<'p> Interpreter<'p> {
                 let exit_code = self.entry_exit_code(&value);
                 Outcome {
                     stdout: self.output.clone(),
+                    stderr: self.stderr.clone(),
                     exit_code,
                     panic: None,
                 }
             }
             Err(panic) => Outcome {
                 stdout: self.output.clone(),
+                stderr: self.stderr.clone(),
                 exit_code: 1,
                 panic: Some(panic),
             },
@@ -330,6 +336,63 @@ impl<'p> Interpreter<'p> {
                 self.eval_call(func, callee, &arg_values, args, ty, span)?
             }
             Rvalue::ArenaNew => Value::Arena(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::StrFromBytes { src } => {
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(zyl_sema::ty::AdtId(0));
+                let bytes: Vec<u8> = match &locals[src.0 as usize] {
+                    Value::Slice { data, start, len } => data.borrow()[*start..*start + *len]
+                        .iter()
+                        .map(|v| match v {
+                            Value::Int(b) => *b as u8,
+                            _ => 0,
+                        })
+                        .collect(),
+                    Value::Array(data) => data
+                        .borrow()
+                        .iter()
+                        .map(|v| match v {
+                            Value::Int(b) => *b as u8,
+                            _ => 0,
+                        })
+                        .collect(),
+                    Value::Ref(cell) => match &*cell.borrow() {
+                        Value::Slice { data, start, len } => data.borrow()[*start..*start + *len]
+                            .iter()
+                            .map(|v| match v {
+                                Value::Int(b) => *b as u8,
+                                _ => 0,
+                            })
+                            .collect(),
+                        Value::Array(data) => data
+                            .borrow()
+                            .iter()
+                            .map(|v| match v {
+                                Value::Int(b) => *b as u8,
+                                _ => 0,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                match String::from_utf8(bytes) {
+                    Ok(text) => Value::Enum {
+                        adt: option_id,
+                        variant: 0,
+                        fields: Rc::new(RefCell::new(vec![Value::Str(text)])),
+                    },
+                    Err(_) => Value::Enum {
+                        adt: option_id,
+                        variant: 1,
+                        fields: Rc::new(RefCell::new(Vec::new())),
+                    },
+                }
+            }
             Rvalue::VecSlice { vec } => match &locals[vec.0 as usize] {
                 Value::Array(data) => Value::Slice {
                     len: data.borrow().len(),
@@ -845,6 +908,46 @@ impl<'p> Interpreter<'p> {
                     self.output.push_str(&format_value_typed(arg, &arg_ty));
                 }
                 Ok(Value::Unit)
+            }
+            Callee::Eprint => {
+                if let Some(arg) = args.first() {
+                    let arg_ty = arg_locals
+                        .first()
+                        .map(|id| func.local_ty(*id))
+                        .unwrap_or(MirTy::Error);
+                    self.stderr.push_str(&format_value_typed(arg, &arg_ty));
+                }
+                Ok(Value::Unit)
+            }
+            Callee::ReadLine => {
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(zyl_sema::ty::AdtId(0));
+                if self.input_pos >= self.input.len() {
+                    return Ok(Value::Enum {
+                        adt: option_id,
+                        variant: 1,
+                        fields: Rc::new(RefCell::new(Vec::new())),
+                    });
+                }
+                let rest = &self.input[self.input_pos..];
+                let line_len = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+                let mut line = &rest[..line_len];
+                if line.last() == Some(&b'\r') {
+                    line = &line[..line.len() - 1];
+                }
+                self.input_pos += line_len + usize::from(line_len < rest.len());
+                Ok(Value::Enum {
+                    adt: option_id,
+                    variant: 0,
+                    fields: Rc::new(RefCell::new(vec![Value::Str(
+                        String::from_utf8_lossy(line).into_owned(),
+                    )])),
+                })
             }
             Callee::ReadInts => {
                 let rest = self.take_input();

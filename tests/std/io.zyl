@@ -1,0 +1,23 @@
+// std::io round-trip through a real file (native only: the writes go
+// through extern C calls the interpreter refuses by design).
+fn main() -> () {
+    match std::io::write_file("std_io_roundtrip.txt", "file body\nline2") {
+        Result::Ok(_) => print("wrote "),
+        Result::Err(c) => {
+            print("write err ");
+            print(c);
+            return ();
+        }
+    }
+    match std::io::read_file("std_io_roundtrip.txt") {
+        Result::Ok(text) => print(text),
+        Result::Err(c) => {
+            print("read err ");
+            print(c);
+        }
+    }
+    match std::io::read_file("std_io_missing.txt") {
+        Result::Ok(_) => print("unexpected ok"),
+        Result::Err(c) => print(c),
+    }
+}

@@ -1,1 +1,14 @@
-//! zyl-stdlib.
+//! zyl-stdlib: the standard library's Zyl sources, embedded and
+//! loaded as synthetic `std::*` modules by the driver.
+//!
+//! Modules written in Zyl may only use `unsafe` through the documented
+//! doors (`std::io` wraps the C runtime; the compiler intrinsics
+//! behind `string`/`Vec`/`Map` live in the compiler).
+
+/// Embedded Zyl sources keyed by module path segments.
+pub fn sources() -> Vec<(Vec<String>, &'static str)> {
+    vec![(
+        vec!["std".to_string(), "io".to_string()],
+        include_str!("io.zyl"),
+    )]
+}

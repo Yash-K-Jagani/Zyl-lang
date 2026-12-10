@@ -297,6 +297,7 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*from);
             out.push(*to);
         }
+        Rvalue::StrFromBytes { src } => out.push(*src),
         Rvalue::MapNew { .. } => {}
         Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew => {}
     }
@@ -909,6 +910,7 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push(Place::Local(*from));
             out.push(Place::Local(*to));
         }
+        Rvalue::StrFromBytes { src } => out.push(Place::Local(*src)),
         Rvalue::ArenaNew | Rvalue::Const(_) => {}
     }
     out

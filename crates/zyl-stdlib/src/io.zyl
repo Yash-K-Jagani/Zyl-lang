@@ -1,0 +1,84 @@
+// std::io — safe file and console wrappers over the C runtime.
+// All `unsafe` in the standard library's io surface lives in this
+// module (plus the compiler intrinsics behind `string`/`Vec`).
+// Every fallible operation returns `Result`/`Option`; the `int` in
+// `Err` is a small call-site code (1 open, 2 write, 3 close,
+// 4 invalid UTF-8), never a sentinel success/failure value.
+
+extern "C" {
+    fn fopen(path: borrowed *const u8, mode: borrowed *const u8) -> *mut u8;
+    fn fwrite(ptr: borrowed *const u8, size: u64, n: u64, stream: borrowed *mut u8) -> u64;
+    fn fread(ptr: out *mut u8, size: u64, n: u64, stream: borrowed *mut u8) -> u64;
+    fn fclose(stream: owned *mut u8) -> i32;
+}
+
+fn is_null(p: *const u8) -> bool {
+    unsafe { p as int == 0 }
+}
+
+fn c_string(path: &str) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    v.extend(path.bytes());
+    v.push(0);
+    v
+}
+
+/// Write `data` to `path`, creating or truncating it.
+pub fn write_file(path: &str, data: &str) -> Result<(), int> {
+    let cpath = c_string(path);
+    let mode: [u8; 3] = [119, 98, 0];
+    let stream = unsafe { fopen(&cpath[0] as *const u8, &mode[0] as *const u8) };
+    if is_null(stream as *const u8) {
+        return Result::Err(1);
+    }
+    let bytes = data.bytes();
+    let mut written: u64 = 0;
+    if bytes.len() > 0 {
+        let ptr = unsafe { &bytes[0] as *const u8 };
+        written = unsafe { fwrite(ptr, 1, bytes.len() as u64, stream) };
+    }
+    let closed = unsafe { fclose(stream) };
+    if written != bytes.len() as u64 {
+        return Result::Err(2);
+    }
+    if closed != 0 {
+        return Result::Err(3);
+    }
+    Result::Ok(())
+}
+
+/// Read the whole file at `path` as UTF-8 text.
+pub fn read_file(path: &str) -> Result<string, int> {
+    let cpath = c_string(path);
+    let mode: [u8; 3] = [114, 98, 0];
+    let stream = unsafe { fopen(&cpath[0] as *const u8, &mode[0] as *const u8) };
+    if is_null(stream as *const u8) {
+        return Result::Err(1);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk: [u8; 4096] = [0; 4096];
+    loop {
+        let n = unsafe { fread(&mut chunk[0] as *mut u8, 1, 4096, stream) };
+        if n == 0 {
+            break;
+        }
+        let mut i: u64 = 0;
+        while i < n {
+            buf.push(chunk[i as int]);
+            i = i + 1;
+        }
+    }
+    let closed = unsafe { fclose(stream) };
+    if closed != 0 {
+        return Result::Err(3);
+    }
+    match from_bytes(buf.iter()) {
+        Option::Some(text) => Result::Ok(text),
+        Option::None => Result::Err(4),
+    }
+}
+
+/// Read one line from stdin (terminator stripped), or `None` at EOF.
+pub fn read_line() -> Option<string> {
+    read_line_raw()
+}

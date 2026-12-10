@@ -918,7 +918,14 @@ impl<'g> Checker<'g> {
 fn is_builtin_name(name: &str) -> bool {
     matches!(
         name,
-        "print" | "read_ints" | "read_bytes" | "read_text" | "new_in"
+        "print"
+            | "eprint"
+            | "read_ints"
+            | "read_bytes"
+            | "read_text"
+            | "read_line_raw"
+            | "from_bytes"
+            | "new_in"
     )
 }
 
@@ -1194,7 +1201,9 @@ impl<'g> Checker<'g> {
         let unit = self.unit_ty();
         let error = self.error_ty();
         Some(match name {
-            "print" => self.interner.intern(Ty::Fn(vec![error], unit)),
+            "print" | "eprint" => self.interner.intern(Ty::Fn(vec![error], unit)),
+            "from_bytes" => self.interner.intern(Ty::Fn(vec![error], error)),
+            "read_line_raw" => self.interner.intern(Ty::Fn(vec![], error)),
             // `new_in(&arena, value) -> &mut T`; types are checked in
             // `call_builtin`, like `print`.
             "new_in" => self.interner.intern(Ty::Fn(vec![error, error], error)),
@@ -1288,7 +1297,7 @@ impl<'g> Checker<'g> {
                     mutable: true,
                 })
             }
-            "print" => {
+            "print" | "eprint" => {
                 if args.len() != 1 {
                     self.diag(
                         "E2006",
@@ -1301,6 +1310,49 @@ impl<'g> Checker<'g> {
                 self.infer_expr(module, args[0], env, None);
                 let _ = tree;
                 unit
+            }
+            "from_bytes" => {
+                if args.len() != 1 {
+                    self.diag(
+                        "E2006",
+                        format!("expected 1 argument, found {}", args.len()),
+                        span,
+                    );
+                    self.infer_args_discarded(module, args, env);
+                    return self.error_ty();
+                }
+                let u8_ty = self.interner.prim(Ty::U8);
+                let slice = self.interner.intern(Ty::Slice(u8_ty));
+                let expected_ty = self.interner.intern(Ty::Ref {
+                    mutable: false,
+                    inner: slice,
+                });
+                let ty = self.infer_expr(module, args[0], env, Some(expected_ty));
+                self.expect_ty(tree.span(args[0]), ty, expected_ty);
+                match self.prelude.get("Option").copied() {
+                    Some(id) => {
+                        let string_ty = self.interner.prim(Ty::String);
+                        self.interner.intern(Ty::Adt(id, vec![string_ty]))
+                    }
+                    None => self.error_ty(),
+                }
+            }
+            "read_line_raw" => {
+                if !args.is_empty() {
+                    self.diag(
+                        "E2006",
+                        format!("expected 0 arguments, found {}", args.len()),
+                        span,
+                    );
+                    self.infer_args_discarded(module, args, env);
+                }
+                match self.prelude.get("Option").copied() {
+                    Some(id) => {
+                        let string_ty = self.interner.prim(Ty::String);
+                        self.interner.intern(Ty::Adt(id, vec![string_ty]))
+                    }
+                    None => self.error_ty(),
+                }
             }
             "read_ints" | "read_bytes" | "read_text" => {
                 if !args.is_empty() {
@@ -1802,9 +1854,12 @@ impl<'g> Checker<'g> {
                 Ty::Ref { inner, .. } => inner,
                 _ => recv_ty,
             };
-            if matches!(self.interner.get(derefed_str), Ty::String)
-                && let Some((params, ret)) = self.string_method_sig(&field_name)
-            {
+            let is_string = matches!(self.interner.get(derefed_str), Ty::String);
+            let is_str = matches!(self.interner.get(derefed_str), Ty::Str);
+            // Mutating ops need an owned `string`; readers accept `&str`.
+            let string_ok =
+                is_string || (is_str && !matches!(field_name.as_str(), "push" | "push_str"));
+            if string_ok && let Some((params, ret)) = self.string_method_sig(&field_name) {
                 if args.len() != params.len() {
                     self.diag(
                         "E2006",

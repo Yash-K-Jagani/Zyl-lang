@@ -17,6 +17,127 @@ fn std_agrees_across_engines() {
     assert_agrees("string");
 }
 
+/// `std::io` file wrappers are native-only (extern C calls); the
+/// interpreter must refuse them with the external-function panic.
+#[test]
+fn io_native_roundtrip() {
+    let program = std_dir().join("io.zyl");
+    let expected = b"wrote file body\nline21";
+    let scratch = std_dir().join("std_io_roundtrip.txt");
+    let _ = std::fs::remove_file(&scratch);
+    let _ = std::fs::remove_file(std_dir().join("std_io_missing.txt"));
+
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+        .unwrap_or_else(|_| panic!("io must check in the interpreter"));
+    assert_ne!(
+        interp.exit_code, 0,
+        "the interpreter must refuse extern calls"
+    );
+    assert!(
+        interp.stderr.contains("external function"),
+        "unexpected interpreter stderr: {}",
+        interp.stderr
+    );
+
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping native io check: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping native io check: runtime archive not built");
+        return;
+    }
+    let exe = std_dir().join("io-test.exe");
+    let built = zyl_driver::run::build_path(
+        &program,
+        zyl_driver::run::EmitMode::Binary,
+        Some(exe.clone()),
+        false,
+        None,
+    );
+    built.unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("io failed to build: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("io build: {message}"),
+    });
+    let output = Command::new(&exe)
+        .current_dir(std_dir())
+        .output()
+        .unwrap_or_else(|error| panic!("run io: {error}"));
+    assert_eq!(output.status.code(), Some(0), "io native exit");
+    assert_eq!(output.stdout, expected, "io native output");
+    let _ = std::fs::remove_file(&exe);
+    let _ = std::fs::remove_file(&scratch);
+}
+
+/// `read_line` is differential: same stdin, same lines, both engines.
+#[test]
+fn read_line_agrees_across_engines() {
+    let program = std_dir().join("read_line.zyl");
+    let stdin: &[u8] = b"first\nsecond\r\nthird";
+    let expected: &[u8] = b"firstsecondthirdeof";
+
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(stdin))
+        .unwrap_or_else(|failure| match failure {
+            zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+                panic!("read_line failed to check: {diagnostics:?}")
+            }
+            zyl_driver::run::Failure::Internal(message) => panic!("read_line: internal: {message}"),
+        });
+    assert_eq!(
+        interp.exit_code, 0,
+        "read_line interp exit: {}",
+        interp.stderr
+    );
+    assert_eq!(
+        interp.stdout.as_deref().unwrap_or("").as_bytes(),
+        expected,
+        "read_line interp output"
+    );
+
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping native read_line check: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping native read_line check: runtime archive not built");
+        return;
+    }
+    let exe = std_dir().join("read_line-test.exe");
+    let built = zyl_driver::run::build_path(
+        &program,
+        zyl_driver::run::EmitMode::Binary,
+        Some(exe.clone()),
+        false,
+        None,
+    );
+    built.unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("read_line failed to build: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("read_line build: {message}"),
+    });
+    let mut child = Command::new(&exe)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("run read_line: {error}"));
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin piped")
+            .write_all(stdin)
+            .expect("write stdin");
+    }
+    let output = child.wait_with_output().expect("wait read_line");
+    assert_eq!(output.status.code(), Some(0), "read_line native exit");
+    assert_eq!(output.stdout, expected, "read_line native output");
+    let _ = std::fs::remove_file(&exe);
+}
+
 fn assert_agrees(name: &str) {
     let program = std_dir().join(format!("{name}.zyl"));
     let expected = read(&std_dir().join(format!("{name}.out")));
