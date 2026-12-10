@@ -1,0 +1,29 @@
+// std::mem: layout queries and reference swaps. Both engines agree.
+struct Mixed {
+    a: u8,
+    b: int,
+    c: u8,
+}
+
+fn main() -> () {
+    print(std::mem::size_of::<int>());
+    print(std::mem::size_of::<u8>());
+    print(std::mem::align_of::<int>());
+    print(std::mem::size_of::<Mixed>());
+    print(std::mem::align_of::<Mixed>());
+    print(std::mem::size_of::<string>());
+    print(std::mem::size_of::<&int>());
+    let mut x = 1;
+    let mut y = 2;
+    std::mem::swap(&mut x, &mut y);
+    print(x);
+    print(y);
+    let old = std::mem::replace(&mut x, 9);
+    print(old);
+    print(x);
+    let mut s = "aa";
+    let mut t = "bbb";
+    std::mem::swap(&mut s, &mut t);
+    print(s);
+    print(t);
+}

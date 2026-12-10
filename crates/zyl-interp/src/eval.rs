@@ -280,7 +280,7 @@ impl<'p> Interpreter<'p> {
                 let from_ty = func.local_ty(*operand);
                 cast_value(&value, &from_ty, ty, span)?
             }
-            Rvalue::Ref { place, .. } => {
+            Rvalue::Ref { place, mutable } => {
                 // Reborrow through an existing reference aliases the
                 // same cell (e.g. `&mut` params forwarded onward).
                 if let Place::Deref(base) = place
@@ -299,7 +299,23 @@ impl<'p> Interpreter<'p> {
                     locals[id.0 as usize] = Value::Ref(cell.clone());
                     return Ok(Value::Ref(cell));
                 }
+                // Mutable borrows of scalar locals alias the slot:
+                // wrap the local in place so `*p = v` in the callee
+                // reaches the caller (immutable borrows snapshot).
+                if let Place::Local(id) = place
+                    && *mutable
+                    && !matches!(locals[id.0 as usize], Value::Ref(_))
+                {
+                    let cell = Rc::new(RefCell::new(locals[id.0 as usize].clone()));
+                    locals[id.0 as usize] = Value::Ref(cell.clone());
+                    return Ok(Value::Ref(cell));
+                }
                 let value = self.get_place(func, locals, place, span)?;
+                // Borrowing a slot that already holds a reference
+                // (wrapped by an earlier `&mut`) aliases that cell.
+                if let Value::Ref(cell) = &value {
+                    return Ok(Value::Ref(cell.clone()));
+                }
                 Value::Ref(Rc::new(RefCell::new(value)))
             }
             Rvalue::Deref(place) => match self.get_place(func, locals, place, span)? {
@@ -375,6 +391,8 @@ impl<'p> Interpreter<'p> {
                 self.eval_call(func, callee, &arg_values, args, ty, span)?
             }
             Rvalue::ArenaNew => Value::Arena(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::SizeOf { ty } => Value::Int(zyl_mir::layout_of(self.program, ty).0 as u128),
+            Rvalue::AlignOf { ty } => Value::Int(zyl_mir::layout_of(self.program, ty).1 as u128),
             Rvalue::StrAsStr { string } => match &self.get_place(func, locals, string, span)? {
                 Value::Str(s) => Value::Str(s.clone()),
                 Value::Ref(cell) => match &*cell.borrow() {
@@ -1397,6 +1415,7 @@ fn int_bits(value: &Value) -> u128 {
         Value::Int(bits) => *bits,
         Value::Bool(b) => u128::from(*b),
         Value::Char(ch) => *ch as u128,
+        Value::Ref(cell) => int_bits(&cell.borrow().clone()),
         _ => 0,
     }
 }

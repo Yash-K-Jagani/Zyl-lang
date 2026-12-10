@@ -950,6 +950,18 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Rvalue::StrFind { string, needle });
         }
+        if self.eat_ident("size_of") {
+            self.expect_sym("(")?;
+            let ty = self.parse_ty()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::SizeOf { ty });
+        }
+        if self.eat_ident("align_of") {
+            self.expect_sym("(")?;
+            let ty = self.parse_ty()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::AlignOf { ty });
+        }
         if self.eat_ident("str_as_str") {
             self.expect_sym("(")?;
             let string = self.parse_place()?;

@@ -198,6 +198,15 @@ impl<'a> Parser<'a> {
             if self.at(TokenKind::ColonColon) && self.peek_nth(1).kind == TokenKind::LBrace {
                 break;
             }
+            // Turbofish in expression position: `path::<T, U>::next`.
+            if !allow_generics
+                && self.at(TokenKind::ColonColon)
+                && self.peek_nth(1).kind == TokenKind::Lt
+            {
+                self.bump();
+                self.parse_generic_args();
+                continue;
+            }
             if !self.at(TokenKind::ColonColon) {
                 break;
             }

@@ -1,0 +1,18 @@
+// std::mem — memory primitives. `size_of::<T>()` and
+// `align_of::<T>()` are compiler intrinsics (layout is a property of
+// the target, not of this source); `swap` and `replace` are ordinary
+// generic functions over mutable references.
+
+/// Exchange the values behind two mutable references.
+pub fn swap<T>(a: &mut T, b: &mut T) -> () {
+    let t = *a;
+    *a = *b;
+    *b = t;
+}
+
+/// Replace the value behind `p` with `v`, returning the old value.
+pub fn replace<T>(p: &mut T, v: T) -> T {
+    let old = *p;
+    *p = v;
+    old
+}

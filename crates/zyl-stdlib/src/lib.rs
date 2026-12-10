@@ -16,5 +16,9 @@ pub fn sources() -> Vec<(Vec<String>, &'static str)> {
             vec!["std".to_string(), "json".to_string()],
             include_str!("json.zyl"),
         ),
+        (
+            vec!["std".to_string(), "mem".to_string()],
+            include_str!("mem.zyl"),
+        ),
     ]
 }

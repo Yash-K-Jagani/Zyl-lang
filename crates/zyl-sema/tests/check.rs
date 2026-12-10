@@ -590,6 +590,20 @@ fn refinements_are_checked() {
 }
 
 #[test]
+fn mem_layout_intrinsics() {
+    assert!(error_codes("fn f() -> int { std::mem::size_of::<int>() }").is_empty());
+    assert!(error_codes("fn f() -> int { std::mem::align_of::<string>() }").is_empty());
+    // Unsized types have no layout.
+    assert_codes("fn f() -> int { std::mem::size_of::<str>() }", &["E2009"]);
+    // The type argument is required and unique.
+    assert_codes("fn f() -> int { std::mem::size_of() }", &["E2006"]);
+    assert_codes(
+        "fn f() -> int { std::mem::size_of::<int, int>() }",
+        &["E2006"],
+    );
+}
+
+#[test]
 fn main_error_trait() {
     // Builtin error types need no impl.
     assert!(error_codes("fn main() -> Result<(), int> { Err(7) }").is_empty());

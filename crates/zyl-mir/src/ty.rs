@@ -6,6 +6,85 @@ use std::fmt;
 
 use zyl_sema::ty::{AdtId, TraitId};
 
+use crate::block::{AdtKind, Program};
+
+/// `(size, align)` of a MIR type under the platform ABI, mirroring
+/// codegen's LLVM struct layout exactly (natural alignment, trailing
+/// padding; enums are `{i8, [max_payload]}`). Used by the interpreter
+/// for `std::mem::size_of`/`align_of`.
+pub fn layout_of(program: &Program, ty: &MirTy) -> (u64, u64) {
+    fn pad_up(offset: u64, align: u64) -> u64 {
+        offset.div_ceil(align.max(1)) * align.max(1)
+    }
+    fn seq_layout(program: &Program, fields: &[MirTy], depth: usize) -> (u64, u64) {
+        let mut offset = 0u64;
+        let mut align = 1u64;
+        for field in fields {
+            let (size, field_align) = layout_inner(program, field, depth + 1);
+            align = align.max(field_align);
+            offset = pad_up(offset, field_align) + size;
+        }
+        (pad_up(offset, align), align)
+    }
+    fn layout_inner(program: &Program, ty: &MirTy, depth: usize) -> (u64, u64) {
+        if depth > 32 {
+            return (8, 8);
+        }
+        match ty {
+            MirTy::Bool | MirTy::I8 | MirTy::U8 => (1, 1),
+            MirTy::I16 | MirTy::U16 => (2, 2),
+            MirTy::I32 | MirTy::U32 | MirTy::F32 | MirTy::Char => (4, 4),
+            MirTy::Int | MirTy::U64 | MirTy::Float => (8, 8),
+            MirTy::I128 | MirTy::U128 => (16, 16),
+            MirTy::Unit | MirTy::Never | MirTy::Error => (0, 1),
+            MirTy::Ref { .. } | MirTy::RawPtr { .. } | MirTy::Fn(..) => (8, 8),
+            MirTy::Str | MirTy::Slice(_) => (16, 8),
+            MirTy::String => (24, 8),
+            MirTy::Dyn { .. } => (16, 8),
+            MirTy::Tuple(elems) => seq_layout(program, elems, depth),
+            MirTy::Array(elem, count) => {
+                let (size, align) = layout_inner(program, elem, depth + 1);
+                (pad_up(size, align).saturating_mul(*count), align)
+            }
+            MirTy::Adt { id, name, args } => {
+                let Some(def) = program.adt(*id) else {
+                    return (8, 8);
+                };
+                match def.kind {
+                    AdtKind::Struct => {
+                        let fields = Program::instantiate(&def.fields, args);
+                        seq_layout(program, &fields, depth)
+                    }
+                    AdtKind::Opaque => match name.as_str() {
+                        "Vec" | "Map" => (24, 8),
+                        "Box" => match args.first() {
+                            Some(MirTy::Dyn { .. }) => (16, 8),
+                            _ => (8, 8),
+                        },
+                        "Range" => {
+                            let elem = args.first().cloned().unwrap_or(MirTy::Int);
+                            let (size, align) = layout_inner(program, &elem, depth + 1);
+                            (pad_up(size, align) * 2, align)
+                        }
+                        _ => (16, 8),
+                    },
+                    AdtKind::Enum => {
+                        let mut max_payload = 0u64;
+                        for variant in &def.variants {
+                            let fields = Program::instantiate(&variant.fields, args);
+                            let (size, _) = seq_layout(program, &fields, depth);
+                            max_payload = max_payload.max(size);
+                        }
+                        (1 + max_payload, 1)
+                    }
+                }
+            }
+            MirTy::Param(_) => (8, 8),
+        }
+    }
+    layout_inner(program, ty, 0)
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum MirTy {
     Bool,

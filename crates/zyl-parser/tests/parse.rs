@@ -301,6 +301,12 @@ fn binary_texts(source: &str) -> Vec<String> {
 }
 
 #[test]
+fn parses_turbofish_paths() {
+    parse_ok("fn f() -> int { std::mem::size_of::<int>() }");
+    parse_ok("fn f() -> int { Vec::<int>::new().len() }");
+}
+
+#[test]
 fn multiplication_binds_tighter_than_addition() {
     let binaries = binary_texts("fn f() -> int { 1 + 2 * 3 }");
     // Outermost binary node is `1 + 2 * 3`; its equality with this exact

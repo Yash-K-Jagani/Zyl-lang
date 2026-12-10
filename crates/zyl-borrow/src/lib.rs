@@ -303,7 +303,7 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
         }
         Rvalue::StrFromBytes { src } => out.push(*src),
         Rvalue::StrAsStr { string } => place_locals(string, &mut out),
-        Rvalue::MapNew { .. } => {}
+        Rvalue::MapNew { .. } | Rvalue::SizeOf { .. } | Rvalue::AlignOf { .. } => {}
         Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew => {}
     }
     out
@@ -898,7 +898,7 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push((*vec).clone());
             out.push(Place::Local(*src));
         }
-        Rvalue::MapNew { .. } => {}
+        Rvalue::MapNew { .. } | Rvalue::SizeOf { .. } | Rvalue::AlignOf { .. } => {}
         Rvalue::MapInsert { map, key, value } => {
             out.push((*map).clone());
             out.push(Place::Local(*key));

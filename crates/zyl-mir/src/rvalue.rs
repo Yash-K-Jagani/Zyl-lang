@@ -286,6 +286,14 @@ pub enum Rvalue {
     StrAsStr {
         string: Place,
     },
+    /// `std::mem::size_of::<T>()`.
+    SizeOf {
+        ty: MirTy,
+    },
+    /// `std::mem::align_of::<T>()`.
+    AlignOf {
+        ty: MirTy,
+    },
     Call {
         callee: Callee,
         args: Vec<LocalId>,
@@ -452,6 +460,8 @@ impl fmt::Display for Rvalue {
             }
             Rvalue::StrFromBytes { src } => write!(f, "str_from_bytes(_{})", src.0),
             Rvalue::StrAsStr { string } => write!(f, "str_as_str({string})"),
+            Rvalue::SizeOf { ty } => write!(f, "size_of({ty})"),
+            Rvalue::AlignOf { ty } => write!(f, "align_of({ty})"),
             Rvalue::Call { callee, args, .. } => {
                 write!(f, "call {callee}(")?;
                 for (index, arg) in args.iter().enumerate() {

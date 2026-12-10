@@ -915,6 +915,20 @@ impl<'g> Checker<'g> {
     }
 }
 
+fn mem_intrinsic_name(segments: &[(String, Span)]) -> Option<&'static str> {
+    let names: Vec<&str> = segments.iter().map(|(name, _)| name.as_str()).collect();
+    let tail: &[&str] = match names.as_slice() {
+        ["std", "mem", name] => &[name],
+        ["crate", "std", "mem", name] => &[name],
+        _ => return None,
+    };
+    match tail.first().copied() {
+        Some("size_of") => Some("size_of"),
+        Some("align_of") => Some("align_of"),
+        _ => None,
+    }
+}
+
 fn is_builtin_name(name: &str) -> bool {
     matches!(
         name,
@@ -1400,6 +1414,56 @@ impl<'g> Checker<'g> {
                 .into_iter()
                 .map(|(text, span, _)| (text, span))
                 .collect();
+            // `std::mem::size_of::<T>()` / `align_of::<T>()` intrinsics.
+            if let Some(mem_name) = mem_intrinsic_name(&segments) {
+                let args_node = syntax::first_child_of_kind(tree, *callee, NodeKind::GenericArgs);
+                let type_nodes: Vec<NodeId> = match args_node {
+                    Some(ga) => syntax::child_nodes(tree, ga),
+                    None => Vec::new(),
+                };
+                if type_nodes.len() != 1 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E2006",
+                            format!("`std::mem::{mem_name}` takes exactly one type argument"),
+                            tree.span(*callee),
+                        )
+                        .with_primary_label("write `std::mem::size_of::<T>()`")
+                        .with_help("the type is explicit (no inference from nothing)"),
+                    );
+                    self.infer_args_discarded(module, args, env);
+                    return self.error_ty();
+                }
+                if !args.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E2006",
+                            format!("`std::mem::{mem_name}` takes no arguments"),
+                            tree.span(*callee),
+                        )
+                        .with_primary_label("the type argument is the whole input"),
+                    );
+                    self.infer_args_discarded(module, args, env);
+                    return self.error_ty();
+                }
+                let ty_node = type_nodes[0];
+                let ty = self.resolve_ty(module, ty_node, false);
+                if matches!(
+                    self.interner.get(ty),
+                    Ty::Str | Ty::Slice(_) | Ty::Dyn(_, _)
+                ) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E2009",
+                            format!("`{}` is unsized and has no layout", self.ty_name(ty)),
+                            tree.span(ty_node),
+                        )
+                        .with_primary_label("unsized type"),
+                    );
+                    return self.error_ty();
+                }
+                return self.interner.int_ty();
+            }
             // Local closure / function value.
             if segments.len() == 1 {
                 if let Some(binding) = env.lookup(&segments[0].0).cloned() {

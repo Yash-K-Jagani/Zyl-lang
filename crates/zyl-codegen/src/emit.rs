@@ -1378,6 +1378,16 @@ impl<'p> Codegen<'p> {
                 let new_cap = self.builder.load(i64t, out_cap, "newcap");
                 self.build_aggregate(state, &MirTy::String, &[new_ptr, new_len, new_cap], span)?
             }
+            Rvalue::SizeOf { ty } => {
+                let llvm_ty = self.ty(ty);
+                let size = size_of_type(self.tm.data, llvm_ty);
+                self.ctx.const_int(self.ctx.int64(), size as u128, false)
+            }
+            Rvalue::AlignOf { ty } => {
+                let llvm_ty = self.ty(ty);
+                let align = align_of_type(self.tm.data, llvm_ty);
+                self.ctx.const_int(self.ctx.int64(), align as u128, false)
+            }
             Rvalue::StrAsStr { string } => {
                 let (_addr, ptr, len, _cap) = self.str_parts(state, string, span)?;
                 let str_llvm = self.ty(&MirTy::Str);

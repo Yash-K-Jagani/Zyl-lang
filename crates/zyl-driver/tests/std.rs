@@ -17,6 +17,7 @@ fn std_agrees_across_engines() {
     assert_agrees("string");
     assert_agrees("json");
     assert_agrees("determinism");
+    assert_agrees("mem");
 }
 
 /// `std::io` file wrappers are native-only (extern C calls); the

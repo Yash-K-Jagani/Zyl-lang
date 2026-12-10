@@ -3574,6 +3574,29 @@ impl<'g> Lowerer<'g> {
                 .into_iter()
                 .map(|(text, span, _)| (text, span))
                 .collect();
+            // `std::mem::size_of::<T>()` / `align_of::<T>()`.
+            {
+                let names: Vec<&str> = segments.iter().map(|(name, _)| name.as_str()).collect();
+                let mem_name = match names.as_slice() {
+                    ["std", "mem", name] | ["crate", "std", "mem", name] => Some(*name),
+                    _ => None,
+                };
+                if matches!(mem_name, Some("size_of" | "align_of"))
+                    && let Some(ga) =
+                        syntax::first_child_of_kind(tree, *callee, NodeKind::GenericArgs)
+                    && let Some(type_node) = syntax::child_nodes(tree, ga).first().copied()
+                {
+                    self.checker.current_module = module;
+                    let ty_id = self.checker.resolve_ty(module, type_node, false);
+                    self.checker.current_module = self.graph.root;
+                    let ty = self.mir_ty(ty_id);
+                    return if mem_name == Some("size_of") {
+                        builder.assign_new(MirTy::Int, Rvalue::SizeOf { ty }, span)
+                    } else {
+                        builder.assign_new(MirTy::Int, Rvalue::AlignOf { ty }, span)
+                    };
+                }
+            }
             if segments.len() == 1 {
                 if let Some(binding) = builder.lookup(&segments[0].0) {
                     let arg_locals: Vec<LocalId> = args

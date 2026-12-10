@@ -118,6 +118,21 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
 - `tests/std/determinism.zyl`: map insertion order + JSON round-trip
   + vec growth checksum byte-identical across runs and engines.
 
+## Done — `std::mem` layout intrinsics
+
+- Turbofish paths (`name::<T>()`, incl. mid-path `Vec::<int>::new()`)
+  parse in expression position.
+- `std::mem::size_of::<T>()` / `align_of::<T>()` are compiler
+  intrinsics: `SizeOf`/`AlignOf` MIR rvalues computed from the LLVM
+  data layout natively and from a MIR layout helper in the
+  interpreter (mirrors LLVM struct/enum layout). Unsized types are
+  rejected in sema.
+- `swap`/`replace` are ordinary generic Zyl fns in `std::mem`.
+- Interp `&mut` locals now alias their borrow cell (wrap-in-place),
+  and reborrowing a referenced slot returns the same cell — scalar
+  `&mut` mutation reaches callers on both engines.
+- `tests/std/mem.zyl` byte-identical.
+
 ## Next
 
 - More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,
