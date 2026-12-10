@@ -212,10 +212,12 @@ fn tokenize(text: &str) -> Result<Vec<Tok>, String> {
                 }
                 tokens.push(Tok::Num(text[start..index].to_string()));
             }
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => {
                 let start = index;
                 while index < bytes.len()
-                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                    && (bytes[index].is_ascii_alphanumeric()
+                        || bytes[index] == b'_'
+                        || bytes[index] == b'$')
                 {
                     index += 1;
                 }
@@ -966,6 +968,73 @@ impl Parser {
             let needle = self.parse_local_id()?;
             self.expect_sym(")")?;
             return Ok(Rvalue::StrFind { string, needle });
+        }
+        if self.eat_ident("vec_map") {
+            self.expect_sym("(")?;
+            let vec = self.parse_place()?;
+            self.expect_sym(",")?;
+            let closure = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecMap { vec, closure });
+        }
+        if self.eat_ident("vec_filter") {
+            self.expect_sym("(")?;
+            let vec = self.parse_place()?;
+            self.expect_sym(",")?;
+            let closure = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecFilter { vec, closure });
+        }
+        if self.eat_ident("vec_fold") {
+            self.expect_sym("(")?;
+            let vec = self.parse_place()?;
+            self.expect_sym(",")?;
+            let closure = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let init = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecFold { vec, closure, init });
+        }
+        if self.eat_ident("vec_sort_by") {
+            self.expect_sym("(")?;
+            let vec = self.parse_place()?;
+            self.expect_sym(",")?;
+            let closure = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecSortBy { vec, closure });
+        }
+        if self.eat_ident("closure_cap") {
+            self.expect_sym("(")?;
+            let obj = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let index: usize = self
+                .expect_num()?
+                .parse()
+                .map_err(|_| "bad capture index")?;
+            self.expect_sym(",")?;
+            self.expect_sym("[")?;
+            let mut fields = Vec::new();
+            if !self.eat_sym("]") {
+                loop {
+                    fields.push(self.parse_ty()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym("]")?;
+            }
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ClosureCap { obj, index, fields });
+        }
+        if self.eat_ident("make_closure") {
+            self.expect_sym("(")?;
+            let func: usize = self.expect_num()?.parse().map_err(|_| "bad closure slot")?;
+            let mut captures = Vec::new();
+            while self.eat_sym(",") {
+                captures.push(self.parse_local_id()?);
+            }
+            self.expect_sym(")")?;
+            return Ok(Rvalue::MakeClosure { func, captures });
         }
         if self.eat_ident("to_string") {
             self.expect_sym("(")?;

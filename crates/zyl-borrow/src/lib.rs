@@ -306,6 +306,19 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
         Rvalue::StrAsStr { string } => place_locals(string, &mut out),
         Rvalue::MapNew { .. } | Rvalue::SizeOf { .. } | Rvalue::AlignOf { .. } => {}
         Rvalue::ToString { value } => out.push(*value),
+        Rvalue::MakeClosure { captures, .. } => out.extend(captures.iter().copied()),
+        Rvalue::ClosureCap { obj, .. } => out.push(*obj),
+        Rvalue::VecMap { vec, closure }
+        | Rvalue::VecFilter { vec, closure }
+        | Rvalue::VecSortBy { vec, closure } => {
+            place_locals(vec, &mut out);
+            out.push(*closure);
+        }
+        Rvalue::VecFold { vec, closure, init } => {
+            place_locals(vec, &mut out);
+            out.push(*closure);
+            out.push(*init);
+        }
         Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew => {}
     }
     out
@@ -902,6 +915,23 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
         }
         Rvalue::MapNew { .. } | Rvalue::SizeOf { .. } | Rvalue::AlignOf { .. } => {}
         Rvalue::ToString { value } => out.push(Place::Local(*value)),
+        Rvalue::MakeClosure { captures, .. } => {
+            for cap in captures {
+                out.push(Place::Local(*cap));
+            }
+        }
+        Rvalue::ClosureCap { obj, .. } => out.push(Place::Local(*obj)),
+        Rvalue::VecMap { vec, closure }
+        | Rvalue::VecFilter { vec, closure }
+        | Rvalue::VecSortBy { vec, closure } => {
+            out.push((*vec).clone());
+            out.push(Place::Local(*closure));
+        }
+        Rvalue::VecFold { vec, closure, init } => {
+            out.push((*vec).clone());
+            out.push(Place::Local(*closure));
+            out.push(Place::Local(*init));
+        }
         Rvalue::MapInsert { map, key, value } => {
             out.push((*map).clone());
             out.push(Place::Local(*key));

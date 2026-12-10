@@ -825,6 +825,39 @@ pub extern "C" fn zyl_format_char(out: *mut Slice, v: u32) {
     write_slice(out, leak_slice_u8(text.into_bytes()));
 }
 
+/// Stable insertion sort with a context pointer (Vec::sort_by).
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffer + ctx from generated code.
+pub extern "C" fn zyl_vec_sort_ctx(
+    ptr: *mut c_void,
+    len: usize,
+    elem_size: usize,
+    cmp: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> i32,
+    ctx: *const c_void,
+) {
+    if ptr.is_null() || len < 2 || elem_size == 0 {
+        return;
+    }
+    // SAFETY: the whole ABI is the caller contract (generated code).
+    unsafe {
+        let base = ptr as *mut u8;
+        let mut tmp = vec![0u8; elem_size];
+        for i in 1..len {
+            std::ptr::copy_nonoverlapping(base.add(i * elem_size), tmp.as_mut_ptr(), elem_size);
+            let mut j = i;
+            while j > 0 {
+                let prev = base.add((j - 1) * elem_size);
+                if cmp(ctx, prev as *const c_void, tmp.as_ptr() as *const c_void) <= 0 {
+                    break;
+                }
+                std::ptr::copy_nonoverlapping(prev, base.add(j * elem_size), elem_size);
+                j -= 1;
+            }
+            std::ptr::copy_nonoverlapping(tmp.as_ptr(), base.add(j * elem_size), elem_size);
+        }
+    }
+}
+
 /// Byte copy for `Vec::extend` (both buffers valid for `n` bytes).
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: generated code passes valid buffers.

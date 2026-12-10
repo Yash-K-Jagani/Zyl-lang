@@ -3428,7 +3428,9 @@ impl<'g> Checker<'g> {
             None => self.error_ty(),
         };
         env.pop_scope();
-        self.interner.intern(Ty::Fn(param_tys, ret_ty))
+        let fn_ty = self.interner.intern(Ty::Fn(param_tys, ret_ty));
+        self.closure_tys.insert(node, fn_ty);
+        fn_ty
     }
 }
 

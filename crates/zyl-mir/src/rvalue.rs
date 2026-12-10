@@ -305,6 +305,39 @@ pub enum Rvalue {
     ToString {
         value: LocalId,
     },
+    /// Lambda-lifted closure object: heap `{fnptr, captures...}`.
+    MakeClosure {
+        func: usize,
+        captures: Vec<LocalId>,
+    },
+    /// Extract capture `index` (1-based; 0 is the fn pointer) from a
+    /// closure object local. `fields` is the full object layout.
+    ClosureCap {
+        obj: LocalId,
+        index: usize,
+        fields: Vec<MirTy>,
+    },
+    /// `Vec::map(f)`: new vector of `f(elem)` results.
+    VecMap {
+        vec: Place,
+        closure: LocalId,
+    },
+    /// `Vec::filter(f)`: new vector of elements satisfying `f`.
+    VecFilter {
+        vec: Place,
+        closure: LocalId,
+    },
+    /// `Vec::fold(init, f)`: left fold.
+    VecFold {
+        vec: Place,
+        closure: LocalId,
+        init: LocalId,
+    },
+    /// `Vec::sort_by(f)`: in-place sort with a comparator closure.
+    VecSortBy {
+        vec: Place,
+        closure: LocalId,
+    },
     Call {
         callee: Callee,
         args: Vec<LocalId>,
@@ -478,6 +511,35 @@ impl fmt::Display for Rvalue {
             Rvalue::SizeOf { ty } => write!(f, "size_of({ty})"),
             Rvalue::AlignOf { ty } => write!(f, "align_of({ty})"),
             Rvalue::ToString { value } => write!(f, "to_string(_{})", value.0),
+            Rvalue::MakeClosure { func, captures } => {
+                write!(f, "make_closure({func}")?;
+                for cap in captures {
+                    write!(f, ", _{}", cap.0)?;
+                }
+                write!(f, ")")
+            }
+            Rvalue::ClosureCap { obj, index, fields } => {
+                write!(f, "closure_cap(_{}, {}, [", obj.0, index)?;
+                for (i, field) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{field}")?;
+                }
+                write!(f, "])")
+            }
+            Rvalue::VecMap { vec, closure } => {
+                write!(f, "vec_map({vec}, _{})", closure.0)
+            }
+            Rvalue::VecFilter { vec, closure } => {
+                write!(f, "vec_filter({vec}, _{})", closure.0)
+            }
+            Rvalue::VecFold { vec, closure, init } => {
+                write!(f, "vec_fold({vec}, _{}, _{})", closure.0, init.0)
+            }
+            Rvalue::VecSortBy { vec, closure } => {
+                write!(f, "vec_sort_by({vec}, _{})", closure.0)
+            }
             Rvalue::Call { callee, args, .. } => {
                 write!(f, "call {callee}(")?;
                 for (index, arg) in args.iter().enumerate() {

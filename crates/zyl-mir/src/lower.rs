@@ -74,6 +74,7 @@ fn lower_graph_inner(
         vtable_keys: HashMap::new(),
         arenas: Vec::new(),
         current_fn: None,
+        capture_refs: std::collections::HashSet::new(),
     };
     let program = lowerer.lower_program();
     if let Some(diagnostic) = lowerer.overflow.take() {
@@ -95,6 +96,22 @@ fn max_instances() -> usize {
 struct Instance {
     fn_id: usize,
     subst: Vec<MirTy>,
+    /// Set for lambda-lifted closures (`fn_id` is then unused).
+    closure: Option<ClosureInfo>,
+}
+
+/// A lambda-lifted closure literal: synthetic function whose leading
+/// parameters are the captured bindings.
+#[derive(Clone)]
+struct ClosureInfo {
+    node: NodeId,
+    module: ModuleId,
+    name: String,
+    symbol: String,
+    captures: Vec<(String, MirTy)>,
+    /// `(name, ty, pattern)` per parameter; pattern set for destructuring params.
+    params: Vec<(String, MirTy, Option<NodeId>)>,
+    ret: MirTy,
 }
 
 struct Lowerer<'g> {
@@ -124,6 +141,9 @@ struct Lowerer<'g> {
     /// Function currently being lowered (for contract clauses at
     /// `return` sites).
     current_fn: Option<usize>,
+    /// Names captured by reference in the closure body currently being
+    /// lowered (bare reads/writes deref through them).
+    capture_refs: std::collections::HashSet<String>,
 }
 
 struct LocalBinding {
@@ -380,6 +400,7 @@ impl<'g> Lowerer<'g> {
             self.instances.push(Instance {
                 fn_id: index,
                 subst: Vec::new(),
+                closure: None,
             });
         }
         // `main -> Result<(), E>`: force-instantiate `E`'s
@@ -388,7 +409,10 @@ impl<'g> Lowerer<'g> {
         let mut cursor = 0;
         while cursor < self.functions.len() {
             let instance = self.instances[cursor].clone();
-            let func = self.lower_function_instance(instance.fn_id, &instance.subst);
+            let func = match &instance.closure {
+                Some(info) => self.lower_closure_instance(info),
+                None => self.lower_function_instance(instance.fn_id, &instance.subst),
+            };
             self.functions[cursor] = Some(func);
             cursor += 1;
         }
@@ -444,11 +468,25 @@ impl<'g> Lowerer<'g> {
         let slot = self.functions.len();
         self.instance_keys.insert(key, slot);
         self.functions.push(None);
-        self.instances.push(Instance { fn_id, subst });
+        self.instances.push(Instance {
+            fn_id,
+            subst,
+            closure: None,
+        });
         slot
     }
 
-    /// Instantiate `message` for the entry error type when `main`
+    /// Reserve a slot for a lambda-lifted closure instance.
+    fn instance_for_closure(&mut self, info: ClosureInfo) -> usize {
+        let slot = self.functions.len();
+        self.functions.push(None);
+        self.instances.push(Instance {
+            fn_id: usize::MAX,
+            subst: Vec::new(),
+            closure: Some(info),
+        });
+        slot
+    }
     /// returns `Result<(), E>` and `E` implements `Error` via a trait
     /// impl (builtin scalar/string errors need no instance).
     fn force_entry_message_instance(&mut self) {
@@ -986,6 +1024,271 @@ impl<'g> Lowerer<'g> {
         let function = self.lower_function_body(fn_id);
         self.subst = saved;
         function
+    }
+
+    /// Lambda-lift a closure literal: build a synthetic function with
+    /// captured bindings as leading parameters, queue it, and emit a
+    /// `MakeClosure` producing the heap closure object.
+    fn lower_closure_expr(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+        span: Span,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let expected_fn = match &expected {
+            Some(MirTy::Fn(params, ret)) => Some((params.clone(), (**ret).clone())),
+            _ => None,
+        };
+        // Sema recorded the inferred signature for this literal.
+        let sig_fn = self.checker.closure_tys.get(&node).map(|ty_id| {
+            match self.checker.interner.get(*ty_id).clone() {
+                zyl_sema::ty::Ty::Fn(params, ret) => (
+                    params
+                        .iter()
+                        .map(|p| self.mir_ty_template(*p))
+                        .collect::<Vec<_>>(),
+                    self.mir_ty_template(ret),
+                ),
+                _ => (Vec::new(), MirTy::Error),
+            }
+        });
+        // Parameters: name / pattern / annotation per Param node.
+        let mut param_infos: Vec<(String, MirTy, Option<NodeId>)> = Vec::new();
+        let mut bound_here: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(list) = syntax::first_child_of_kind(tree, node, NodeKind::ParamList) {
+            for (index, param) in syntax::child_nodes_of_kind(tree, list, NodeKind::Param)
+                .into_iter()
+                .enumerate()
+            {
+                let mut annotation: Option<MirTy> = None;
+                let mut pattern: Option<NodeId> = None;
+                let mut after_colon = false;
+                for element in syntax::sig_children(tree, param) {
+                    match element {
+                        Element::Token(t) if tree.token(t).kind == TokenKind::Colon => {
+                            after_colon = true;
+                        }
+                        Element::Node(child) => {
+                            if after_colon && zyl_sema::check::is_type_kind(tree.kind(child)) {
+                                self.checker.current_module = module;
+                                let ty_id = self.checker.resolve_ty(module, child, false);
+                                self.checker.current_module = self.graph.root;
+                                annotation = Some(self.mir_ty(ty_id));
+                            } else if pattern.is_none() {
+                                pattern = Some(child);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let expected_param = sig_fn
+                    .as_ref()
+                    .and_then(|(params, _)| params.get(index).cloned())
+                    .or_else(|| {
+                        expected_fn
+                            .as_ref()
+                            .and_then(|(params, _)| params.get(index).cloned())
+                    });
+                let ty = annotation.or(expected_param).unwrap_or(MirTy::Error);
+                // Simple binding pattern (`x`) becomes a named param;
+                // anything richer stays a pattern parameter.
+                let simple_name = pattern.and_then(|p| {
+                    if tree.kind(p) == NodeKind::BindingPattern
+                        && syntax::child_nodes(tree, p).is_empty()
+                    {
+                        first_ident_token(tree, source, p).map(|(name, _)| name)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(name) = &simple_name {
+                    bound_here.insert(name.clone());
+                    param_infos.push((name.clone(), ty, None));
+                } else {
+                    // Record pattern-bound names so captures skip them.
+                    if let Some(p) = pattern {
+                        collect_pattern_bindings(self, module, p, &mut bound_here);
+                    }
+                    param_infos.push((String::new(), ty, pattern));
+                }
+            }
+        }
+        let ret = sig_fn
+            .as_ref()
+            .map(|(_, ret)| ret.clone())
+            .or_else(|| expected_fn.as_ref().map(|(_, ret)| ret.clone()))
+            .unwrap_or(MirTy::Error);
+        // Names bound anywhere inside the closure shadow captures.
+        collect_bound_names(self, module, node, &mut bound_here);
+        // Free variables, in first-use order.
+        let mut uses: Vec<String> = Vec::new();
+        collect_path_uses(self, module, node, &mut uses);
+        let mut captures: Vec<(String, MirTy)> = Vec::new();
+        let mut capture_locals: Vec<LocalId> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for name in uses {
+            if bound_here.contains(&name) || !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some(binding) = builder.lookup(&name) {
+                // Mutable captures of plain values go by `&mut` so
+                // writes in the body reach the caller.
+                if binding.mutable && !matches!(binding.ty, MirTy::Ref { .. }) {
+                    let ref_ty = MirTy::Ref {
+                        mutable: true,
+                        inner: Box::new(binding.ty.clone()),
+                    };
+                    let temp = builder.assign_new(
+                        ref_ty.clone(),
+                        Rvalue::Ref {
+                            place: Place::Local(binding.local),
+                            mutable: true,
+                        },
+                        tree.span(node),
+                    );
+                    captures.push((name, ref_ty));
+                    capture_locals.push(temp);
+                } else {
+                    captures.push((name, binding.ty.clone()));
+                    capture_locals.push(binding.local);
+                }
+            }
+        }
+        let parent_symbol = self
+            .current_fn
+            .map(|id| self.symbol_for(id))
+            .unwrap_or_else(|| "crate".to_string());
+        let slot_hint = self.functions.len();
+        let symbol = format!("{parent_symbol}.$closure{slot_hint}");
+        let all_tys: Vec<MirTy> = param_infos.iter().map(|(_, ty, _)| ty.clone()).collect();
+        let info = ClosureInfo {
+            node,
+            module,
+            name: format!("closure{slot_hint}"),
+            symbol,
+            captures,
+            params: param_infos,
+            ret: ret.clone(),
+        };
+        let slot = self.instance_for_closure(info);
+        builder.assign_new(
+            MirTy::Fn(all_tys, Box::new(ret)),
+            Rvalue::MakeClosure {
+                func: slot,
+                captures: capture_locals,
+            },
+            span,
+        )
+    }
+
+    fn lower_closure_instance(&mut self, info: &ClosureInfo) -> Function {
+        let saved = std::mem::take(&mut self.subst);
+        let function = self.lower_closure_body(info);
+        self.subst = saved;
+        function
+    }
+
+    fn lower_closure_body(&mut self, info: &ClosureInfo) -> Function {
+        let module = info.module;
+        self.checker.current_module = module;
+        let tree = self.checker.tree_of(module);
+        let mut builder = Builder::new();
+        builder.ret = info.ret.clone();
+        let saved_refs = std::mem::take(&mut self.capture_refs);
+        for (name, ty) in &info.captures {
+            if matches!(ty, MirTy::Ref { mutable: true, .. }) {
+                self.capture_refs.insert(name.clone());
+            }
+        }
+        // Hidden first parameter: the closure object `{fnptr, caps...}`.
+        // Captures are extracted from it into named locals.
+        let obj_ty = MirTy::RawPtr {
+            mutable: false,
+            inner: Box::new(MirTy::Unit),
+        };
+        let obj_local = builder.new_local("$closure", obj_ty.clone(), false, tree.span(info.node));
+        let mut params = vec![Param {
+            local: obj_local,
+            name: "$closure".to_string(),
+            ty: obj_ty.clone(),
+            kind: ParamKind::Normal,
+        }];
+        for (index, (name, ty)) in info.captures.iter().enumerate() {
+            let mutable = matches!(ty, MirTy::Ref { mutable: true, .. });
+            let mut fields = vec![MirTy::Fn(
+                std::iter::once(obj_ty.clone())
+                    .chain(info.params.iter().map(|(_, param_ty, _)| param_ty.clone()))
+                    .collect(),
+                Box::new(info.ret.clone()),
+            )];
+            fields.extend(info.captures.iter().map(|(_, cap_ty)| cap_ty.clone()));
+            let local = builder.assign_new(
+                ty.clone(),
+                Rvalue::ClosureCap {
+                    obj: obj_local,
+                    index: index + 1,
+                    fields,
+                },
+                tree.span(info.node),
+            );
+            builder.bind(name, local, ty.clone(), mutable);
+        }
+        let mut pattern_params: Vec<(NodeId, LocalId, MirTy)> = Vec::new();
+        for (name, ty, pattern) in &info.params {
+            let local = builder.new_local(name, ty.clone(), false, tree.span(info.node));
+            if let Some(pattern_node) = pattern {
+                pattern_params.push((*pattern_node, local, ty.clone()));
+            } else {
+                builder.bind(name, local, ty.clone(), false);
+            }
+            params.push(Param {
+                local,
+                name: name.clone(),
+                ty: ty.clone(),
+                kind: ParamKind::Normal,
+            });
+        }
+        for (pattern_node, local, ty) in pattern_params {
+            self.bind_pattern(
+                module,
+                &mut builder,
+                pattern_node,
+                Place::Local(local),
+                ty,
+                false,
+                false,
+            );
+        }
+        let body_node = syntax::child_nodes(tree, info.node)
+            .into_iter()
+            .rev()
+            .find(|child| tree.kind(*child) != NodeKind::ParamList)
+            .expect("closure has a body");
+        let tail = if tree.kind(body_node) == NodeKind::Block {
+            self.lower_block(module, &mut builder, body_node, Some(info.ret.clone()))
+        } else {
+            self.lower_expr(module, &mut builder, body_node, Some(info.ret.clone()))
+        };
+        self.capture_refs = saved_refs;
+        if !builder.terminated() {
+            builder.terminate(Terminator::Return(Some(tail)));
+        }
+        Function {
+            name: info.name.clone(),
+            symbol: info.symbol.clone(),
+            params,
+            ret: info.ret.clone(),
+            locals: builder.locals,
+            blocks: builder.blocks,
+            entry: BlockId(0),
+            self_adt: None,
+            span: tree.span(info.node),
+            is_extern: false,
+        }
     }
 
     fn lower_function_body(&mut self, fn_id: usize) -> Function {
@@ -1892,6 +2195,9 @@ impl<'g> Lowerer<'g> {
                 if segments.len() == 1
                     && let Some(binding) = builder.lookup(&segments[0].0)
                 {
+                    if self.capture_refs.contains(&segments[0].0) {
+                        return Some(Place::Deref(Box::new(Place::Local(binding.local))));
+                    }
                     return Some(Place::Local(binding.local));
                 }
                 None
@@ -2345,11 +2651,7 @@ impl<'g> Lowerer<'g> {
                 builder.goto(header);
                 self.unit_local(builder, span)
             }
-            NodeKind::Closure => builder.assign_new(
-                expected.unwrap_or(MirTy::Error),
-                Rvalue::Const(Constant::Unit),
-                span,
-            ),
+            NodeKind::Closure => self.lower_closure_expr(module, builder, node, expected, span),
             NodeKind::UnsafeBlock => match block_child(tree, node) {
                 Some(block) => self.lower_block(module, builder, block, expected),
                 None => self.unit_local(builder, span),
@@ -2480,6 +2782,19 @@ impl<'g> Lowerer<'g> {
             let (name, name_span) = &segments[0];
             if let Some(binding) = builder.lookup(name) {
                 let local = binding.local;
+                // Captured `&mut` values read through the reference
+                // unless the expected type is the reference itself.
+                if self.capture_refs.contains(name.as_str())
+                    && let MirTy::Ref { inner, .. } = &binding.ty
+                    && expected.as_ref() != Some(&binding.ty)
+                {
+                    let inner = (**inner).clone();
+                    return builder.assign_new(
+                        inner.clone(),
+                        Rvalue::Deref(Place::Local(local)),
+                        *name_span,
+                    );
+                }
                 if !mir_is_copy(&binding.ty) {
                     builder.moved.insert(local);
                 }
@@ -2691,6 +3006,117 @@ impl<'g> Lowerer<'g> {
             },
             span,
         )
+    }
+}
+
+/// Names bound by a pattern (binding patterns and destructuring).
+fn collect_pattern_bindings(
+    lowerer: &Lowerer,
+    module: ModuleId,
+    pattern: NodeId,
+    out: &mut std::collections::HashSet<String>,
+) {
+    let tree = lowerer.checker.tree_of(module);
+    let source = lowerer.checker.source_of(module);
+    let mut stack = vec![pattern];
+    while let Some(node) = stack.pop() {
+        match tree.kind(node) {
+            NodeKind::BindingPattern => {
+                if let Some((name, _)) = first_ident_token(tree, source, node) {
+                    out.insert(name);
+                }
+            }
+            _ => stack.extend(syntax::child_nodes(tree, node)),
+        }
+    }
+}
+
+/// Every name bound inside `root` (lets, loop variables, match
+/// bindings, nested closure params): these shadow captures.
+fn collect_bound_names(
+    lowerer: &Lowerer,
+    module: ModuleId,
+    root: NodeId,
+    out: &mut std::collections::HashSet<String>,
+) {
+    let tree = lowerer.checker.tree_of(module);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match tree.kind(node) {
+            NodeKind::LetStmt => {
+                // Pattern is the first non-type child before `=`.
+                let mut after_colon = false;
+                for element in syntax::sig_children(tree, node) {
+                    match element {
+                        Element::Token(t) if tree.token(t).kind == TokenKind::Colon => {
+                            after_colon = true;
+                        }
+                        Element::Node(child) => {
+                            if after_colon && zyl_sema::check::is_type_kind(tree.kind(child)) {
+                                continue;
+                            }
+                            collect_pattern_bindings(lowerer, module, child, out);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            NodeKind::MatchArm => {
+                if let Some(pattern) = syntax::child_nodes(tree, node).first().copied() {
+                    // Skip guard/body: only the pattern binds.
+                    collect_pattern_bindings(lowerer, module, pattern, out);
+                }
+            }
+            NodeKind::Closure => {
+                // Nested closure params bind inside it; its body is
+                // walked for lets like any other block. Its own
+                // captures are handled when it is lifted.
+                if let Some(list) = syntax::first_child_of_kind(tree, node, NodeKind::ParamList) {
+                    for param in syntax::child_nodes_of_kind(tree, list, NodeKind::Param) {
+                        let mut after_colon = false;
+                        for element in syntax::sig_children(tree, param) {
+                            match element {
+                                Element::Token(t) if tree.token(t).kind == TokenKind::Colon => {
+                                    after_colon = true;
+                                }
+                                Element::Node(child) if !after_colon => {
+                                    collect_pattern_bindings(lowerer, module, child, out);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            NodeKind::For => {
+                if let Some(pattern) = syntax::child_nodes(tree, node).first().copied() {
+                    collect_pattern_bindings(lowerer, module, pattern, out);
+                }
+            }
+            _ => {}
+        }
+        stack.extend(syntax::child_nodes(tree, node));
+    }
+}
+
+/// Single-segment path uses in first-use order.
+fn collect_path_uses(lowerer: &Lowerer, module: ModuleId, root: NodeId, out: &mut Vec<String>) {
+    let tree = lowerer.checker.tree_of(module);
+    let source = lowerer.checker.source_of(module);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if tree.kind(node) == NodeKind::PathExpr {
+            let segments = syntax::path_segments(tree, source, node);
+            if segments.len() == 1 {
+                out.push(segments[0].0.clone());
+                continue;
+            }
+        }
+        let children = syntax::child_nodes(tree, node);
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
     }
 }
 
@@ -4702,6 +5128,81 @@ impl<'g> Lowerer<'g> {
                         span,
                     );
                     // (generation updates the receiver place in place)
+                    self.unit_local(builder, span)
+                }
+                ("Vec", "map") => {
+                    let closure = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    let out_ty = match builder.local_ty(closure) {
+                        MirTy::Fn(_, ret) => *ret,
+                        _ => MirTy::Error,
+                    };
+                    let vec_ty = match &vec_ty.deref_ref().clone() {
+                        MirTy::Adt { id, name, .. } => MirTy::Adt {
+                            id: *id,
+                            name: name.clone(),
+                            args: vec![out_ty],
+                        },
+                        _ => MirTy::Error,
+                    };
+                    builder.assign_new(
+                        vec_ty,
+                        Rvalue::VecMap {
+                            vec: place.clone(),
+                            closure,
+                        },
+                        span,
+                    )
+                }
+                ("Vec", "filter") => {
+                    let closure = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    builder.assign_new(
+                        vec_ty.clone(),
+                        Rvalue::VecFilter {
+                            vec: place.clone(),
+                            closure,
+                        },
+                        span,
+                    )
+                }
+                ("Vec", "fold") => {
+                    let init = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    let closure = match args.get(1) {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    let acc_ty = builder.local_ty(init);
+                    builder.assign_new(
+                        acc_ty,
+                        Rvalue::VecFold {
+                            vec: place.clone(),
+                            closure,
+                            init,
+                        },
+                        span,
+                    )
+                }
+                ("Vec", "sort_by") => {
+                    let closure = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    builder.assign_new(
+                        MirTy::Unit,
+                        Rvalue::VecSortBy {
+                            vec: place.clone(),
+                            closure,
+                        },
+                        span,
+                    );
                     self.unit_local(builder, span)
                 }
                 ("Vec", "sort") => {

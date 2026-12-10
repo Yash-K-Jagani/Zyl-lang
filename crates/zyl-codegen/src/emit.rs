@@ -86,6 +86,7 @@ struct RuntimeFns {
     format_char: (Function, Type),
     bytes_cmp: (Function, Type),
     vec_sort: (Function, Type),
+    vec_sort_ctx: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -248,6 +249,7 @@ impl<'p> Codegen<'p> {
                 format_char: declare("zyl_format_char", void, &[ptr, i32t])?,
                 bytes_cmp: declare("zyl_bytes_cmp", i32t, &[ptr, i64t, ptr, i64t])?,
                 vec_sort: declare("zyl_vec_sort", void, &[ptr, i64t, i64t, ptr])?,
+                vec_sort_ctx: declare("zyl_vec_sort_ctx", void, &[ptr, i64t, i64t, ptr, ptr])?,
             }
         };
         Ok(Self {
@@ -314,11 +316,9 @@ impl<'p> Codegen<'p> {
                 let ptr = self.ctx.ptr_ty();
                 self.ctx.struct_ty(&[ptr, ptr])
             }
-            MirTy::Fn(params, ret) => {
-                let ret_ty = self.ty(ret);
-                let param_tys: Vec<Type> = params.iter().map(|param| self.ty(param)).collect();
-                self.ctx.fn_ty(ret_ty, &param_tys)
-            }
+            // Function values are heap closure objects (or plain function
+            // pointers); the stored value is always a pointer.
+            MirTy::Fn(..) => self.ctx.ptr_ty(),
             MirTy::Adt { id, args, .. } => self.adt_ty(*id, ty, args),
             // Never present in instantiated MIR; treat like `_`.
             MirTy::Param(_) => self.ctx.int64(),
@@ -1178,6 +1178,231 @@ impl<'p> Codegen<'p> {
                 self.builder.store(built, vec_addr);
                 built
             }
+            Rvalue::VecMap { vec, closure } => {
+                let (elem_ty, _addr, src_ptr, len, _cap) = self.vec_parts(state, vec, span)?;
+                let closure_ty = state.func.local_ty(*closure);
+                let out_ty = match &closure_ty {
+                    MirTy::Fn(_, ret) => (**ret).clone(),
+                    _ => MirTy::Error,
+                };
+                let obj = self.gen_use(state, *closure, span)?;
+                let fn_ptr = self.closure_fnptr(state, *closure, span)?;
+                let i64t = self.ctx.int64();
+                let out_llvm = self.ty(&out_ty);
+                let out_size = size_of_type(self.tm.data, out_llvm).max(1);
+                let out_align = align_of_type(self.tm.data, out_llvm) as u64;
+                let out_cap_slot = self.builder.alloca(i64t, "mapoutcap");
+                let (ensure_fn, ensure_ty) = self.runtime.vec_ensure;
+
+                let out_ptr = self.builder.call(
+                    ensure_ty,
+                    ensure_fn,
+                    &[
+                        self.ctx.null_ptr(self.ctx.ptr_ty()),
+                        self.ctx.const_int(i64t, 0, false),
+                        self.ctx.const_int(i64t, 0, false),
+                        self.ctx.const_int(i64t, (out_size) as u128, false),
+                        self.ctx.const_int(i64t, (out_align) as u128, false),
+                        len,
+                        out_cap_slot,
+                    ],
+                    "mapensure",
+                );
+                let i_slot = self.builder.alloca(i64t, "mapi");
+                self.builder
+                    .store(self.ctx.const_int(i64t, 0, false), i_slot);
+                let out_len_slot = self.builder.alloca(i64t, "mapoutlen");
+                self.builder
+                    .store(self.ctx.const_int(i64t, 0, false), out_len_slot);
+                let header = self.ctx.append_block(state.llvm_fn, "map.header");
+                let body = self.ctx.append_block(state.llvm_fn, "map.body");
+                let exit = self.ctx.append_block(state.llvm_fn, "map.exit");
+                self.builder.br(header);
+                self.builder.position_at_end(header);
+                let i_val = self.builder.load(i64t, i_slot, "map_i");
+                let has_more = self.builder.icmp(ICMP_ULT, i_val, len, "map_more");
+                self.builder.cond_br(has_more, body, exit);
+                self.builder.position_at_end(body);
+                let elem_llvm = self.ty(&elem_ty);
+                let elem_ptr = self.builder.gep(elem_llvm, src_ptr, &[i_val], "mapelem");
+                let elem = self.builder.load(elem_llvm, elem_ptr, "mapelemv");
+                let call_ty = self.ctx.fn_ty(out_llvm, &[self.ctx.ptr_ty(), elem_llvm]);
+                let mapped = self
+                    .builder
+                    .call_value(call_ty, fn_ptr, &[obj, elem], "mapcall");
+                let out_len = self.builder.load(i64t, out_len_slot, "mapoutlenv");
+                let dst = self.builder.gep(out_llvm, out_ptr, &[out_len], "mapdst");
+                self.builder.store(mapped, dst);
+                self.builder.store(
+                    self.builder
+                        .add(out_len, self.ctx.const_int(i64t, 1, false), "mapoutinc"),
+                    out_len_slot,
+                );
+                self.builder.store(
+                    self.builder
+                        .add(i_val, self.ctx.const_int(i64t, 1, false), "mapinc"),
+                    i_slot,
+                );
+                self.builder.br(header);
+                self.set_builder(state, exit);
+                let out_cap = self.builder.load(i64t, out_cap_slot, "mapcapv");
+                let final_len = self.builder.load(i64t, out_len_slot, "mapfinal");
+                let vec_ty = match self.place_ty_of(state, vec).deref_ref().clone() {
+                    MirTy::Adt { id, name, .. } => MirTy::Adt {
+                        id,
+                        name,
+                        args: vec![out_ty],
+                    },
+                    other => other,
+                };
+                self.build_aggregate(state, &vec_ty, &[out_ptr, final_len, out_cap], span)?
+            }
+            Rvalue::VecFilter { vec, closure } => {
+                let (elem_ty, _addr, src_ptr, len, _cap) = self.vec_parts(state, vec, span)?;
+                let obj = self.gen_use(state, *closure, span)?;
+                let fn_ptr = self.closure_fnptr(state, *closure, span)?;
+                let i64t = self.ctx.int64();
+                let elem_llvm = self.ty(&elem_ty);
+                let size = size_of_type(self.tm.data, elem_llvm).max(1);
+                let align = align_of_type(self.tm.data, elem_llvm) as u64;
+                let out_cap_slot = self.builder.alloca(i64t, "filtercap");
+                let (ensure_fn, ensure_ty) = self.runtime.vec_ensure;
+
+                let out_ptr = self.builder.call(
+                    ensure_ty,
+                    ensure_fn,
+                    &[
+                        self.ctx.null_ptr(self.ctx.ptr_ty()),
+                        self.ctx.const_int(i64t, 0, false),
+                        self.ctx.const_int(i64t, 0, false),
+                        self.ctx.const_int(i64t, (size) as u128, false),
+                        self.ctx.const_int(i64t, (align) as u128, false),
+                        len,
+                        out_cap_slot,
+                    ],
+                    "filterensure",
+                );
+                let i_slot = self.builder.alloca(i64t, "filteri");
+                self.builder
+                    .store(self.ctx.const_int(i64t, 0, false), i_slot);
+                let out_len_slot = self.builder.alloca(i64t, "filteroutlen");
+                self.builder
+                    .store(self.ctx.const_int(i64t, 0, false), out_len_slot);
+                let header = self.ctx.append_block(state.llvm_fn, "filter.header");
+                let body = self.ctx.append_block(state.llvm_fn, "filter.body");
+                let store_block = self.ctx.append_block(state.llvm_fn, "filter.store");
+                let next_block = self.ctx.append_block(state.llvm_fn, "filter.next");
+                let exit = self.ctx.append_block(state.llvm_fn, "filter.exit");
+                self.builder.br(header);
+                self.builder.position_at_end(header);
+                let i_val = self.builder.load(i64t, i_slot, "filter_i");
+                let has_more = self.builder.icmp(ICMP_ULT, i_val, len, "filter_more");
+                self.builder.cond_br(has_more, body, exit);
+                self.builder.position_at_end(body);
+                let elem_ptr = self.builder.gep(elem_llvm, src_ptr, &[i_val], "filterelem");
+                let elem = self.builder.load(elem_llvm, elem_ptr, "filterelemv");
+                let call_ty = self
+                    .ctx
+                    .fn_ty(self.ctx.int1(), &[self.ctx.ptr_ty(), elem_llvm]);
+                let keep = self
+                    .builder
+                    .call_value(call_ty, fn_ptr, &[obj, elem], "filtercall");
+                self.builder.cond_br(keep, store_block, next_block);
+                self.builder.position_at_end(store_block);
+                let out_len = self.builder.load(i64t, out_len_slot, "filteroutlenv");
+                let dst = self
+                    .builder
+                    .gep(elem_llvm, out_ptr, &[out_len], "filterdst");
+                self.builder.store(elem, dst);
+                self.builder.store(
+                    self.builder
+                        .add(out_len, self.ctx.const_int(i64t, 1, false), "filterinc"),
+                    out_len_slot,
+                );
+                self.builder.br(next_block);
+                self.builder.position_at_end(next_block);
+                self.builder.store(
+                    self.builder
+                        .add(i_val, self.ctx.const_int(i64t, 1, false), "filteriinc"),
+                    i_slot,
+                );
+                self.builder.br(header);
+                self.set_builder(state, exit);
+                let out_cap = self.builder.load(i64t, out_cap_slot, "filtercapv");
+                let final_len = self.builder.load(i64t, out_len_slot, "filterfinal");
+                let vec_ty = self.place_ty_of(state, vec).deref_ref().clone();
+                self.build_aggregate(state, &vec_ty, &[out_ptr, final_len, out_cap], span)?
+            }
+            Rvalue::VecFold { vec, closure, init } => {
+                let (elem_ty, _addr, src_ptr, len, _cap) = self.vec_parts(state, vec, span)?;
+                let closure_ty = state.func.local_ty(*closure);
+                let acc_ty = state.func.local_ty(*init);
+                let obj = self.gen_use(state, *closure, span)?;
+                let fn_ptr = self.closure_fnptr(state, *closure, span)?;
+                let i64t = self.ctx.int64();
+
+                let acc_llvm0 = self.ty(&acc_ty);
+                let acc_slot = self.builder.alloca(acc_llvm0, "foldacc");
+                let init_val = self.gen_use(state, *init, span)?;
+                self.builder.store(init_val, acc_slot);
+                let i_slot = self.builder.alloca(i64t, "foldi");
+                self.builder
+                    .store(self.ctx.const_int(i64t, 0, false), i_slot);
+                let header = self.ctx.append_block(state.llvm_fn, "fold.header");
+                let body = self.ctx.append_block(state.llvm_fn, "fold.body");
+                let exit = self.ctx.append_block(state.llvm_fn, "fold.exit");
+                self.builder.br(header);
+                self.builder.position_at_end(header);
+                let i_val = self.builder.load(i64t, i_slot, "fold_i");
+                let has_more = self.builder.icmp(ICMP_ULT, i_val, len, "fold_more");
+                self.builder.cond_br(has_more, body, exit);
+                self.builder.position_at_end(body);
+                let elem_llvm = self.ty(&elem_ty);
+                let acc_llvm = self.ty(&acc_ty);
+                let elem_ptr = self.builder.gep(elem_llvm, src_ptr, &[i_val], "foldelem");
+                let elem = self.builder.load(elem_llvm, elem_ptr, "foldelemv");
+                let acc = self.builder.load(acc_llvm, acc_slot, "foldaccv");
+                let call_ty = self
+                    .ctx
+                    .fn_ty(acc_llvm, &[self.ctx.ptr_ty(), acc_llvm, elem_llvm]);
+                let next = self
+                    .builder
+                    .call_value(call_ty, fn_ptr, &[obj, acc, elem], "foldcall");
+                self.builder.store(next, acc_slot);
+                self.builder.store(
+                    self.builder
+                        .add(i_val, self.ctx.const_int(i64t, 1, false), "foldinc"),
+                    i_slot,
+                );
+                self.builder.br(header);
+                self.set_builder(state, exit);
+                let _ = closure_ty;
+                self.builder.load(acc_llvm, acc_slot, "foldresult")
+            }
+            Rvalue::VecSortBy { vec, closure } => {
+                let (elem_ty, _addr, ptr, len, _cap) = self.vec_parts(state, vec, span)?;
+                let closure_ty = state.func.local_ty(*closure);
+                let obj = self.gen_use(state, *closure, span)?;
+                let (wrapper, wrapper_ty) = self.sort_by_wrapper(state, &elem_ty, &closure_ty)?;
+                let i64t = self.ctx.int64();
+                let elem_llvm = self.ty(&elem_ty);
+                let size = size_of_type(self.tm.data, elem_llvm).max(1);
+                let (callee, ty) = self.runtime.vec_sort_ctx;
+                self.builder.call(
+                    ty,
+                    callee,
+                    &[
+                        ptr,
+                        len,
+                        self.ctx.const_int(i64t, size as u128, false),
+                        wrapper.as_value(),
+                        obj,
+                    ],
+                    "",
+                );
+                let _ = wrapper_ty;
+                self.ctx.undef(self.ctx.struct_ty(&[]))
+            }
             Rvalue::VecSort { vec, cmp_fn } => {
                 let (elem_ty, _addr, ptr, len, _cap) = self.vec_parts(state, vec, span)?;
                 let i64t = self.ctx.int64();
@@ -1411,6 +1636,57 @@ impl<'p> Codegen<'p> {
                 let new_len = self.builder.load(i64t, out_len, "newlen");
                 let new_cap = self.builder.load(i64t, out_cap, "newcap");
                 self.build_aggregate(state, &MirTy::String, &[new_ptr, new_len, new_cap], span)?
+            }
+            Rvalue::ClosureCap { obj, index, fields } => {
+                let obj_ptr = self.gen_use(state, *obj, span)?;
+                let field_tys: Vec<Type> = fields.iter().map(|field| self.ty(field)).collect();
+                let struct_ty = self.ctx.struct_ty(&field_tys);
+                let loaded = self.builder.load(struct_ty, obj_ptr, "closureload");
+                self.builder
+                    .extract_value(loaded, *index as u32, "closurecap")
+            }
+            Rvalue::MakeClosure { func, captures } => {
+                let cap_tys: Vec<Type> = captures
+                    .iter()
+                    .map(|cap| self.ty(&state.func.local_ty(*cap)))
+                    .collect();
+                let mut field_tys = vec![self.ctx.ptr_ty()];
+                field_tys.extend(cap_tys.iter().copied());
+                let struct_ty = self.ctx.struct_ty(&field_tys);
+                let size = size_of_type(self.tm.data, struct_ty);
+                let align = align_of_type(self.tm.data, struct_ty) as u64;
+                let i64t = self.ctx.int64();
+                let (callee, ty) = self.runtime.alloc;
+                let obj = self.builder.call(
+                    ty,
+                    callee,
+                    &[
+                        self.ctx.const_int(i64t, size as u128, false),
+                        self.ctx.const_int(i64t, align as u128, false),
+                    ],
+                    "closureobj",
+                );
+                let (target, _, _) = self.functions[*func].clone();
+                let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+                let fn_slot = self.builder.gep(struct_ty, obj, &[zero, zero], "closurefn");
+                self.builder.store(target.as_value(), fn_slot);
+                for (index, cap) in captures.iter().enumerate() {
+                    let field_ty = field_tys[index + 1];
+                    let field = self.builder.gep(
+                        struct_ty,
+                        obj,
+                        &[
+                            zero,
+                            self.ctx
+                                .const_int(self.ctx.int32(), (index + 1) as u128, false),
+                        ],
+                        "closurecap",
+                    );
+                    let v = self.gen_use(state, *cap, span)?;
+                    let _ = field_ty;
+                    self.builder.store(v, field);
+                }
+                obj
             }
             Rvalue::ToString { value } => {
                 let operand_ty = state.func.local_ty(*value);
@@ -2890,6 +3166,62 @@ impl<'p> Codegen<'p> {
         Ok((func, fn_ty))
     }
 
+    /// Load a closure object's fn pointer for direct calls.
+    fn closure_fnptr(
+        &mut self,
+        state: &mut FnState,
+        local: LocalId,
+        span: Span,
+    ) -> Result<Value, String> {
+        let obj = self.gen_use(state, local, span)?;
+        let head_ty = self.ctx.struct_ty(&[self.ctx.ptr_ty()]);
+        let loaded = self.builder.load(head_ty, obj, "closureload");
+        Ok(self.builder.extract_value(loaded, 0, "closurefn"))
+    }
+
+    /// `(ptr, ptr) -> i32` Ord comparator for `Vec::sort_by`: adapts a
+    /// comparator closure (obj, T, T) -> int to the runtime's ctx form.
+    fn sort_by_wrapper(
+        &mut self,
+        state: &mut FnState,
+        elem_ty: &MirTy,
+        closure_ty: &MirTy,
+    ) -> Result<(Function, Type), String> {
+        let key = format!("sortby|{elem_ty}|{closure_ty}");
+        if let Some(found) = self.map_cmps.get(&key) {
+            return Ok(*found);
+        }
+        let ordinal = self.map_cmps.len();
+        let name = format!("zylsortby{ordinal}_{}", sanitize(&key));
+        let ptr = self.ctx.ptr_ty();
+        let i32t = self.ctx.int32();
+        let fn_ty = self.ctx.fn_ty(i32t, &[ptr, ptr, ptr]);
+        let (func, params) = self.module.add_function(&name, fn_ty)?;
+        let saved = state.current;
+        let entry = self.ctx.append_block(func, "entry");
+        self.builder.position_at_end(entry);
+        let head_ty = self.ctx.struct_ty(&[ptr]);
+        let loaded = self.builder.load(head_ty, params[0], "sortbyobj");
+        let fn_ptr = self.builder.extract_value(loaded, 0, "sortbyfn");
+        let elem_llvm = self.ty(elem_ty);
+        let a = self.builder.load(elem_llvm, params[1], "sortbya");
+        let b = self.builder.load(elem_llvm, params[2], "sortbyb");
+        let (ret_ty, param_tys) = match closure_ty {
+            MirTy::Fn(_params, ret) => (self.ty(ret), vec![ptr, elem_llvm, elem_llvm]),
+            _ => (self.ctx.int64(), vec![ptr, elem_llvm, elem_llvm]),
+        };
+        let _ = param_tys;
+        let call_ty = self.ctx.fn_ty(ret_ty, &[ptr, elem_llvm, elem_llvm]);
+        let ret = self
+            .builder
+            .call_value(call_ty, fn_ptr, &[params[0], a, b], "sortbycall");
+        let result = self.builder.trunc(ret, i32t, "sortby32");
+        self.builder.ret(result);
+        self.builder.position_at_end(saved);
+        self.map_cmps.insert(key, (func, fn_ty));
+        Ok((func, fn_ty))
+    }
+
     fn gen_box_cast(
         &mut self,
         state: &mut FnState,
@@ -2969,9 +3301,30 @@ impl<'p> Codegen<'p> {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(self.builder.call(fn_ty, func, &values, "call"))
             }
-            Callee::Local(_) => {
-                let llvm_ty = self.ty(ty);
-                Ok(self.ctx.undef(llvm_ty))
+            Callee::Local(callee_local) => {
+                // Closure call: the local holds a heap closure object
+                // `{fnptr, captures...}`; the synthetic function takes
+                // the object as its hidden first argument.
+                let callee_ty = state.func.local_ty(*callee_local);
+                let (params, ret_ty) = match &callee_ty {
+                    MirTy::Fn(params, ret) => (params.clone(), (**ret).clone()),
+                    _ => (Vec::new(), ty.clone()),
+                };
+                let obj = self.gen_use(state, *callee_local, span)?;
+                let head_ty = self.ctx.struct_ty(&[self.ctx.ptr_ty()]);
+                let loaded = self.builder.load(head_ty, obj, "closureload");
+                let fn_ptr = self.builder.extract_value(loaded, 0, "closurefn");
+                let mut values: Vec<Value> = vec![obj];
+                for arg in args {
+                    values.push(self.gen_use(state, *arg, span)?);
+                }
+                let mut call_param_tys = vec![self.ctx.ptr_ty()];
+                call_param_tys.extend(params.iter().map(|param| self.ty(param)));
+                let ret_llvm = self.ty(&ret_ty);
+                let fn_ty = self.ctx.fn_ty(ret_llvm, &call_param_tys);
+                Ok(self
+                    .builder
+                    .call_value(fn_ty, fn_ptr, &values, "closurecall"))
             }
             Callee::Print => {
                 let Some(arg_local) = args.first().copied() else {

@@ -315,6 +315,8 @@ pub struct Checker<'g> {
     /// `(file, start, end)` spans of call sites and invariant clauses
     /// discharged at `prove` — MIR skips their runtime checks.
     pub proved_sites: HashSet<(u32, u32, u32)>,
+    /// Closure literal node → inferred `Fn` type (for MIR lifting).
+    pub closure_tys: HashMap<NodeId, TyId>,
     /// Refinement newtypes by ADT id: inclusive `(lo, hi)` range.
     pub refinements: HashMap<AdtId, (i128, i128)>,
 }
@@ -351,6 +353,7 @@ impl<'g> Checker<'g> {
             default_level: 0,
             proved_clauses: HashSet::new(),
             proved_sites: HashSet::new(),
+            closure_tys: HashMap::new(),
             refinements: HashMap::new(),
         }
     }
@@ -757,6 +760,7 @@ impl<'g> Checker<'g> {
         let option_id = self.prelude.get("Option").copied();
         let dummy = Span::empty(FileId(0), 0);
         let t = self.interner.intern(Ty::Param(0));
+        let u = self.interner.intern(Ty::Param(1));
         let vec_t = self.interner.intern(Ty::Adt(vec_id, vec![t]));
         let ref_vec = self.interner.intern(Ty::Ref {
             mutable: false,
@@ -857,6 +861,59 @@ impl<'g> Checker<'g> {
                 unit,
                 true,
             ),
+            (
+                "map",
+                vec![
+                    param("self", ref_vec, ParamKind::SelfRef),
+                    param(
+                        "f",
+                        self.interner.intern(Ty::Fn(vec![t], u)),
+                        ParamKind::Normal,
+                    ),
+                ],
+                self.interner.intern(Ty::Adt(vec_id, vec![u])),
+                true,
+            ),
+            (
+                "filter",
+                vec![
+                    param("self", ref_vec, ParamKind::SelfRef),
+                    param(
+                        "f",
+                        self.interner.intern(Ty::Fn(vec![t], bool_ty)),
+                        ParamKind::Normal,
+                    ),
+                ],
+                vec_t,
+                true,
+            ),
+            (
+                "fold",
+                vec![
+                    param("self", ref_vec, ParamKind::SelfRef),
+                    param("init", u, ParamKind::Normal),
+                    param(
+                        "f",
+                        self.interner.intern(Ty::Fn(vec![u, t], u)),
+                        ParamKind::Normal,
+                    ),
+                ],
+                u,
+                true,
+            ),
+            (
+                "sort_by",
+                vec![
+                    param("self", ref_mut_vec, ParamKind::SelfMutRef),
+                    param(
+                        "f",
+                        self.interner.intern(Ty::Fn(vec![t, t], int_ty)),
+                        ParamKind::Normal,
+                    ),
+                ],
+                unit,
+                true,
+            ),
         ];
         let mut ids = Vec::new();
         for (name, params, ret, is_method) in specs {
@@ -895,6 +952,15 @@ impl<'g> Checker<'g> {
                         span: dummy,
                     });
                 }
+            }
+        }
+        // Higher-order methods own one extra type parameter (`U`/`Acc`).
+        for id in &ids {
+            match self.fns[*id].name.as_str() {
+                "map" | "fold" => {
+                    self.fns[*id].generic_params = vec!["U".to_string()];
+                }
+                _ => {}
             }
         }
         self.inherent_methods.insert(vec_id, ids);

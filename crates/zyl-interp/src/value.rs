@@ -17,6 +17,12 @@ pub enum Value {
     Char(char),
     Str(String),
     Ref(Rc<RefCell<Value>>),
+    /// Lambda-lifted closure object: synthetic function plus captures
+    /// (by value; `&mut` captures share their cells).
+    Closure {
+        func: usize,
+        captures: Vec<Value>,
+    },
     /// A bump arena's contents; allocations are `Ref` cells also kept here
     /// so the block can free them wholesale at exit.
     Arena(Rc<RefCell<Vec<Value>>>),
@@ -77,6 +83,7 @@ impl Value {
             Value::Char(_) => "char",
             Value::Str(_) => "string",
             Value::Ref(_) => "reference",
+            Value::Closure { .. } => "closure",
             Value::Arena(_) => "arena",
             Value::Array(_) => "array",
             Value::Slice { .. } => "slice",

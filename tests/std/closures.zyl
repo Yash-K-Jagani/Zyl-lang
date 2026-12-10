@@ -1,0 +1,25 @@
+// Closures: immediate calls, captures (by value and &mut), nesting.
+fn main() -> () {
+    let f = |x: int| x * 2;
+    print(f(21));
+    let base = 40;
+    let g = |x: int| x + base;
+    print(g(2));
+    print(f(1) + g(1));
+    let mut count = 0;
+    let bump = |step: int| {
+        count = count + step;
+        count
+    };
+    print(bump(5));
+    print(bump(3));
+    print(count);
+    let make_adder = |n: int| {
+        let add = |x: int| x + n;
+        add
+    };
+    let add5 = make_adder(5);
+    print(add5(37));
+    let id = |x: int| x;
+    print(id(9));
+}

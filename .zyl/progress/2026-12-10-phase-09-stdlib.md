@@ -156,11 +156,33 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
 - `sort_by`/`map`/`filter`/`fold` remain blocked on closure
   execution (lambda lifting is the next language slice).
 
+## Done — closures (lambda lifting) and higher-order Vec
+
+- Closures are lambda-lifted in MIR: a synthetic function per literal
+  instance, taking the heap closure object `{fnptr, captures...}` as a
+  hidden first parameter; `MakeClosure` builds the object, `ClosureCap`
+  extracts captures. Mutable scalar captures go by `&mut` with
+  deref-rewriting of bare reads/writes inside the synthetic body.
+- Codegen: `MirTy::Fn` lowers to a pointer; `Callee::Local` loads the
+  fn pointer and calls with the object as first argument. The
+  interpreter mirrors this with `Value::Closure`.
+- `Vec::map`/`filter`/`fold`/`sort_by` are intrinsics over those
+  closures (new MIR rvalues; codegen loops; runtime
+  `zyl_vec_sort_ctx` with a generated comparator wrapper).
+- Sema records each literal's inferred `Fn` type (`closure_tys`) so MIR
+  lifting knows parameter/return types without an expected type.
+  The planned `E2009` restriction for capture-bearing literals passed
+  to user `Fn` parameters is unreachable: the grammar has no `fn`
+  type syntax, so only intrinsics receive closures.
+- `tests/std/closures.zyl` and `tests/std/higher.zyl` byte-identical
+  across engines.
+
 ## Next
 
-- More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,
-  `map`/`filter`/`fold` (closures), `new_in` arena growth strategy.
-- `Map` (insertion-ordered), `Set`, `Deque` intrinsics.
+- Remaining Vec surface: `windows`, `chunks`, `new_in` arena growth
+  strategy. (`get`/`clear`/`extend`/`iter`/`sort` and, via closures,
+  `map`/`filter`/`fold`/`sort_by` are done.)
+- `Set`, `Deque` intrinsics (`Map` is done).
 - `std::io`/`std::string` Zyl modules over the platform wrappers;
   `std::mem::size_of`/`align_of` intrinsics; `std::json`; `std::fmt`;
   `zyl test` harness; doc catalogue (`zyl doc --check`).

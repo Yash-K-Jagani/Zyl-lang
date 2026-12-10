@@ -388,9 +388,22 @@ impl<'p> Interpreter<'p> {
                     .iter()
                     .map(|arg| locals[arg.0 as usize].clone())
                     .collect();
-                self.eval_call(func, callee, &arg_values, args, ty, span)?
+                self.eval_call(func, locals, callee, &arg_values, args, ty, span)?
             }
             Rvalue::ArenaNew => Value::Arena(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::ClosureCap { obj, index, .. } => match &locals[obj.0 as usize] {
+                Value::Closure { captures, .. } => {
+                    captures.get(index - 1).cloned().unwrap_or(Value::Unit)
+                }
+                other => other.clone(),
+            },
+            Rvalue::MakeClosure { func, captures } => Value::Closure {
+                func: *func,
+                captures: captures
+                    .iter()
+                    .map(|cap| locals[cap.0 as usize].clone())
+                    .collect(),
+            },
             Rvalue::ToString { value } => {
                 let ty = func.local_ty(*value);
                 let derefed = ty.deref_ref().clone();
@@ -489,6 +502,92 @@ impl<'p> Interpreter<'p> {
                         fields: Rc::new(RefCell::new(Vec::new())),
                     },
                 }
+            }
+            Rvalue::VecMap { vec, closure } => {
+                let elems = match self.get_place(func, locals, vec, span)? {
+                    Value::Array(data) => data.borrow().clone(),
+                    _ => Vec::new(),
+                };
+                let obj = locals[closure.0 as usize].clone();
+                let func_id = match &obj {
+                    Value::Closure { func, .. } => *func,
+                    _ => usize::MAX,
+                };
+                let mut out = Vec::new();
+                for elem in elems {
+                    out.push(self.call_function(func_id, vec![obj.clone(), elem], span)?);
+                }
+                Value::Array(Rc::new(RefCell::new(out)))
+            }
+            Rvalue::VecFilter { vec, closure } => {
+                let elems = match self.get_place(func, locals, vec, span)? {
+                    Value::Array(data) => data.borrow().clone(),
+                    _ => Vec::new(),
+                };
+                let obj = locals[closure.0 as usize].clone();
+                let func_id = match &obj {
+                    Value::Closure { func, .. } => *func,
+                    _ => usize::MAX,
+                };
+                let mut out = Vec::new();
+                for elem in elems {
+                    let keep =
+                        self.call_function(func_id, vec![obj.clone(), elem.clone()], span)?;
+                    if matches!(keep, Value::Bool(true)) {
+                        out.push(elem);
+                    }
+                }
+                Value::Array(Rc::new(RefCell::new(out)))
+            }
+            Rvalue::VecFold { vec, closure, init } => {
+                let elems = match self.get_place(func, locals, vec, span)? {
+                    Value::Array(data) => data.borrow().clone(),
+                    _ => Vec::new(),
+                };
+                let obj = locals[closure.0 as usize].clone();
+                let func_id = match &obj {
+                    Value::Closure { func, .. } => *func,
+                    _ => usize::MAX,
+                };
+                let mut acc = locals[init.0 as usize].clone();
+                for elem in elems {
+                    acc = self.call_function(func_id, vec![obj.clone(), acc, elem], span)?;
+                }
+                acc
+            }
+            Rvalue::VecSortBy { vec, closure } => {
+                let target = self.get_place(func, locals, vec, span)?;
+                if let Value::Array(data) = &target {
+                    let obj = locals[closure.0 as usize].clone();
+                    let func_id = match &obj {
+                        Value::Closure { func, .. } => *func,
+                        _ => usize::MAX,
+                    };
+                    let mut elems = data.borrow().clone();
+                    let mut i = 1;
+                    while i < elems.len() {
+                        let mut j = i;
+                        while j > 0 {
+                            let args = vec![
+                                obj.clone(),
+                                Value::Ref(Rc::new(RefCell::new(elems[j - 1].clone()))),
+                                Value::Ref(Rc::new(RefCell::new(elems[j].clone()))),
+                            ];
+                            let order = match self.call_function(func_id, args, span)? {
+                                Value::Int(bits) => sign_extend(bits, 64),
+                                _ => 0,
+                            };
+                            if order <= 0 {
+                                break;
+                            }
+                            elems.swap(j - 1, j);
+                            j -= 1;
+                        }
+                        i += 1;
+                    }
+                    *data.borrow_mut() = elems;
+                }
+                Value::Unit
             }
             Rvalue::VecSort { vec, cmp_fn } => {
                 let target = self.get_place(func, locals, vec, span)?;
@@ -1001,9 +1100,11 @@ impl<'p> Interpreter<'p> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_call(
         &mut self,
         func: &zyl_mir::Function,
+        locals: &[Value],
         callee: &Callee,
         args: &[Value],
         arg_locals: &[LocalId],
@@ -1023,10 +1124,18 @@ impl<'p> Interpreter<'p> {
                 }
                 self.call_function(*index, args.to_vec(), span)
             }
-            Callee::Local(_) => Err(Panic {
-                message: "closures are not executed by the interpreter yet".to_string(),
-                span,
-            }),
+            Callee::Local(callee_local) => match &locals[callee_local.0 as usize] {
+                Value::Closure { func, .. } => {
+                    let obj = locals[callee_local.0 as usize].clone();
+                    let mut all = vec![obj];
+                    all.extend(args.iter().cloned());
+                    self.call_function(*func, all, span)
+                }
+                _ => Err(Panic {
+                    message: "calling a non-closure value".to_string(),
+                    span,
+                }),
+            },
             Callee::Print => {
                 if let Some(arg) = args.first() {
                     let arg_ty = arg_locals
@@ -1531,6 +1640,14 @@ fn field_value(value: &Value, index: usize, span: Span) -> Result<Value, Panic> 
     let fields = match value {
         Value::Struct { fields, .. } | Value::Enum { fields, .. } => fields.borrow(),
         Value::Tuple(fields) => fields.borrow(),
+        Value::Closure { captures, .. } => {
+            // Field 0 is the (unused) fn pointer; captures follow.
+            return Ok(if index == 0 {
+                Value::Unit
+            } else {
+                captures.get(index - 1).cloned().unwrap_or(Value::Unit)
+            });
+        }
         Value::Ref(cell) => {
             let inner = cell.borrow().clone();
             return field_value(&inner, index, span);
@@ -1727,6 +1844,7 @@ pub fn format_value(program: &Program, value: &Value) -> String {
         Value::Float(f) => f.to_string(),
         Value::Char(ch) => ch.to_string(),
         Value::Str(text) => text.clone(),
+        Value::Closure { .. } => "<closure>".to_string(),
         Value::Arena(_) => "<arena>".to_string(),
         Value::Ref(cell) => format_value(program, &cell.borrow().clone()),
         Value::Dyn { data, .. } => format_value(program, &data.borrow().clone()),
