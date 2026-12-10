@@ -37,10 +37,10 @@ Contracts after `unsafe` because the verifier must see raw pointers and arena bo
 
 ### Task 4: Refinement newtypes
 
-- [ ] `type Percent = int where 0..=100;` compiles to a newtype with a checked constructor.
-- [ ] The constructor is the only way in; arithmetic on the inner value requires an explicit `.value` and re-construction.
-- [ ] At FFI boundaries the check runs once; inside, the type is a plain value.
-- [ ] A `prove`-level function may discharge a refinement without a runtime check when the solver proves the bound.
+- [x] `type Percent = int where 0..=100;` compiles to a newtype (single-field ADT) with a checked constructor.
+- [x] The constructor is the only way in (struct-literal bypass is `E2009`); arithmetic on the inner value requires an explicit `.value` and re-construction.
+- [x] At FFI boundaries the check runs once (at construction, the only entry point); inside, the type is a plain value.
+- [x] A `prove`-level function may discharge a refinement without a runtime check when the solver proves the bound.
 
 ## Gate
 

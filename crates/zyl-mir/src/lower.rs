@@ -3354,6 +3354,82 @@ impl<'g> Lowerer<'g> {
                             Some(arg) => self.lower_expr(module, builder, arg, None),
                             None => self.unit_local(builder, span),
                         };
+                        // Refinement constructor: range-check the inner
+                        // value (literals were checked in sema; at `prove`
+                        // a discharged site emits nothing).
+                        if let Some((lo, hi)) = self.checker.refinements.get(&adt_id).copied()
+                            && !self
+                                .checker
+                                .proved_sites
+                                .contains(&zyl_sema::prove::span_key(span))
+                        {
+                            let name = self
+                                .checker
+                                .adts
+                                .get(adt_id.0 as usize)
+                                .map(|def| def.name.clone())
+                                .unwrap_or_default();
+                            let message = format!(
+                                "refinement violated: value outside `{lo}..={hi}` in `{name}`"
+                            );
+                            let lo_local = self.int_const(
+                                builder,
+                                lo.clamp(i64::MIN as i128, i64::MAX as i128) as u128,
+                                MirTy::Int,
+                                span,
+                            );
+                            let below = builder.assign_new(
+                                MirTy::Bool,
+                                Rvalue::Binary {
+                                    op: BinOp::Lt,
+                                    lhs: value,
+                                    rhs: lo_local,
+                                    checked: false,
+                                    ty: MirTy::Int,
+                                },
+                                span,
+                            );
+                            let lo_ok = builder.assign_new(
+                                MirTy::Bool,
+                                Rvalue::Unary {
+                                    op: UnOp::Not,
+                                    operand: below,
+                                    ty: MirTy::Bool,
+                                },
+                                span,
+                            );
+                            builder.blocks[builder.current.0 as usize].stmts.push(
+                                Stmt::ContractCheck {
+                                    cond: lo_ok,
+                                    message: message.clone(),
+                                    span,
+                                },
+                            );
+                            let hi_local = self.int_const(
+                                builder,
+                                hi.clamp(i64::MIN as i128, i64::MAX as i128) as u128,
+                                MirTy::Int,
+                                span,
+                            );
+                            let hi_ok = builder.assign_new(
+                                MirTy::Bool,
+                                Rvalue::Binary {
+                                    op: BinOp::Le,
+                                    lhs: value,
+                                    rhs: hi_local,
+                                    checked: false,
+                                    ty: MirTy::Int,
+                                },
+                                span,
+                            );
+                            builder.blocks[builder.current.0 as usize].stmts.push(
+                                Stmt::ContractCheck {
+                                    cond: hi_ok,
+                                    message,
+                                    span,
+                                },
+                            );
+                        }
                         let kind = self
                             .checker
                             .adts

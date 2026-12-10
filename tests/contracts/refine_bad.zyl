@@ -1,0 +1,7 @@
+// Out-of-range literals are rejected at check time: `E6003`.
+type Percent = int where 0..=100;
+
+fn main() -> () {
+    let p = Percent(101);
+    print(p.value);
+}

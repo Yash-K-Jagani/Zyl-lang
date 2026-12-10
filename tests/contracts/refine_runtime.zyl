@@ -1,0 +1,9 @@
+// A non-literal outside the range panics at construction, on both engines.
+type Percent = int where 0..=100;
+
+fn main() -> () {
+    let x = 55 + 60;
+    print("before ");
+    let p = Percent(x);
+    print(p.value);
+}

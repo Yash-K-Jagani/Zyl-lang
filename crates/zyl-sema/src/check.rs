@@ -312,6 +312,8 @@ pub struct Checker<'g> {
     /// `(file, start, end)` spans of call sites and invariant clauses
     /// discharged at `prove` — MIR skips their runtime checks.
     pub proved_sites: HashSet<(u32, u32, u32)>,
+    /// Refinement newtypes by ADT id: inclusive `(lo, hi)` range.
+    pub refinements: HashMap<AdtId, (i128, i128)>,
 }
 
 impl<'g> Checker<'g> {
@@ -346,6 +348,7 @@ impl<'g> Checker<'g> {
             default_level: 0,
             proved_clauses: HashSet::new(),
             proved_sites: HashSet::new(),
+            refinements: HashMap::new(),
         }
     }
 
@@ -1292,18 +1295,9 @@ impl<'g> Checker<'g> {
             self.resolve_adt_fields(adt);
         }
 
-        // Aliases.
+        // Aliases (refinement wrapping happens inside).
         for index in 0..self.aliases.len() {
-            let (module, node) = (self.aliases[index].module, self.aliases[index].node);
-            self.current_module = module;
-            // The target may mention the alias's own type parameters.
-            let saved = std::mem::replace(
-                &mut self.type_param_scope,
-                self.aliases[index].generic_params.clone(),
-            );
-            let target = self.alias_target(module, node);
-            self.type_param_scope = saved;
-            self.aliases[index].target = Some(target);
+            let _ = self.alias_target_resolved(index);
         }
 
         // Supertraits (`trait Ord: Eq`).
@@ -2541,8 +2535,115 @@ impl<'g> Checker<'g> {
         self.type_param_scope = saved_params;
         self.current_module = self.graph.root;
         self.aliases[id].resolving = false;
+        let target = self.refinement_wrap(id, module, node, target);
         self.aliases[id].target = Some(target);
         target
+    }
+
+    /// Integer-literal value of a literal/unary-minus node, if any.
+    pub fn literal_int(&self, module: ModuleId, node: NodeId) -> Option<i128> {
+        let tree = self.tree_of(module);
+        match tree.kind(node) {
+            NodeKind::Literal => {
+                let text =
+                    syntax::first_significant_token(tree, node).and_then(|(t, kind, _)| {
+                        if kind == TokenKind::Int {
+                            Some(tree.token(t).text(self.source_of(module)).to_string())
+                        } else {
+                            None
+                        }
+                    })?;
+                let value = zyl_lexer::literal::parse_int(&text)?;
+                i128::try_from(value).ok()
+            }
+            NodeKind::Unary => {
+                let inner = syntax::child_nodes(tree, node).first().copied()?;
+                let is_neg = syntax::sig_children(tree, node).into_iter().any(|element| {
+                    matches!(element, Element::Token(t) if tree.token(t).kind == TokenKind::Minus)
+                });
+                if is_neg {
+                    self.literal_int(module, inner)?.checked_neg()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// If alias `id` is a refinement (`type P = int where lo..=hi;`),
+    /// wrap its target in a fresh single-field ADT and record the
+    /// range. Malformed refinements are `E6003` and stay plain aliases.
+    fn refinement_wrap(&mut self, id: usize, module: ModuleId, node: NodeId, target: TyId) -> TyId {
+        let tree = self.tree_of(module);
+        let Some(clause) = syntax::first_child_of_kind(tree, node, NodeKind::WhereClause) else {
+            return target;
+        };
+        let malformed = |checker: &mut Checker, span: Span| {
+            checker.diagnostics.push(
+                Diagnostic::error(
+                    "E6003",
+                    "malformed refinement: expected `type Name = int where lo..=hi`".to_string(),
+                    span,
+                )
+                .with_primary_label("refinements wrap `int` with an inclusive range")
+                .with_help("write `type Percent = int where 0..=100;`"),
+            );
+        };
+        let span = tree.span(clause);
+        let expr = syntax::child_nodes(tree, clause).first().copied();
+        let range = expr.filter(|e| tree.kind(*e) == NodeKind::Range);
+        let Some(range) = range else {
+            malformed(self, span);
+            return target;
+        };
+        let inclusive = syntax::sig_children(tree, range).into_iter().any(|element| {
+            matches!(element, Element::Token(t) if tree.token(t).kind == TokenKind::DotDotEq)
+        });
+        let parts = syntax::child_nodes(tree, range);
+        let (Some(lo_node), Some(hi_node)) = (parts.first().copied(), parts.get(1).copied()) else {
+            malformed(self, span);
+            return target;
+        };
+        let (Some(lo), Some(hi_raw)) = (
+            self.literal_int(module, lo_node),
+            self.literal_int(module, hi_node),
+        ) else {
+            malformed(self, span);
+            return target;
+        };
+        let hi = if inclusive { hi_raw } else { hi_raw - 1 };
+        if lo > hi
+            || !matches!(self.interner.get(target), Ty::Int)
+            || !self.aliases[id].generic_params.is_empty()
+        {
+            malformed(self, span);
+            return target;
+        }
+        let name = self.aliases[id].name.clone();
+        let name_span = self.aliases[id].name_span;
+        let adt_id = AdtId(self.adts.len() as u32);
+        self.adts.push(AdtDef {
+            name,
+            module: Some(module),
+            kind: AdtKind::Struct,
+            span: name_span,
+            generic_params: 0,
+            generic_param_names: Vec::new(),
+            prelude: false,
+            fields: vec![FieldDef {
+                name: "value".to_string(),
+                ty: target,
+                is_pub: true,
+                span: name_span,
+                payload: None,
+            }],
+            variants: Vec::new(),
+            node: Some(node),
+            bounds: Vec::new(),
+        });
+        self.refinements.insert(adt_id, (lo, hi));
+        self.interner.intern(Ty::Adt(adt_id, Vec::new()))
     }
 
     /// Substitute type parameters (by index) throughout a type.

@@ -535,6 +535,45 @@ fn prove_discharge() {
 }
 
 #[test]
+fn refinements_are_checked() {
+    let decl = "type Percent = int where 0..=100;\n";
+    assert!(error_codes(&format!("{decl}fn f() -> int {{ Percent(42).value }}")).is_empty());
+    // Out-of-range literal: E6003 at check time, any level.
+    assert_codes(
+        &format!("{decl}fn f() -> int {{ Percent(101).value }}"),
+        &["E6003"],
+    );
+    // Computed values are not literals: the runtime check catches them.
+    assert!(error_codes(&format!("{decl}fn f() -> int {{ Percent(0 - 1).value }}")).is_empty());
+    // Struct-literal bypass is refused.
+    assert_codes(
+        &format!("{decl}fn f() -> int {{ Percent {{ value: 3 }}.value }}"),
+        &["E2009"],
+    );
+    // No arithmetic on the newtype itself: unwrap with `.value` first.
+    assert!(
+        error_codes(&format!("{decl}fn f(p: Percent) -> int {{ p + 1 }}"))
+            .iter()
+            .all(|d| d == "E2009")
+            && !error_codes(&format!("{decl}fn f(p: Percent) -> int {{ p + 1 }}")).is_empty()
+    );
+    // Malformed refinements.
+    assert_codes("type P = string where 0..=100;", &["E6003"]);
+    assert_codes("type P = int where 100..=0;", &["E6003"]);
+    // prove discharges a constructor from caller hypotheses.
+    assert!(
+        error_codes(&format!(
+            "{decl}@level(prove)\nfn f(x: int) -> Percent requires x >= 0 && x <= 100 {{ Percent(x) }}"
+        ))
+        .is_empty()
+    );
+    assert_codes(
+        &format!("{decl}@level(prove)\nfn f(x: int) -> Percent {{ Percent(x) }}"),
+        &["E6004"],
+    );
+}
+
+#[test]
 fn contracts_are_checked() {
     // Clauses must be `bool` propositions.
     assert_codes("fn f(x: int) -> int requires x { x }", &["E6001"]);

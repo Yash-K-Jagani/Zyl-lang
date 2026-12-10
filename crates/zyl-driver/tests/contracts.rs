@@ -29,6 +29,30 @@ fn contracts_agree_across_engines() {
         1,
         Some("contract violated: requires b != 0 in `div`"),
     );
+    assert_agrees("refine", 0, None);
+    assert_agrees(
+        "refine_runtime",
+        1,
+        Some("refinement violated: value outside `0..=100` in `Percent`"),
+    );
+}
+
+/// The gate fixture: an out-of-range literal is `E6003` at check time.
+#[test]
+fn refine_literal_out_of_range_is_e6003() {
+    let program = contracts_dir().join("refine_bad.zyl");
+    let output = Command::new(env!("CARGO_BIN_EXE_zyl"))
+        .arg("check")
+        .arg(&program)
+        .output()
+        .expect("run zyl check refine_bad");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("error[E6003]"), "{stdout}");
+    assert!(
+        stdout.contains("101 is outside the refinement `0..=100`"),
+        "{stdout}"
+    );
 }
 
 /// `zyl check --level=prove` discharges what it can and rejects the

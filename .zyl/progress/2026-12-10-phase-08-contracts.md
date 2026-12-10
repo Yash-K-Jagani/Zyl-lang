@@ -56,9 +56,29 @@
 - Gate so far: `--level=prove div.zyl` discharges; `--level=prove
   violate.zyl` is `E6004` on `div(10, 0)`; runtime behavior unchanged.
 
+## Done — refinement newtypes (Task 4)
+
+- `type Percent = int where 0..=100;` wraps `int` in a newtype ADT with
+  one visible field, `.value`. The constructor `Percent(x)` is the only
+  way in (struct literals are `E2009`).
+- Out-of-range literals are `E6003` at check time (the gate fixture);
+  computed values are range-checked at construction on both engines
+  (`refinement violated: value outside \`0..=100\` in \`Percent\``).
+- At `prove`, a constructor call whose bound follows from the caller's
+  `requires` discharges statically (no runtime check emitted).
+- Malformed refinements (non-`int` base, empty range, generics) are
+  `E6003` with the expected form named.
+
+## Phase 8 gate evaluation
+
+- `check --level=prove div.zyl` discharges; `--level=check` passes;
+  `run violate.zyl` panics with the named clause on both engines.
+- `check refine.zyl` passes; `refine_bad.zyl` is `E6003` as specified.
+- `cargo test -p zyl-verify` — solver corpus green.
+- Remaining exceptions, recorded in the plan: float clauses, `pure`
+  functions, branch-sensitive ensures, generic call-site discharge,
+  JSON runtime-checked-vs-unproven distinction.
+
 ## Next
 
-- Refinement newtypes (Task 4): `type Percent = int where 0..=100;`
-  with checked constructor (`E6003`).
-- Later: float clauses, `pure` functions, branch-sensitive ensures,
-  JSON runtime-checked-vs-unproven distinction.
+Phase 9 (concurrency) per the roadmap: `spawn`, channels, `Share`/`Send`.

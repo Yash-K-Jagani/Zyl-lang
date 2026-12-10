@@ -264,7 +264,42 @@ impl<'g> Checker<'g> {
         if segments.len() != 1 {
             return;
         }
-        let Some(Resolved::Fn(callee_id)) = self.resolve_path(module, &segments, false) else {
+        let resolved = self.resolve_path(module, &segments, false);
+        if let Some(Resolved::Alias(id)) = resolved {
+            // Refinement constructor: discharge the range obligation.
+            let target = self.alias_value(id);
+            if let Ty::Adt(adt, _) = self.interner.get(target).clone()
+                && let Some((lo, hi)) = self.refinements.get(&adt).copied()
+                && let Some(arg) = args.first().copied()
+                && let Some(arg_lin) =
+                    crate::prove::translate_lin(self, module, arg, &Default::default())
+            {
+                let goal = zyl_verify::Prop::And(
+                    Box::new(zyl_verify::Prop::Cmp(
+                        zyl_verify::Lin::constant(lo),
+                        zyl_verify::CmpOp::Le,
+                        arg_lin.clone(),
+                    )),
+                    Box::new(zyl_verify::Prop::Cmp(
+                        arg_lin,
+                        zyl_verify::CmpOp::Le,
+                        zyl_verify::Lin::constant(hi),
+                    )),
+                );
+                if zyl_verify::prove(hyps, &goal) == zyl_verify::Outcome::Proved {
+                    self.proved_sites
+                        .insert(crate::prove::span_key(tree.span(call)));
+                } else {
+                    let name = self.adt_name(adt).to_string();
+                    self.undischarged(
+                        tree.span(call),
+                        &format!("`{name}` refinement `{lo}..={hi}`"),
+                    );
+                }
+            }
+            return;
+        }
+        let Some(Resolved::Fn(callee_id)) = resolved else {
             return;
         };
         if self.fn_is_generic(callee_id) {
@@ -1379,6 +1414,30 @@ impl<'g> Checker<'g> {
                         self.infer_args_discarded(module, args, env);
                         return target;
                     }
+                    // Refinement newtype: the argument is the inner value,
+                    // checked against the range (literals statically).
+                    if let Ty::Adt(adt, _) = self.interner.get(target).clone()
+                        && let Some((lo, hi)) = self.refinements.get(&adt).copied()
+                    {
+                        let field_ty = self.adts[adt.0 as usize].fields[0].ty;
+                        let ty = self.infer_expr(module, args[0], env, Some(field_ty));
+                        self.expect_ty(tree.span(args[0]), ty, field_ty);
+                        if let Some(value) = self.literal_int(module, args[0])
+                            && (value < lo || value > hi)
+                        {
+                            let name = self.adt_name(adt).to_string();
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "E6003",
+                                    format!("{value} is outside the refinement `{lo}..={hi}`"),
+                                    tree.span(args[0]),
+                                )
+                                .with_primary_label(format!("`{name}` only holds {lo}..={hi}"))
+                                .with_help("fix the literal, or construct from a checked value"),
+                            );
+                        }
+                        return target;
+                    }
                     let ty = self.infer_expr(module, args[0], env, Some(target));
                     self.expect_ty(tree.span(args[0]), ty, target);
                     return target;
@@ -2086,6 +2145,20 @@ impl<'g> Checker<'g> {
             }
         };
         let fields = self.adts[adt.0 as usize].fields.clone();
+        if self.refinements.contains_key(&adt) {
+            let name = self.adt_name(adt).to_string();
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E2009",
+                    format!(
+                        "`{name}` is a refinement type and cannot be built with a struct literal"
+                    ),
+                    tree.span(path_node),
+                )
+                .with_primary_label("the constructor is the only way in")
+                .with_help(format!("write `{name}(value)` so the range check runs")),
+            );
+        }
         let mut provided: Vec<String> = Vec::new();
         let mut has_spread = false;
         let mut after_spread = false;

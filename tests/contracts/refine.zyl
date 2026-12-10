@@ -1,0 +1,10 @@
+// Refinement newtype: `Percent` wraps an `int` in `0..=100`; the
+// constructor is the only way in and `.value` reads the inner int.
+type Percent = int where 0..=100;
+
+fn main() -> () {
+    let p = Percent(55);
+    print(p.value);
+    let q = Percent(p.value + 45);
+    print(q.value);
+}
