@@ -546,6 +546,39 @@ fn json_surfaces_for_run_test_and_build() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn completions_and_man_come_from_the_command_table() {
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let output = zyl()
+            .args(["completions", shell])
+            .output()
+            .expect("run completions");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{shell}: {stdout}");
+        for command in ["check", "query", "explain", "fix", "build"] {
+            assert!(stdout.contains(command), "{shell}: {stdout}");
+        }
+    }
+    let output = zyl()
+        .args(["completions", "tcsh"])
+        .output()
+        .expect("run completions bad shell");
+    assert_eq!(output.status.code(), Some(2));
+
+    let output = zyl().args(["man"]).output().expect("run man");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.starts_with(".TH ZYL 1"), "{stdout}");
+    assert!(stdout.contains("query"), "{stdout}");
+
+    let output = zyl().args(["grammar"]).output().expect("run grammar");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("source.zyl"), "{stdout}");
+    assert!(stdout.contains("unchecked"), "{stdout}");
+    assert!(stdout.contains("i128"), "{stdout}");
+}
+
 fn tempdir() -> PathBuf {
     let base = std::env::temp_dir().join(format!(
         "zyl-test-{}-{}",

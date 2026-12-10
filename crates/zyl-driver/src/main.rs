@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use zyl_common::{
     Diagnostic, SourceMap, Span, json::diagnostic_to_json, json::quote, render::render_human,
 };
-use zyl_driver::{check, doc, doctor, exit, explain, fix, format, link, query, run};
+use zyl_driver::{check, complete, doc, doctor, exit, explain, fix, format, link, query, run};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,6 +36,9 @@ fn run(args: &[String]) -> i32 {
         "fix" => cmd_fix(&args[1..]),
         "explain" => cmd_explain(&args[1..]),
         "query" => cmd_query(&args[1..]),
+        "completions" => cmd_completions(&args[1..]),
+        "man" => cmd_man(&args[1..]),
+        "grammar" => cmd_grammar(&args[1..]),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("zyl: unknown command `{other}`");
@@ -678,6 +681,37 @@ fn usage_error(message: &str) -> i32 {
     exit::USAGE
 }
 
+fn cmd_completions(args: &[String]) -> i32 {
+    let [shell] = args else {
+        return usage_error("`completions` takes exactly one shell (bash, zsh, fish, powershell)");
+    };
+    match complete::completions(shell) {
+        Some(script) => {
+            print!("{script}");
+            exit::OK
+        }
+        None => usage_error(&format!(
+            "unknown shell `{shell}` (bash, zsh, fish, powershell)"
+        )),
+    }
+}
+
+fn cmd_man(args: &[String]) -> i32 {
+    if let Some(arg) = args.first() {
+        return usage_error(&format!("`man` does not take `{arg}`"));
+    }
+    print!("{}", complete::man_page(doctor::ZYL_VERSION));
+    exit::OK
+}
+
+fn cmd_grammar(args: &[String]) -> i32 {
+    if let Some(arg) = args.first() {
+        return usage_error(&format!("`grammar` does not take `{arg}`"));
+    }
+    print!("{}", complete::textmate_grammar());
+    exit::OK
+}
+
 fn cmd_query(args: &[String]) -> i32 {
     let mut json = false;
     let mut positional: Vec<&str> = Vec::new();
@@ -864,6 +898,9 @@ usage:
   zyl explain <CODE>
   zyl query <callers|impls|effects> <target> [file-or-dir] [--json]
   zyl query type <file>:<byte-offset> [--json]
+  zyl completions <bash|zsh|fish|powershell>
+  zyl man
+  zyl grammar
   zyl build <file> [-o <path>] [--release] [--json] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
         doctor::ZYL_VERSION
     );

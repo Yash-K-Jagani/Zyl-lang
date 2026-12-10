@@ -45,6 +45,45 @@ pub enum Keyword {
 }
 
 impl Keyword {
+    /// Every keyword, in declaration order (grammar generation, tooling).
+    pub const ALL: &'static [Self] = &[
+        Self::Arena,
+        Self::As,
+        Self::Break,
+        Self::Const,
+        Self::Continue,
+        Self::Crate,
+        Self::Dyn,
+        Self::Else,
+        Self::Enum,
+        Self::Extern,
+        Self::False,
+        Self::Fn,
+        Self::For,
+        Self::If,
+        Self::Impl,
+        Self::Import,
+        Self::In,
+        Self::Let,
+        Self::Loop,
+        Self::Match,
+        Self::Mod,
+        Self::Mut,
+        Self::Pub,
+        Self::Return,
+        Self::SelfValue,
+        Self::SelfType,
+        Self::Static,
+        Self::Struct,
+        Self::Trait,
+        Self::True,
+        Self::Type,
+        Self::Unchecked,
+        Self::Unsafe,
+        Self::Where,
+        Self::While,
+    ];
+
     pub fn from_ident(text: &str) -> Option<Self> {
         Some(match text {
             "arena" => Self::Arena,
@@ -158,6 +197,28 @@ pub enum PrimitiveType {
 }
 
 impl PrimitiveType {
+    /// Every primitive type name, in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::Int,
+        Self::Float,
+        Self::Char,
+        Self::Bool,
+        Self::Str,
+        Self::String,
+        Self::I8,
+        Self::I16,
+        Self::I32,
+        Self::I64,
+        Self::I128,
+        Self::U8,
+        Self::U16,
+        Self::U32,
+        Self::U64,
+        Self::U128,
+        Self::F32,
+        Self::F64,
+    ];
+
     pub fn from_ident(text: &str) -> Option<Self> {
         Some(match text {
             "int" => Self::Int,

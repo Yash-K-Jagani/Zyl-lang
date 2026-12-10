@@ -1,6 +1,7 @@
 //! Driver library: everything the `zyl` binary calls, testable in-process.
 
 pub mod check;
+pub mod complete;
 pub mod doc;
 pub mod doctor;
 pub mod exit;

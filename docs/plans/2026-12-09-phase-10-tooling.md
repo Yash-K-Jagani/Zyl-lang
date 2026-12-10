@@ -32,8 +32,8 @@
 ### Docs and grammars
 
 - [ ] `zyl doc` builds the reference from doc tables; the gate fails on an undocumented public item.
-- [ ] One grammar source generates the editor grammars; no hand-maintained second grammar.
-- [ ] Shell completions and a man page generated from the command table.
+- [x] One grammar source generates the editor grammars; no hand-maintained second grammar. (`zyl grammar` from lexer tables.)
+- [x] Shell completions and a man page generated from the command table.
 
 ## Gate
 

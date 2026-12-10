@@ -47,6 +47,14 @@
 - `check`, `run`, `build`, `test`, `query`, and `explain` failures
   now all speak schema v1.
 
+## Done — generated shell surface
+
+- One command table (`zyl_driver::complete::COMMANDS`) drives
+  `zyl completions <bash|zsh|fish|powershell>` and `zyl man`
+  (generated roff). Adding a command is one row.
+- `zyl grammar` prints the TextMate grammar generated from the
+  lexer's `Keyword::ALL` / `PrimitiveType::ALL` tables.
+
 ## Next
 
 - `--json` parity for `run`/`build`/`test` (schema v1 currently on
