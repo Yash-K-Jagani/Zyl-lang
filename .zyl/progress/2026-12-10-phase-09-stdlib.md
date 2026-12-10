@@ -36,6 +36,19 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
   `unify` and the call-site expected check.
 - `tests/std/vec.zyl` covers all of it byte-identically.
 
+## Done — Map intrinsics
+
+- `Map<K, V>` is `(ptr, len, cap)` over `{key, value}` entries in
+  insertion order. Runtime does linear scans/shifts
+  (`zyl_map_insert/get/remove`); codegen generates a per-key-type
+  comparator (typed equality for scalars, byte equality otherwise).
+- Surface: `new`, `insert` (returns old value), `get`, `contains`,
+  `remove`, `len`, `is_empty`. Insert/remove return `Option<V>` and
+  update the map triple in place during generation; lowering writes
+  the copy back to the receiver place.
+- `tests/std/map.zyl` (string + int keys, replace/remove semantics,
+  100-entry growth) byte-identical across engines.
+
 ## Next
 
 - More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,

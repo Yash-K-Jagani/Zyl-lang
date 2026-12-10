@@ -208,6 +208,28 @@ pub enum Rvalue {
         vec: LocalId,
         src: LocalId,
     },
+    /// `Map::new()`: the empty map value for `Map<key, val>`.
+    MapNew {
+        key: MirTy,
+        val: MirTy,
+    },
+    /// `Map::insert`: `Option<V>` (old value); the map local's buffer
+    /// triple is updated in place by generation.
+    MapInsert {
+        map: LocalId,
+        key: LocalId,
+        value: LocalId,
+    },
+    /// `Map::get`: `Option<&V>` for `key`, if present.
+    MapGet {
+        map: LocalId,
+        key: LocalId,
+    },
+    /// `Map::remove`: `Option<V>`; the map local is updated in place.
+    MapRemove {
+        map: LocalId,
+        key: LocalId,
+    },
     Call {
         callee: Callee,
         args: Vec<LocalId>,
@@ -344,6 +366,14 @@ impl fmt::Display for Rvalue {
             }
             Rvalue::VecExtend { vec, src } => {
                 write!(f, "vec_extend(_{}, _{})", vec.0, src.0)
+            }
+            Rvalue::MapNew { key, val } => write!(f, "map_new({key}, {val})"),
+            Rvalue::MapInsert { map, key, value } => {
+                write!(f, "map_insert(_{}, _{}, _{})", map.0, key.0, value.0)
+            }
+            Rvalue::MapGet { map, key } => write!(f, "map_get(_{}, _{})", map.0, key.0),
+            Rvalue::MapRemove { map, key } => {
+                write!(f, "map_remove(_{}, _{})", map.0, key.0)
             }
             Rvalue::Call { callee, args, .. } => {
                 write!(f, "call {callee}(")?;

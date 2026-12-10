@@ -3310,12 +3310,33 @@ impl<'g> Lowerer<'g> {
                     // element type comes from the expected type (the
                     // annotation), falling back to the signature.
                     if self.checker.fns[id].intrinsic && self.checker.fns[id].name == "new" {
+                        let adt_name = self.checker.fns[id]
+                            .self_adt
+                            .map(|adt| self.checker.adts[adt.0 as usize].name.clone())
+                            .unwrap_or_default();
                         let whole = match &expected {
                             Some(MirTy::Adt { args, .. }) if !args.is_empty() => {
                                 expected.clone().unwrap()
                             }
                             _ => ret_ty.clone(),
                         };
+                        let _ = &mut ret_ty;
+                        if adt_name == "Map" {
+                            let (key_ty, val_ty) = match &whole {
+                                MirTy::Adt { args, .. } if args.len() >= 2 => {
+                                    (args[0].clone(), args[1].clone())
+                                }
+                                _ => (MirTy::Error, MirTy::Error),
+                            };
+                            return builder.assign_new(
+                                whole,
+                                Rvalue::MapNew {
+                                    key: key_ty,
+                                    val: val_ty,
+                                },
+                                span,
+                            );
+                        }
                         let elem = match &whole {
                             MirTy::Adt { args, .. } => {
                                 args.first().cloned().unwrap_or(MirTy::Error)
@@ -3953,9 +3974,23 @@ impl<'g> Lowerer<'g> {
                 });
             let vec_ty = self.place_ty(builder, &place);
             let vec_local = self.copy_place(builder, &place, vec_ty.clone(), span);
-            return match field_name.as_str() {
-                "len" => builder.assign_new(MirTy::Int, Rvalue::Len(place), span),
-                "is_empty" => {
+            let recv_adt_name = recv_deref
+                .adt()
+                .map(|(id, _)| self.checker.adts[id.0 as usize].name.clone())
+                .unwrap_or_default();
+            let map_args = recv_deref.adt().map(|(_, args)| args.to_vec());
+            let option_id = self.checker.prelude.get("Option").copied();
+            let option_of = |elem: MirTy| match option_id {
+                Some(id) => MirTy::Adt {
+                    id,
+                    name: "Option".to_string(),
+                    args: vec![elem],
+                },
+                None => MirTy::Error,
+            };
+            return match (recv_adt_name.as_str(), field_name.as_str()) {
+                (_, "len") => builder.assign_new(MirTy::Int, Rvalue::Len(place), span),
+                (_, "is_empty") => {
                     let len_local = builder.assign_new(MirTy::Int, Rvalue::Len(place), span);
                     let zero = self.int_const(builder, 0, MirTy::Int, span);
                     builder.assign_new(
@@ -3970,7 +4005,7 @@ impl<'g> Lowerer<'g> {
                         span,
                     )
                 }
-                "get" => {
+                ("Vec", "get") => {
                     let elem_ty = recv_deref
                         .adt()
                         .and_then(|(_, args)| args.first().cloned())
@@ -4010,7 +4045,7 @@ impl<'g> Lowerer<'g> {
                         span,
                     )
                 }
-                "clear" => {
+                ("Vec", "clear") => {
                     let zero = self.int_const(builder, 0, MirTy::Int, span);
                     let updated = builder.assign_new(
                         vec_ty.clone(),
@@ -4023,7 +4058,7 @@ impl<'g> Lowerer<'g> {
                     builder.emit(place, Rvalue::Use(updated), span);
                     self.unit_local(builder, span)
                 }
-                "extend" => {
+                ("Vec", "extend") => {
                     let elem_ty = recv_deref
                         .adt()
                         .and_then(|(_, args)| args.first().cloned())
@@ -4051,7 +4086,7 @@ impl<'g> Lowerer<'g> {
                     builder.emit(place, Rvalue::Use(updated), span);
                     self.unit_local(builder, span)
                 }
-                "push" => {
+                ("Vec", "push") => {
                     let elem_ty = match &sig.params.get(1) {
                         Some(param) => self.mir_ty_clone(param.ty),
                         None => MirTy::Error,
@@ -4080,7 +4115,7 @@ impl<'g> Lowerer<'g> {
                     builder.emit(place, Rvalue::Use(updated), span);
                     self.unit_local(builder, span)
                 }
-                "pop" => {
+                ("Vec", "pop") => {
                     let elem = recv_deref
                         .adt()
                         .and_then(|(_, args)| args.first().cloned())
@@ -4139,6 +4174,115 @@ impl<'g> Lowerer<'g> {
                     );
                     builder.emit(place, Rvalue::Use(updated), span);
                     popped
+                }
+                ("Map", "insert") => {
+                    let (key_ty, val_ty) = match &map_args {
+                        Some(args) if args.len() >= 2 => (args[0].clone(), args[1].clone()),
+                        _ => (MirTy::Error, MirTy::Error),
+                    };
+                    let key_local = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(key_ty)),
+                        None => self.unit_local(builder, span),
+                    };
+                    let value_local = match args.get(1) {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(val_ty.clone())),
+                        None => self.unit_local(builder, span),
+                    };
+                    for extra in args.iter().skip(2) {
+                        self.lower_expr(module, builder, *extra, None);
+                    }
+                    let replaced = builder.assign_new(
+                        option_of(val_ty),
+                        Rvalue::MapInsert {
+                            map: vec_local,
+                            key: key_local,
+                            value: value_local,
+                        },
+                        span,
+                    );
+                    builder.emit(place, Rvalue::Use(vec_local), span);
+                    replaced
+                }
+                ("Map", "get") => {
+                    let (key_ty, val_ty) = match &map_args {
+                        Some(args) if args.len() >= 2 => (args[0].clone(), args[1].clone()),
+                        _ => (MirTy::Error, MirTy::Error),
+                    };
+                    let key_local = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(key_ty)),
+                        None => self.unit_local(builder, span),
+                    };
+                    for extra in args.iter().skip(1) {
+                        self.lower_expr(module, builder, *extra, None);
+                    }
+                    builder.assign_new(
+                        option_of(MirTy::Ref {
+                            mutable: false,
+                            inner: Box::new(val_ty),
+                        }),
+                        Rvalue::MapGet {
+                            map: vec_local,
+                            key: key_local,
+                        },
+                        span,
+                    )
+                }
+                ("Map", "contains") => {
+                    let (key_ty, val_ty) = match &map_args {
+                        Some(args) if args.len() >= 2 => (args[0].clone(), args[1].clone()),
+                        _ => (MirTy::Error, MirTy::Error),
+                    };
+                    let key_local = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(key_ty)),
+                        None => self.unit_local(builder, span),
+                    };
+                    for extra in args.iter().skip(1) {
+                        self.lower_expr(module, builder, *extra, None);
+                    }
+                    let got = builder.assign_new(
+                        option_of(val_ty),
+                        Rvalue::MapGet {
+                            map: vec_local,
+                            key: key_local,
+                        },
+                        span,
+                    );
+                    let tag = builder.assign_new(MirTy::U8, Rvalue::EnumTag(got), span);
+                    let zero = self.int_const(builder, 0, MirTy::U8, span);
+                    builder.assign_new(
+                        MirTy::Bool,
+                        Rvalue::Binary {
+                            op: BinOp::Eq,
+                            lhs: tag,
+                            rhs: zero,
+                            checked: false,
+                            ty: MirTy::U8,
+                        },
+                        span,
+                    )
+                }
+                ("Map", "remove") => {
+                    let (key_ty, val_ty) = match &map_args {
+                        Some(args) if args.len() >= 2 => (args[0].clone(), args[1].clone()),
+                        _ => (MirTy::Error, MirTy::Error),
+                    };
+                    let key_local = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(key_ty)),
+                        None => self.unit_local(builder, span),
+                    };
+                    for extra in args.iter().skip(1) {
+                        self.lower_expr(module, builder, *extra, None);
+                    }
+                    let removed = builder.assign_new(
+                        option_of(val_ty),
+                        Rvalue::MapRemove {
+                            map: vec_local,
+                            key: key_local,
+                        },
+                        span,
+                    );
+                    builder.emit(place, Rvalue::Use(vec_local), span);
+                    removed
                 }
                 _ => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
             };

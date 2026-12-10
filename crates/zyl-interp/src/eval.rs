@@ -330,6 +330,116 @@ impl<'p> Interpreter<'p> {
                 self.eval_call(func, callee, &arg_values, args, ty, span)?
             }
             Rvalue::ArenaNew => Value::Arena(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::MapNew { .. } => Value::Array(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::MapInsert { map, key, value } => {
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(zyl_sema::ty::AdtId(0));
+                let key_v = locals[key.0 as usize].clone();
+                let value_v = locals[value.0 as usize].clone();
+                match &locals[map.0 as usize] {
+                    Value::Array(entries) => {
+                        let mut borrowed = entries.borrow_mut();
+                        for entry in borrowed.iter_mut() {
+                            if let Value::Tuple(pair) = entry
+                                && key_eq(&pair.borrow()[0], &key_v)
+                            {
+                                let old = pair.borrow()[1].clone();
+                                pair.borrow_mut()[1] = value_v;
+                                return Ok(Value::Enum {
+                                    adt: option_id,
+                                    variant: 0,
+                                    fields: Rc::new(RefCell::new(vec![old])),
+                                });
+                            }
+                        }
+                        borrowed.push(Value::Tuple(Rc::new(RefCell::new(vec![key_v, value_v]))));
+                        Value::Enum {
+                            adt: option_id,
+                            variant: 1,
+                            fields: Rc::new(RefCell::new(Vec::new())),
+                        }
+                    }
+                    _ => Value::Unit,
+                }
+            }
+            Rvalue::MapGet { map, key } => {
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(zyl_sema::ty::AdtId(0));
+                let key_v = &locals[key.0 as usize];
+                match &locals[map.0 as usize] {
+                    Value::Array(entries) => {
+                        for entry in entries.borrow().iter() {
+                            if let Value::Tuple(pair) = entry
+                                && key_eq(&pair.borrow()[0], key_v)
+                            {
+                                return Ok(Value::Enum {
+                                    adt: option_id,
+                                    variant: 0,
+                                    fields: Rc::new(RefCell::new(vec![Value::Ref(Rc::new(
+                                        RefCell::new(pair.borrow()[1].clone()),
+                                    ))])),
+                                });
+                            }
+                        }
+                        Value::Enum {
+                            adt: option_id,
+                            variant: 1,
+                            fields: Rc::new(RefCell::new(Vec::new())),
+                        }
+                    }
+                    _ => Value::Unit,
+                }
+            }
+            Rvalue::MapRemove { map, key } => {
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(zyl_sema::ty::AdtId(0));
+                let key_v = locals[key.0 as usize].clone();
+                match &locals[map.0 as usize] {
+                    Value::Array(entries) => {
+                        let found = entries
+                            .borrow()
+                            .iter()
+                            .position(|entry| {
+                                matches!(entry, Value::Tuple(pair) if key_eq(&pair.borrow()[0], &key_v))
+                            });
+                        match found {
+                            Some(index) => {
+                                let removed = entries.borrow_mut().remove(index);
+                                let old = match removed {
+                                    Value::Tuple(pair) => pair.borrow()[1].clone(),
+                                    other => other,
+                                };
+                                Value::Enum {
+                                    adt: option_id,
+                                    variant: 0,
+                                    fields: Rc::new(RefCell::new(vec![old])),
+                                }
+                            }
+                            None => Value::Enum {
+                                adt: option_id,
+                                variant: 1,
+                                fields: Rc::new(RefCell::new(Vec::new())),
+                            },
+                        }
+                    }
+                    _ => Value::Unit,
+                }
+            }
             Rvalue::VecNew { .. } => Value::Array(Rc::new(RefCell::new(Vec::new()))),
             Rvalue::VecPush { vec, value } => match &locals[vec.0 as usize] {
                 Value::Array(data) => {
@@ -945,6 +1055,18 @@ fn const_value(constant: &Constant) -> Value {
         Constant::Char(value) => Value::Char(*value),
         Constant::Str(value) => Value::Str(value.clone()),
         Constant::Unit => Value::Unit,
+    }
+}
+
+/// Map key equality in the interpreter (scalar keys by value).
+fn key_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Char(x), Value::Char(y)) => x == y,
+        (Value::Float(x), Value::Float(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        _ => false,
     }
 }
 

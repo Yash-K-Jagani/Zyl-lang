@@ -328,6 +328,144 @@ pub extern "C" fn zyl_vec_free(ptr: *mut c_void, cap: usize, elem_size: usize, e
     }
 }
 
+/// Byte equality for generated map key comparators.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: generated code passes valid key slots.
+pub extern "C" fn zyl_bytes_eq(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+    if a.is_null() || b.is_null() {
+        return i32::from(a == b);
+    }
+    // SAFETY: forwarded from the caller contract (key slots of `n` bytes).
+    let equal = unsafe { std::slice::from_raw_parts(a as *const u8, n) }
+        == unsafe { std::slice::from_raw_parts(b as *const u8, n) };
+    i32::from(equal)
+}
+
+type MapCmp = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
+
+/// Insertion-ordered map insert: linear scan (the order guarantees
+/// are the contract; hashing is a later optimization). On a hit the
+/// old value is copied to `out_old` and `*out_replaced` set to 1.
+/// Returns the (possibly grown) buffer; capacity goes to `out_cap`.
+/// Entries are `{key, value}` records of `entry_size` bytes with the
+/// key at `key_off` and the value at `val_off`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)] // ABI: generated code passes all thirteen.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffers from generated code.
+pub extern "C" fn zyl_map_insert(
+    ptr: *mut c_void,
+    len: usize,
+    cap: usize,
+    entry_size: usize,
+    entry_align: usize,
+    key_off: usize,
+    val_off: usize,
+    key_size: usize,
+    val_size: usize,
+    key: *const c_void,
+    val: *const c_void,
+    cmp: MapCmp,
+    out_cap: *mut usize,
+    out_replaced: *mut u8,
+    out_old: *mut c_void,
+) -> *mut c_void {
+    // SAFETY: the whole ABI is the caller contract (generated code).
+    unsafe {
+        for i in 0..len {
+            let entry = (ptr as *const u8).add(i * entry_size);
+            if cmp(entry.add(key_off) as *const c_void, key) == 1 {
+                std::ptr::copy_nonoverlapping(entry.add(val_off), out_old as *mut u8, val_size);
+                std::ptr::copy_nonoverlapping(val, entry.add(val_off) as *mut c_void, val_size);
+                out_replaced.write(1);
+                out_cap.write(cap);
+                return ptr;
+            }
+        }
+        out_replaced.write(0);
+    }
+    let needed = len + 1;
+    let new_ptr = zyl_vec_ensure(ptr, len, cap, entry_size, entry_align, needed, out_cap);
+    if new_ptr.is_null() {
+        return new_ptr;
+    }
+    // SAFETY: new_ptr holds at least `needed` entries.
+    unsafe {
+        let entry = (new_ptr as *mut u8).add(len * entry_size);
+        std::ptr::copy_nonoverlapping(key, entry.add(key_off) as *mut c_void, key_size);
+        std::ptr::copy_nonoverlapping(val, entry.add(val_off) as *mut c_void, val_size);
+    }
+    new_ptr
+}
+
+/// Map get: pointer to the value slot, or null when absent.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffer from generated code.
+pub extern "C" fn zyl_map_get(
+    ptr: *const c_void,
+    len: usize,
+    entry_size: usize,
+    key_off: usize,
+    val_off: usize,
+    key: *const c_void,
+    cmp: MapCmp,
+) -> *const c_void {
+    if ptr.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: the whole ABI is the caller contract (generated code).
+    unsafe {
+        for i in 0..len {
+            let entry = (ptr as *const u8).add(i * entry_size);
+            if cmp(entry.add(key_off) as *const c_void, key) == 1 {
+                return entry.add(val_off) as *const c_void;
+            }
+        }
+    }
+    std::ptr::null()
+}
+
+/// Map remove: shifts later entries down (insertion order preserved),
+/// copies the old value to `out_old`, writes the new length, returns
+/// 1 when found.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)] // ABI: generated code passes all nine.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffer from generated code.
+pub extern "C" fn zyl_map_remove(
+    ptr: *mut c_void,
+    len: usize,
+    entry_size: usize,
+    key_off: usize,
+    val_off: usize,
+    val_size: usize,
+    key: *const c_void,
+    cmp: MapCmp,
+    out_old: *mut c_void,
+    out_len: *mut usize,
+) -> i32 {
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: the whole ABI is the caller contract (generated code).
+    unsafe {
+        for i in 0..len {
+            let entry = (ptr as *mut u8).add(i * entry_size);
+            if cmp(entry.add(key_off) as *const c_void, key) == 1 {
+                std::ptr::copy_nonoverlapping(entry.add(val_off), out_old as *mut u8, val_size);
+                if i + 1 < len {
+                    std::ptr::copy(
+                        (ptr as *const u8).add((i + 1) * entry_size),
+                        (ptr as *mut u8).add(i * entry_size),
+                        (len - i - 1) * entry_size,
+                    );
+                }
+                out_len.write(len - 1);
+                return 1;
+            }
+        }
+    }
+    0
+}
+
 /// Byte copy for `Vec::extend` (both buffers valid for `n` bytes).
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: generated code passes valid buffers.

@@ -59,6 +59,7 @@ fn printed_mir_reparses_to_the_same_text() {
         "fn f() -> int { arena a { let x = new_in(&a, 40); let y = new_in(&a, 2); *x + *y } }",
         "fn div(a: int, b: int) -> int requires b != 0 ensures result >= 0 { a / b } fn g() -> int { div(10, 2) }",
         "fn f() -> int { let mut v: Vec<int> = Vec::new(); v.push(1); v.push(2); match v.pop() { Option::Some(x) => x + v.len(), Option::None => 0 } }",
+        "fn f() -> int { let mut m: Map<int, int> = Map::new(); m.insert(1, 2); match m.get(1) { Option::Some(x) => *x, Option::None => 0 } }",
     ];
     for source in sources {
         let program = lower(source);

@@ -626,6 +626,124 @@ impl<'g> Checker<'g> {
         }
         self.register_prelude_traits();
         self.register_vec_intrinsics();
+        self.register_map_intrinsics();
+    }
+
+    /// Prelude `Map<K, V>` surface as intrinsic methods (insertion
+    /// order preserved; runtime does the scanning).
+    fn register_map_intrinsics(&mut self) {
+        let Some(map_id) = self.prelude.get("Map").copied() else {
+            return;
+        };
+        let option_id = self.prelude.get("Option").copied();
+        let dummy = Span::empty(FileId(0), 0);
+        let k = self.interner.intern(Ty::Param(0));
+        let v = self.interner.intern(Ty::Param(1));
+        let map_t = self.interner.intern(Ty::Adt(map_id, vec![k, v]));
+        let ref_map = self.interner.intern(Ty::Ref {
+            mutable: false,
+            inner: map_t,
+        });
+        let ref_mut_map = self.interner.intern(Ty::Ref {
+            mutable: true,
+            inner: map_t,
+        });
+        let option_v = option_id.map(|id| self.interner.intern(Ty::Adt(id, vec![v])));
+        let option_ref_v = option_id.map(|id| {
+            let ref_v = self.interner.intern(Ty::Ref {
+                mutable: false,
+                inner: v,
+            });
+            self.interner.intern(Ty::Adt(id, vec![ref_v]))
+        });
+        let int_ty = self.interner.intern(Ty::Int);
+        let bool_ty = self.interner.intern(Ty::Bool);
+        let param = |name: &str, ty: TyId, kind: ParamKind| ParamDef {
+            name: name.to_string(),
+            ty,
+            kind,
+            span: dummy,
+            ownership: None,
+        };
+        let specs: Vec<(&str, Vec<ParamDef>, TyId, bool)> = vec![
+            ("new", vec![], map_t, false),
+            (
+                "insert",
+                vec![
+                    param("self", ref_mut_map, ParamKind::SelfMutRef),
+                    param("key", k, ParamKind::Normal),
+                    param("value", v, ParamKind::Normal),
+                ],
+                option_v.unwrap_or(map_t),
+                true,
+            ),
+            (
+                "get",
+                vec![
+                    param("self", ref_map, ParamKind::SelfRef),
+                    param("key", k, ParamKind::Normal),
+                ],
+                option_ref_v.unwrap_or(map_t),
+                true,
+            ),
+            (
+                "contains",
+                vec![
+                    param("self", ref_map, ParamKind::SelfRef),
+                    param("key", k, ParamKind::Normal),
+                ],
+                bool_ty,
+                true,
+            ),
+            (
+                "remove",
+                vec![
+                    param("self", ref_mut_map, ParamKind::SelfMutRef),
+                    param("key", k, ParamKind::Normal),
+                ],
+                option_v.unwrap_or(map_t),
+                true,
+            ),
+            (
+                "len",
+                vec![param("self", ref_map, ParamKind::SelfRef)],
+                int_ty,
+                true,
+            ),
+            (
+                "is_empty",
+                vec![param("self", ref_map, ParamKind::SelfRef)],
+                bool_ty,
+                true,
+            ),
+        ];
+        let mut ids = Vec::new();
+        for (name, params, ret, is_method) in specs {
+            let id = self.fns.len();
+            self.fns.push(FnDef {
+                name: name.to_string(),
+                module: self.graph.root,
+                node: NodeId(0),
+                sig: FnSig { params, ret },
+                name_span: dummy,
+                is_method,
+                is_unsafe: false,
+                is_extern: false,
+                has_requires: false,
+                self_adt: Some(map_id),
+                has_arrow: true,
+                sig_resolved: true,
+                generic_params: Vec::new(),
+                owner_generic_params: vec!["K".to_string(), "V".to_string()],
+                impl_self_ty: Some(map_t),
+                trait_id: None,
+                bounds: Vec::new(),
+                level: 0,
+                intrinsic: true,
+            });
+            ids.push(id);
+        }
+        self.inherent_methods.insert(map_id, ids);
     }
 
     /// Prelude `Vec<T>` surface as intrinsic methods (no bodies; MIR,

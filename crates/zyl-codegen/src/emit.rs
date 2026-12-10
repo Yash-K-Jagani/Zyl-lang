@@ -64,6 +64,10 @@ struct RuntimeFns {
     vec_ensure: (Function, Type),
     vec_free: (Function, Type),
     memcpy: (Function, Type),
+    bytes_eq: (Function, Type),
+    map_insert: (Function, Type),
+    map_get: (Function, Type),
+    map_remove: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -75,6 +79,7 @@ pub struct Codegen<'p> {
     globals: HashMap<String, Value>,
     vtable_globals: HashMap<usize, Value>,
     panic_blocks: HashMap<String, BasicBlock>,
+    map_cmps: HashMap<String, (Function, Type)>,
     intrinsics: HashMap<String, (Function, Type)>,
     // Drop order (declaration order): builder, module, machine, ctx.
     builder: Builder,
@@ -184,6 +189,21 @@ impl<'p> Codegen<'p> {
                 )?,
                 vec_free: declare("zyl_vec_free", void, &[ptr, i64t, i64t, i64t])?,
                 memcpy: declare("zyl_memcpy", void, &[ptr, ptr, i64t])?,
+                bytes_eq: declare("zyl_bytes_eq", i32t, &[ptr, ptr, i64t])?,
+                map_insert: declare(
+                    "zyl_map_insert",
+                    ptr,
+                    &[
+                        ptr, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, ptr, ptr, ptr, ptr,
+                        ptr, ptr,
+                    ],
+                )?,
+                map_get: declare("zyl_map_get", ptr, &[ptr, i64t, i64t, i64t, i64t, ptr, ptr])?,
+                map_remove: declare(
+                    "zyl_map_remove",
+                    i32t,
+                    &[ptr, i64t, i64t, i64t, i64t, i64t, ptr, ptr, ptr, ptr],
+                )?,
             }
         };
         Ok(Self {
@@ -195,6 +215,7 @@ impl<'p> Codegen<'p> {
             globals: HashMap::new(),
             vtable_globals: HashMap::new(),
             panic_blocks: HashMap::new(),
+            map_cmps: HashMap::new(),
             intrinsics: HashMap::new(),
             builder,
             module,
@@ -279,8 +300,9 @@ impl<'p> Codegen<'p> {
                 field_tys.iter().map(|field| self.ty(field)).collect()
             }
             zyl_mir::AdtKind::Opaque => {
-                if def.name == "Vec" {
-                    // `Vec<T>` is (data ptr, len, cap) — the stdlib layout.
+                if def.name == "Vec" || def.name == "Map" {
+                    // `Vec<T>` / `Map<K, V>` are (data ptr, len, cap). Laid out
+                    // in entry order; Map scans linearly (insertion order).
                     let ptr = self.ctx.ptr_ty();
                     let i64t = self.ctx.int64();
                     vec![ptr, i64t, i64t]
@@ -1053,6 +1075,293 @@ impl<'p> Codegen<'p> {
                     .call(memcpy_ty, memcpy_fn, &[dst, src_ptr, bytes], "");
                 self.build_aggregate(state, &vec_ty, &[new_ptr, needed, new_cap], span)?
             }
+            Rvalue::MapNew { key, val } => {
+                let map_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Map")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(3));
+                let whole = MirTy::Adt {
+                    id: map_id,
+                    name: "Map".to_string(),
+                    args: vec![key.clone(), val.clone()],
+                };
+                let i64t = self.ctx.int64();
+                let ptr = self.ctx.ptr_ty();
+                self.build_aggregate(
+                    state,
+                    &whole,
+                    &[
+                        self.ctx.null_ptr(ptr),
+                        self.ctx.const_int(i64t, 0, false),
+                        self.ctx.const_int(i64t, 0, false),
+                    ],
+                    span,
+                )?
+            }
+            Rvalue::MapInsert { map, key, value } => {
+                let map_ty = state.func.local_ty(*map);
+                let (key_ty, val_ty) = match &map_ty {
+                    MirTy::Adt { args, .. } if args.len() >= 2 => {
+                        (args[0].clone(), args[1].clone())
+                    }
+                    _ => (MirTy::Error, MirTy::Error),
+                };
+                let (_k, ptr, len, cap) = self.vec_parts(state, *map, span)?;
+                let i64t = self.ctx.int64();
+                let key_llvm = self.ty(&key_ty);
+                let val_llvm = self.ty(&val_ty);
+                let entry_ty = self.ctx.struct_ty(&[key_llvm, val_llvm]);
+                let entry_size = size_of_type(self.tm.data, entry_ty);
+                let entry_align = align_of_type(self.tm.data, entry_ty) as u64;
+                let key_size = size_of_type(self.tm.data, key_llvm);
+                let val_size = size_of_type(self.tm.data, val_llvm);
+                let val_align = align_of_type(self.tm.data, val_llvm) as u64;
+                let val_off = key_size.div_ceil(val_align.max(1)) * val_align.max(1);
+                let key_slot = self.builder.alloca(key_llvm, "mapkey");
+                let key_val = self.gen_use(state, *key, span)?;
+                self.builder.store(key_val, key_slot);
+                let val_slot = self.builder.alloca(val_llvm, "mapval");
+                let value_val = self.gen_use(state, *value, span)?;
+                self.builder.store(value_val, val_slot);
+                let (cmp_fn, _cmp_ty) = self.map_cmp(state, &key_ty)?;
+                let out_cap = self.builder.alloca(i64t, "mapcap");
+                let out_replaced = self.builder.alloca(self.ctx.int8(), "mapreplaced");
+                let out_old = self.builder.alloca(val_llvm, "mapold");
+                let const64 = |v: u64| self.ctx.const_int(i64t, v as u128, false);
+                let (callee, ty) = self.runtime.map_insert;
+                let new_ptr = self.builder.call(
+                    ty,
+                    callee,
+                    &[
+                        ptr,
+                        len,
+                        cap,
+                        const64(entry_size),
+                        const64(entry_align),
+                        const64(0),
+                        const64(val_off),
+                        const64(key_size),
+                        const64(val_size),
+                        key_slot,
+                        val_slot,
+                        cmp_fn.as_value(),
+                        out_cap,
+                        out_replaced,
+                        out_old,
+                    ],
+                    "mapinsert",
+                );
+                let new_cap = self.builder.load(i64t, out_cap, "newcap");
+                // Write the (possibly grown) triple back to the map local.
+                let triple =
+                    self.build_aggregate(state, &map_ty, &[new_ptr, len, new_cap], span)?;
+                // Length changes only on a fresh insert: recompute from
+                // the replaced flag in the block below via the slot.
+                let map_addr = self.gen_place_addr(state, &Place::Local(*map), span)?;
+                self.builder.store(triple, map_addr);
+                let replaced = self.builder.load(self.ctx.int8(), out_replaced, "replaced");
+                let was = self.builder.icmp(
+                    ICMP_NE,
+                    replaced,
+                    self.ctx.const_int(self.ctx.int8(), 0, false),
+                    "was_replaced",
+                );
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(0));
+                let whole = MirTy::Adt {
+                    id: option_id,
+                    name: "Option".to_string(),
+                    args: vec![val_ty.clone()],
+                };
+                let whole_llvm = self.ty(&whole);
+                let slot = self.builder.alloca(whole_llvm, "insertslot");
+                // Fix the length in the map alloca: +1 when not replaced.
+                let then_block = self.ctx.append_block(state.llvm_fn, "insert.old");
+                let else_block = self.ctx.append_block(state.llvm_fn, "insert.new");
+                let join_block = self.ctx.append_block(state.llvm_fn, "insert.join");
+                self.builder.cond_br(was, then_block, else_block);
+                self.builder.position_at_end(then_block);
+                let old_val = self.builder.load(val_llvm, out_old, "oldval");
+                let some_val = self.build_variant(state, &whole, 0, &[old_val], span)?;
+                self.builder.store(some_val, slot);
+                self.builder.br(join_block);
+                self.builder.position_at_end(else_block);
+                // Fresh insert: length grows by one.
+                let one = self.ctx.const_int(i64t, 1, false);
+                let new_len = self.builder.add(len, one, "newlen");
+                let triple2 =
+                    self.build_aggregate(state, &map_ty, &[new_ptr, new_len, new_cap], span)?;
+                self.builder.store(triple2, map_addr);
+                let none_val = self.build_variant(state, &whole, 1, &[], span)?;
+                self.builder.store(none_val, slot);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                self.builder.load(whole_llvm, slot, "insertresult")
+            }
+            Rvalue::MapGet { map, key } => {
+                let map_ty = state.func.local_ty(*map);
+                let (key_ty, val_ty) = match &map_ty {
+                    MirTy::Adt { args, .. } if args.len() >= 2 => {
+                        (args[0].clone(), args[1].clone())
+                    }
+                    _ => (MirTy::Error, MirTy::Error),
+                };
+                let (_k, ptr, len, _cap) = self.vec_parts(state, *map, span)?;
+                let i64t = self.ctx.int64();
+                let key_llvm = self.ty(&key_ty);
+                let val_llvm = self.ty(&val_ty);
+                let entry_ty = self.ctx.struct_ty(&[key_llvm, val_llvm]);
+                let entry_size = size_of_type(self.tm.data, entry_ty);
+                let val_align = align_of_type(self.tm.data, val_llvm) as u64;
+                let key_size = size_of_type(self.tm.data, key_llvm);
+                let val_off = key_size.div_ceil(val_align.max(1)) * val_align.max(1);
+                let key_slot = self.builder.alloca(key_llvm, "mapkey");
+                let key_val = self.gen_use(state, *key, span)?;
+                self.builder.store(key_val, key_slot);
+                let (cmp_fn, _cmp_ty) = self.map_cmp(state, &key_ty)?;
+                let const64 = |v: u64| self.ctx.const_int(i64t, v as u128, false);
+                let (callee, ty) = self.runtime.map_get;
+                let found_ptr = self.builder.call(
+                    ty,
+                    callee,
+                    &[
+                        ptr,
+                        len,
+                        const64(entry_size),
+                        const64(0),
+                        const64(val_off),
+                        key_slot,
+                        cmp_fn.as_value(),
+                    ],
+                    "mapget",
+                );
+                let null = self.ctx.null_ptr(self.ctx.ptr_ty());
+                let is_none = self.builder.icmp(ICMP_EQ, found_ptr, null, "mapmiss");
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(0));
+                let ref_ty = MirTy::Ref {
+                    mutable: false,
+                    inner: Box::new(val_ty.clone()),
+                };
+                let whole = MirTy::Adt {
+                    id: option_id,
+                    name: "Option".to_string(),
+                    args: vec![ref_ty],
+                };
+                let whole_llvm = self.ty(&whole);
+                let slot = self.builder.alloca(whole_llvm, "getslot");
+                let then_block = self.ctx.append_block(state.llvm_fn, "get.none");
+                let else_block = self.ctx.append_block(state.llvm_fn, "get.some");
+                let join_block = self.ctx.append_block(state.llvm_fn, "get.join");
+                self.builder.cond_br(is_none, then_block, else_block);
+                self.builder.position_at_end(then_block);
+                let none_val = self.build_variant(state, &whole, 1, &[], span)?;
+                self.builder.store(none_val, slot);
+                self.builder.br(join_block);
+                self.builder.position_at_end(else_block);
+                let some_val = self.build_variant(state, &whole, 0, &[found_ptr], span)?;
+                self.builder.store(some_val, slot);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                self.builder.load(whole_llvm, slot, "getresult")
+            }
+            Rvalue::MapRemove { map, key } => {
+                let map_ty = state.func.local_ty(*map);
+                let (key_ty, val_ty) = match &map_ty {
+                    MirTy::Adt { args, .. } if args.len() >= 2 => {
+                        (args[0].clone(), args[1].clone())
+                    }
+                    _ => (MirTy::Error, MirTy::Error),
+                };
+                let (_k, ptr, len, cap) = self.vec_parts(state, *map, span)?;
+                let i64t = self.ctx.int64();
+                let key_llvm = self.ty(&key_ty);
+                let val_llvm = self.ty(&val_ty);
+                let entry_ty = self.ctx.struct_ty(&[key_llvm, val_llvm]);
+                let entry_size = size_of_type(self.tm.data, entry_ty);
+                let val_align = align_of_type(self.tm.data, val_llvm) as u64;
+                let key_size = size_of_type(self.tm.data, key_llvm);
+                let val_size = size_of_type(self.tm.data, val_llvm);
+                let val_off = key_size.div_ceil(val_align.max(1)) * val_align.max(1);
+                let key_slot = self.builder.alloca(key_llvm, "mapkey");
+                let key_val = self.gen_use(state, *key, span)?;
+                self.builder.store(key_val, key_slot);
+                let (cmp_fn, _cmp_ty) = self.map_cmp(state, &key_ty)?;
+                let out_old = self.builder.alloca(val_llvm, "mapold");
+                let out_len = self.builder.alloca(i64t, "maplen");
+                self.builder.store(len, out_len);
+                let const64 = |v: u64| self.ctx.const_int(i64t, v as u128, false);
+                let (callee, ty) = self.runtime.map_remove;
+                let found = self.builder.call(
+                    ty,
+                    callee,
+                    &[
+                        ptr,
+                        len,
+                        const64(entry_size),
+                        const64(0),
+                        const64(val_off),
+                        const64(val_size),
+                        key_slot,
+                        cmp_fn.as_value(),
+                        out_old,
+                        out_len,
+                    ],
+                    "mapremove",
+                );
+                let new_len = self.builder.load(i64t, out_len, "newlen");
+                let triple = self.build_aggregate(state, &map_ty, &[ptr, new_len, cap], span)?;
+                let map_addr = self.gen_place_addr(state, &Place::Local(*map), span)?;
+                self.builder.store(triple, map_addr);
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(0));
+                let whole = MirTy::Adt {
+                    id: option_id,
+                    name: "Option".to_string(),
+                    args: vec![val_ty.clone()],
+                };
+                let whole_llvm = self.ty(&whole);
+                let slot = self.builder.alloca(whole_llvm, "removeslot");
+                let was = self.builder.icmp(
+                    ICMP_NE,
+                    found,
+                    self.ctx.const_int(self.ctx.int32(), 0, false),
+                    "removed",
+                );
+                let then_block = self.ctx.append_block(state.llvm_fn, "remove.some");
+                let else_block = self.ctx.append_block(state.llvm_fn, "remove.none");
+                let join_block = self.ctx.append_block(state.llvm_fn, "remove.join");
+                self.builder.cond_br(was, then_block, else_block);
+                self.builder.position_at_end(then_block);
+                let old_val = self.builder.load(val_llvm, out_old, "oldval");
+                let some_val = self.build_variant(state, &whole, 0, &[old_val], span)?;
+                self.builder.store(some_val, slot);
+                self.builder.br(join_block);
+                self.builder.position_at_end(else_block);
+                let none_val = self.build_variant(state, &whole, 1, &[], span)?;
+                self.builder.store(none_val, slot);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                self.builder.load(whole_llvm, slot, "removeresult")
+            }
             Rvalue::DynCast { operand, vtable } => {
                 self.gen_dyn_cast(state, *operand, *vtable, span)?
             }
@@ -1469,7 +1778,7 @@ impl<'p> Codegen<'p> {
                 let loaded = self.builder.load(agg_ty, addr, "lenagg");
                 Ok(self.builder.extract_value(loaded, 1, "len"))
             }
-            MirTy::Adt { name, .. } if name == "Vec" => {
+            MirTy::Adt { name, .. } if name == "Vec" || name == "Map" => {
                 let (addr, base_ty) = self.aggregate_addr(state, place, span)?;
                 let agg_ty = self.ty(&base_ty);
                 let loaded = self.builder.load(agg_ty, addr, "lenagg");
@@ -1818,6 +2127,58 @@ impl<'p> Codegen<'p> {
         let len = self.builder.extract_value(value, 1, "veclen");
         let cap = self.builder.extract_value(value, 2, "veccap");
         Ok((elem_ty, ptr, len, cap))
+    }
+
+    /// Generate (once per key type) the `key == key -> i32` comparator
+    /// passed to the runtime's map scans: typed equality for scalars,
+    /// byte equality otherwise.
+    fn map_cmp(&mut self, state: &mut FnState, key_ty: &MirTy) -> Result<(Function, Type), String> {
+        let key = key_ty.to_string();
+        if let Some(found) = self.map_cmps.get(&key) {
+            return Ok(*found);
+        }
+        let ordinal = self.map_cmps.len();
+        let name = format!("zylmapcmp{ordinal}_{}", sanitize(&key));
+        let ptr = self.ctx.ptr_ty();
+        let i32t = self.ctx.int32();
+        let fn_ty = self.ctx.fn_ty(i32t, &[ptr, ptr]);
+        let (func, params) = self.module.add_function(&name, fn_ty)?;
+        let saved = state.current;
+        let entry = self.ctx.append_block(func, "entry");
+        self.builder.position_at_end(entry);
+        let key_llvm = self.ty(key_ty);
+        let size = size_of_type(self.tm.data, key_llvm);
+        let result = if key_ty.is_float() {
+            let a = self.builder.load(key_llvm, params[0], "keya");
+            let b = self.builder.load(key_llvm, params[1], "keyb");
+            let eq = self.builder.fcmp(OEQ, a, b, "keyeq");
+            self.builder.zext(eq, i32t, "keyeq32")
+        } else if key_ty.is_integral()
+            || matches!(key_ty, MirTy::Bool)
+            || matches!(key_ty, MirTy::Char)
+        {
+            let a = self.builder.load(key_llvm, params[0], "keya");
+            let b = self.builder.load(key_llvm, params[1], "keyb");
+            let eq = self.builder.icmp(ICMP_EQ, a, b, "keyeq");
+            self.builder.zext(eq, i32t, "keyeq32")
+        } else {
+            let (callee, ty) = self.runtime.bytes_eq;
+            let i64t = self.ctx.int64();
+            self.builder.call(
+                ty,
+                callee,
+                &[
+                    params[0],
+                    params[1],
+                    self.ctx.const_int(i64t, size as u128, false),
+                ],
+                "keybytes",
+            )
+        };
+        self.builder.ret(result);
+        self.builder.position_at_end(saved);
+        self.map_cmps.insert(key, (func, fn_ty));
+        Ok((func, fn_ty))
     }
 
     fn gen_box_cast(

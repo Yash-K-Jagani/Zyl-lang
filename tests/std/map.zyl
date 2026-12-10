@@ -1,0 +1,51 @@
+// Prelude Map basics: insertion-ordered map with checked operations.
+// Both engines must agree byte-for-byte.
+fn main() -> () {
+    let mut m: Map<string, int> = Map::new();
+    print(m.is_empty());
+    match m.insert("a", 1) {
+        Option::Some(_) => print(9),
+        Option::None => print(0),
+    }
+    m.insert("b", 2);
+    match m.insert("a", 10) {
+        Option::Some(old) => print(old),
+        Option::None => print(9),
+    }
+    print(m.len());
+    match m.get("a") {
+        Option::Some(x) => print(*x),
+        Option::None => print(0),
+    }
+    match m.get("zz") {
+        Option::Some(x) => print(*x),
+        Option::None => print(7),
+    }
+    print(m.contains("b"));
+    print(m.contains("zz"));
+    match m.remove("a") {
+        Option::Some(x) => print(x),
+        Option::None => print(0),
+    }
+    print(m.len());
+    match m.remove("a") {
+        Option::Some(_) => print(9),
+        Option::None => print(8),
+    }
+    match m.get("b") {
+        Option::Some(x) => print(*x),
+        Option::None => print(0),
+    }
+    // Integer keys take the typed-comparator path.
+    let mut by_int: Map<int, int> = Map::new();
+    let mut i = 0;
+    while i < 100 {
+        by_int.insert(i, i * 2);
+        i = i + 1;
+    }
+    match by_int.get(42) {
+        Option::Some(x) => print(*x),
+        Option::None => print(0),
+    }
+    print(by_int.len());
+}

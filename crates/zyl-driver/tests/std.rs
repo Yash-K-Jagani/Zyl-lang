@@ -13,6 +13,7 @@ fn read(path: &Path) -> Vec<u8> {
 #[test]
 fn std_agrees_across_engines() {
     assert_agrees("vec");
+    assert_agrees("map");
 }
 
 fn assert_agrees(name: &str) {

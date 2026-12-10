@@ -263,6 +263,16 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*vec);
             out.push(*src);
         }
+        Rvalue::MapInsert { map, key, value } => {
+            out.push(*map);
+            out.push(*key);
+            out.push(*value);
+        }
+        Rvalue::MapGet { map, key } | Rvalue::MapRemove { map, key } => {
+            out.push(*map);
+            out.push(*key);
+        }
+        Rvalue::MapNew { .. } => {}
         Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew => {}
     }
     out
@@ -838,6 +848,16 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
         Rvalue::VecExtend { vec, src } => {
             out.push(Place::Local(*vec));
             out.push(Place::Local(*src));
+        }
+        Rvalue::MapNew { .. } => {}
+        Rvalue::MapInsert { map, key, value } => {
+            out.push(Place::Local(*map));
+            out.push(Place::Local(*key));
+            out.push(Place::Local(*value));
+        }
+        Rvalue::MapGet { map, key } | Rvalue::MapRemove { map, key } => {
+            out.push(Place::Local(*map));
+            out.push(Place::Local(*key));
         }
         Rvalue::ArenaNew | Rvalue::Const(_) => {}
     }
