@@ -1,0 +1,13 @@
+fn main() -> () {
+    let counter = std::sync::AtomicInt::new(0);
+    let mut nursery: std::thread::Nursery<()> = std::thread::Nursery::new();
+    let mut i = 0;
+    while i < 4 {
+        nursery.spawn(|| {
+            counter.fetch_add(1, std::sync::Ordering::SeqCst);
+        });
+        i = i + 1;
+    }
+    nursery.join_all();
+    print(counter.load(std::sync::Ordering::SeqCst));
+}

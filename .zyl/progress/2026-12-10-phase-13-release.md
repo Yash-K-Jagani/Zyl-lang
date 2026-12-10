@@ -1,0 +1,32 @@
+# Phase 13 progress — 1.0 milestone audit
+
+**Started:** 2026-12-10 (after Phase 12)
+
+## Done — conformance and never-panics hardening
+
+- `crates/zyl-driver/tests/conformance.rs`:
+  - R8 (user types move by default → E4001), R9 (checked overflow
+    faults in the interpreter; `unchecked {}` wraps to
+    `-9223372036854775808`), R10 (string indexing → E2021),
+    R12 (mutable globals do not exist), R14 (non-ASCII identifier
+    → E0009). R1–R7, R11, R13, R15 were already pinned in the
+    crate suites.
+  - Deterministic mutation never-panics: 160 LCG-seeded mutations
+    (replace/delete/insert) of corpus inputs through the full
+    checker + diagnostic renderer, complementing the existing
+    every-prefix test. Fuzzing beyond this (cargo-fuzz targets)
+    is deferred; the in-process harness is time-bounded by the
+    gate itself.
+  - Book examples (`tests/book/{hello,collections,concurrency}`)
+    run on both engines and match recorded `.out` files;
+    `docs/book.md` narrates the same programs.
+- Known issue found by the book examples: iterating
+  `Vec::iter()` and printing the `&T` binding diverges natively
+  (interp is fine). The book uses index loops; recorded here as
+  a pre-1.0 fix item rather than a release blocker for the audit.
+
+## Next
+
+- Re-run the twelve-program bench and publish the row.
+- Version bump to 1.0.0, release packaging script smoke test,
+  SHA256SUMS verification, tag.
