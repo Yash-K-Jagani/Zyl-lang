@@ -31,7 +31,12 @@ pub fn find_runtime_archive() -> Option<PathBuf> {
         for _ in 0..6 {
             let Some(dir) = current else { break };
             for name in names {
-                for candidate in [dir.join(name), dir.join("deps").join(name)] {
+                for candidate in [
+                    dir.join(name),
+                    dir.join("deps").join(name),
+                    // Packaged layout: bin/zyl + lib/libzyl_runtime.a.
+                    dir.join("..").join("lib").join(name),
+                ] {
                     if candidate.is_file() {
                         return Some(candidate);
                     }

@@ -22,6 +22,8 @@ if (-not (Test-Path (Join-Path $dist 'bin\zyl.exe'))) {
     Copy-Item 'target\release\zyl' (Join-Path $dist 'bin')
 }
 Copy-Item 'target\release\libzyl_runtime.a' (Join-Path $dist 'lib')
+# The zyl binary links LLVM-C dynamically; bundle the DLL the build copied.
+Copy-Item 'target\release\LLVM-C.dll' (Join-Path $dist 'bin')
 Copy-Item 'docs\book.md' (Join-Path $dist 'share\doc\zyl')
 Copy-Item 'docs\DIAGNOSTICS.md' (Join-Path $dist 'share\doc\zyl')
 Copy-Item 'docs\GRAMMAR.md' (Join-Path $dist 'share\doc\zyl')

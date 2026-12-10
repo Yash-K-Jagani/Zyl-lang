@@ -36,6 +36,19 @@
   on the synthetic workspace (debug build, whole-program recheck;
   the incremental-index budget remains the recorded exception).
 
+## Done — release packaging smoke
+
+- `scripts/release.ps1`: release build → `zyl-<version>-<target>.zip`
+  (bin/zyl.exe + LLVM-C.dll, lib/libzyl_runtime.a, docs) +
+  `SHA256SUMS`. Unsigned (no maintainer certificate; recorded).
+- Clean-directory verification (PATH stripped to system32 +
+  rustup): extracted archive runs `--version` (1.0.0), `doctor`
+  exits 0, interpreter runs `zyl new hello` + hello program.
+- Packaged layout found the runtime archive via `bin/../lib`.
+- Remaining clean-machine gap: native linking on Windows still
+  requires a gcc driver (the rust-lld path targets MSVC);
+  documented exception, unchanged from earlier phases.
+
 ## Next
 
 - Re-run the twelve-program bench and publish the row.

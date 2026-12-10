@@ -78,7 +78,7 @@ fn doctor_reports_the_toolchain_and_exits_zero() {
     let output = zyl().arg("doctor").output().expect("run zyl doctor");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "doctor failed: {stdout}");
-    assert!(stdout.contains("zyl 0.1.0"));
+    assert!(stdout.contains("zyl 1.0.0"));
     assert!(stdout.contains("target  "));
     assert!(stdout.contains("llvm    "));
     assert!(stdout.contains("(linked, in-process)"));
@@ -94,7 +94,7 @@ fn doctor_json_is_one_line() {
         .expect("run zyl doctor --json");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(stdout.lines().count(), 1);
-    assert!(stdout.contains("\"zyl\":\"0.1.0\""));
+    assert!(stdout.contains("\"zyl\":\"1.0.0\""));
     assert!(stdout.contains("\"pinned\":\"23\""));
     assert!(stdout.contains("\"linked\":true"));
     assert!(stdout.contains("\"target_machine\":"));
