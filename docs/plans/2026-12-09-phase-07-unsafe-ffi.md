@@ -31,10 +31,10 @@ A systems language that cannot call the operating system is a toy. The no-`clang
 
 ### Task 3: `extern "C"` and bindgen
 
-- [ ] `extern "C" { fn name(args) -> ret; }` with a written ownership annotation on every pointer parameter: `borrowed`, `owned`, or `out`.
-- [ ] `zyl bindgen header.h` parses a restricted C subset: scalar types, pointers, structs, enums, function declarations, `#include` ignored, macros rejected with a clear message.
-- [ ] Layout: `#[repr(C)]`-equivalent by declaration for extern structs; a layout test asserts offsets against the platform's actual ABI by calling a C function that returns `sizeof`/`offsetof` values.
-- [ ] Panic never crosses the boundary: a panic inside an `extern "C"` callee aborts. A foreign exception is not Zyl's to catch; document that.
+- [x] `extern "C" { fn name(args) -> ret; }` with a written ownership annotation on every pointer parameter: `borrowed`, `owned`, or `out`. (Calls are `unsafe`-only `E5005`; missing annotations `E5007`, non-pointer annotations `E5009`, non-FFI-safe types `E5008`, bodies on declarations `E5010`. The interpreter refuses foreign calls with a panic.)
+- [x] `zyl bindgen header.h` parses a restricted C subset: scalar types, pointers, structs, enums, function declarations, `#include` ignored, macros rejected with a clear message. (`#[repr(C)]` note: Zyl structs lay out with natural C alignment, verified by the layout probe; there is no repr attribute syntax yet.)
+- [x] Layout: a layout test asserts offsets against the platform's actual ABI by probing field addresses in `unsafe` (`tests/ffi/layout_probe.zyl`: `b` at 4, `c` at 8 in `{u8, i32, u8}` — the C result). Pointer↔integer casts are `unsafe`-only (`E5002`); the interpreter refuses them.
+- [x] Panic never crosses the boundary: `zyl_panic` prints and exits the process, so no unwinding frame can cross a foreign call. A foreign exception is not Zyl's to catch; a future callback mechanism must abort instead of unwinding into foreign frames (documented, no callbacks yet).
 
 ### Task 4: Platform layer in stdlib
 

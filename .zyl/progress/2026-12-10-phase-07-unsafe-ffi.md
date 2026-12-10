@@ -37,7 +37,57 @@
 - `docs/DIAGNOSTICS.md`: new `E5xxx` table and arena continuation
   codes (`E4007`–`E4009`).
 
+## Done — `extern "C"` declarations (Task 3, first slice)
+
+- `extern "C" { fn name(args) -> ret; ... }` parses as an `ExternBlock`
+  whose members are ordinary foreign declarations; the older prefix form
+  `extern "C" fn ...;` still works.
+- Foreign functions land in `FnDef`/`Function` with `is_extern`; MIR gives
+  them no blocks and the link symbol is the plain C name. Codegen emits a
+  declaration and skips the body; the interpreter refuses a foreign call
+  with a panic instead of guessing.
+- Calls are `unsafe`-only (`E5005`). Boundary rules:
+  - `E5007` every pointer parameter needs `borrowed`, `owned` or `out`;
+  - `E5008` no fat pointers (`&str`, `&[T]`, `&dyn`) or heap handles cross;
+  - `E5009` annotations only on pointers;
+  - `E5010` an `extern` item cannot carry a Zyl body (no C-ABI exports yet).
+- Runtime panics print and exit rather than unwinding, so a panic can never
+  cross a foreign frame. There is no callback mechanism yet; when one
+  arrives it must abort instead of unwinding into C.
+
+## Tests (extern slice)
+
+- `crates/zyl-parser/tests/parse.rs::parses_extern_blocks_and_ownership_annotations`.
+- `crates/zyl-sema/tests/check.rs::extern_declarations_and_calls` (E5005,
+  E5007, E5008, E5009, E5010).
+- `tests/ffi/c_abs.zyl`: real `abs`/`strlen` calls from the platform CRT,
+  built natively and checked byte-for-byte (`crates/zyl-driver/tests/ffi.rs`);
+  the interpreter is asserted to refuse the foreign call.
+
+## Done — bindgen and the layout probe (Task 3, rest)
+
+- New crate `zyl-bindgen`: restricted C-header parser emitting Zyl
+  declarations. Scalars, pointers, structs (incl. opaque forward
+  declarations), enums (`type Name = int` + `pub const` per enumerator),
+  function declarations, ignored `#include`. Rejected with positions:
+  any other preprocessor directive (`E5011` at the CLI), variadics,
+  function pointers, globals, pointer-to-pointer, inline arrays in
+  structs, unions, platform-width `long`, Zyl keywords as names.
+  Array parameters decay to pointers; `const T *` binds as
+  `borrowed *const T`, mutable pointers as `out *mut T`.
+- `zyl bindgen <header.h>` prints generated Zyl to stdout (header comment
+  records the source name). Generated output passes `zyl check`
+  unchanged (CLI test).
+- Pointer↔integer casts are `unsafe`-only (`E5002`): addresses are
+  observable for layout probes and FFI shims, never in safe code. The
+  interpreter refuses them with a panic — an honest exception, since
+  addresses are engine-specific.
+- `tests/ffi/layout_probe.zyl`: `{u8, i32, u8}` fields at offsets 4 and 8
+  on the native engine, matching the C ABI. Zyl struct layout uses natural
+  C alignment; there is no `#[repr(C)]` attribute yet.
+- `tests/ffi/mini.h`: the gate header. `zyl bindgen tests/ffi/mini.h`
+  output checks clean.
+
 ## Next
 
-`extern "C"` declarations and calls (Task 3), then bindgen, then the
-arena tier and the platform layer.
+The arena tier (Task 1), then the platform layer (Task 4).

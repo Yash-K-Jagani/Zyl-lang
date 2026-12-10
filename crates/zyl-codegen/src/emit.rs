@@ -309,7 +309,9 @@ impl<'p> Codegen<'p> {
             self.functions.push((function, fn_ty, params));
         }
         for index in 0..self.program.functions.len() {
-            self.generate_function(index)?;
+            if !self.program.functions[index].is_extern {
+                self.generate_function(index)?;
+            }
         }
         if let Some(entry) = self.program.entry {
             self.generate_entry_wrapper(entry)?;
@@ -1366,6 +1368,26 @@ impl<'p> Codegen<'p> {
             )
         ) {
             return Ok(self.builder.bitcast(value, to_ty, "castptr"));
+        }
+        if matches!(to, MirTy::RawPtr { .. }) && from.is_integral() {
+            let from_bits = from.bits();
+            let widened = if from_bits < 64 {
+                self.builder.zext(value, self.ctx.int64(), "castptr")
+            } else if from_bits > 64 {
+                self.builder.trunc(value, self.ctx.int64(), "castptr")
+            } else {
+                value
+            };
+            return Ok(self.builder.inttoptr(widened, to_ty, "castptr"));
+        }
+        if matches!(from, MirTy::RawPtr { .. }) && to.is_integral() {
+            let as_int = self.builder.ptrtoint(value, self.ctx.int64(), "castptr");
+            let to_bits = to.bits();
+            return Ok(if to_bits < 64 {
+                self.builder.trunc(as_int, to_ty, "castptr")
+            } else {
+                as_int
+            });
         }
         if to.is_float() {
             return Ok(if matches!(from, MirTy::Float | MirTy::F32) {

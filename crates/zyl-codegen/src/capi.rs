@@ -629,6 +629,16 @@ impl Builder {
             ffi::LLVMBuildBitCast(self.0, value.0, ty.0, Self::label_ptr(label).as_ptr())
         })
     }
+    pub fn ptrtoint(&self, value: Value, ty: Type, label: &str) -> Value {
+        Value(unsafe {
+            ffi::LLVMBuildPtrToInt(self.0, value.0, ty.0, Self::label_ptr(label).as_ptr())
+        })
+    }
+    pub fn inttoptr(&self, value: Value, ty: Type, label: &str) -> Value {
+        Value(unsafe {
+            ffi::LLVMBuildIntToPtr(self.0, value.0, ty.0, Self::label_ptr(label).as_ptr())
+        })
+    }
 
     builder_binop!(add, LLVMBuildAdd);
     builder_binop!(sub, LLVMBuildSub);
@@ -934,6 +944,18 @@ mod ffi {
             name: *const c_char,
         ) -> *mut c_void;
         pub fn LLVMBuildBitCast(
+            b: *mut c_void,
+            val: *mut c_void,
+            ty: *mut c_void,
+            name: *const c_char,
+        ) -> *mut c_void;
+        pub fn LLVMBuildPtrToInt(
+            b: *mut c_void,
+            val: *mut c_void,
+            ty: *mut c_void,
+            name: *const c_char,
+        ) -> *mut c_void;
+        pub fn LLVMBuildIntToPtr(
             b: *mut c_void,
             val: *mut c_void,
             ty: *mut c_void,

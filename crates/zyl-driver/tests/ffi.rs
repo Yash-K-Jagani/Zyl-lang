@@ -9,10 +9,108 @@ fn read(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
+/// Field offsets must match the C ABI. Native-only: addresses are not
+/// observable in the interpreter (asserted).
+#[test]
+fn layout_probe_matches_c_abi() {
+    let program = ffi_dir().join("layout_probe.zyl");
+    let expected = b"48matches C ABI";
+
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+        .unwrap_or_else(|_| panic!("layout probe must check in the interpreter"));
+    assert_ne!(
+        interp.exit_code, 0,
+        "the interpreter cannot observe addresses"
+    );
+    assert!(
+        interp.stderr.contains("not available in the interpreter"),
+        "unexpected interpreter stderr: {}",
+        interp.stderr
+    );
+
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping native layout check: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping native layout check: runtime archive not built");
+        return;
+    }
+    let exe = ffi_dir().join("layout_probe-test.exe");
+    let built = zyl_driver::run::build_path(
+        &program,
+        zyl_driver::run::EmitMode::Binary,
+        Some(exe.clone()),
+        false,
+        None,
+    );
+    built.unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("layout_probe failed to build: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("layout_probe build: {message}"),
+    });
+    let output = Command::new(&exe)
+        .output()
+        .unwrap_or_else(|error| panic!("run layout_probe: {error}"));
+    assert_eq!(output.status.code(), Some(0), "layout_probe native exit");
+    assert_eq!(output.stdout, expected, "layout_probe native output");
+    let _ = std::fs::remove_file(&exe);
+}
+
 /// Raw-pointer programs must agree across engines byte-for-byte.
 #[test]
 fn ffi_agree_across_engines() {
     assert_agrees("raw");
+}
+
+/// A real C call (`abs`, `puts`) runs on the native engine. The
+/// interpreter reports that external functions are unavailable.
+#[test]
+fn extern_c_calls_native() {
+    let program = ffi_dir().join("c_abs.zyl");
+    let expected = b"753";
+
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+        .unwrap_or_else(|_| panic!("c_abs must check in the interpreter"));
+    assert_ne!(
+        interp.exit_code, 0,
+        "the interpreter must refuse foreign calls"
+    );
+    assert!(
+        interp.stderr.contains("external function"),
+        "unexpected interpreter stderr: {}",
+        interp.stderr
+    );
+
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping native FFI check: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping native FFI check: runtime archive not built");
+        return;
+    }
+    let exe = ffi_dir().join("c_abs-test.exe");
+    let built = zyl_driver::run::build_path(
+        &program,
+        zyl_driver::run::EmitMode::Binary,
+        Some(exe.clone()),
+        false,
+        None,
+    );
+    built.unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("c_abs failed to build: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("c_abs build: {message}"),
+    });
+    let output = Command::new(&exe)
+        .output()
+        .unwrap_or_else(|error| panic!("run c_abs: {error}"));
+    assert_eq!(output.status.code(), Some(0), "c_abs native exit");
+    assert_eq!(output.stdout, expected, "c_abs native output");
+    let _ = std::fs::remove_file(&exe);
 }
 
 fn assert_agrees(name: &str) {

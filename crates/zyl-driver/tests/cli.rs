@@ -33,6 +33,57 @@ fn doctor_json_is_one_line() {
 }
 
 #[test]
+fn bindgen_generates_checkable_declarations() {
+    let dir = tempdir();
+    std::fs::write(
+        dir.join("mini.h"),
+        "typedef struct Point { int x; int y; } Point;\nint mini_add(int a, int b);\nconst char *mini_name(void);\n",
+    )
+    .unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["bindgen", "mini.h"])
+        .output()
+        .expect("run zyl bindgen");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("pub struct Point {"), "{stdout}");
+    assert!(stdout.contains("x: i32,"), "{stdout}");
+    assert!(
+        stdout.contains("fn mini_add(a: i32, b: i32) -> i32;"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("fn mini_name() -> *const u8;"), "{stdout}");
+
+    // The generated declarations must pass the checker unchanged.
+    std::fs::write(dir.join("mini.zyl"), stdout.as_ref()).unwrap();
+    let check = zyl()
+        .current_dir(&dir)
+        .args(["check", "mini.zyl"])
+        .output()
+        .expect("run zyl check");
+    let check_stdout = String::from_utf8_lossy(&check.stdout);
+    assert_eq!(check.status.code(), Some(0), "{check_stdout}");
+}
+
+#[test]
+fn bindgen_rejects_macros_with_a_diagnostic() {
+    let dir = tempdir();
+    std::fs::write(dir.join("bad.h"), "#define ANSWER 42\nint f(void);\n").unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["bindgen", "bad.h"])
+        .output()
+        .expect("run zyl bindgen");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("error[E5011]"), "{stdout}");
+    assert!(stdout.contains("`#define`"), "{stdout}");
+}
+
+#[test]
 fn check_empty_file_is_a_valid_empty_module() {
     let dir = tempdir();
     let file = dir.join("empty.zyl");

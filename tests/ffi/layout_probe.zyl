@@ -1,0 +1,20 @@
+// Layout probe: field offsets must match the platform C ABI.
+// Addresses are observable only in `unsafe`, and only on the native
+// engine (the interpreter has no addresses to give).
+struct Mixed {
+    a: u8,
+    b: i32,
+    c: u8,
+}
+
+fn main() -> () {
+    let p = Mixed { a: 1, b: 2, c: 3 };
+    let base = unsafe { &p as *const Mixed as int };
+    let off_b = unsafe { &p.b as *const i32 as int } - base;
+    let off_c = unsafe { &p.c as *const u8 as int } - base;
+    print(off_b);
+    print(off_c);
+    if off_b == 4 && off_c == 8 {
+        print("matches C ABI");
+    }
+}

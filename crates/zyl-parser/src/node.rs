@@ -29,6 +29,8 @@ pub enum NodeKind {
     ImportTree,
     ConstItem,
     Attribute,
+    /// `extern "C" { fn ...; }` — a block of foreign declarations.
+    ExternBlock,
 
     // Types.
     Type,

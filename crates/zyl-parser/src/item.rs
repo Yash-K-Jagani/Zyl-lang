@@ -33,6 +33,7 @@ impl<'a> Parser<'a> {
             Some(ItemKind::Mod) => self.parse_mod_item(),
             Some(ItemKind::Import) => self.parse_import_item(),
             Some(ItemKind::ConstItem) => self.parse_const_item(),
+            Some(ItemKind::ExternBlock) => self.parse_extern_block(),
             None => {
                 let _ = saw_attribute;
                 self.error_here(&format!("expected an item, found {}", self.describe_peek()));
@@ -45,12 +46,14 @@ impl<'a> Parser<'a> {
     /// the keyword that decides the item kind.
     fn item_ahead(&self) -> Option<ItemKind> {
         let mut offset = 0usize;
+        let mut saw_extern = false;
         loop {
             match self.peek_nth(offset).kind {
                 TokenKind::Keyword(Keyword::Pub) | TokenKind::Keyword(Keyword::Unsafe) => {
                     offset += 1
                 }
                 TokenKind::Keyword(Keyword::Extern) => {
+                    saw_extern = true;
                     offset += 1;
                     if matches!(
                         self.peek_nth(offset).kind,
@@ -59,6 +62,7 @@ impl<'a> Parser<'a> {
                         offset += 1;
                     }
                 }
+                TokenKind::LBrace if saw_extern => return Some(ItemKind::ExternBlock),
                 TokenKind::Keyword(Keyword::Fn) => return Some(ItemKind::Fn),
                 TokenKind::Keyword(Keyword::Struct) => return Some(ItemKind::Struct),
                 TokenKind::Keyword(Keyword::Enum) => return Some(ItemKind::Enum),
@@ -176,7 +180,41 @@ impl<'a> Parser<'a> {
                     self.expect(TokenKind::Semi, "`;` or a block");
                 }
             }
+            FnBody::External => {
+                if self.eat(TokenKind::LBrace) {
+                    // Foreign declarations have no Zyl body.
+                    self.error_here("an `extern` declaration has no body");
+                    self.parse_block();
+                } else {
+                    self.expect(TokenKind::Semi, "`;` after an `extern` declaration");
+                }
+            }
         }
+        self.builder.finish_node();
+    }
+
+    /// `extern "C" { fn puts(s: &str) -> int; ... }`. Only function
+    /// declarations belong in the block; anything else is one diagnostic
+    /// and skipped to the closing brace.
+    fn parse_extern_block(&mut self) {
+        self.builder.start_node(NodeKind::ExternBlock);
+        self.eat_item_prefixes();
+        while !self.at(TokenKind::LBrace) && !self.at_eof() {
+            self.bump();
+        }
+        self.expect(TokenKind::LBrace, "`{`");
+        while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            if self.item_ahead() == Some(ItemKind::Fn) {
+                self.parse_fn_like(FnBody::External);
+            } else {
+                self.error_here(&format!(
+                    "only function declarations belong in an `extern` block, found {}",
+                    self.describe_peek()
+                ));
+                self.sync_standard();
+            }
+        }
+        self.expect(TokenKind::RBrace, "`}`");
         self.builder.finish_node();
     }
 
@@ -247,6 +285,13 @@ impl<'a> Parser<'a> {
             return;
         }
         if self.eat(TokenKind::Colon) {
+            // `name: borrowed &T` — the ownership annotation is a
+            // contextual word before the type, meaningful only on `extern`
+            // pointer parameters (semantics validates it; `owned int` is
+            // `E5009`, not a parse error).
+            if self.at_word("borrowed") || self.at_word("owned") || self.at_word("out") {
+                self.bump();
+            }
             self.parse_ty();
         } else {
             self.error_here("expected `:` and a type after the parameter name");
@@ -655,10 +700,13 @@ enum ItemKind {
     Mod,
     Import,
     ConstItem,
+    ExternBlock,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FnBody {
     Required,
     Optional,
+    /// Inside `extern "C" { ... }`: `fn name(...) -> T;` only.
+    External,
 }

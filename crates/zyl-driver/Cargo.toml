@@ -17,4 +17,5 @@ zyl-sema.workspace = true
 zyl-mir.workspace = true
 zyl-interp.workspace = true
 zyl-borrow.workspace = true
+zyl-bindgen.workspace = true
 

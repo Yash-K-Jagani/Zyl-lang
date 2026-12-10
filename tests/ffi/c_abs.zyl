@@ -1,0 +1,13 @@
+// Real C calls: `abs` and `strlen` come from the platform C runtime.
+extern "C" {
+    fn abs(x: i32) -> i32;
+    fn strlen(s: borrowed *const u8) -> int;
+}
+
+fn main() -> () {
+    print(unsafe { abs(-7) });
+    let msg: [u8; 6] = [104, 101, 108, 108, 111, 0];
+    let p = unsafe { &msg[0] as *const u8 };
+    print(unsafe { strlen(p) });
+    print(unsafe { abs(3) });
+}

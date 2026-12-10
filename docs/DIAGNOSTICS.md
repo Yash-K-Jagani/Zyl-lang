@@ -194,6 +194,9 @@ restructuring (split the borrow, copy, pass a borrow, take ownership).
 | `E5006` | `transmute` outside `unsafe`. |
 | `E5007` | An `extern` pointer parameter has no ownership annotation (`borrowed`, `owned`, `out`). |
 | `E5008` | An `extern` declaration uses a type that is not FFI-safe. |
+| `E5009` | Ownership annotation on a parameter that is not a pointer. |
+| `E5010` | An `extern` declaration has a Zyl body (exported C-ABI definitions are not supported yet). |
+| `E5011` | `zyl bindgen` cannot represent a C declaration in the restricted subset. |
 
 ### Module codes (E7xxx)
 

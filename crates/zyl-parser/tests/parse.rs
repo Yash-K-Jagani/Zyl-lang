@@ -135,6 +135,17 @@ fn parses_visibility_unsafe_extern_and_attributes() {
 }
 
 #[test]
+fn parses_extern_blocks_and_ownership_annotations() {
+    parse_ok("extern \"C\" {\n    fn abs(x: i32) -> i32;\n}");
+    parse_ok(
+        "extern \"C\" {\n    fn read(fd: int, buf: out *mut u8, n: int) -> int;\n    fn puts(s: borrowed *const u8) -> i32;\n}",
+    );
+    parse_ok("extern \"C\" { fn take(p: owned *mut u8); }");
+    // A body is reported by semantics, not the parser.
+    parse_ok("extern \"C\" fn puts(s: &str) -> int;");
+}
+
+#[test]
 fn parses_generic_declarations() {
     parse_ok("struct Pair<T> { first: T, second: T }");
     parse_ok("fn max<T: Ord>(a: T, b: T) -> T { if a > b { a } else { b } }");

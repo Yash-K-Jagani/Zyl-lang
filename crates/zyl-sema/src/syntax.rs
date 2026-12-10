@@ -122,6 +122,7 @@ pub fn is_item_kind(kind: NodeKind) -> bool {
             | NodeKind::Mod
             | NodeKind::Import
             | NodeKind::ConstItem
+            | NodeKind::ExternBlock
     )
 }
 

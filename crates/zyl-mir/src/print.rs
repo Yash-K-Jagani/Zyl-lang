@@ -86,6 +86,11 @@ impl fmt::Display for Program {
                 write!(f, ": {}", param.ty)?;
             }
             writeln!(f, ") -> {} {{", func.ret)?;
+            if func.is_extern {
+                writeln!(f, "  external")?;
+                writeln!(f, "}}")?;
+                continue;
+            }
             for local in &func.locals {
                 write!(f, "  local _{}", local.id.0)?;
                 write!(f, ": {}", local.ty)?;
@@ -582,7 +587,38 @@ impl Parser {
         }
         self.expect_sym("->")?;
         let ret = self.parse_ty()?;
+
+        let params: Vec<Param> = header_params
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, kind, ty))| Param {
+                local: LocalId(index as u32),
+                name,
+                ty,
+                kind,
+            })
+            .collect();
+        let self_adt = params.iter().find_map(|param| match param.kind {
+            ParamKind::Normal => None,
+            _ => param.ty.deref_ref().adt().map(|(id, _)| id),
+        });
+
         self.expect_sym("{")?;
+        if self.eat_ident("external") {
+            self.expect_sym("}")?;
+            return Ok(Function {
+                name: symbol.rsplit('.').next().unwrap_or("extern").to_string(),
+                symbol,
+                params,
+                ret,
+                locals: Vec::new(),
+                blocks: Vec::new(),
+                entry: BlockId(0),
+                self_adt,
+                span: Span::default(),
+                is_extern: true,
+            });
+        }
 
         let mut locals: Vec<LocalDef> = Vec::new();
         while self.eat_ident("local") {
@@ -603,17 +639,6 @@ impl Parser {
             });
         }
         locals.sort_by_key(|local| local.id.0);
-
-        let params: Vec<Param> = header_params
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, kind, ty))| Param {
-                local: LocalId(index as u32),
-                name,
-                ty,
-                kind,
-            })
-            .collect();
 
         let mut blocks: Vec<BasicBlock> = Vec::new();
         while self.eat_ident("bbstart") || is_block_label(self.peek()) {
@@ -659,10 +684,6 @@ impl Parser {
         }
         self.expect_sym("}")?;
 
-        let self_adt = params.iter().find_map(|param| match param.kind {
-            ParamKind::Normal => None,
-            _ => param.ty.deref_ref().adt().map(|(id, _)| id),
-        });
         Ok(Function {
             name: symbol.rsplit('.').next().unwrap_or("main").to_string(),
             symbol,
@@ -673,6 +694,7 @@ impl Parser {
             entry: BlockId(0),
             self_adt,
             span: Span::default(),
+            is_extern: false,
         })
     }
 

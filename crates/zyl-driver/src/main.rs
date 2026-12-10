@@ -26,6 +26,7 @@ fn run(args: &[String]) -> i32 {
         }
         "doctor" => cmd_doctor(&args[1..]),
         "check" => cmd_check(&args[1..]),
+        "bindgen" => cmd_bindgen(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "build" => cmd_build(&args[1..]),
@@ -117,6 +118,77 @@ fn cmd_check(args: &[String]) -> i32 {
     } else {
         exit::OK
     }
+}
+
+fn cmd_bindgen(args: &[String]) -> i32 {
+    let mut path: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            other if other.starts_with('-') => {
+                return usage_error(&format!("`bindgen` does not take `{other}`"));
+            }
+            other => {
+                if path.is_some() {
+                    return usage_error("`bindgen` takes exactly one header");
+                }
+                path = Some(PathBuf::from(other));
+            }
+        }
+    }
+    let Some(path) = path else {
+        return usage_error("`bindgen` takes exactly one header");
+    };
+    let display = path.display().to_string();
+    let source = match std::fs::read_to_string(&path) {
+        Ok(source) => source,
+        Err(error) => {
+            let mut map = SourceMap::new();
+            let file = map.add(display.clone(), String::new());
+            let diagnostic = Diagnostic::error(
+                "E0001",
+                format!("cannot read file `{display}`: {error}"),
+                Span::empty(file, 0),
+            );
+            emit(&map, &[diagnostic], false);
+            return exit::DIAGNOSTICS;
+        }
+    };
+    match zyl_bindgen::bindgen(
+        &path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&display),
+        &source,
+    ) {
+        Ok(text) => {
+            print!("{text}");
+            exit::OK
+        }
+        Err(error) => {
+            let mut map = SourceMap::new();
+            let file = map.add(display.clone(), source.clone());
+            let at = offset_of(&source, error.line, error.column);
+            let diagnostic = Diagnostic::error("E5011", error.message, Span::empty(file, at))
+                .with_primary_label("bindgen cannot represent this declaration")
+                .with_help("resolve it before bindgen, or write the declaration by hand");
+            emit(&map, &[diagnostic], false);
+            exit::DIAGNOSTICS
+        }
+    }
+}
+
+/// Byte offset of a 1-based line and column, for diagnostics in a C header.
+fn offset_of(source: &str, line: usize, column: usize) -> u32 {
+    let mut offset = 0usize;
+    for (index, text) in source.split('\n').enumerate() {
+        if index + 1 == line {
+            let line_len = text.strip_suffix('\r').map_or(text.len(), str::len);
+            let column = column.saturating_sub(1).min(line_len);
+            return (offset + column) as u32;
+        }
+        offset += text.len() + 1;
+    }
+    source.len() as u32
 }
 
 fn cmd_fmt(args: &[String]) -> i32 {
@@ -318,6 +390,7 @@ fn print_usage() {
 usage:
   zyl doctor [--json]
   zyl check <file>... [--json]
+  zyl bindgen <header.h>
   zyl fmt <file> [--check] [--stdout]
   zyl run [--engine=native|jit|interp] <file>
   zyl build <file> [-o <path>] [--release] [--emit=obj|llvm-ir|mir] [--sanitize=address]",

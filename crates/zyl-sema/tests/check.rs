@@ -467,4 +467,33 @@ fn unsafe_and_raw_pointers() {
         error_codes("unsafe fn g() -> int requires true { 0 }\nfn f() -> int { unsafe { g() } }")
             .is_empty()
     );
+    // Pointer<->integer casts are `unsafe`-only.
+    assert_codes("fn f(p: *const int) -> int { p as int }", &["E5002"]);
+    assert_codes("fn f(n: int) -> *const int { n as *const int }", &["E5002"]);
+    assert!(
+        error_codes("unsafe fn g(p: *const int) -> int requires p != 0 { p as int }").is_empty()
+    );
+}
+
+#[test]
+fn extern_declarations_and_calls() {
+    // A foreign call is unsafe-only.
+    assert_codes(
+        "extern \"C\" { fn abs(x: i32) -> i32; }\nfn f() -> i32 { abs(1) }",
+        &["E5005"],
+    );
+    assert!(
+        error_codes("extern \"C\" { fn abs(x: i32) -> i32; }\nfn f() -> i32 { unsafe { abs(1) } }")
+            .is_empty()
+    );
+    // Every pointer parameter carries an ownership annotation.
+    assert_codes("extern \"C\" { fn rd(p: *const u8) -> int; }", &["E5007"]);
+    assert_codes("extern \"C\" { fn rd(n: owned int) -> int; }", &["E5009"]);
+    // Fat pointers (`&str`, `&[T]`, `&dyn`) have no C representation.
+    assert_codes(
+        "extern \"C\" { fn puts(s: borrowed &str) -> i32; }",
+        &["E5008"],
+    );
+    // Declarations only: an `extern` item cannot carry a Zyl body yet.
+    assert_codes("extern \"C\" fn bad() -> () { }", &["E5010"]);
 }

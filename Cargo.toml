@@ -17,6 +17,7 @@ zyl-sema = { path = "crates/zyl-sema" }
 zyl-mir = { path = "crates/zyl-mir" }
 zyl-interp = { path = "crates/zyl-interp" }
 zyl-borrow = { path = "crates/zyl-borrow" }
+zyl-bindgen = { path = "crates/zyl-bindgen" }
 unicode-width = "0.2"
 
 [profile.release]

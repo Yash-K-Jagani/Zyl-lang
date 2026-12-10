@@ -13,6 +13,13 @@ name = "zyl-bench"
 version = "0.1.0"
 
 [[package]]
+name = "zyl-bindgen"
+version = "0.1.0"
+dependencies = [
+ "zyl-lexer",
+]
+
+[[package]]
 name = "zyl-borrow"
 version = "0.1.0"
 dependencies = [
@@ -45,6 +52,7 @@ dependencies = [
 name = "zyl-driver"
 version = "0.1.0"
 dependencies = [
+ "zyl-bindgen",
  "zyl-borrow",
  "zyl-codegen",
  "zyl-common",

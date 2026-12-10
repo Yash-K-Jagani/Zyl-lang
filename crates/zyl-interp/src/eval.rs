@@ -434,7 +434,18 @@ impl<'p> Interpreter<'p> {
         span: Span,
     ) -> Result<Value, Panic> {
         match callee {
-            Callee::Fn(index) => self.call_function(*index, args.to_vec(), span),
+            Callee::Fn(index) => {
+                if self.program.functions[*index].is_extern {
+                    return Err(Panic {
+                        message: format!(
+                            "external function `{}` is not available in the interpreter",
+                            self.program.functions[*index].symbol
+                        ),
+                        span,
+                    });
+                }
+                self.call_function(*index, args.to_vec(), span)
+            }
             Callee::Local(_) => Err(Panic {
                 message: "closures are not executed by the interpreter yet".to_string(),
                 span,
@@ -931,6 +942,15 @@ fn set_index(target: &Value, at: &Value, value: Value, span: Span) -> Result<(),
 }
 
 fn cast_value(value: &Value, from_ty: &MirTy, to_ty: &MirTy, span: Span) -> Result<Value, Panic> {
+    // Addresses are engine-specific; the interpreter has none to observe.
+    if matches!(from_ty, MirTy::RawPtr { .. }) && to_ty.is_integral()
+        || from_ty.is_integral() && matches!(to_ty, MirTy::RawPtr { .. })
+    {
+        return Err(Panic {
+            message: "raw pointer addresses are not available in the interpreter".to_string(),
+            span,
+        });
+    }
     if matches!(to_ty, MirTy::Bool) {
         return Ok(match value {
             Value::Bool(b) => Value::Bool(*b),

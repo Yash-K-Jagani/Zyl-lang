@@ -1893,6 +1893,54 @@ impl<'g> Checker<'g> {
                     .with_help("wrap the cast in `unsafe { ... }`; the caller must know the pointer is valid"),
                 );
             }
+            let raw_to_int = matches!(&from_kind, Ty::RawPtr { .. })
+                && matches!(
+                    &to_kind,
+                    Ty::Int
+                        | Ty::I8
+                        | Ty::I16
+                        | Ty::I32
+                        | Ty::I128
+                        | Ty::U8
+                        | Ty::U16
+                        | Ty::U32
+                        | Ty::U64
+                        | Ty::U128
+                );
+            let int_to_raw = matches!(
+                &from_kind,
+                Ty::Int
+                    | Ty::I8
+                    | Ty::I16
+                    | Ty::I32
+                    | Ty::I128
+                    | Ty::U8
+                    | Ty::U16
+                    | Ty::U32
+                    | Ty::U64
+                    | Ty::U128
+            ) && matches!(&to_kind, Ty::RawPtr { .. });
+            if env.unsafe_depth == 0 && raw_to_int {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E5002",
+                        "a raw pointer address cannot be observed in safe code".to_string(),
+                        op_span,
+                    )
+                    .with_primary_label("this cast needs `unsafe`")
+                    .with_help("wrap the cast in `unsafe { ... }`"),
+                );
+            } else if env.unsafe_depth == 0 && int_to_raw {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E5002",
+                        "a raw pointer cannot be forged from an integer in safe code".to_string(),
+                        op_span,
+                    )
+                    .with_primary_label("this cast needs `unsafe`")
+                    .with_help("wrap the cast in `unsafe { ... }`; the caller must know the address is valid"),
+                );
+            }
             if !self.cast_is_valid(from, to) {
                 let from_name = self.ty_name(from);
                 let to_name = self.ty_name(to);

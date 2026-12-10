@@ -110,6 +110,9 @@ pub struct Function {
     pub entry: BlockId,
     pub self_adt: Option<AdtId>,
     pub span: Span,
+    /// A foreign declaration: `symbol` is the external link name and there
+    /// are no basic blocks; codegen emits a declaration, never a body.
+    pub is_extern: bool,
 }
 
 impl Function {

@@ -168,12 +168,22 @@ pub enum ParamKind {
     SelfMutRef,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PointerOwnership {
+    Borrowed,
+    Owned,
+    Out,
+}
+
 #[derive(Clone, Debug)]
 pub struct ParamDef {
     pub name: String,
     pub ty: TyId,
     pub kind: ParamKind,
     pub span: Span,
+    /// `borrowed` / `owned` / `out` before the type, required on `extern`
+    /// pointer parameters (E5007).
+    pub ownership: Option<PointerOwnership>,
 }
 
 #[derive(Clone, Debug)]
@@ -688,6 +698,7 @@ impl<'g> Checker<'g> {
                     },
                     kind: *receiver_kind,
                     span: dummy_span,
+                    ownership: None,
                 }];
                 for (index, ty) in param_tys.iter().enumerate() {
                     params.push(ParamDef {
@@ -695,6 +706,7 @@ impl<'g> Checker<'g> {
                         ty: *ty,
                         kind: ParamKind::Normal,
                         span: dummy_span,
+                        ownership: None,
                     });
                 }
                 let fn_id = self.fns.len();
@@ -1915,6 +1927,127 @@ impl<'g> Checker<'g> {
                 .with_help("state what the caller must uphold: `requires <condition>`"),
             );
         }
+        if self.fns[index].is_extern {
+            self.check_extern_signature(index);
+            // A Zyl body on an `extern` item would need C-ABI export rules
+            // (and panic containment). Only declarations are supported now.
+            if let Some(block) = syntax::first_child_of_kind(
+                self.tree_of(self.fns[index].module),
+                self.fns[index].node,
+                NodeKind::Block,
+            ) {
+                let span = self.tree_of(self.fns[index].module).span(block);
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E5010",
+                        "an `extern` declaration cannot have a body".to_string(),
+                        span,
+                    )
+                    .with_primary_label("Zyl does not export functions through `extern` yet")
+                    .with_help(
+                        "declare the foreign function in `extern \"C\" { ... }` and call it",
+                    ),
+                );
+            }
+        }
+    }
+
+    /// `extern` declarations: every pointer parameter carries an ownership
+    /// annotation (`borrowed`, `owned`, `out`), and every cross-boundary
+    /// type is FFI-safe.
+    fn check_extern_signature(&mut self, index: usize) {
+        let params = self.fns[index].sig.params.clone();
+        let ret = self.fns[index].sig.ret;
+        for param in &params {
+            let is_pointer = matches!(
+                self.interner.get(param.ty),
+                Ty::Ref { .. } | Ty::RawPtr { .. }
+            );
+            if is_pointer && param.ownership.is_none() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E5007",
+                        format!(
+                            "pointer parameter `{}` needs an ownership annotation",
+                            param.name
+                        ),
+                        param.span,
+                    )
+                    .with_primary_label("write `borrowed`, `owned` or `out` before the type")
+                    .with_help("the boundary never transfers ownership implicitly"),
+                );
+            } else if !is_pointer && param.ownership.is_some() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E5009",
+                        format!(
+                            "ownership annotation on `{}`, which is not a pointer",
+                            param.name
+                        ),
+                        param.span,
+                    )
+                    .with_primary_label("annotations belong on pointer parameters")
+                    .with_help("use `*const T` or `*mut T` for an FFI pointer"),
+                );
+            } else if !self.ffi_safe(param.ty) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E5008",
+                        format!("`{}` is not FFI-safe", self.ty_name(param.ty)),
+                        param.span,
+                    )
+                    .with_primary_label("this type has no C representation")
+                    .with_help("use a scalar, a `*const`/`*mut` pointer, or a declared struct"),
+                );
+            }
+        }
+        if !self.ffi_safe(ret) && !matches!(self.interner.get(ret), Ty::Unit) {
+            let span = self.fns[index].name_span;
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E5008",
+                    format!("`{}` is not FFI-safe as a return type", self.ty_name(ret)),
+                    span,
+                )
+                .with_primary_label("this type has no C representation")
+                .with_help(
+                    "return a scalar or a pointer and write the payload through an `out` parameter",
+                ),
+            );
+        }
+    }
+
+    /// Whether a type may cross the C boundary by value/pointer at all.
+    /// Fat pointers (`&str`, `&[T]`, `&dyn`) and heap handles are refused.
+    fn ffi_safe(&self, ty: TyId) -> bool {
+        match self.interner.get(ty) {
+            Ty::Bool
+            | Ty::Int
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I128
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::U128
+            | Ty::Float
+            | Ty::F32
+            | Ty::Char
+            | Ty::Unit
+            | Ty::Error
+            | Ty::RawPtr { .. } => true,
+            Ty::Ref { inner, .. } => !matches!(
+                self.interner.get(*inner),
+                Ty::Str | Ty::Slice(_) | Ty::Dyn(_, _) | Ty::String
+            ),
+            Ty::Adt(adt, _) => {
+                let name = self.adt_name(*adt);
+                !matches!(name, "Vec" | "Map" | "Box")
+            }
+            _ => false,
+        }
     }
 
     fn resolve_param(&mut self, module: ModuleId, param: NodeId, self_ty: TyId) -> ParamDef {
@@ -1925,6 +2058,7 @@ impl<'g> Checker<'g> {
         let mut span = tree.span(param);
         let mut ty = self_ty;
         let mut saw_amp = false;
+        let mut ownership = None;
         for element in syntax::sig_children(tree, param) {
             match element {
                 Element::Token(t) => {
@@ -1966,6 +2100,14 @@ impl<'g> Checker<'g> {
                             name = token.text(source).to_string();
                             span = token.span;
                         }
+                        TokenKind::Ident => {
+                            ownership = match token.text(source) {
+                                "borrowed" => Some(PointerOwnership::Borrowed),
+                                "owned" => Some(PointerOwnership::Owned),
+                                "out" => Some(PointerOwnership::Out),
+                                _ => ownership,
+                            };
+                        }
                         _ => {}
                     }
                 }
@@ -1980,6 +2122,7 @@ impl<'g> Checker<'g> {
             ty,
             kind,
             span,
+            ownership,
         }
     }
 
