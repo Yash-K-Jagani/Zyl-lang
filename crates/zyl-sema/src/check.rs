@@ -190,6 +190,13 @@ pub struct FnDef {
     pub sig: FnSig,
     pub name_span: Span,
     pub is_method: bool,
+    /// Declared `unsafe fn`: the body is an unsafe context and a call
+    /// outside `unsafe` is `E5003`.
+    pub is_unsafe: bool,
+    /// Declared `extern "C"`: a link-time symbol with no Zyl body.
+    pub is_extern: bool,
+    /// Whether the declaration carries a `requires` contract.
+    pub has_requires: bool,
     pub self_adt: Option<AdtId>,
     pub has_arrow: bool,
     pub sig_resolved: bool,
@@ -400,6 +407,9 @@ pub struct Env {
     pub loops: Vec<LoopFrame>,
     pub fn_ret: TyId,
     pub self_adt: Option<AdtId>,
+    /// Nesting depth of `unsafe` blocks. Inside an `unsafe fn` the body
+    /// starts at 1; everything that needs `unsafe` checks `> 0`.
+    pub unsafe_depth: u32,
 }
 
 impl Env {
@@ -409,6 +419,7 @@ impl Env {
             loops: Vec::new(),
             fn_ret,
             self_adt,
+            unsafe_depth: 0,
         }
     }
 
@@ -694,6 +705,9 @@ impl<'g> Checker<'g> {
                     sig: FnSig { params, ret: *ret },
                     name_span: dummy_span,
                     is_method: true,
+                    is_unsafe: false,
+                    is_extern: false,
+                    has_requires: false,
                     self_adt: None,
                     has_arrow: true,
                     sig_resolved: true,
@@ -1888,6 +1902,19 @@ impl<'g> Checker<'g> {
         // Extend: inherent-impl bounds were copied onto the method earlier.
         self.fns[index].bounds.extend(bounds);
         self.fns[index].sig_resolved = true;
+        if self.fns[index].is_unsafe && !self.fns[index].has_requires {
+            let name = self.fns[index].name.clone();
+            let span = self.fns[index].name_span;
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E5004",
+                    format!("`unsafe fn {name}` must declare a `requires` contract"),
+                    span,
+                )
+                .with_primary_label("no `requires` clause")
+                .with_help("state what the caller must uphold: `requires <condition>`"),
+            );
+        }
     }
 
     fn resolve_param(&mut self, module: ModuleId, param: NodeId, self_ty: TyId) -> ParamDef {

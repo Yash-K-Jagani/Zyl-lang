@@ -190,3 +190,21 @@ fn f() -> int {
     assert!(has_drop, "expected an inserted Drop");
     assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
 }
+
+#[test]
+fn unsafe_does_not_disable_the_borrow_checker() {
+    let source = "\
+fn f(text: string) -> int {
+    unsafe {
+        let owned = text;
+        print(text);
+    }
+    0
+}
+";
+    assert!(
+        codes(source).contains(&"E4001".to_string()),
+        "{:?}",
+        borrow_diags(source)
+    );
+}

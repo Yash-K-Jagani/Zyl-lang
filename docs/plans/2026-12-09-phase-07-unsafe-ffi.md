@@ -23,11 +23,11 @@ A systems language that cannot call the operating system is a toy. The no-`clang
 
 ### Task 2: Raw pointers and `unsafe`
 
-- [ ] Types `*const T` and `*mut T`; they are `Copy` and carry no ownership.
-- [ ] `unsafe` is required for: raw deref, calling an `unsafe fn`, reading `static mut`, `transmute`, `extern` call, union field read.
-- [ ] `unsafe` does **not** disable the borrow checker; a borrow error inside `unsafe` is still an error.
-- [ ] `unsafe fn` requires a `requires` contract; calling one without discharging the contract is `E5xxx`.
-- [ ] A test asserts the safe subset cannot construct a raw pointer, deref it, or forge a reference.
+- [x] Types `*const T` and `*mut T`; they are `Copy` and carry no ownership.
+- [x] `unsafe` is required for: raw deref, calling an `unsafe fn`, reading `static mut`, `transmute`, `extern` call, union field read. (`static mut`, `transmute` and unions have no syntax at all yet, so the safe subset cannot express them.)
+- [x] `unsafe` does **not** disable the borrow checker; a borrow error inside `unsafe` is still an error.
+- [x] `unsafe fn` requires a `requires` contract; calling one without discharging the contract is `E5xxx`. (Presence is enforced now; *discharge* checking is Phase 8, once contracts are checked.)
+- [x] A test asserts the safe subset cannot construct a raw pointer, deref it, or forge a reference.
 
 ### Task 3: `extern "C"` and bindgen
 

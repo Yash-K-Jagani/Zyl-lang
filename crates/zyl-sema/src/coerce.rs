@@ -62,6 +62,14 @@ impl<'g> Checker<'g> {
         matches!((&f, &t), (Ty::Char, _) if t.is_integral())
             || (f.is_integral_no_char() && matches!(t, Ty::Char))
             || (matches!(f, Ty::Bool) && t.is_integral())
+            // Raw pointers convert among themselves and to/from references
+            // (the safety gate lives at the inference site, not here).
+            || matches!(
+                (&f, &t),
+                (Ty::Ref { .. }, Ty::RawPtr { .. })
+                    | (Ty::RawPtr { .. }, Ty::Ref { .. })
+                    | (Ty::RawPtr { .. }, Ty::RawPtr { .. })
+            )
     }
 
     /// Build the E2002 diagnostic for a mismatched binary operation, with

@@ -55,6 +55,7 @@ impl<'g> Checker<'g> {
             self.current_fn = Some(index);
             self.current_self_ty = impl_self_ty;
             let mut env = Env::new(ret, self_adt);
+            env.unsafe_depth = u32::from(self.fns[index].is_unsafe);
             for param in &params {
                 if param.name.is_empty() || param.name == "_" {
                     continue;
@@ -351,7 +352,16 @@ impl<'g> Checker<'g> {
                 self.never_ty()
             }
             NodeKind::Closure => self.infer_closure(module, node, env, expected),
-            NodeKind::UnsafeBlock | NodeKind::UncheckedBlock | NodeKind::ArenaBlock => {
+            NodeKind::UnsafeBlock => {
+                env.unsafe_depth += 1;
+                let ty = match self.block_child(module, node) {
+                    Some(block) => self.check_block(module, block, env, expected),
+                    None => self.error_ty(),
+                };
+                env.unsafe_depth -= 1;
+                ty
+            }
+            NodeKind::UncheckedBlock | NodeKind::ArenaBlock => {
                 match self.block_child(module, node) {
                     Some(block) => self.check_block(module, block, env, expected),
                     None => self.error_ty(),
@@ -1088,6 +1098,28 @@ impl<'g> Checker<'g> {
         recv_ty: Option<TyId>,
     ) -> TyId {
         let tree = self.tree_of(module);
+        let (is_unsafe, is_extern) = {
+            let def = &self.fns[fn_id];
+            (def.is_unsafe, def.is_extern)
+        };
+        if (is_unsafe || is_extern) && env.unsafe_depth == 0 {
+            let (code, message) = if is_extern {
+                (
+                    "E5005",
+                    "calling an `extern` function is only allowed in `unsafe`",
+                )
+            } else {
+                (
+                    "E5003",
+                    "calling an `unsafe fn` is only allowed in `unsafe`",
+                )
+            };
+            self.diagnostics.push(
+                Diagnostic::error(code, message.to_string(), tree.span(node))
+                    .with_primary_label("call outside `unsafe`")
+                    .with_help("wrap this call in `unsafe { ... }`"),
+            );
+        }
         let sig = self.fns[fn_id].sig.clone();
         let params: Vec<TyId> = sig
             .params
@@ -1831,6 +1863,36 @@ impl<'g> Checker<'g> {
         if op_kind == TokenKind::Keyword(Keyword::As) {
             let from = self.infer_expr(module, lhs, env, None);
             let to = self.resolve_ty(module, rhs, false);
+            let from_kind = self.interner.get(from).clone();
+            let to_kind = self.interner.get(to).clone();
+            // Raw pointers live behind the `unsafe` door: creating one from
+            // a reference and forging a reference from one are both
+            // `unsafe`-only (Tier 3, never available to the safe subset).
+            let ref_to_raw = matches!((&from_kind, &to_kind), (Ty::Ref { .. }, Ty::RawPtr { .. }));
+            let raw_to_ref = matches!((&from_kind, &to_kind), (Ty::RawPtr { .. }, Ty::Ref { .. }));
+            if env.unsafe_depth == 0 && ref_to_raw {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E5002",
+                        "raw pointer cannot be created in safe code".to_string(),
+                        op_span,
+                    )
+                    .with_primary_label("this cast needs `unsafe`")
+                    .with_help(
+                        "wrap the cast in `unsafe { ... }` and document the pointer's validity",
+                    ),
+                );
+            } else if env.unsafe_depth == 0 && raw_to_ref {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E5002",
+                        "a reference cannot be forged from a raw pointer in safe code".to_string(),
+                        op_span,
+                    )
+                    .with_primary_label("this cast needs `unsafe`")
+                    .with_help("wrap the cast in `unsafe { ... }`; the caller must know the pointer is valid"),
+                );
+            }
             if !self.cast_is_valid(from, to) {
                 let from_name = self.ty_name(from);
                 let to_name = self.ty_name(to);
@@ -2264,7 +2326,22 @@ impl<'g> Checker<'g> {
             TokenKind::Star => {
                 let ty = self.infer_expr(module, operand, env, None);
                 match self.interner.get(ty).clone() {
-                    Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => inner,
+                    Ty::Ref { inner, .. } => inner,
+                    Ty::RawPtr { inner, .. } => {
+                        if env.unsafe_depth == 0 {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "E5001",
+                                    "raw pointer dereference is only allowed in `unsafe`"
+                                        .to_string(),
+                                    op_token.span,
+                                )
+                                .with_primary_label("dereference outside `unsafe`")
+                                .with_help("wrap this expression in `unsafe { ... }`"),
+                            );
+                        }
+                        inner
+                    }
                     Ty::Error => self.error_ty(),
                     _ => {
                         let name = self.ty_name(ty);

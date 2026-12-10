@@ -174,6 +174,27 @@ in the token stream, so the tree remains lossless and `zyl fmt` can still run.
 Messages in this range never suggest writing an annotation; they propose a
 restructuring (split the borrow, copy, pass a borrow, take ownership).
 
+### Arena codes (E4xxx, continued)
+
+| Code | Cause |
+|---|---|
+| `E4007` | An arena value escapes its block by reference (copy with `to_owned()`/`into_owned()`). |
+| `E4008` | An arena value is freed individually; the block owns it. |
+| `E4009` | A type with `Drop` cannot be arena-allocated. |
+
+### `unsafe` and FFI codes (E5xxx)
+
+| Code | Cause |
+|---|---|
+| `E5001` | Raw pointer dereference outside `unsafe`. |
+| `E5002` | Raw pointer created (or a reference forged) in safe code. |
+| `E5003` | Call to an `unsafe fn` outside `unsafe`. |
+| `E5004` | `unsafe fn` without a `requires` contract. |
+| `E5005` | Call to an `extern` function outside `unsafe`. |
+| `E5006` | `transmute` outside `unsafe`. |
+| `E5007` | An `extern` pointer parameter has no ownership annotation (`borrowed`, `owned`, `out`). |
+| `E5008` | An `extern` declaration uses a type that is not FFI-safe. |
+
 ### Module codes (E7xxx)
 
 | Code | Cause |

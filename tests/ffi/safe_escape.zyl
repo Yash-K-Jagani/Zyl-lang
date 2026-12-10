@@ -1,0 +1,10 @@
+// The safe subset cannot construct a raw pointer: this cast is `E5002`.
+fn escape() -> *const int {
+    let secret = 42;
+    &secret as *const int
+}
+
+fn main() -> () {
+    let p = escape();
+    print(1);
+}

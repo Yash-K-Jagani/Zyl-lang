@@ -46,6 +46,20 @@ pub fn has_direct_kw(tree: &Tree, id: NodeId, keyword: Keyword) -> bool {
     has_direct_token(tree, id, TokenKind::Keyword(keyword))
 }
 
+/// Whether a function-like item carries a `requires` contract clause.
+/// The words are contextual identifiers, so the check reads the first
+/// token of each direct `Contract` child.
+pub fn has_requires_contract(tree: &Tree, source: &str, id: NodeId) -> bool {
+    tree.child_nodes(id).any(|child| {
+        if tree.kind(child) != NodeKind::Contract {
+            return false;
+        }
+        sig_children(tree, child).into_iter().any(|element| {
+            matches!(element, Element::Token(t) if tree.token(t).text(source) == "requires")
+        })
+    })
+}
+
 pub fn token_text<'a>(tree: &Tree, source: &'a str, id: u32) -> &'a str {
     tree.token(id).text(source)
 }

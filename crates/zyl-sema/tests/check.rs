@@ -437,3 +437,34 @@ fn f(x: Option<int>) -> int {
 ";
     assert!(error_codes(source).is_empty(), "{:?}", diagnostics(source));
 }
+
+#[test]
+fn unsafe_and_raw_pointers() {
+    // Creating a raw pointer from a reference is `unsafe`-only.
+    assert_codes(
+        "fn f() -> () { let x = 1; let p = &x as *const int; }",
+        &["E5002"],
+    );
+    // Forging a reference from a raw pointer is `unsafe`-only.
+    assert_codes(
+        "unsafe fn g(p: *const int) -> &int requires p != 0 { p as &int }\nfn f() -> int { 0 }",
+        &[],
+    );
+    assert_codes("fn f(p: *const int) -> &int { p as &int }", &["E5002"]);
+    // Raw dereference is `unsafe`-only.
+    assert_codes("fn f(p: *const int) -> int { *p }", &["E5001"]);
+    // Inside `unsafe`, and in an `unsafe fn` body, it is allowed.
+    assert!(error_codes("fn f(p: *const int) -> int { unsafe { *p } }").is_empty());
+    assert!(error_codes("unsafe fn g(p: *const int) -> int requires p != 0 { *p }").is_empty());
+    // An `unsafe fn` must carry a `requires` contract.
+    assert_codes("unsafe fn g() -> int { 0 }", &["E5004"]);
+    // Calling an `unsafe fn` outside `unsafe` is rejected.
+    assert_codes(
+        "unsafe fn g() -> int requires true { 0 }\nfn f() -> int { g() }",
+        &["E5003"],
+    );
+    assert!(
+        error_codes("unsafe fn g() -> int requires true { 0 }\nfn f() -> int { unsafe { g() } }")
+            .is_empty()
+    );
+}

@@ -6,7 +6,7 @@
 //! module are `E1005`; shadowing a prelude name is `E1004`; an unknown name
 //! is `E1002` reported once per (module, name) to keep cascades out.
 
-use zyl_lexer::TokenKind;
+use zyl_lexer::{Keyword, TokenKind};
 use zyl_parser::{NodeId, NodeKind};
 
 use crate::check::{
@@ -120,6 +120,13 @@ impl<'g> Checker<'g> {
                             },
                             name_span,
                             is_method: false,
+                            is_unsafe: syntax::has_direct_kw(tree, item, Keyword::Unsafe),
+                            is_extern: syntax::has_direct_kw(tree, item, Keyword::Extern),
+                            has_requires: syntax::has_requires_contract(
+                                tree,
+                                self.source_of(module),
+                                item,
+                            ),
                             self_adt: None,
                             has_arrow: syntax::has_direct_token(tree, item, TokenKind::Arrow),
                             sig_resolved: false,
@@ -237,6 +244,9 @@ impl<'g> Checker<'g> {
                 },
                 name_span,
                 is_method: true,
+                is_unsafe: syntax::has_direct_kw(tree, member, Keyword::Unsafe),
+                is_extern: syntax::has_direct_kw(tree, member, Keyword::Extern),
+                has_requires: syntax::has_requires_contract(tree, self.source_of(module), member),
                 self_adt: None,
                 has_arrow: syntax::has_direct_token(tree, member, TokenKind::Arrow),
                 sig_resolved: false,
@@ -336,6 +346,9 @@ impl<'g> Checker<'g> {
                 },
                 name_span: method_span,
                 is_method: true,
+                is_unsafe: syntax::has_direct_kw(tree, member, Keyword::Unsafe),
+                is_extern: false,
+                has_requires: syntax::has_requires_contract(tree, self.source_of(module), member),
                 self_adt: None,
                 has_arrow: syntax::has_direct_token(tree, member, TokenKind::Arrow),
                 sig_resolved: false,

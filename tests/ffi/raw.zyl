@@ -1,0 +1,14 @@
+// Raw pointers are view-only here: both engines must agree on reads.
+unsafe fn peek(p: *const int) -> int requires p != 0 {
+    *p
+}
+
+fn main() -> () {
+    let x = 7;
+    let p = unsafe { &x as *const int };
+    print(unsafe { *p });
+    print(unsafe { peek(p) });
+    let y = 35;
+    let q = unsafe { &y as *const int };
+    print(unsafe { *q + *p });
+}
