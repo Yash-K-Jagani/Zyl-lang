@@ -1870,6 +1870,7 @@ impl<'g> Checker<'g> {
             }
             "find" => (vec![ref_str], option_of(self, int_ty)?),
             "replace" => (vec![ref_str, ref_str], string_ty),
+            "to_string" => (vec![], string_ty),
             _ => return None,
         })
     }
@@ -1910,6 +1911,26 @@ impl<'g> Checker<'g> {
                 }
                 self.infer_args_discarded(module, args, env);
                 return self.interner.int_ty();
+            }
+        }
+        // `to_string()` on primitive receivers (std::fmt): deterministic
+        // formatting via the ToString rvalue.
+        if field_name == "to_string" {
+            let derefed = match self.interner.get(recv_ty).clone() {
+                Ty::Ref { inner, .. } => inner,
+                _ => recv_ty,
+            };
+            let prim = self.interner.get(derefed).clone();
+            if prim.is_numeric() || matches!(prim, Ty::Bool | Ty::Char) {
+                if !args.is_empty() {
+                    self.diag(
+                        "E2006",
+                        format!("expected 0 arguments, found {}", args.len()),
+                        field_span,
+                    );
+                }
+                self.infer_args_discarded(module, args, env);
+                return self.interner.prim(Ty::String);
             }
         }
         // Intrinsic `string` methods (std::string surface): typed here,

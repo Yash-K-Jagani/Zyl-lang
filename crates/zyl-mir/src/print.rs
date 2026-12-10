@@ -950,6 +950,12 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Rvalue::StrFind { string, needle });
         }
+        if self.eat_ident("to_string") {
+            self.expect_sym("(")?;
+            let value = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ToString { value });
+        }
         if self.eat_ident("size_of") {
             self.expect_sym("(")?;
             let ty = self.parse_ty()?;

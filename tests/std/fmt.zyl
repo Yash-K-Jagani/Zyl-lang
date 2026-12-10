@@ -1,0 +1,13 @@
+// std::fmt::to_string on primitives (deterministic formatting).
+fn main() -> () {
+    print((42).to_string());
+    print((0 - 7).to_string());
+    let byte: u8 = 255;
+    print(byte.to_string());
+    print(true.to_string());
+    print(false.to_string());
+    print('x'.to_string());
+    print((2.5).to_string());
+    print((0.0 - 1.25).to_string());
+    print("text".to_string());
+}

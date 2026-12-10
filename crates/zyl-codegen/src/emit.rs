@@ -79,6 +79,11 @@ struct RuntimeFns {
     eprint_str: (Function, Type),
     read_line: (Function, Type),
     str_from_bytes: (Function, Type),
+    format_int: (Function, Type),
+    format_uint: (Function, Type),
+    format_float: (Function, Type),
+    format_bool: (Function, Type),
+    format_char: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -234,6 +239,11 @@ impl<'p> Codegen<'p> {
                 eprint_str: declare("zyl_eprint_str", void, &[ptr, i64t])?,
                 read_line: declare("zyl_read_line", void, &[ptr])?,
                 str_from_bytes: declare("zyl_str_from_bytes", ptr, &[ptr, i64t, ptr, ptr])?,
+                format_int: declare("zyl_format_int", void, &[ptr, i64t])?,
+                format_uint: declare("zyl_format_uint", void, &[ptr, i64t])?,
+                format_float: declare("zyl_format_float", void, &[ptr, double])?,
+                format_bool: declare("zyl_format_bool", void, &[ptr, i32t])?,
+                format_char: declare("zyl_format_char", void, &[ptr, i32t])?,
             }
         };
         Ok(Self {
@@ -1377,6 +1387,65 @@ impl<'p> Codegen<'p> {
                 let new_len = self.builder.load(i64t, out_len, "newlen");
                 let new_cap = self.builder.load(i64t, out_cap, "newcap");
                 self.build_aggregate(state, &MirTy::String, &[new_ptr, new_len, new_cap], span)?
+            }
+            Rvalue::ToString { value } => {
+                let operand_ty = state.func.local_ty(*value);
+                let derefed = operand_ty.deref_ref().clone();
+                let mut raw = self.gen_use(state, *value, span)?;
+                if matches!(operand_ty, MirTy::Ref { .. }) {
+                    let pointee_ty = self.ty(&derefed);
+                    raw = self.builder.load(pointee_ty, raw, "tostringderef");
+                }
+                let slice_ret = self.ctx.struct_ty(&[self.ctx.ptr_ty(), self.ctx.int64()]);
+                let slot = self.builder.alloca(slice_ret, "fmtout");
+                let i64t = self.ctx.int64();
+                match &derefed {
+                    MirTy::Bool => {
+                        let extended = self.builder.zext(raw, self.ctx.int32(), "fmtbool");
+                        let (callee, ty) = self.runtime.format_bool;
+                        self.builder.call(ty, callee, &[slot, extended], "");
+                    }
+                    MirTy::Float | MirTy::F32 => {
+                        let v = if matches!(derefed, MirTy::F32) {
+                            self.builder.fpext(raw, self.ctx.double_ty(), "fmtf32")
+                        } else {
+                            raw
+                        };
+                        let (callee, ty) = self.runtime.format_float;
+                        self.builder.call(ty, callee, &[slot, v], "");
+                    }
+                    MirTy::Char => {
+                        let (callee, ty) = self.runtime.format_char;
+                        self.builder.call(ty, callee, &[slot, raw], "");
+                    }
+                    ty if ty.is_signed() => {
+                        let widened = if ty.bits() < 64 {
+                            self.builder.sext(raw, i64t, "fmtint")
+                        } else if ty.bits() > 64 {
+                            self.builder.trunc(raw, i64t, "fmtint")
+                        } else {
+                            raw
+                        };
+                        let (callee, fty) = self.runtime.format_int;
+                        self.builder.call(fty, callee, &[slot, widened], "");
+                    }
+                    ty if ty.is_integral_no_char() => {
+                        let widened = if ty.bits() < 64 {
+                            self.builder.zext(raw, i64t, "fmtuint")
+                        } else if ty.bits() > 64 {
+                            self.builder.trunc(raw, i64t, "fmtuint")
+                        } else {
+                            raw
+                        };
+                        let (callee, fty) = self.runtime.format_uint;
+                        self.builder.call(fty, callee, &[slot, widened], "");
+                    }
+                    _ => {}
+                }
+                let result = self.builder.load(slice_ret, slot, "fmtload");
+                let ptr = self.builder.extract_value(result, 0, "fmtptr");
+                let len = self.builder.extract_value(result, 1, "fmtlen");
+                self.build_aggregate(state, &MirTy::String, &[ptr, len, len], span)?
             }
             Rvalue::SizeOf { ty } => {
                 let llvm_ty = self.ty(ty);

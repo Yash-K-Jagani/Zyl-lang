@@ -9,11 +9,15 @@ impl Error for AppError {
     fn message(self) -> string {
         match self {
             AppError::Failed(text) => text,
-            AppError::Code(_) => "error code",
+            AppError::Code(n) => {
+                let mut s = "error code ";
+                s.push_str(n.to_string().as_str());
+                s
+            }
         }
     }
 }
 
 fn main() -> Result<(), AppError> {
-    Result::Err(AppError::Failed("boom"))
+    Result::Err(AppError::Code(7))
 }

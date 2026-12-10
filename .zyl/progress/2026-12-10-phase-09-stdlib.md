@@ -133,6 +133,14 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
   `&mut` mutation reaches callers on both engines.
 - `tests/std/mem.zyl` byte-identical.
 
+## Done — `std::fmt::to_string`
+
+- `to_string()` on integers, floats, bool, char, and string, via a
+  `ToString` rvalue and runtime format helpers (deterministic Rust
+  `{}` formatting for floats). `main_err` fixture now exercises it.
+- MIR receiver typing handles paren/literal/binary/unary/call
+  receivers for chained method calls.
+
 ## Next
 
 - More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,

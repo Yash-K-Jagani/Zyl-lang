@@ -2014,6 +2014,35 @@ impl<'g> Lowerer<'g> {
 
     fn place_ty_of_expr(&mut self, module: ModuleId, builder: &Builder, node: NodeId) -> MirTy {
         let tree = self.tree(module);
+        if tree.kind(node) == NodeKind::Paren
+            && let Some(inner) = syntax::child_nodes(tree, node).first().copied()
+        {
+            return self.place_ty_of_expr(module, builder, inner);
+        }
+        if tree.kind(node) == NodeKind::Binary
+            && let Some(lhs) = syntax::child_nodes(tree, node).first().copied()
+        {
+            return self.place_ty_of_expr(module, builder, lhs);
+        }
+        if tree.kind(node) == NodeKind::Unary
+            && let Some(inner) = syntax::child_nodes(tree, node).first().copied()
+        {
+            return self.place_ty_of_expr(module, builder, inner);
+        }
+        if tree.kind(node) == NodeKind::Literal
+            && let Some((_, kind, _)) = syntax::first_significant_token(tree, node)
+        {
+            return match kind {
+                TokenKind::Int => MirTy::Int,
+                TokenKind::Float => MirTy::Float,
+                TokenKind::Char => MirTy::Char,
+                TokenKind::Str | TokenKind::RawStr => MirTy::String,
+                TokenKind::Keyword(zyl_lexer::Keyword::True | zyl_lexer::Keyword::False) => {
+                    MirTy::Bool
+                }
+                _ => MirTy::Error,
+            };
+        }
         if tree.kind(node) == NodeKind::FieldExpr {
             let source = self.source(module);
             if let Some(base_node) = syntax::child_nodes(tree, node).first().copied()
@@ -2089,6 +2118,7 @@ impl<'g> Lowerer<'g> {
                             args: vec![MirTy::String],
                         }),
                     "replace" => Some(MirTy::String),
+                    "to_string" => Some(MirTy::String),
                     _ => None,
                 };
                 if let Some(ret) = intrinsic_ret {
@@ -4307,6 +4337,22 @@ impl<'g> Lowerer<'g> {
             let inner = recv_ty.deref_ref().clone();
             return builder.assign_new(inner, Rvalue::Deref(place), span);
         }
+        // `to_string()` on primitive receivers (std::fmt).
+        if field_name == "to_string" {
+            let derefed = recv_ty.deref_ref().clone();
+            if derefed.is_integral_no_char()
+                || matches!(
+                    derefed,
+                    MirTy::Float | MirTy::F32 | MirTy::Char | MirTy::Bool
+                )
+            {
+                for arg in args {
+                    self.lower_expr(module, builder, *arg, None);
+                }
+                let local = self.lower_expr(module, builder, recv_node, None);
+                return builder.assign_new(MirTy::String, Rvalue::ToString { value: local }, span);
+            }
+        }
         // Intrinsic `string` methods: lowered to string rvalues on the
         // receiver place (mirrors the sema branch).
         if matches!(recv_ty.deref_ref(), MirTy::String | MirTy::Str)
@@ -4314,6 +4360,7 @@ impl<'g> Lowerer<'g> {
                 field_name.as_str(),
                 "is_empty"
                     | "as_str"
+                    | "to_string"
                     | "push"
                     | "push_str"
                     | "chars"
@@ -4348,6 +4395,10 @@ impl<'g> Lowerer<'g> {
                 None => MirTy::Error,
             };
             return match field_name.as_str() {
+                "to_string" => {
+                    let local = self.copy_place(builder, &place, MirTy::String, span);
+                    builder.assign_new(MirTy::String, Rvalue::Use(local), span)
+                }
                 "as_str" => builder.assign_new(
                     ref_str_ty.clone(),
                     Rvalue::StrAsStr {

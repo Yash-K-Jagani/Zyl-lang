@@ -741,6 +741,39 @@ pub extern "C" fn zyl_str_chars(
     buf
 }
 
+/// Format helpers for `to_string()` (std::fmt). Each writes a leaked
+/// byte slice through `out` (never returned by value: ABI safety).
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_format_int(out: *mut Slice, v: i64) {
+    write_slice(out, leak_slice_u8(v.to_string().into_bytes()));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_format_uint(out: *mut Slice, v: u64) {
+    write_slice(out, leak_slice_u8(v.to_string().into_bytes()));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_format_float(out: *mut Slice, v: f64) {
+    write_slice(out, leak_slice_u8(format!("{v}").into_bytes()));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_format_bool(out: *mut Slice, v: i32) {
+    let text: &[u8] = if v != 0 { b"true" } else { b"false" };
+    write_slice(out, leak_slice_u8(text.to_vec()));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_format_char(out: *mut Slice, v: u32) {
+    let mut buf = [0u8; 4];
+    let text = match char::from_u32(v) {
+        Some(c) => c.encode_utf8(&mut buf).to_string(),
+        None => String::new(),
+    };
+    write_slice(out, leak_slice_u8(text.into_bytes()));
+}
+
 /// Byte copy for `Vec::extend` (both buffers valid for `n` bytes).
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: generated code passes valid buffers.

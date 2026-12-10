@@ -294,6 +294,10 @@ pub enum Rvalue {
     AlignOf {
         ty: MirTy,
     },
+    /// `to_string()` (std::fmt) on a primitive operand local.
+    ToString {
+        value: LocalId,
+    },
     Call {
         callee: Callee,
         args: Vec<LocalId>,
@@ -462,6 +466,7 @@ impl fmt::Display for Rvalue {
             Rvalue::StrAsStr { string } => write!(f, "str_as_str({string})"),
             Rvalue::SizeOf { ty } => write!(f, "size_of({ty})"),
             Rvalue::AlignOf { ty } => write!(f, "align_of({ty})"),
+            Rvalue::ToString { value } => write!(f, "to_string(_{})", value.0),
             Rvalue::Call { callee, args, .. } => {
                 write!(f, "call {callee}(")?;
                 for (index, arg) in args.iter().enumerate() {

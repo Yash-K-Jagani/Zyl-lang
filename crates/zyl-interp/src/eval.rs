@@ -391,6 +391,38 @@ impl<'p> Interpreter<'p> {
                 self.eval_call(func, callee, &arg_values, args, ty, span)?
             }
             Rvalue::ArenaNew => Value::Arena(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::ToString { value } => {
+                let ty = func.local_ty(*value);
+                let derefed = ty.deref_ref().clone();
+                let raw = locals[value.0 as usize].clone();
+                let inner = match &raw {
+                    Value::Ref(cell) => cell.borrow().clone(),
+                    other => other.clone(),
+                };
+                let text = match &derefed {
+                    MirTy::Bool => match &inner {
+                        Value::Bool(b) => b.to_string(),
+                        _ => "false".to_string(),
+                    },
+                    MirTy::Float | MirTy::F32 => match &inner {
+                        Value::Float(f) => format!("{f}"),
+                        _ => "0".to_string(),
+                    },
+                    MirTy::Char => match &inner {
+                        Value::Char(c) => c.to_string(),
+                        _ => String::new(),
+                    },
+                    MirTy::String | MirTy::Str => match &inner {
+                        Value::Str(s) => s.clone(),
+                        _ => String::new(),
+                    },
+                    ty if ty.is_signed() => {
+                        sign_extend(int_bits(&inner), ty.bits().max(1)).to_string()
+                    }
+                    _ => int_bits(&inner).to_string(),
+                };
+                Value::Str(text)
+            }
             Rvalue::SizeOf { ty } => Value::Int(zyl_mir::layout_of(self.program, ty).0 as u128),
             Rvalue::AlignOf { ty } => Value::Int(zyl_mir::layout_of(self.program, ty).1 as u128),
             Rvalue::StrAsStr { string } => match &self.get_place(func, locals, string, span)? {

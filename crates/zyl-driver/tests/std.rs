@@ -18,6 +18,7 @@ fn std_agrees_across_engines() {
     assert_agrees("json");
     assert_agrees("determinism");
     assert_agrees("mem");
+    assert_agrees("fmt");
 }
 
 /// `std::io` file wrappers are native-only (extern C calls); the
@@ -92,7 +93,7 @@ fn main_error_prints_message() {
         "",
         "main_err interp stdout"
     );
-    assert_eq!(interp.stderr, "boom\n", "main_err interp stderr");
+    assert_eq!(interp.stderr, "error code 7\n", "main_err interp stderr");
 
     if !zyl_driver::link::native_link_available() {
         eprintln!("skipping native main_err check: no linker path on this host");
@@ -126,7 +127,7 @@ fn main_error_prints_message() {
         output.stdout
     );
     assert_eq!(
-        output.stderr, b"boom\n",
+        output.stderr, b"error code 7\n",
         "main_err native stderr: {:?}",
         output.stderr
     );
