@@ -10,18 +10,18 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "zyl-bench"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "zyl-bindgen"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zyl-lexer",
 ]
 
 [[package]]
 name = "zyl-borrow"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zyl-common",
  "zyl-mir",
@@ -30,11 +30,11 @@ dependencies = [
 
 [[package]]
 name = "zyl-cache"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "zyl-codegen"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zyl-common",
  "zyl-mir",
@@ -43,14 +43,14 @@ dependencies = [
 
 [[package]]
 name = "zyl-common"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "unicode-width",
 ]
 
 [[package]]
 name = "zyl-driver"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zyl-bindgen",
  "zyl-borrow",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "zyl-fmt"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zyl-common",
  "zyl-lexer",
@@ -79,11 +79,11 @@ dependencies = [
 
 [[package]]
 name = "zyl-hir"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "zyl-interp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zyl-common",
  "zyl-mir",
@@ -92,14 +92,14 @@ dependencies = [
 
 [[package]]
 name = "zyl-lexer"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zyl-common",
 ]
 
 [[package]]
 name = "zyl-lsp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zyl-common",
  "zyl-lexer",
@@ -110,11 +110,11 @@ dependencies = [
 
 [[package]]
 name = "zyl-manifest"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "zyl-mir"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zyl-common",
  "zyl-lexer",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "zyl-parser"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zyl-common",
  "zyl-lexer",
@@ -132,19 +132,19 @@ dependencies = [
 
 [[package]]
 name = "zyl-query"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "zyl-runtime"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "zyl-sdk"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "zyl-sema"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zyl-common",
  "zyl-lexer",
@@ -154,8 +154,8 @@ dependencies = [
 
 [[package]]
 name = "zyl-stdlib"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "zyl-verify"
-version = "0.1.0"
+version = "1.0.0"
