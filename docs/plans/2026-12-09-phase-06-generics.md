@@ -16,7 +16,7 @@ The standard library is the first consumer. Building collections on non-generic 
 
 ### Task 1: Generic items
 
-- [ ] Type parameters on functions, structs, enums and traits; inline bounds and `where` clauses.
+- [x] Type parameters on functions, structs, enums and traits; inline bounds and `where` clauses (enforced at instantiation, `E3013`; non-trait bound `E3014`).
 - [x] Type arguments in type position only; inference from arguments; no turbofish.
 - [x] A type parameter used by no field or signature is an error (`E3011`).
 - [x] Monomorphization at MIR, one instance per argument tuple, deterministic symbol names.
@@ -24,11 +24,11 @@ The standard library is the first consumer. Building collections on non-generic 
 
 ### Task 2: Traits
 
-- [ ] `trait` with required methods, default methods, associated types.
-- [ ] `impl Trait for Type`; coherence: one impl per (trait, type); the orphan rule applies to user traits only.
-- [ ] Supertraits: `trait Ord: Eq`.
-- [ ] Method resolution is by receiver type; no inheritance, no `super`.
-- [ ] A missing required method or an extra method is one error each, naming the requirement set.
+- [ ] `trait` with required methods, default methods, associated types. (Declarations/definitions validated — `E3015`–`E3017`; associated-type *references* (`T::Item` projection) still pending.)
+- [x] `impl Trait for Type`; coherence: one impl per (trait, type) (`E3002`); the orphan rule (`E3001`) — a prelude trait needs a local type, a local trait may target a prelude type.
+- [x] Supertraits: `trait Ord: Eq` (must be implemented too, `E3008`; supertrait methods reachable from defaults).
+- [x] Method resolution is by receiver type; no inheritance, no `super`.
+- [x] A missing required method or an extra method is one error each (`E3003`/`E3004`), naming the trait and method.
 
 ### Task 3: `dyn`
 

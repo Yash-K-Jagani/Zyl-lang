@@ -1,7 +1,7 @@
 # Phase 6 progress
 
 **Started:** 2026-12-09
-**Status:** in progress — generics + monomorphization slice complete locally, gate green; traits next.
+**Status:** in progress — generics, monomorphization and traits slices complete locally, gate green; `dyn` next.
 
 ## Done - generic items (sema)
 
@@ -45,7 +45,52 @@
   `tests/generics/basics.zyl` (structs, enums, methods, nested generic
   arguments, recursion).
 
+## Done - traits + bounds
+
+- `trait` declarations (required/default methods, associated types with
+  optional defaults), `impl Trait for Type`, supertraits (`trait O: E`),
+  generic traits and generic impls. Trait bodies wrap members in
+  `TraitItem` nodes — declaration collection unwraps them.
+- Dispatch is monomorphized: MIR resolves inherent → impl method →
+  trait default (instantiated per impl with `Self` + trait args seeded),
+  so default methods calling `self.required()` land on the impl.
+- Coherence: overlapping impls `E3002`, orphan rule `E3001` (prelude
+  trait + foreign type only; a local trait may target a prelude type —
+  the `Display for Result<T, MyError>` pattern), missing/extra methods
+  `E3003`/`E3004`, signature mismatch `E3005`, ambiguity `E3006`,
+  missing supertrait `E3008`, assoc types `E3015`–`E3017`.
+- Bounds: inline `<T: Ord>` and `where` clauses recorded on functions,
+  ADTs, traits and impls; enforced at generic calls, ADT instantiation
+  and struct literals (`E3013`); bound-provided methods callable on
+  type-parameter receivers. Parametric impls can satisfy bounds when
+  their own impl bounds hold recursively.
+- `Self` as a type in impl signatures resolves to the impl's self type
+  (new `current_self_ty` context); in trait declarations it stays
+  parameter 0. Bare `type Item;` parses in trait bodies only.
+- Fixed latent MIR bug: `&self` methods called on an already-reference
+  receiver (`self` inside a default method) produced `&&T`; the receiver
+  is now passed through. Borrow checker: field moves tracked at the
+  root place so `self.w * self.h` on a by-value receiver checks.
+- Corpus case `e0000-feature-traits` renamed to `e0000-feature-dyn`
+  (traits are enabled now; `dyn` is the remaining `E0000`).
+
+## Tests (traits slice)
+
+- `crates/zyl-sema/tests/check.rs`: dispatch through impls/defaults,
+  `E3002`–`E3008` validation, assoc types, bounds (`E3013`/`E3014`).
+- `tests/generics/traits.zyl` (+`.out`): required/default/overridden
+  methods, supertrait default calling both traits, generic impl,
+  associated type definition — interp and native agree byte-for-byte.
+
+## Known limits
+
+- Associated-type projection (`T::Item`) not yet supported; declarations
+  and impl definitions are validated and stored.
+- Bound dispatch on type parameters is scope-index based; exotic
+  cross-scope generic trait-method calls may be loose in sema (MIR
+  always resolves concretely).
+
 ## Next
 
-Traits: declarations, impls, default methods, bounds, coherence; then
-`dyn` + object safety; then the operator-trait set.
+`dyn` + object safety; then the operator-trait set. Then the phase gate
+fixtures (`stack.zyl`, `shapes.zyl`, `vec2.zyl`, `orphan.zyl`).

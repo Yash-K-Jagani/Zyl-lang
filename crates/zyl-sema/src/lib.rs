@@ -18,6 +18,7 @@ pub mod module;
 pub mod pat;
 pub mod resolve;
 pub mod syntax;
+pub mod traits;
 pub mod ty;
 
 pub use check::{Checked, check_graph, check_retain};

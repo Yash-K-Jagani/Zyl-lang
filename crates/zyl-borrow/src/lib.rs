@@ -224,7 +224,10 @@ impl<'p> FunctionChecker<'p> {
         for place in &moved {
             let ty = self.place_ty(place);
             if !is_copy(&ty) {
-                state.insert(place.clone(), Status::Moved(*span));
+                // Moves are tracked at the root so a partial move of a
+                // non-`Copy` field invalidates the whole value (the
+                // conservative rule this checker uses).
+                state.insert(Place::Local(place.root()), Status::Moved(*span));
             }
         }
         // The destination becomes initialized.
@@ -571,9 +574,9 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
 fn collect_moves(program: &Program, value: &Rvalue, out: &mut Vec<Place>) {
     match value {
         Rvalue::Use(local) => out.push(Place::Local(*local)),
-        Rvalue::Field { place, .. } | Rvalue::Index { place, .. } | Rvalue::Deref(place) => {
-            out.push(place.clone())
-        }
+        Rvalue::Field { place, index } => out.push(Place::Field(Box::new(place.clone()), *index)),
+        Rvalue::Index { place, index } => out.push(Place::Index(Box::new(place.clone()), *index)),
+        Rvalue::Deref(place) => out.push(Place::Deref(Box::new(place.clone()))),
         Rvalue::Call { callee, args, .. } => {
             if let Callee::Fn(index) = callee
                 && let Some(callee_func) = program.functions.get(*index)

@@ -11,11 +11,12 @@ use zyl_parser::{NodeId, NodeKind};
 
 use crate::check::{
     AdtDef, AdtKind, AliasDef, Checker, ConstDef, FnDef, FnSig, ItemDef, PRELUDE, PendingImpl,
+    TraitDef, TraitId,
 };
 use crate::intern::TyId;
 use crate::module::ModuleId;
 use crate::syntax;
-use crate::ty::AdtId;
+use crate::ty::{AdtId, Ty};
 use zyl_common::Span;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,7 +27,7 @@ pub enum Resolved {
     Const(usize),
     Alias(usize),
     Module(ModuleId),
-    Trait,
+    Trait(TraitId),
 }
 
 impl From<ItemDef> for Resolved {
@@ -38,7 +39,7 @@ impl From<ItemDef> for Resolved {
             ItemDef::Const(id) => Resolved::Const(id),
             ItemDef::Alias(id) => Resolved::Alias(id),
             ItemDef::Module(id) => Resolved::Module(id),
-            ItemDef::Trait => Resolved::Trait,
+            ItemDef::Trait(id) => Resolved::Trait(id),
         }
     }
 }
@@ -125,6 +126,8 @@ impl<'g> Checker<'g> {
                             generic_params: item_generic_params.clone(),
                             owner_generic_params: Vec::new(),
                             impl_self_ty: None,
+                            trait_id: None,
+                            bounds: Vec::new(),
                         });
                         self.register_item(module, name, ItemDef::Fn(id), name_span, false);
                     }
@@ -146,6 +149,7 @@ impl<'g> Checker<'g> {
                             fields: Vec::new(),
                             variants: Vec::new(),
                             node: Some(item),
+                            bounds: Vec::new(),
                         });
                         self.register_item(module, name, ItemDef::Adt(id), name_span, false);
                     }
@@ -177,12 +181,7 @@ impl<'g> Checker<'g> {
                 }
             }
             NodeKind::Trait => {
-                if let Some((name, name_span)) =
-                    syntax::item_name(tree, self.source_of(module), item)
-                {
-                    self.feature("traits", name_span);
-                    self.register_item(module, name, ItemDef::Trait, name_span, false);
-                }
+                self.declare_trait(module, item);
             }
             NodeKind::Impl => {
                 self.declare_impl(module, item);
@@ -212,19 +211,14 @@ impl<'g> Checker<'g> {
 
     fn declare_impl(&mut self, module: ModuleId, item: NodeId) {
         let tree = self.tree_of(module);
-        if syntax::has_direct_kw(tree, item, zyl_lexer::Keyword::For) {
-            // `impl Trait for Type`: traits arrive in Phase 6.
-            let span = self
-                .type_children(module, item)
-                .first()
-                .map(|node| tree.span(*node))
-                .unwrap_or_else(|| tree.span(item));
-            self.feature("traits", span);
-            return;
-        }
         let impl_generic_params = self.generic_param_names(module, item);
         let mut methods = Vec::new();
+        let mut assoc: Vec<NodeId> = Vec::new();
         for member in members_after_lbrace(self, module, item) {
+            if tree.kind(member) == NodeKind::TypeAlias {
+                assoc.push(member);
+                continue;
+            }
             if tree.kind(member) != NodeKind::Fn {
                 continue;
             }
@@ -249,6 +243,8 @@ impl<'g> Checker<'g> {
                 generic_params: self.generic_param_names(module, member),
                 owner_generic_params: impl_generic_params.clone(),
                 impl_self_ty: None,
+                trait_id: None,
+                bounds: Vec::new(),
             });
             methods.push(id);
         }
@@ -256,7 +252,114 @@ impl<'g> Checker<'g> {
             module,
             node: item,
             methods,
+            assoc,
         });
+    }
+
+    fn declare_trait(&mut self, module: ModuleId, item: NodeId) {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let Some((name, name_span)) = syntax::item_name(tree, source, item) else {
+            return;
+        };
+        if PRELUDE.contains(&name.as_str()) {
+            self.diag(
+                "E1004",
+                format!("`{name}` is provided by the prelude and cannot be redefined"),
+                name_span,
+            );
+        }
+        let id = TraitId(self.traits.len() as u32);
+        let generic_params = self.generic_param_names(module, item);
+        // Methods see `Self` first, then the trait's parameters.
+        let mut owner_generic_params = vec!["Self".to_string()];
+        owner_generic_params.extend(generic_params.iter().cloned());
+        let self_ty = self.interner.intern(Ty::Param(0));
+        let mut methods: Vec<usize> = Vec::new();
+        let mut assoc_types: Vec<crate::check::AssocTypeDef> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for member in members_after_lbrace(self, module, item) {
+            // Trait bodies wrap each member in a `TraitItem` node.
+            let member = match tree.kind(member) {
+                NodeKind::TraitItem => match syntax::child_nodes(tree, member).first().copied() {
+                    Some(child) => child,
+                    None => continue,
+                },
+                _ => member,
+            };
+            if tree.kind(member) == NodeKind::TypeAlias {
+                let Some((assoc_name, assoc_span)) = syntax::item_name(tree, source, member) else {
+                    continue;
+                };
+                if assoc_types.iter().any(|assoc| assoc.name == assoc_name) {
+                    self.diag(
+                        "E3017",
+                        format!("trait `{name}` declares associated type `{assoc_name}` twice"),
+                        assoc_span,
+                    );
+                    continue;
+                }
+                let has_default = syntax::sig_children(tree, member).iter().any(|element| {
+                    matches!(element, zyl_parser::Element::Token(t) if tree.token(*t).kind == TokenKind::Eq)
+                });
+                assoc_types.push(crate::check::AssocTypeDef {
+                    name: assoc_name,
+                    name_span: assoc_span,
+                    has_default,
+                    default_ty: None,
+                });
+                continue;
+            }
+            if tree.kind(member) != NodeKind::Fn {
+                continue;
+            }
+            let Some((method_name, method_span)) = syntax::item_name(tree, source, member) else {
+                continue;
+            };
+            if seen.contains(&method_name) {
+                self.diag(
+                    "E3012",
+                    format!("trait `{name}` declares `{method_name}` twice"),
+                    method_span,
+                );
+                continue;
+            }
+            seen.push(method_name.clone());
+            let fn_id = self.fns.len();
+            self.fns.push(FnDef {
+                name: method_name,
+                module,
+                node: member,
+                sig: FnSig {
+                    params: Vec::new(),
+                    ret: self.error_ty(),
+                },
+                name_span: method_span,
+                is_method: true,
+                self_adt: None,
+                has_arrow: syntax::has_direct_token(tree, member, TokenKind::Arrow),
+                sig_resolved: false,
+                generic_params: self.generic_param_names(module, member),
+                owner_generic_params: owner_generic_params.clone(),
+                impl_self_ty: Some(self_ty),
+                trait_id: Some(id),
+                bounds: Vec::new(),
+            });
+            methods.push(fn_id);
+        }
+        self.traits.push(TraitDef {
+            name: name.clone(),
+            module,
+            node: item,
+            name_span,
+            prelude: false,
+            generic_params,
+            supertraits: Vec::new(),
+            methods,
+            assoc_types,
+            bounds: Vec::new(),
+        });
+        self.register_item(module, name, ItemDef::Trait(id), name_span, false);
     }
 
     /// Register `name` in `module`, reporting duplicates (`E1005`).
@@ -316,7 +419,7 @@ impl<'g> Checker<'g> {
             ItemDef::Adt(id) => self.adts[id.0 as usize].node,
             ItemDef::Const(id) => Some(self.consts[id].node),
             ItemDef::Alias(id) => Some(self.aliases[id].node),
-            ItemDef::Module(_) | ItemDef::Variant { .. } | ItemDef::Trait => return true,
+            ItemDef::Module(_) | ItemDef::Variant { .. } | ItemDef::Trait(_) => return true,
         };
         let Some(node) = node else { return false };
         syntax::is_pub(self.tree_of(module), node)

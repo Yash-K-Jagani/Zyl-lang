@@ -12,7 +12,11 @@ fn read(path: &Path) -> Vec<u8> {
 /// Generic items are monomorphized; both engines must agree byte-for-byte.
 #[test]
 fn generics_agree_across_engines() {
-    let name = "basics";
+    assert_agrees("basics");
+    assert_agrees("traits");
+}
+
+fn assert_agrees(name: &str) {
     let program = generics_dir().join(format!("{name}.zyl"));
     let expected = read(&generics_dir().join(format!("{name}.out")));
 

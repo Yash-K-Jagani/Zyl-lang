@@ -1,0 +1,75 @@
+trait Area {
+    fn area(self) -> float;
+    fn is_empty(self) -> bool { self.area() == 0.0 }
+}
+
+trait Eq2 {
+    fn eq2(&self, other: &Self) -> bool;
+}
+
+trait Ord2: Eq2 {
+    fn lt2(&self, other: &Self) -> bool;
+    fn le2(&self, other: &Self) -> bool { self.eq2(other) || self.lt2(other) }
+}
+
+trait Tag {
+    fn tag(&self) -> int;
+}
+
+trait Container {
+    type Item;
+    fn first(&self) -> int;
+}
+
+struct Rect { w: float, h: float }
+struct Empty { }
+struct Vec2 { x: int, y: int }
+struct Wrap<T> { v: T }
+
+impl Area for Rect {
+    fn area(self) -> float { self.w * self.h }
+}
+
+impl Area for Empty {
+    fn area(self) -> float { 0.0 }
+    fn is_empty(self) -> bool { false }
+}
+
+impl Eq2 for Vec2 {
+    fn eq2(&self, other: &Self) -> bool { self.x == other.x && self.y == other.y }
+}
+
+impl Ord2 for Vec2 {
+    fn lt2(&self, other: &Self) -> bool {
+        self.x < other.x || (self.x == other.x && self.y < other.y)
+    }
+}
+
+impl<T> Tag for Wrap<T> {
+    fn tag(&self) -> int { 7 }
+}
+
+impl Container for Wrap<int> {
+    type Item = int;
+    fn first(&self) -> int { self.v }
+}
+
+fn main() -> () {
+    let r = Rect { w: 2.0, h: 3.0 };
+    print(r.area());
+    print(r.is_empty());
+
+    let e = Empty { };
+    print(e.is_empty());
+
+    let a = Vec2 { x: 1, y: 2 };
+    let b = Vec2 { x: 1, y: 3 };
+    print(a.lt2(&b));
+    print(a.le2(&b));
+    print(a.le2(&a));
+    print(a.eq2(&a));
+
+    let w = Wrap { v: 41 };
+    print(w.tag());
+    print(w.first());
+}

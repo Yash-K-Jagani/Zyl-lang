@@ -133,15 +133,30 @@ in the token stream, so the tree remains lossless and `zyl fmt` can still run.
 | `E2015` | Unsized `[T]` used anywhere but behind a reference. |
 | `E2016` | `main` does not return `()` or `Result<(), E>`. |
 | `E2017` | `break`/`continue` outside a loop, or `break <value>` outside `loop`. |
-| `E2019` | No inherent method with that name on the receiver type. |
+| `E2019` | No inherent or trait method with that name on the receiver type. |
 | `E2021` | Type cannot be indexed (including `str`, per R10). |
 
 ### Trait and generic codes (E3xxx)
 
 | Code | Cause |
 |---|---|
+| `E3001` | Orphan implementation: neither the trait nor the self type is defined in this crate. |
+| `E3002` | Conflicting implementations of one trait for one type (both impl spans shown). |
+| `E3003` | A required trait method is not implemented. |
+| `E3004` | A method is implemented that the trait does not declare. |
+| `E3005` | An impl method's signature disagrees with the trait's declaration. |
+| `E3006` | A method name is provided by more than one implemented trait for the receiver. |
+| `E3007` | `impl` was followed by something that is not a trait. |
+| `E3008` | A blanket impl (`impl<T> Trait for T`), or a trait implemented without its supertrait. |
+| `E3009` | A supertrait name does not resolve to a trait. |
 | `E3010` | Monomorphization exceeded the instance cap (100k per crate); a recursive instantiation grows the type each cycle. The message names the function and its type arguments; compilation stops instead of hanging. |
 | `E3011` | A declared type parameter is used by no field or signature. |
+| `E3012` | A trait declares the same method twice. |
+| `E3013` | A type argument does not satisfy a declared bound. |
+| `E3014` | A bound names something that is not a trait. |
+| `E3015` | A required associated type is not defined by the impl. |
+| `E3016` | An associated type is defined that no trait declares (or it sits in an inherent impl). |
+| `E3017` | An associated type is declared or defined twice. |
 
 ### Ownership codes (E4xxx)
 

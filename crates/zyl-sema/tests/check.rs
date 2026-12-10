@@ -231,6 +231,110 @@ fn use_it() -> int {
 }
 
 #[test]
+fn traits_dispatch_through_impls_and_defaults() {
+    let source = "\
+trait Area {
+    fn area(self) -> float;
+    fn is_empty(self) -> bool { self.area() == 0.0 }
+}
+struct Rect { w: float, h: float }
+impl Area for Rect {
+    fn area(self) -> float { self.w * self.h }
+}
+fn use_it() -> bool {
+    let r = Rect { w: 2.0, h: 3.0 };
+    r.is_empty()
+}
+";
+    assert!(error_codes(source).is_empty(), "{:?}", diagnostics(source));
+}
+
+#[test]
+fn trait_impl_validation_errors() {
+    // Missing required method.
+    assert_codes(
+        "trait A { fn f(self) -> int; } struct S { } impl A for S { }",
+        &["E3003"],
+    );
+    // Method the trait does not declare.
+    assert_codes(
+        "trait A { fn f(self) -> int; } struct S { } impl A for S { fn f(self) -> int { 1 } fn g(self) -> int { 2 } }",
+        &["E3004"],
+    );
+    // Conflicting impls for the same type.
+    assert_codes(
+        "trait A { fn f(self) -> int; } struct S { } impl A for S { fn f(self) -> int { 1 } } impl A for S { fn f(self) -> int { 2 } }",
+        &["E3002"],
+    );
+    // Signature disagreement.
+    assert_codes(
+        "trait A { fn f(self) -> int; } struct S { } impl A for S { fn f(self) -> bool { true } }",
+        &["E3005"],
+    );
+    // Supertrait not implemented.
+    assert_codes(
+        "trait E { fn e(self) -> bool; } trait O: E { fn o(self) -> bool; } struct S { } impl O for S { fn o(self) -> bool { true } }",
+        &["E3008"],
+    );
+    // Missing required associated type.
+    assert_codes(
+        "trait A { type Item; fn f(self) -> int; } struct S { } impl A for S { fn f(self) -> int { 1 } }",
+        &["E3015"],
+    );
+    // Associated type the trait does not declare.
+    assert_codes(
+        "trait A { fn f(self) -> int; } struct S { } impl A for S { type Item = int; fn f(self) -> int { 1 } }",
+        &["E3016"],
+    );
+    // A defaulted associated type may be omitted.
+    assert!(
+        error_codes(
+            "trait A { type Item = int; fn f(self) -> int; } struct S { } impl A for S { fn f(self) -> int { 1 } }"
+        )
+        .is_empty(),
+        "{:?}",
+        diagnostics(
+            "trait A { type Item = int; fn f(self) -> int; } struct S { } impl A for S { fn f(self) -> int { 1 } }"
+        )
+    );
+}
+
+#[test]
+fn generic_bounds_are_enforced() {
+    let prelude = "\
+trait Area { fn area(self) -> float; }
+struct Rect { w: float, h: float }
+impl Area for Rect { fn area(self) -> float { self.w * self.h } }
+struct Rock { }
+";
+    // Satisfied bound (inline and `where` forms).
+    let ok = format!(
+        "{prelude}fn total<T: Area>(x: T) -> float {{ x.area() }}\nfn use_it() -> float {{ total(Rect {{ w: 1.0, h: 2.0 }}) }}\n"
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", diagnostics(&ok));
+    let ok_where = format!(
+        "{prelude}fn total<T>(x: T) -> float where T: Area {{ x.area() }}\nfn use_it() -> float {{ total(Rect {{ w: 1.0, h: 2.0 }}) }}\n"
+    );
+    assert!(
+        error_codes(&ok_where).is_empty(),
+        "{:?}",
+        diagnostics(&ok_where)
+    );
+    // Violated bound at the call site.
+    let bad = format!(
+        "{prelude}fn total<T: Area>(x: T) -> float {{ x.area() }}\nfn use_it() -> float {{ total(Rock {{ }}) }}\n"
+    );
+    assert_codes(&bad, &["E3013"]);
+    // Bound on an ADT's parameter, violated by a literal.
+    let bad_adt = format!(
+        "{prelude}struct Box2<T: Area> {{ v: T }}\nfn use_it() -> float {{ let b = Box2 {{ v: Rock {{ }} }}; 0.0 }}\n"
+    );
+    assert_codes(&bad_adt, &["E3013"]);
+    // A bound naming a non-trait.
+    assert_codes("fn f<T: Nope>(x: T) -> int { 0 }", &["E3014"]);
+}
+
+#[test]
 fn unused_type_parameters_are_e3011() {
     assert_codes("fn f<T>() -> int { 0 }", &["E3011"]);
     assert_codes("struct S<T> { x: int }", &["E3011"]);

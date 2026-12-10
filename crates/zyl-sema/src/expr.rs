@@ -5,7 +5,7 @@ use zyl_common::{Diagnostic, Span};
 use zyl_lexer::{Keyword, TokenKind};
 use zyl_parser::{Element, NodeId, NodeKind};
 
-use crate::check::{Checker, Env, LoopFrame, ParamKind};
+use crate::check::{Checker, Env, LoopFrame, MethodLookup, ParamKind};
 use crate::intern::TyId;
 use crate::module::ModuleId;
 use crate::pat::ArmInfo;
@@ -35,7 +35,7 @@ impl<'g> Checker<'g> {
         }
         // Functions and methods.
         for index in 0..self.fns.len() {
-            let (module, node, ret, self_adt, params) = {
+            let (module, node, ret, self_adt, params, impl_self_ty) = {
                 let def = &self.fns[index];
                 (
                     def.module,
@@ -43,6 +43,7 @@ impl<'g> Checker<'g> {
                     def.sig.ret,
                     def.self_adt,
                     def.sig.params.clone(),
+                    def.impl_self_ty,
                 )
             };
             self.current_module = module;
@@ -51,6 +52,8 @@ impl<'g> Checker<'g> {
             else {
                 continue;
             };
+            self.current_fn = Some(index);
+            self.current_self_ty = impl_self_ty;
             let mut env = Env::new(ret, self_adt);
             for param in &params {
                 if param.name.is_empty() || param.name == "_" {
@@ -64,6 +67,8 @@ impl<'g> Checker<'g> {
             self.check_block(module, block, &mut env, Some(ret));
             self.type_param_scope = saved_scope;
         }
+        self.current_fn = None;
+        self.current_self_ty = None;
         self.current_module = self.graph.root;
     }
 
@@ -1145,6 +1150,7 @@ impl<'g> Checker<'g> {
                 self.expect_ty(tree.span(*arg), *arg_ty, expected_ty);
             }
         }
+        self.check_call_bounds(fn_id, &subs, tree.span(node));
         self.substitute(sig.ret, &subs)
     }
 
@@ -1234,33 +1240,61 @@ impl<'g> Checker<'g> {
                 return self.interner.int_ty();
             }
         }
-        let adt = match self.interner.get(recv_ty).clone() {
-            Ty::Adt(id, _) => Some(id),
-            Ty::Ref { inner, .. } => match self.interner.get(inner).clone() {
-                Ty::Adt(id, _) => Some(id),
-                _ => None,
-            },
-            _ => None,
+        // `Self` receiver inside a trait default method: dispatch through
+        // the trait's own (or an inherited) declaration. The receiver may
+        // be `&Self`, hence the peel.
+        let bare_recv = match self.interner.get(recv_ty).clone() {
+            Ty::Ref { inner, .. } => inner,
+            _ => recv_ty,
         };
-        if let Some(adt) = adt {
-            if let Some(methods) = self.inherent_methods.get(&adt).cloned() {
-                for fn_id in methods {
-                    if self.fns[fn_id].name == field_name {
-                        return self.call_fn(module, node, fn_id, args, env, true, Some(recv_ty));
-                    }
+        if matches!(self.interner.get(bare_recv), Ty::Param(0))
+            && let Some(current) = self.current_fn
+            && let Some(trait_id) = self.fns[current].trait_id
+            && let Some(fn_id) = self.trait_method_in_chain(trait_id, &field_name)
+        {
+            return self.call_fn(module, node, fn_id, args, env, true, Some(recv_ty));
+        }
+        // A type-parameter receiver whose bound provides the method
+        // (`fn total<T: Area>(x: T) { x.area() }`): dispatch through the
+        // bounding trait's declaration; MIR resolves the concrete impl.
+        if let Ty::Param(index) = self.interner.get(bare_recv).clone()
+            && let Some(current) = self.current_fn
+        {
+            let mut candidates = self.fns[current].bounds.clone();
+            if let Some(owner_trait) = self.fns[current].trait_id {
+                candidates.extend(self.traits[owner_trait.0 as usize].bounds.iter().cloned());
+            }
+            for bound in &candidates {
+                if bound.param == index
+                    && let Some(fn_id) = self.trait_method_in_chain(bound.trait_id, &field_name)
+                {
+                    return self.call_fn(module, node, fn_id, args, env, true, Some(recv_ty));
                 }
             }
-            let ty_name = self.ty_name(recv_ty);
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "E2019",
-                    format!("no method `{field_name}` on `{ty_name}`"),
-                    field_span,
-                )
-                .with_primary_label("unknown method"),
-            );
-            self.infer_args_discarded(module, args, env);
-            return self.error_ty();
+        }
+        match self.lookup_method(recv_ty, &field_name) {
+            MethodLookup::Found { fn_id, .. } => {
+                return self.call_fn(module, node, fn_id, args, env, true, Some(recv_ty));
+            }
+            MethodLookup::Ambiguous(traits) => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E3006",
+                        format!(
+                            "method `{field_name}` is provided by multiple traits ({})",
+                            traits.join(", ")
+                        ),
+                        field_span,
+                    )
+                    .with_primary_label("ambiguous method")
+                    .with_help(
+                        "add an inherent method on the receiver type, or call through a trait-qualified path",
+                    ),
+                );
+                self.infer_args_discarded(module, args, env);
+                return self.error_ty();
+            }
+            MethodLookup::Missing => {}
         }
         if self.is_error_ty(recv_ty) {
             self.infer_args_discarded(module, args, env);
@@ -1612,6 +1646,10 @@ impl<'g> Checker<'g> {
                     .unwrap_or_else(|| self.error_ty())
             })
             .collect();
+        let adt_bounds = self.adts[adt.0 as usize].bounds.clone();
+        if !adt_bounds.is_empty() {
+            self.enforce_bounds(&adt_bounds, &subs, tree.span(node));
+        }
         let whole = self.interner.intern(Ty::Adt(adt, whole_args));
         if let Some((spread_node, spread_ty)) = spread_check {
             self.expect_ty(tree.span(spread_node), spread_ty, whole);

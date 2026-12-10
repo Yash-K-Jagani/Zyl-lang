@@ -1,0 +1,7 @@
+error[E0000]: `dyn` is not enabled in this build
+  --> input.zyl:5:14
+  |
+5 | fn shout(s: &dyn Speaker) -> int { 0 }
+  |              ^^^^^^^^^^^ arrives in a later phase
+  |
+  = help: this feature arrives in a later phase

@@ -448,6 +448,176 @@ impl<'g> Lowerer<'g> {
         Some((slot, ret_ty))
     }
 
+    /// Strict structural match of a type template against a concrete type,
+    /// binding `MirTy::Param` indices. Unlike [`unify_mir`], a mismatch in
+    /// a concrete position fails, so impl self-types only match the types
+    /// they were written for.
+    fn mir_match(
+        &self,
+        formal: &MirTy,
+        actual: &MirTy,
+        bindings: &mut HashMap<u32, MirTy>,
+    ) -> bool {
+        match (formal, actual) {
+            (MirTy::Param(index), _) => {
+                if actual.is_error() {
+                    return false;
+                }
+                match bindings.get(index) {
+                    Some(existing) => existing == actual,
+                    None => {
+                        bindings.insert(*index, actual.clone());
+                        true
+                    }
+                }
+            }
+            (MirTy::Tuple(formals), MirTy::Tuple(actuals)) => {
+                formals.len() == actuals.len()
+                    && formals
+                        .iter()
+                        .zip(actuals.iter())
+                        .all(|(f, a)| self.mir_match(f, a, bindings))
+            }
+            (MirTy::Array(f, fcount), MirTy::Array(a, acount)) if fcount == acount => {
+                self.mir_match(f, a, bindings)
+            }
+            (MirTy::Slice(f), MirTy::Slice(a)) => self.mir_match(f, a, bindings),
+            (MirTy::Ref { inner: f, .. }, MirTy::Ref { inner: a, .. })
+            | (MirTy::RawPtr { inner: f, .. }, MirTy::RawPtr { inner: a, .. }) => {
+                self.mir_match(f, a, bindings)
+            }
+            (
+                MirTy::Adt {
+                    id: f_id,
+                    args: f_args,
+                    ..
+                },
+                MirTy::Adt {
+                    id: a_id,
+                    args: a_args,
+                    ..
+                },
+            ) => {
+                f_id == a_id
+                    && f_args.len() == a_args.len()
+                    && f_args
+                        .iter()
+                        .zip(a_args.iter())
+                        .all(|(f, a)| self.mir_match(f, a, bindings))
+            }
+            (MirTy::Fn(f_params, f_ret), MirTy::Fn(a_params, a_ret)) => {
+                f_params.len() == a_params.len()
+                    && f_params
+                        .iter()
+                        .zip(a_params.iter())
+                        .all(|(f, a)| self.mir_match(f, a, bindings))
+                    && self.mir_match(f_ret, a_ret, bindings)
+            }
+            (formal, actual) => formal == actual,
+        }
+    }
+
+    /// Bindings of an impl's own parameters against a concrete receiver;
+    /// `None` when the impl does not cover this receiver.
+    fn impl_bindings(&self, imp: &zyl_sema::check::TraitImpl, recv: &MirTy) -> Option<Vec<MirTy>> {
+        let template = self.mir_ty_template(imp.self_ty);
+        let mut bindings: HashMap<u32, MirTy> = HashMap::new();
+        if !self.mir_match(&template, recv.deref_ref(), &mut bindings) {
+            return None;
+        }
+        let mut subst = Vec::with_capacity(imp.generic_params.len());
+        for index in 0..imp.generic_params.len() {
+            subst.push(bindings.get(&(index as u32))?.clone());
+        }
+        Some(subst)
+    }
+
+    /// Resolve a method call in MIR: inherent methods first, then trait
+    /// impls for the receiver type (the impl's own method, or the trait's
+    /// default when the impl does not override it).
+    /// Returns `(fn_id, trait_impl_index)`; the index is `None` for
+    /// inherent methods.
+    fn resolve_call_method(
+        &mut self,
+        recv_ty: &MirTy,
+        name: &str,
+    ) -> Option<(usize, Option<usize>)> {
+        let (adt, _) = recv_ty.deref_ref().adt()?;
+        if let Some(methods) = self.checker.inherent_methods.get(&adt).cloned() {
+            for fn_id in methods {
+                if self.checker.fns[fn_id].name == name {
+                    return Some((fn_id, None));
+                }
+            }
+        }
+        for index in 0..self.checker.trait_impls.len() {
+            let imp = self.checker.trait_impls[index].clone();
+            if self.impl_bindings(&imp, recv_ty).is_none() {
+                continue;
+            }
+            if let Some(fn_id) = imp.methods.get(name).copied() {
+                return Some((fn_id, Some(index)));
+            }
+            if let Some(fn_id) = self.checker.trait_method_named(imp.trait_id, name)
+                && self.checker.trait_method_has_default(fn_id)
+            {
+                return Some((fn_id, Some(index)));
+            }
+        }
+        None
+    }
+
+    /// Instantiate a trait default method for one impl: `Self` is the
+    /// receiver type, the trait's parameters come from the impl's trait
+    /// arguments (substituted with the impl's own bindings), and any
+    /// method-local parameters unify against the actual arguments.
+    fn instantiate_default_method(
+        &mut self,
+        fn_id: usize,
+        trait_impl: usize,
+        recv_actual: &MirTy,
+        sig: &zyl_sema::check::FnSig,
+        arg_tys: &[MirTy],
+    ) -> Option<(usize, MirTy)> {
+        let imp = self.checker.trait_impls[trait_impl].clone();
+        let impl_subst = self.impl_bindings(&imp, recv_actual)?;
+        let mut bindings: HashMap<u32, MirTy> = HashMap::new();
+        bindings.insert(0, recv_actual.clone());
+        for (index, arg) in imp.trait_args.iter().enumerate() {
+            let converted = self.mir_ty_template(*arg).substitute(&impl_subst);
+            bindings.insert(index as u32 + 1, converted);
+        }
+        // The receiver itself, then the ordinary arguments.
+        if let Some(self_param) = sig.params.first() {
+            let formal = self.mir_ty_template(self_param.ty).deref_ref().clone();
+            unify_mir(&formal, recv_actual.deref_ref(), &mut bindings);
+        }
+        let normal: Vec<MirTy> = sig
+            .params
+            .iter()
+            .filter(|param| param.kind == zyl_sema::check::ParamKind::Normal)
+            .map(|param| self.mir_ty_template(param.ty))
+            .collect();
+        if normal.len() != arg_tys.len() {
+            return None;
+        }
+        for (formal, actual) in normal.iter().zip(arg_tys.iter()) {
+            unify_mir(formal, actual, &mut bindings);
+        }
+        let count = self.checker.fn_scope_names(fn_id).len();
+        let subst: Vec<MirTy> = (0..count)
+            .map(|index| {
+                bindings
+                    .get(&(index as u32))
+                    .cloned()
+                    .unwrap_or(MirTy::Error)
+            })
+            .collect();
+        let ret_ty = self.mir_ty_template(sig.ret).substitute(&subst);
+        let slot = self.instance_for(fn_id, subst);
+        Some((slot, ret_ty))
+    }
+
     fn convert_adts(&mut self) -> Vec<AdtDef> {
         let mut out = Vec::new();
         for (index, def) in self.checker.adts.clone().iter().enumerate() {
@@ -2664,13 +2834,10 @@ impl<'g> Lowerer<'g> {
             }
             return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
         };
-        let method_id = self.checker.inherent_methods.get(&adt).and_then(|methods| {
-            methods
-                .iter()
-                .copied()
-                .find(|id| self.checker.fns[*id].name == field_name)
-        });
-        let Some(method_id) = method_id else {
+        let _ = adt;
+        let recv_deref = recv_ty.deref_ref().clone();
+        let Some((method_id, trait_impl)) = self.resolve_call_method(&recv_deref, &field_name)
+        else {
             for arg in args {
                 self.lower_expr(module, builder, *arg, None);
             }
@@ -2689,11 +2856,19 @@ impl<'g> Lowerer<'g> {
                 match self.lower_place(module, builder, recv_node) {
                     Some(place) => {
                         let inner = self.place_ty(builder, &place);
-                        let ty = MirTy::Ref {
-                            mutable,
-                            inner: Box::new(inner),
-                        };
-                        builder.assign_new(ty, Rvalue::Ref { place, mutable }, span)
+                        if matches!(inner, MirTy::Ref { .. }) {
+                            // The receiver is already a reference (`self`
+                            // inside a `&self` method): pass it through
+                            // instead of borrowing it again (`&&T`).
+                            let _ = place;
+                            self.lower_expr(module, builder, recv_node, None)
+                        } else {
+                            let ty = MirTy::Ref {
+                                mutable,
+                                inner: Box::new(inner),
+                            };
+                            builder.assign_new(ty, Rvalue::Ref { place, mutable }, span)
+                        }
                     }
                     None => self.lower_expr(module, builder, recv_node, None),
                 }
@@ -2710,7 +2885,32 @@ impl<'g> Lowerer<'g> {
         let mut arg_locals = vec![recv_local];
         arg_locals.extend(lower_arg_locals(self, module, builder, args, &param_tys));
         let mut ret_ty = self.mir_ty_clone(sig.ret);
-        let method_slot = if self.checker.fn_is_generic(method_id) {
+        let is_default = trait_impl
+            .map(|index| {
+                !self.checker.trait_impls[index]
+                    .methods
+                    .contains_key(&field_name)
+            })
+            .unwrap_or(false);
+        let method_slot = if is_default {
+            let arg_tys: Vec<MirTy> = arg_locals
+                .iter()
+                .skip(1)
+                .map(|local| builder.local_ty(*local))
+                .collect();
+            let recv_actual = builder.local_ty(recv_local).deref_ref().clone();
+            self.instantiate_default_method(
+                method_id,
+                trait_impl.unwrap(),
+                &recv_actual,
+                &sig,
+                &arg_tys,
+            )
+            .map(|(slot, instantiated)| {
+                ret_ty = instantiated;
+                slot
+            })
+        } else if self.checker.fn_is_generic(method_id) {
             let mut arg_tys: Vec<MirTy> = Vec::new();
             for local in arg_locals.iter().skip(1) {
                 arg_tys.push(builder.local_ty(*local));

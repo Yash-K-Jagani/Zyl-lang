@@ -14,25 +14,98 @@ use crate::syntax;
 use crate::ty::{AdtId, Ty};
 
 /// Development-only code for features that arrive in a later phase
-/// (traits, user generics, `dyn`). Not part of the released code space.
+/// (`dyn`). Not part of the released code space.
 pub const E_FEATURE: &str = "E0000";
 
 pub const PRELUDE: [&str; 5] = ["Option", "Result", "Vec", "Map", "Range"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct TraitId(pub u32);
+
+/// One declared bound (`T: Ord`, from an inline bound or a `where`
+/// predicate). `param` indexes the declaring item's type-parameter scope.
+#[derive(Clone, Debug)]
+pub struct GenericBound {
+    pub param: u32,
+    pub trait_id: TraitId,
+    pub trait_args: Vec<TyId>,
+    pub span: Span,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ItemDef {
     Fn(usize),
     Adt(AdtId),
-    Variant {
-        adt: AdtId,
-        index: usize,
-    },
+    Variant { adt: AdtId, index: usize },
     Const(usize),
     Alias(usize),
     Module(ModuleId),
-    /// A trait declaration (registered so paths report the feature, not
-    /// "unknown name").
-    Trait,
+    Trait(TraitId),
+}
+
+#[derive(Clone, Debug)]
+pub struct AssocTypeDef {
+    pub name: String,
+    pub name_span: Span,
+    /// The declaration carried a default (`type Item = int;`).
+    pub has_default: bool,
+    /// The resolved default type, when one was written. Indices follow the
+    /// trait scope (`Self` is 0, then the trait's parameters).
+    pub default_ty: Option<TyId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitDef {
+    pub name: String,
+    pub module: ModuleId,
+    pub node: zyl_parser::NodeId,
+    pub name_span: Span,
+    /// Whether this trait comes from the prelude/stdlib rather than the
+    /// current crate. Only affects the orphan rule (`E3001`).
+    pub prelude: bool,
+    /// The trait's own type parameters (`Self` is the implicit parameter 0
+    /// of its methods, not one of these).
+    pub generic_params: Vec<String>,
+    pub supertraits: Vec<TraitId>,
+    /// Declared methods in declaration order, as indices into `Checker::fns`.
+    pub methods: Vec<usize>,
+    /// Associated types in declaration order.
+    pub assoc_types: Vec<AssocTypeDef>,
+    /// Bounds on this trait's own parameters (`trait Foo<T: Bar>`), with
+    /// indices in the trait scope (`Self` is 0).
+    pub bounds: Vec<GenericBound>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitImpl {
+    pub trait_id: TraitId,
+    /// Trait arguments as written on the impl (empty for a non-generic trait).
+    pub trait_args: Vec<TyId>,
+    /// Self type template; may mention the impl's own parameters.
+    pub self_ty: TyId,
+    /// The impl's own type-parameter names.
+    pub generic_params: Vec<String>,
+    pub module: ModuleId,
+    pub name_span: Span,
+    /// Trait method name → impl method (index into `Checker::fns`).
+    pub methods: HashMap<String, usize>,
+    /// Associated type name → type as written in the impl (impl scope).
+    pub assoc_types: HashMap<String, TyId>,
+    /// Bounds on the impl's own parameters, indices in the impl scope.
+    pub bounds: Vec<GenericBound>,
+}
+
+/// What a method call resolves to. `trait_impl` is the matching impl when
+/// the method is dispatched through a trait.
+#[derive(Clone, Debug)]
+pub enum MethodLookup {
+    Found {
+        fn_id: usize,
+        trait_impl: Option<usize>,
+    },
+    /// Two or more traits provide the name for this receiver.
+    Ambiguous(Vec<String>),
+    Missing,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -78,6 +151,8 @@ pub struct AdtDef {
     pub variants: Vec<VariantDef>,
     /// The declaration node, for signature resolution.
     pub node: Option<NodeId>,
+    /// Bounds on this type's parameters, indices in its own scope.
+    pub bounds: Vec<GenericBound>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,8 +194,16 @@ pub struct FnDef {
     /// belongs to (for methods, the ADT's parameters).
     pub owner_generic_params: Vec<String>,
     /// The `Self` type of the enclosing impl, resolved in the impl's
-    /// parameter scope (e.g. `Box<$0>` for `impl<T> Box<T>`).
+    /// parameter scope (e.g. `Box<$0>` for `impl<T> Box<T>`). Trait method
+    /// declarations use `$0` for `Self`.
     pub impl_self_ty: Option<TyId>,
+    /// The declaring trait, for methods declared by `trait` or supplied by
+    /// `impl Trait for Type`.
+    pub trait_id: Option<TraitId>,
+    /// Bounds declared on this function's own parameters and (for methods,
+    /// copied at impl resolution) on the enclosing impl's parameters.
+    /// Indices are in this function's scope (owner parameters first).
+    pub bounds: Vec<GenericBound>,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +231,8 @@ pub struct PendingImpl {
     pub module: ModuleId,
     pub node: NodeId,
     pub methods: Vec<usize>,
+    /// `type` definitions in the impl body (associated types).
+    pub assoc: Vec<NodeId>,
 }
 
 /// The checker state shared by every pass.
@@ -163,8 +248,17 @@ pub struct Checker<'g> {
     pub fns: Vec<FnDef>,
     pub consts: Vec<ConstDef>,
     pub aliases: Vec<AliasDef>,
+    pub traits: Vec<TraitDef>,
+    pub trait_impls: Vec<TraitImpl>,
     pub inherent_methods: HashMap<AdtId, Vec<usize>>,
     pub pending_impls: Vec<PendingImpl>,
+    /// The function whose body is being checked, for `Self`-receiver
+    /// dispatch inside trait default methods.
+    pub current_fn: Option<usize>,
+    /// The enclosing impl's self type while resolving a method signature
+    /// or body, so a bare `Self` in type position resolves to it (in trait
+    /// declarations `Self` is simply parameter 0 of the scope).
+    pub current_self_ty: Option<TyId>,
     pub prelude: HashMap<String, AdtId>,
     pub diagnostics: Vec<Diagnostic>,
     /// Unknown (module, name) pairs already reported, for one-error-per-cause.
@@ -191,8 +285,12 @@ impl<'g> Checker<'g> {
             fns: Vec::new(),
             consts: Vec::new(),
             aliases: Vec::new(),
+            traits: Vec::new(),
+            trait_impls: Vec::new(),
             inherent_methods: HashMap::new(),
             pending_impls: Vec::new(),
+            current_fn: None,
+            current_self_ty: None,
             prelude: HashMap::new(),
             diagnostics: Vec::new(),
             reported_unknown: HashSet::new(),
@@ -451,6 +549,7 @@ impl<'g> Checker<'g> {
                 fields: Vec::new(),
                 variants,
                 node: None,
+                bounds: Vec::new(),
             });
             self.prelude.insert(name.to_string(), id);
         }
@@ -574,6 +673,102 @@ impl<'g> Checker<'g> {
         names
     }
 
+    /// Extract and resolve the bounds declared on `item` (`<T: Ord>` inline
+    /// bounds and `where T: Ord` predicates). `scope` names the item's
+    /// type parameters in index order; the caller must have it installed
+    /// as `type_param_scope` so bound trait arguments resolve correctly.
+    /// A bound naming a non-trait is `E3014`.
+    pub fn extract_bounds(
+        &mut self,
+        module: ModuleId,
+        item: NodeId,
+        scope: &[String],
+    ) -> Vec<GenericBound> {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let mut pairs: Vec<(String, NodeId)> = Vec::new();
+        for list in syntax::child_nodes_of_kind(tree, item, NodeKind::GenericParams) {
+            for param in syntax::child_nodes_of_kind(tree, list, NodeKind::GenericParam) {
+                let mut name: Option<String> = None;
+                for element in syntax::sig_children(tree, param) {
+                    if let Element::Token(t) = element
+                        && tree.token(t).kind == TokenKind::Ident
+                    {
+                        name = Some(tree.token(t).text(source).to_string());
+                        break;
+                    }
+                }
+                let Some(name) = name else { continue };
+                for bound in syntax::child_nodes_of_kind(tree, param, NodeKind::Bound) {
+                    pairs.push((name.clone(), bound));
+                }
+            }
+        }
+        for clause in syntax::child_nodes_of_kind(tree, item, NodeKind::WhereClause) {
+            for predicate in syntax::child_nodes_of_kind(tree, clause, NodeKind::WherePredicate) {
+                let children = syntax::child_nodes(tree, predicate);
+                let Some(lhs) = children.first().copied() else {
+                    continue;
+                };
+                if tree.kind(lhs) != NodeKind::PathType {
+                    continue;
+                }
+                let segments = syntax::path_segments(tree, source, lhs);
+                if segments.len() != 1 {
+                    continue;
+                }
+                for bound in syntax::child_nodes_of_kind(tree, predicate, NodeKind::Bound) {
+                    pairs.push((segments[0].0.clone(), bound));
+                }
+            }
+        }
+        let mut bounds = Vec::new();
+        for (param_name, bound_node) in pairs {
+            let Some(param) = scope.iter().position(|name| name == &param_name) else {
+                continue;
+            };
+            let Some(path_node) = syntax::child_nodes(tree, bound_node).first().copied() else {
+                continue;
+            };
+            let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, path_node)
+                .into_iter()
+                .map(|(text, span, _)| (text, span))
+                .collect();
+            let trait_id = match self.resolve_path(module, &segments, false) {
+                Some(crate::resolve::Resolved::Trait(id)) => id,
+                _ => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E3014",
+                            format!(
+                                "expected a trait in the bound on `{param_name}`, found `{}`",
+                                segments.first().map(|s| s.0.as_str()).unwrap_or("?")
+                            ),
+                            tree.span(path_node),
+                        )
+                        .with_primary_label("not a trait"),
+                    );
+                    continue;
+                }
+            };
+            let mut trait_args = Vec::new();
+            if let Some(args_node) =
+                syntax::first_child_of_kind(tree, path_node, NodeKind::GenericArgs)
+            {
+                for child in syntax::child_nodes(tree, args_node) {
+                    trait_args.push(self.resolve_ty(module, child, false));
+                }
+            }
+            bounds.push(GenericBound {
+                param: param as u32,
+                trait_id,
+                trait_args,
+                span: tree.span(path_node),
+            });
+        }
+        bounds
+    }
+
     /// Direct type-node children of an item node (signature positions are
     /// filtered by the caller).
     pub fn type_children(&self, module: ModuleId, item: NodeId) -> Vec<NodeId> {
@@ -590,6 +785,15 @@ impl<'g> Checker<'g> {
         let pending: Vec<PendingImpl> = std::mem::take(&mut self.pending_impls);
         for pending_impl in &pending {
             self.current_module = pending_impl.module;
+            if syntax::has_direct_kw(
+                self.tree_of(pending_impl.module),
+                pending_impl.node,
+                zyl_lexer::Keyword::For,
+            ) {
+                self.resolve_trait_impl(pending_impl);
+                self.pending_impls.push(pending_impl.clone());
+                continue;
+            }
             let ty = self.self_type_of_impl(pending_impl.module, pending_impl.node);
             if let Ty::Adt(adt, _) = self.interner.get(ty).clone() {
                 for fn_id in &pending_impl.methods {
@@ -600,12 +804,212 @@ impl<'g> Checker<'g> {
             for fn_id in &pending_impl.methods {
                 self.fns[*fn_id].impl_self_ty = Some(ty);
             }
+            // Bounds on the impl's parameters (`impl<T: Ord> Box<T>`) apply
+            // to every method: copy them onto the methods (indices already
+            // match the methods' owner scope).
+            {
+                let impl_params = self.generic_param_names(pending_impl.module, pending_impl.node);
+                let saved_scope =
+                    std::mem::replace(&mut self.type_param_scope, impl_params.clone());
+                let impl_bounds =
+                    self.extract_bounds(pending_impl.module, pending_impl.node, &impl_params);
+                self.type_param_scope = saved_scope;
+                if !impl_bounds.is_empty() {
+                    for fn_id in &pending_impl.methods {
+                        self.fns[*fn_id].bounds.extend(impl_bounds.iter().cloned());
+                    }
+                }
+            }
+            // Associated types only exist inside `impl Trait for Type`.
+            for assoc_node in &pending_impl.assoc {
+                let tree = self.tree_of(pending_impl.module);
+                let source = self.source_of(pending_impl.module);
+                if let Some((assoc_name, assoc_span)) = syntax::item_name(tree, source, *assoc_node)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E3016",
+                            format!(
+                                "associated type `{assoc_name}` in an inherent impl has no trait"
+                            ),
+                            assoc_span,
+                        )
+                        .with_primary_label("associated type without a trait"),
+                    );
+                }
+            }
             // Methods on non-ADT self types keep the resolved type in the
             // signature pass via `self_type_of_impl` again; no registration
             // is needed for checking their bodies.
             self.pending_impls.push(pending_impl.clone());
         }
         self.current_module = self.graph.root;
+    }
+
+    /// Resolve `impl Trait for Type`: record the impl, bind its methods'
+    /// self type, and reject overlapping impls.
+    fn resolve_trait_impl(&mut self, pending: &PendingImpl) {
+        let module = pending.module;
+        let tree = self.tree_of(module);
+        let types = self.type_children(module, pending.node);
+        let (Some(trait_node), Some(self_node)) = (types.first().copied(), types.get(1).copied())
+        else {
+            return;
+        };
+        let impl_params = self.generic_param_names(module, pending.node);
+        let saved = std::mem::replace(&mut self.type_param_scope, impl_params.clone());
+        let source = self.source_of(module);
+        let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, trait_node)
+            .into_iter()
+            .map(|(text, span, _)| (text, span))
+            .collect();
+        let resolved = self.resolve_path(module, &segments, false);
+        let trait_id = match resolved {
+            Some(crate::resolve::Resolved::Trait(id)) => Some(id),
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E3007",
+                        "expected a trait after `impl`".to_string(),
+                        tree.span(trait_node),
+                    )
+                    .with_primary_label("not a trait"),
+                );
+                None
+            }
+        };
+        let mut trait_args = Vec::new();
+        if let Some(args_node) =
+            syntax::first_child_of_kind(tree, trait_node, NodeKind::GenericArgs)
+        {
+            for child in syntax::child_nodes(tree, args_node) {
+                trait_args.push(self.resolve_ty(module, child, false));
+            }
+        }
+        let self_ty = self.resolve_ty(module, self_node, false);
+        // Associated-type definitions resolve in the impl's parameter scope.
+        let mut assoc_types: HashMap<String, TyId> = HashMap::new();
+        for assoc_node in &pending.assoc {
+            let Some((assoc_name, assoc_span)) = syntax::item_name(tree, source, *assoc_node)
+            else {
+                continue;
+            };
+            let target = self
+                .type_children(module, *assoc_node)
+                .last()
+                .map(|type_node| self.resolve_ty(module, *type_node, false))
+                .unwrap_or_else(|| self.error_ty());
+            if assoc_types.insert(assoc_name.clone(), target).is_some() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E3017",
+                        format!("associated type `{assoc_name}` is defined twice"),
+                        assoc_span,
+                    )
+                    .with_primary_label("duplicate definition"),
+                );
+            }
+        }
+        let impl_bounds = self.extract_bounds(module, pending.node, &impl_params);
+        self.type_param_scope = saved;
+        if matches!(self.interner.get(self_ty), Ty::Param(_)) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E3008",
+                    "a blanket impl (`impl<T> Trait for T`) is not supported".to_string(),
+                    tree.span(self_node),
+                )
+                .with_primary_label("parameter used as the self type"),
+            );
+        }
+        let Some(trait_id) = trait_id else {
+            for fn_id in &pending.methods {
+                self.fns[*fn_id].impl_self_ty = Some(self_ty);
+            }
+            return;
+        };
+        // Orphan rule (`E3001`): the trait or the self type must be local
+        // to this crate. A user trait may be implemented for a prelude type
+        // (that is how `Display` for `Result<T, MyError>` works); a prelude
+        // trait may only be implemented for a user type.
+        {
+            let trait_local = !self.traits[trait_id.0 as usize].prelude;
+            let type_local = match self.interner.get(self_ty).clone() {
+                Ty::Adt(id, _) => {
+                    let def = &self.adts[id.0 as usize];
+                    !def.prelude && def.module.is_some()
+                }
+                _ => false,
+            };
+            if !trait_local && !type_local {
+                let trait_name = self.trait_name(trait_id).to_string();
+                let ty_name = self.ty_name(self_ty);
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E3001",
+                        format!(
+                            "cannot implement foreign trait `{trait_name}` for foreign type `{ty_name}`"
+                        ),
+                        tree.span(pending.node),
+                    )
+                    .with_primary_label("orphan implementation")
+                    .with_help(
+                        "implement a trait you define, or implement it for a type you define",
+                    ),
+                );
+            }
+        }
+        if let Some(existing) = self
+            .trait_impls
+            .iter()
+            .find(|imp| imp.trait_id == trait_id && self.impls_overlap(imp.self_ty, self_ty))
+        {
+            let trait_name = self.trait_name(trait_id).to_string();
+            let ty_name = self.ty_name(self_ty);
+            let first_span = existing.name_span;
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E3002",
+                    format!("conflicting implementations of `{trait_name}` for `{ty_name}`"),
+                    tree.span(pending.node),
+                )
+                .with_primary_label("second implementation")
+                .with_secondary(first_span, "first implementation here"),
+            );
+        }
+        let mut method_map = HashMap::new();
+        for fn_id in &pending.methods {
+            let (name, method_span) = {
+                let def = &self.fns[*fn_id];
+                (def.name.clone(), def.name_span)
+            };
+            if method_map.insert(name.clone(), *fn_id).is_some() {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E1005",
+                        format!("`{name}` is implemented twice"),
+                        method_span,
+                    )
+                    .with_primary_label("duplicate definition"),
+                );
+            }
+            self.fns[*fn_id].impl_self_ty = Some(self_ty);
+            self.fns[*fn_id].trait_id = Some(trait_id);
+            if let Ty::Adt(adt, _) = self.interner.get(self_ty).clone() {
+                self.fns[*fn_id].self_adt = Some(adt);
+            }
+        }
+        self.trait_impls.push(TraitImpl {
+            trait_id,
+            trait_args,
+            self_ty,
+            generic_params: impl_params,
+            module,
+            name_span: tree.span(pending.node),
+            methods: method_map,
+            assoc_types,
+            bounds: impl_bounds,
+        });
     }
 
     fn self_type_of_impl(&mut self, module: ModuleId, node: NodeId) -> TyId {
@@ -670,6 +1074,10 @@ impl<'g> Checker<'g> {
             self.aliases[index].target = Some(target);
         }
 
+        // Supertraits (`trait Ord: Eq`).
+        self.resolve_trait_supertraits();
+        self.resolve_assoc_defaults();
+
         // Const annotations.
         for index in 0..self.consts.len() {
             let (module, node) = (self.consts[index].module, self.consts[index].node);
@@ -702,6 +1110,133 @@ impl<'g> Checker<'g> {
         }
 
         self.check_generic_param_usage();
+        self.check_trait_impls();
+    }
+
+    /// Resolve each trait's supertrait list.
+    fn resolve_trait_supertraits(&mut self) {
+        for index in 0..self.traits.len() {
+            let (module, node, generic_params) = {
+                let def = &self.traits[index];
+                (def.module, def.node, def.generic_params.clone())
+            };
+            self.current_module = module;
+            let saved = std::mem::replace(&mut self.type_param_scope, generic_params);
+            let tree = self.tree_of(module);
+            let source = self.source_of(module);
+            // Supertraits are the `Bound` nodes directly under the trait
+            // declaration (`trait Ord: Eq`), each wrapping one path type.
+            let mut supertraits = Vec::new();
+            for child in syntax::child_nodes(tree, node) {
+                if tree.kind(child) != NodeKind::Bound {
+                    continue;
+                }
+                let Some(child) = syntax::child_nodes(tree, child).first().copied() else {
+                    continue;
+                };
+                if tree.kind(child) != NodeKind::PathType {
+                    continue;
+                }
+                let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, child)
+                    .into_iter()
+                    .map(|(text, span, _)| (text, span))
+                    .collect();
+                match self.resolve_path(module, &segments, false) {
+                    Some(crate::resolve::Resolved::Trait(id)) => supertraits.push(id),
+                    _ => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E3009",
+                                format!(
+                                    "unknown supertrait `{}`",
+                                    segments
+                                        .first()
+                                        .map(|segment| segment.0.as_str())
+                                        .unwrap_or("?")
+                                ),
+                                tree.span(child),
+                            )
+                            .with_primary_label("not a trait"),
+                        );
+                    }
+                }
+            }
+            self.type_param_scope = saved;
+            self.traits[index].supertraits = supertraits;
+        }
+        // Bounds on the traits' own parameters, in trait scope (`Self`=0).
+        for index in 0..self.traits.len() {
+            let (module, node, generic_params) = {
+                let def = &self.traits[index];
+                (def.module, def.node, def.generic_params.clone())
+            };
+            self.current_module = module;
+            let mut scope = vec!["Self".to_string()];
+            scope.extend(generic_params.iter().cloned());
+            let saved = std::mem::replace(&mut self.type_param_scope, scope.clone());
+            let bounds = self.extract_bounds(module, node, &scope);
+            self.type_param_scope = saved;
+            self.traits[index].bounds = bounds;
+        }
+        self.current_module = self.graph.root;
+    }
+
+    /// Resolve associated-type defaults written in trait declarations.
+    fn resolve_assoc_defaults(&mut self) {
+        for index in 0..self.traits.len() {
+            let (module, node, generic_params) = {
+                let def = &self.traits[index];
+                (def.module, def.node, def.generic_params.clone())
+            };
+            let defaults: Vec<String> = self.traits[index]
+                .assoc_types
+                .iter()
+                .filter(|assoc| assoc.has_default)
+                .map(|assoc| assoc.name.clone())
+                .collect();
+            if defaults.is_empty() {
+                continue;
+            }
+            self.current_module = module;
+            let mut scope = vec!["Self".to_string()];
+            scope.extend(generic_params.iter().cloned());
+            let saved = std::mem::replace(&mut self.type_param_scope, scope);
+            let tree = self.tree_of(module);
+            let source = self.source_of(module);
+            for member in crate::resolve::members_after_lbrace(self, module, node) {
+                let member = match tree.kind(member) {
+                    NodeKind::TraitItem => {
+                        match syntax::child_nodes(tree, member).first().copied() {
+                            Some(child) => child,
+                            None => continue,
+                        }
+                    }
+                    _ => member,
+                };
+                if tree.kind(member) != NodeKind::TypeAlias {
+                    continue;
+                }
+                let Some((assoc_name, _)) = syntax::item_name(tree, source, member) else {
+                    continue;
+                };
+                if !defaults.contains(&assoc_name) {
+                    continue;
+                }
+                let target = self
+                    .type_children(module, member)
+                    .last()
+                    .map(|type_node| self.resolve_ty(module, *type_node, false));
+                if let Some(position) = self.traits[index]
+                    .assoc_types
+                    .iter()
+                    .position(|assoc| assoc.name == assoc_name)
+                {
+                    self.traits[index].assoc_types[position].default_ty = target;
+                }
+            }
+            self.type_param_scope = saved;
+        }
+        self.current_module = self.graph.root;
     }
 
     /// A declared type parameter must appear in a field, parameter, return
@@ -741,13 +1276,16 @@ impl<'g> Checker<'g> {
             if def.generic_params.is_empty() {
                 continue;
             }
-            let mut used = vec![false; def.generic_params.len()];
+            // `Self` and the enclosing impl's parameters come first.
+            let offset = def.owner_generic_params.len();
+            let mut used = vec![false; offset + def.generic_params.len()];
             for param in &def.sig.params {
                 self.mark_params(param.ty, &mut used);
             }
             self.mark_params(def.sig.ret, &mut used);
             for (position, name) in def.generic_params.iter().enumerate() {
-                if position < used.len() && !used[position] {
+                let slot = offset + position;
+                if slot < used.len() && !used[slot] {
                     pending.push(
                         Diagnostic::error(
                             "E3011",
@@ -785,6 +1323,177 @@ impl<'g> Checker<'g> {
             }
         }
         self.diagnostics.extend(pending);
+    }
+
+    /// Compare every `impl Trait for Type` against its trait: required
+    /// methods and associated types are present, no method or associated
+    /// type is foreign, signatures agree, and supertraits are implemented.
+    fn check_trait_impls(&mut self) {
+        let impls = self.trait_impls.clone();
+        for imp in &impls {
+            let trait_def = self.traits[imp.trait_id.0 as usize].clone();
+            let trait_name = trait_def.name.clone();
+            // Extra methods.
+            for (name, fn_id) in &imp.methods {
+                if trait_def
+                    .methods
+                    .iter()
+                    .any(|trait_fn| self.fns[*trait_fn].name == *name)
+                {
+                    continue;
+                }
+                let span = self.fns[*fn_id].name_span;
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E3004",
+                        format!("`{name}` is not a method of trait `{trait_name}`"),
+                        span,
+                    )
+                    .with_primary_label("method not declared by the trait"),
+                );
+            }
+            // Extra associated types.
+            for name in imp.assoc_types.keys() {
+                if trait_def
+                    .assoc_types
+                    .iter()
+                    .any(|assoc| &assoc.name == name)
+                {
+                    continue;
+                }
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E3016",
+                        format!("`{name}` is not an associated type of trait `{trait_name}`"),
+                        imp.name_span,
+                    )
+                    .with_primary_label("associated type not declared by the trait"),
+                );
+            }
+            // Missing required associated types (those without a default).
+            for assoc in &trait_def.assoc_types {
+                if assoc.has_default || imp.assoc_types.contains_key(&assoc.name) {
+                    continue;
+                }
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E3015",
+                        format!(
+                            "missing associated type `{}` of trait `{trait_name}`",
+                            assoc.name
+                        ),
+                        imp.name_span,
+                    )
+                    .with_primary_label("required associated type not defined"),
+                );
+            }
+            // Missing required methods.
+            for trait_fn in &trait_def.methods {
+                let name = self.fns[*trait_fn].name.clone();
+                if imp.methods.contains_key(&name) || self.trait_method_has_default(*trait_fn) {
+                    continue;
+                }
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E3003",
+                        format!("missing required method `{name}` of trait `{trait_name}`"),
+                        imp.name_span,
+                    )
+                    .with_primary_label("required method not implemented"),
+                );
+            }
+            // Signature agreement.
+            for (name, impl_fn) in &imp.methods {
+                let Some(trait_fn) = trait_def
+                    .methods
+                    .iter()
+                    .copied()
+                    .find(|trait_fn| self.fns[*trait_fn].name == *name)
+                else {
+                    continue;
+                };
+                if let Some(problem) = self.method_signature_problem(trait_fn, *impl_fn, imp) {
+                    let span = self.fns[*impl_fn].name_span;
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E3005",
+                            format!("`{name}` does not match the trait's signature: {problem}"),
+                            span,
+                        )
+                        .with_primary_label("incompatible method"),
+                    );
+                }
+            }
+            // Supertraits must hold for the same self type.
+            if !self.mentions_params(imp.self_ty) {
+                for supertrait in &trait_def.supertraits {
+                    let satisfied = self
+                        .trait_impls
+                        .iter()
+                        .any(|other| other.trait_id == *supertrait && other.self_ty == imp.self_ty);
+                    if !satisfied {
+                        let super_name = self.trait_name(*supertrait).to_string();
+                        let ty_name = self.ty_name(imp.self_ty);
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E3008",
+                                format!(
+                                    "cannot implement `{trait_name}` for `{ty_name}` without implementing supertrait `{super_name}`"
+                                ),
+                                imp.name_span,
+                            )
+                            .with_primary_label("supertrait not implemented"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn method_signature_problem(
+        &mut self,
+        trait_fn: usize,
+        impl_fn: usize,
+        imp: &TraitImpl,
+    ) -> Option<String> {
+        let trait_sig = self.fns[trait_fn].sig.clone();
+        let impl_sig = self.fns[impl_fn].sig.clone();
+        let mut subs: HashMap<u32, TyId> = HashMap::new();
+        // `Self` is parameter 0 of a trait method; the trait's own
+        // parameters follow.
+        subs.insert(0, imp.self_ty);
+        for (index, arg) in imp.trait_args.iter().enumerate() {
+            subs.insert(index as u32 + 1, *arg);
+        }
+        if trait_sig.params.len() != impl_sig.params.len() {
+            return Some(format!(
+                "the trait declares {} parameter(s), the impl has {}",
+                trait_sig.params.len(),
+                impl_sig.params.len()
+            ));
+        }
+        for (expected, actual) in trait_sig.params.iter().zip(impl_sig.params.iter()) {
+            if expected.kind != actual.kind {
+                return Some("one uses `self`, the other a normal parameter".to_string());
+            }
+            let expected_ty = self.substitute(expected.ty, &subs);
+            if !self.strict_unify(expected_ty, actual.ty, &mut HashMap::new()) {
+                return Some(format!(
+                    "expected `{}`, found `{}`",
+                    self.ty_name(expected_ty),
+                    self.ty_name(actual.ty)
+                ));
+            }
+        }
+        let expected_ret = self.substitute(trait_sig.ret, &subs);
+        if !self.strict_unify(expected_ret, impl_sig.ret, &mut HashMap::new()) {
+            return Some(format!(
+                "expected return type `{}`, found `{}`",
+                self.ty_name(expected_ret),
+                self.ty_name(impl_sig.ret)
+            ));
+        }
+        None
     }
 
     fn mark_params(&self, ty: TyId, used: &mut [bool]) {
@@ -848,7 +1557,10 @@ impl<'g> Checker<'g> {
         };
         self.current_module = module;
         let param_names = self.generic_param_names(module, node);
+        let scope_for_bounds = param_names.clone();
         let saved_params = std::mem::replace(&mut self.type_param_scope, param_names);
+        let bounds = self.extract_bounds(module, node, &scope_for_bounds);
+        self.adts[adt.0 as usize].bounds = bounds;
         let tree = self.tree_of(module);
         let kind = self.adts[adt.0 as usize].kind.clone();
         match kind {
@@ -953,13 +1665,16 @@ impl<'g> Checker<'g> {
     fn resolve_fn_signature(&mut self, index: usize, module: ModuleId, node: NodeId) {
         let tree = self.tree_of(module);
         let param_names = self.fn_scope_names(index);
+        let scope_for_bounds = param_names.clone();
         let saved_params = std::mem::replace(&mut self.type_param_scope, param_names);
+        let bounds = self.extract_bounds(module, node, &scope_for_bounds);
 
         // Self type for methods (resolved once in resolve_impl_self_types,
         // with the impl's own type arguments, e.g. `Box<int>`).
         let self_ty = self.fns[index]
             .impl_self_ty
             .unwrap_or_else(|| self.error_ty());
+        let saved_self_ty = self.current_self_ty.replace(self_ty);
 
         let mut params = Vec::new();
         if let Some(list) = syntax::first_child_of_kind(tree, node, NodeKind::ParamList) {
@@ -987,7 +1702,10 @@ impl<'g> Checker<'g> {
         };
 
         self.type_param_scope = saved_params;
+        self.current_self_ty = saved_self_ty;
         self.fns[index].sig = FnSig { params, ret };
+        // Extend: inherent-impl bounds were copied onto the method earlier.
+        self.fns[index].bounds.extend(bounds);
         self.fns[index].sig_resolved = true;
     }
 
@@ -1099,6 +1817,13 @@ impl<'g> Checker<'g> {
                         .position(|name| name == &segments[0].0)
                     {
                         return self.interner.intern(Ty::Param(index as u32));
+                    }
+                    // `Self` outside a trait declaration: the enclosing
+                    // impl's self type.
+                    if segments[0].0 == "Self"
+                        && let Some(self_ty) = self.current_self_ty
+                    {
+                        return self_ty;
                     }
                 }
                 let args_node = syntax::first_child_of_kind(tree, node, NodeKind::GenericArgs);
@@ -1236,6 +1961,7 @@ impl<'g> Checker<'g> {
         let def = &self.adts[id.0 as usize];
         let expected = def.generic_params;
         let name = def.name.clone();
+        let bounds = def.bounds.clone();
         if expected == 0 {
             if has_args {
                 self.diag(
@@ -1256,6 +1982,19 @@ impl<'g> Checker<'g> {
                 ),
                 span,
             );
+        }
+        // Bounds on the ADT's parameters, checked when every argument is
+        // concrete (parameter arguments defer to the instantiation site).
+        if !bounds.is_empty()
+            && args.len() == expected
+            && args.iter().all(|arg| !self.mentions_params(*arg))
+        {
+            let subs: std::collections::HashMap<u32, TyId> = args
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| (index as u32, *ty))
+                .collect();
+            self.enforce_bounds(&bounds, &subs, span);
         }
         self.interner.intern(Ty::Adt(id, args))
     }

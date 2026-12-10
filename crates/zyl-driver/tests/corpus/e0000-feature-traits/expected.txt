@@ -1,7 +1,0 @@
-error[E0000]: `traits` is not enabled in this build
-  --> input.zyl:1:7
-  |
-1 | trait Speaker {
-  |       ^^^^^^^ arrives in a later phase
-  |
-  = help: this feature arrives in a later phase

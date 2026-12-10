@@ -29,7 +29,7 @@ impl<'a> Parser<'a> {
             Some(ItemKind::Enum) => self.parse_enum_item(),
             Some(ItemKind::Trait) => self.parse_trait_item(),
             Some(ItemKind::Impl) => self.parse_impl_item(),
-            Some(ItemKind::TypeAlias) => self.parse_type_alias_item(),
+            Some(ItemKind::TypeAlias) => self.parse_type_alias_item(false),
             Some(ItemKind::Mod) => self.parse_mod_item(),
             Some(ItemKind::Import) => self.parse_import_item(),
             Some(ItemKind::ConstItem) => self.parse_const_item(),
@@ -428,7 +428,7 @@ impl<'a> Parser<'a> {
                 if self.item_ahead() == Some(ItemKind::Fn) {
                     self.parse_fn_like(FnBody::Optional);
                 } else if self.item_ahead() == Some(ItemKind::TypeAlias) {
-                    self.parse_type_alias_item();
+                    self.parse_type_alias_item(true);
                 } else if self.item_ahead() == Some(ItemKind::ConstItem) {
                     self.parse_const_item();
                 } else {
@@ -471,7 +471,7 @@ impl<'a> Parser<'a> {
                 let before = self.pos;
                 match self.item_ahead() {
                     Some(ItemKind::Fn) => self.parse_fn_like(FnBody::Required),
-                    Some(ItemKind::TypeAlias) => self.parse_type_alias_item(),
+                    Some(ItemKind::TypeAlias) => self.parse_type_alias_item(false),
                     Some(ItemKind::ConstItem) => self.parse_const_item(),
                     _ => {
                         self.error_here(&format!(
@@ -494,12 +494,19 @@ impl<'a> Parser<'a> {
 
     // -- aliases, modules, imports, constants -----------------------------------
 
-    fn parse_type_alias_item(&mut self) {
+    fn parse_type_alias_item(&mut self, allow_bare: bool) {
         self.builder.start_node(NodeKind::TypeAlias);
         self.eat_item_prefixes();
         self.expect_kw(Keyword::Type);
         self.expect_name("a type name");
         self.parse_optional_generic_params();
+        // A bare `type Item;` declares a required associated type; only
+        // trait bodies may use it.
+        if allow_bare && self.at(TokenKind::Semi) {
+            self.bump();
+            self.builder.finish_node();
+            return;
+        }
         self.expect(TokenKind::Eq, "`=`");
         self.parse_ty();
         if self.at_kw(Keyword::Where) {
