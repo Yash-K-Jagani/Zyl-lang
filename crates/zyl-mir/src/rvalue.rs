@@ -198,6 +198,16 @@ pub enum Rvalue {
         vec: LocalId,
         len: LocalId,
     },
+    /// `Vec::get`: `Option<&T>` at `index` (`None` out of bounds).
+    VecGet {
+        vec: LocalId,
+        index: LocalId,
+    },
+    /// `Vec::extend`: the updated vector after appending `src`.
+    VecExtend {
+        vec: LocalId,
+        src: LocalId,
+    },
     Call {
         callee: Callee,
         args: Vec<LocalId>,
@@ -328,6 +338,12 @@ impl fmt::Display for Rvalue {
             Rvalue::VecPop { vec } => write!(f, "vec_pop(_{})", vec.0),
             Rvalue::VecWithLen { vec, len } => {
                 write!(f, "vec_with_len(_{}, _{})", vec.0, len.0)
+            }
+            Rvalue::VecGet { vec, index } => {
+                write!(f, "vec_get(_{}, _{})", vec.0, index.0)
+            }
+            Rvalue::VecExtend { vec, src } => {
+                write!(f, "vec_extend(_{}, _{})", vec.0, src.0)
             }
             Rvalue::Call { callee, args, .. } => {
                 write!(f, "call {callee}(")?;

@@ -369,6 +369,63 @@ impl<'p> Interpreter<'p> {
                     },
                 }
             }
+            Rvalue::VecGet { vec, index } => {
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(zyl_sema::ty::AdtId(0));
+                let none = Value::Enum {
+                    adt: option_id,
+                    variant: 1,
+                    fields: Rc::new(RefCell::new(Vec::new())),
+                };
+                let at = match &locals[index.0 as usize] {
+                    Value::Int(bits) => *bits as usize,
+                    _ => usize::MAX,
+                };
+                match &locals[vec.0 as usize] {
+                    Value::Array(data) => {
+                        let borrowed = data.borrow();
+                        match borrowed.get(at) {
+                            Some(elem) => Value::Enum {
+                                adt: option_id,
+                                variant: 0,
+                                fields: Rc::new(RefCell::new(vec![Value::Ref(Rc::new(
+                                    RefCell::new(elem.clone()),
+                                ))])),
+                            },
+                            None => none,
+                        }
+                    }
+                    _ => none,
+                }
+            }
+            Rvalue::VecExtend { vec, src } => {
+                let additions: Vec<Value> = match &locals[src.0 as usize] {
+                    Value::Slice { data, start, len } => {
+                        data.borrow()[*start..*start + *len].to_vec()
+                    }
+                    Value::Array(data) => data.borrow().clone(),
+                    Value::Ref(cell) => match &*cell.borrow() {
+                        Value::Slice { data, start, len } => {
+                            data.borrow()[*start..*start + *len].to_vec()
+                        }
+                        Value::Array(data) => data.borrow().clone(),
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                match &locals[vec.0 as usize] {
+                    Value::Array(data) => {
+                        data.borrow_mut().extend(additions);
+                        Value::Array(data.clone())
+                    }
+                    _ => Value::Array(Rc::new(RefCell::new(Vec::new()))),
+                }
+            }
             Rvalue::VecWithLen { vec, len } => {
                 // The interpreter's vector length is derived from the
                 // shared buffer, so the write-back truncates it (the

@@ -63,6 +63,7 @@ struct RuntimeFns {
     arena_free: (Function, Type),
     vec_ensure: (Function, Type),
     vec_free: (Function, Type),
+    memcpy: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -182,6 +183,7 @@ impl<'p> Codegen<'p> {
                     &[ptr, i64t, i64t, i64t, i64t, i64t, ptr],
                 )?,
                 vec_free: declare("zyl_vec_free", void, &[ptr, i64t, i64t, i64t])?,
+                memcpy: declare("zyl_memcpy", void, &[ptr, ptr, i64t])?,
             }
         };
         Ok(Self {
@@ -940,6 +942,116 @@ impl<'p> Codegen<'p> {
                 let (_elem, ptr, _old_len, cap) = self.vec_parts(state, *vec, span)?;
                 let new_len = self.gen_use(state, *len, span)?;
                 self.build_aggregate(state, &vec_ty, &[ptr, new_len, cap], span)?
+            }
+            Rvalue::VecGet { vec, index } => {
+                let (elem_ty, ptr, len, _cap) = self.vec_parts(state, *vec, span)?;
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(0));
+                let ref_ty = MirTy::Ref {
+                    mutable: false,
+                    inner: Box::new(elem_ty.clone()),
+                };
+                let whole = MirTy::Adt {
+                    id: option_id,
+                    name: "Option".to_string(),
+                    args: vec![ref_ty],
+                };
+                let whole_llvm = self.ty(&whole);
+                let slot = self.builder.alloca(whole_llvm, "getslot");
+                let idx = self.gen_use(state, *index, span)?;
+                let idx64 = self.as_i64(state, idx, &state.func.local_ty(*index));
+                let in_bounds = self.builder.icmp(ICMP_ULT, idx64, len, "in_bounds");
+                let then_block = self.ctx.append_block(state.llvm_fn, "get.some");
+                let else_block = self.ctx.append_block(state.llvm_fn, "get.none");
+                let join_block = self.ctx.append_block(state.llvm_fn, "get.join");
+                self.builder.cond_br(in_bounds, then_block, else_block);
+                self.builder.position_at_end(then_block);
+                let elem_llvm = self.ty(&elem_ty);
+                let elem_ptr = self.builder.gep(elem_llvm, ptr, &[idx], "getelem");
+                let some_val = self.build_variant(state, &whole, 0, &[elem_ptr], span)?;
+                self.builder.store(some_val, slot);
+                self.builder.br(join_block);
+                self.builder.position_at_end(else_block);
+                let none_val = self.build_variant(state, &whole, 1, &[], span)?;
+                self.builder.store(none_val, slot);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                self.builder.load(whole_llvm, slot, "getresult")
+            }
+            Rvalue::VecExtend { vec, src } => {
+                let vec_ty = state.func.local_ty(*vec);
+                let (elem_ty, ptr, len, cap) = self.vec_parts(state, *vec, span)?;
+                let src_ty = state.func.local_ty(*src);
+                let i64t = self.ctx.int64();
+                let (src_ptr, src_len) = match &src_ty {
+                    MirTy::Ref { inner, .. } => match &**inner {
+                        MirTy::Array(_, count) => (
+                            self.gen_use(state, *src, span)?,
+                            self.ctx.const_int(i64t, *count as u128, false),
+                        ),
+                        MirTy::Slice(_) => {
+                            // Reference to a slice temp: load through it.
+                            let addr = self.gen_use(state, *src, span)?;
+                            let slice_ty = self.ty(inner);
+                            let slice_val = self.builder.load(slice_ty, addr, "srcslice");
+                            (
+                                self.builder.extract_value(slice_val, 0, "srcptr"),
+                                self.builder.extract_value(slice_val, 1, "srclen"),
+                            )
+                        }
+                        _ => (
+                            self.ctx.null_ptr(self.ctx.ptr_ty()),
+                            self.ctx.const_int(i64t, 0, false),
+                        ),
+                    },
+                    MirTy::Slice(_) => {
+                        let src_val = self.gen_use(state, *src, span)?;
+                        (
+                            self.builder.extract_value(src_val, 0, "srcptr"),
+                            self.builder.extract_value(src_val, 1, "srclen"),
+                        )
+                    }
+                    _ => (
+                        self.ctx.null_ptr(self.ctx.ptr_ty()),
+                        self.ctx.const_int(i64t, 0, false),
+                    ),
+                };
+                let elem_llvm = self.ty(&elem_ty);
+                let size = size_of_type(self.tm.data, elem_llvm).max(1);
+                let align = align_of_type(self.tm.data, elem_llvm) as u64;
+                let out_cap = self.builder.alloca(i64t, "veccap");
+                let needed = self.builder.add(len, src_len, "needed");
+                let (callee, ty) = self.runtime.vec_ensure;
+                let new_ptr = self.builder.call(
+                    ty,
+                    callee,
+                    &[
+                        ptr,
+                        len,
+                        cap,
+                        self.ctx.const_int(i64t, size as u128, false),
+                        self.ctx.const_int(i64t, align as u128, false),
+                        needed,
+                        out_cap,
+                    ],
+                    "vecextend",
+                );
+                let new_cap = self.builder.load(i64t, out_cap, "newcap");
+                let dst = self.builder.gep(elem_llvm, new_ptr, &[len], "extenddst");
+                let bytes = self.builder.mul(
+                    src_len,
+                    self.ctx.const_int(i64t, size as u128, false),
+                    "extendbytes",
+                );
+                let (memcpy_fn, memcpy_ty) = self.runtime.memcpy;
+                self.builder
+                    .call(memcpy_ty, memcpy_fn, &[dst, src_ptr, bytes], "");
+                self.build_aggregate(state, &vec_ty, &[new_ptr, needed, new_cap], span)?
             }
             Rvalue::DynCast { operand, vtable } => {
                 self.gen_dyn_cast(state, *operand, *vtable, span)?

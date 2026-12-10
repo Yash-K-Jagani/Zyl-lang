@@ -1540,6 +1540,9 @@ impl<'g> Checker<'g> {
             if tree.kind(*arg) == NodeKind::Literal {
                 let ty = self.infer_expr(module, *arg, env, Some(expected_ty));
                 self.expect_ty(tree.span(*arg), ty, expected_ty);
+            } else if self.is_unsizing_of(*arg_ty, expected_ty) {
+                // `&array` against a `&[T]` formal: accepted (MIR
+                // lowers the unsizing conversion).
             } else {
                 self.expect_ty(tree.span(*arg), *arg_ty, expected_ty);
             }
@@ -1647,6 +1650,9 @@ impl<'g> Checker<'g> {
             if tree.kind(*arg) == NodeKind::Literal {
                 let ty = self.infer_expr(module, *arg, env, Some(expected_ty));
                 self.expect_ty(tree.span(*arg), ty, expected_ty);
+            } else if self.is_unsizing_of(*arg_ty, expected_ty) {
+                // `&array` against a `&[T]` formal: accepted (MIR
+                // lowers the unsizing conversion).
             } else {
                 self.expect_ty(tree.span(*arg), *arg_ty, expected_ty);
             }
@@ -2833,7 +2839,11 @@ impl<'g> Checker<'g> {
                 };
                 let inner = self.infer_expr(module, operand, env, expected_inner);
                 let inner = match (self.interner.get(inner).clone(), expected_inner) {
-                    (Ty::Array(elem, _), Some(exp_inner)) if matches!(self.interner.get(exp_inner), Ty::Slice(e) if *e == elem) => {
+                    (Ty::Array(elem, _), Some(exp_inner))
+                        if matches!(self.interner.get(exp_inner), Ty::Slice(e) if *e == elem
+                            || matches!(self.interner.get(*e), Ty::Param(_))
+                            || matches!(self.interner.get(elem), Ty::Param(_))) =>
+                    {
                         exp_inner
                     }
                     _ => inner,

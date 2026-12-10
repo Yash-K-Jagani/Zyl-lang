@@ -3970,6 +3970,87 @@ impl<'g> Lowerer<'g> {
                         span,
                     )
                 }
+                "get" => {
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    let index_local = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(MirTy::Int)),
+                        None => self.unit_local(builder, span),
+                    };
+                    let _ = elem_ty;
+                    for extra in args.iter().skip(1) {
+                        self.lower_expr(module, builder, *extra, None);
+                    }
+                    let option_ty = self.mir_ty_clone(sig.ret);
+                    // `sig.ret` is `Option<&$0>`; instantiate with the
+                    // concrete element reference.
+                    let option_ty = match (&option_ty, &recv_deref) {
+                        (MirTy::Adt { id, name, .. }, MirTy::Adt { args: vargs, .. })
+                            if name == "Option" && !vargs.is_empty() =>
+                        {
+                            MirTy::Adt {
+                                id: *id,
+                                name: name.clone(),
+                                args: vec![MirTy::Ref {
+                                    mutable: false,
+                                    inner: Box::new(vargs[0].clone()),
+                                }],
+                            }
+                        }
+                        _ => option_ty,
+                    };
+                    builder.assign_new(
+                        option_ty,
+                        Rvalue::VecGet {
+                            vec: vec_local,
+                            index: index_local,
+                        },
+                        span,
+                    )
+                }
+                "clear" => {
+                    let zero = self.int_const(builder, 0, MirTy::Int, span);
+                    let updated = builder.assign_new(
+                        vec_ty.clone(),
+                        Rvalue::VecWithLen {
+                            vec: vec_local,
+                            len: zero,
+                        },
+                        span,
+                    );
+                    builder.emit(place, Rvalue::Use(updated), span);
+                    self.unit_local(builder, span)
+                }
+                "extend" => {
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    let slice_ty = MirTy::Slice(Box::new(elem_ty.clone()));
+                    let ref_slice = MirTy::Ref {
+                        mutable: false,
+                        inner: Box::new(slice_ty),
+                    };
+                    let src_local = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(ref_slice)),
+                        None => self.unit_local(builder, span),
+                    };
+                    for extra in args.iter().skip(1) {
+                        self.lower_expr(module, builder, *extra, None);
+                    }
+                    let updated = builder.assign_new(
+                        vec_ty.clone(),
+                        Rvalue::VecExtend {
+                            vec: vec_local,
+                            src: src_local,
+                        },
+                        span,
+                    );
+                    builder.emit(place, Rvalue::Use(updated), span);
+                    self.unit_local(builder, span)
+                }
                 "push" => {
                     let elem_ty = match &sig.params.get(1) {
                         Some(param) => self.mir_ty_clone(param.ty),

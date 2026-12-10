@@ -41,4 +41,26 @@ fn main() -> () {
         j = j + 1;
     }
     print(total);
+    // get / extend / clear.
+    let mut w: Vec<int> = Vec::new();
+    w.push(1);
+    w.push(2);
+    match w.get(1) {
+        Option::Some(x) => print(*x),
+        Option::None => print(0),
+    }
+    match w.get(9) {
+        Option::Some(x) => print(*x),
+        Option::None => print(7),
+    }
+    match w.get(0 - 1) {
+        Option::Some(x) => print(*x),
+        Option::None => print(8),
+    }
+    w.extend(&[30, 40, 50]);
+    print(w.len());
+    print(w[2] + w[4]);
+    w.clear();
+    print(w.len());
+    print(w.is_empty());
 }

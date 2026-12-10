@@ -255,6 +255,14 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*vec);
             out.push(*len);
         }
+        Rvalue::VecGet { vec, index } => {
+            out.push(*vec);
+            out.push(*index);
+        }
+        Rvalue::VecExtend { vec, src } => {
+            out.push(*vec);
+            out.push(*src);
+        }
         Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew => {}
     }
     out
@@ -822,6 +830,14 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
         Rvalue::VecWithLen { vec, len } => {
             out.push(Place::Local(*vec));
             out.push(Place::Local(*len));
+        }
+        Rvalue::VecGet { vec, index } => {
+            out.push(Place::Local(*vec));
+            out.push(Place::Local(*index));
+        }
+        Rvalue::VecExtend { vec, src } => {
+            out.push(Place::Local(*vec));
+            out.push(Place::Local(*src));
         }
         Rvalue::ArenaNew | Rvalue::Const(_) => {}
     }

@@ -328,6 +328,19 @@ pub extern "C" fn zyl_vec_free(ptr: *mut c_void, cap: usize, elem_size: usize, e
     }
 }
 
+/// Byte copy for `Vec::extend` (both buffers valid for `n` bytes).
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: generated code passes valid buffers.
+pub extern "C" fn zyl_memcpy(dst: *mut c_void, src: *const c_void, n: usize) {
+    if n == 0 || dst.is_null() || src.is_null() {
+        return;
+    }
+    // SAFETY: forwarded from the caller contract.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn zyl_print_int(value: i64) {
     write_bytes(value.to_string().as_bytes());

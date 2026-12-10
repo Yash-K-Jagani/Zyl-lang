@@ -26,6 +26,16 @@ at all. This slice builds the foundation both engines share:
 Also fixed a pre-existing MIR-text ambiguity: unchecked `- _a, _b`
 was parsed as negation (comma-lookahead disambiguates, like `*`).
 
+## Done — Vec surface continues: get/clear/extend
+
+- `get(i) -> Option<&T>` (borrow-checked, `None` out of bounds
+  including negative), `clear()`, `extend(&[T])` as intrinsics with
+  MIR rvalues `VecGet`/`VecExtend` (+ `VecWithLen` reuse for clear).
+- Generic unsizing fixed along the way: `&array` now unifies against
+  `&[T]` formals (previously only non-generic formals worked), in
+  `unify` and the call-site expected check.
+- `tests/std/vec.zyl` covers all of it byte-identically.
+
 ## Next
 
 - More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,

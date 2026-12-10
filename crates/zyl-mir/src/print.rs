@@ -879,6 +879,22 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Rvalue::VecPop { vec });
         }
+        if self.eat_ident("vec_get") {
+            self.expect_sym("(")?;
+            let vec = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let index = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecGet { vec, index });
+        }
+        if self.eat_ident("vec_extend") {
+            self.expect_sym("(")?;
+            let vec = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let src = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecExtend { vec, src });
+        }
         if self.eat_ident("vec_with_len") {
             self.expect_sym("(")?;
             let vec = self.parse_local_id()?;

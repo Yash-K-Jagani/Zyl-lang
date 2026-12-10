@@ -649,6 +649,18 @@ impl<'g> Checker<'g> {
             inner: vec_t,
         });
         let option_t = option_id.map(|id| self.interner.intern(Ty::Adt(id, vec![t])));
+        let option_ref_t = option_id.map(|id| {
+            let ref_t = self.interner.intern(Ty::Ref {
+                mutable: false,
+                inner: t,
+            });
+            self.interner.intern(Ty::Adt(id, vec![ref_t]))
+        });
+        let slice_t = self.interner.intern(Ty::Slice(t));
+        let slice_ref_t = self.interner.intern(Ty::Ref {
+            mutable: false,
+            inner: slice_t,
+        });
         let int_ty = self.interner.intern(Ty::Int);
         let bool_ty = self.interner.intern(Ty::Bool);
         let unit = self.unit_ty();
@@ -686,6 +698,30 @@ impl<'g> Checker<'g> {
                 "is_empty",
                 vec![param("self", ref_vec, ParamKind::SelfRef)],
                 bool_ty,
+                true,
+            ),
+            (
+                "get",
+                vec![
+                    param("self", ref_vec, ParamKind::SelfRef),
+                    param("index", int_ty, ParamKind::Normal),
+                ],
+                option_ref_t.unwrap_or(vec_t),
+                true,
+            ),
+            (
+                "clear",
+                vec![param("self", ref_mut_vec, ParamKind::SelfMutRef)],
+                unit,
+                true,
+            ),
+            (
+                "extend",
+                vec![
+                    param("self", ref_mut_vec, ParamKind::SelfMutRef),
+                    param("other", slice_ref_t, ParamKind::Normal),
+                ],
+                unit,
                 true,
             ),
         ];
@@ -964,6 +1000,32 @@ impl<'g> Checker<'g> {
         }
         let (ta, tb) = (self.interner.get(a), self.interner.get(b));
         ta.is_error() || tb.is_error() || matches!(ta, Ty::Never) || matches!(tb, Ty::Never)
+    }
+
+    /// Whether `actual` unsizes to `expected`: `&[T; N]` → `&[T]`
+    /// (same mutability and element type).
+    pub fn is_unsizing_of(&self, actual: TyId, expected: TyId) -> bool {
+        match (
+            self.interner.get(actual).clone(),
+            self.interner.get(expected).clone(),
+        ) {
+            (
+                Ty::Ref {
+                    mutable: am,
+                    inner: ai,
+                },
+                Ty::Ref {
+                    mutable: em,
+                    inner: ei,
+                },
+            ) if am == em => match (self.interner.get(ai), self.interner.get(ei)) {
+                (Ty::Array(elem, _), Ty::Slice(expected_elem)) => {
+                    self.types_equal(*elem, *expected_elem)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     pub fn is_never(&self, id: TyId) -> bool {
@@ -2833,6 +2895,10 @@ impl<'g> Checker<'g> {
                 }
             }
             (Ty::Array(felem, _), Ty::Array(aelem, _)) | (Ty::Slice(felem), Ty::Slice(aelem)) => {
+                self.unify(felem, aelem, subs);
+            }
+            // Unsizing: an array argument unifies with a slice formal.
+            (Ty::Slice(felem), Ty::Array(aelem, _)) => {
                 self.unify(felem, aelem, subs);
             }
             (Ty::Ref { inner: fi, .. }, Ty::Ref { inner: ai, .. })
