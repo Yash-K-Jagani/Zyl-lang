@@ -1216,6 +1216,28 @@ impl<'g> Lowerer<'g> {
                     _ => MirTy::Error,
                 }
             }
+            Place::EnumPayload(base, variant, index) => {
+                let base_ty = self.place_ty(builder, base);
+                match base_ty.deref_ref().clone() {
+                    MirTy::Adt { id, args, .. } => {
+                        let def = &self.checker.adts[id.0 as usize];
+                        def.variants
+                            .get(*variant)
+                            .and_then(|v| v.fields.get(*index))
+                            .map(|field| match &field.payload {
+                                Some(SemaPayload::Generic(gi)) => {
+                                    args.get(*gi).cloned().unwrap_or(MirTy::Error)
+                                }
+                                Some(SemaPayload::Concrete(t)) => {
+                                    self.mir_ty_template(*t).substitute(&args)
+                                }
+                                None => self.mir_ty_template(field.ty).substitute(&args),
+                            })
+                            .unwrap_or(MirTy::Error)
+                    }
+                    _ => MirTy::Error,
+                }
+            }
             Place::Field(base, index) => {
                 let base_ty = self.place_ty(builder, base);
                 match base_ty.deref_ref().clone() {
@@ -1244,6 +1266,15 @@ impl<'g> Lowerer<'g> {
         }
         let value = match place {
             Place::Local(id) => Rvalue::Use(*id),
+            Place::EnumPayload(base, variant, index) => {
+                let base_ty = self.place_ty(builder, base);
+                let base_local = self.copy_place(builder, base, base_ty, span);
+                Rvalue::EnumPayload {
+                    value: base_local,
+                    variant: *variant,
+                    index: *index,
+                }
+            }
             Place::Field(base, index) => Rvalue::Field {
                 place: (**base).clone(),
                 index: *index,
@@ -1466,9 +1497,11 @@ impl<'g> Lowerer<'g> {
             Place::Local(local),
             ty,
             mutable,
+            false,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_pattern(
         &mut self,
         module: ModuleId,
@@ -1477,6 +1510,7 @@ impl<'g> Lowerer<'g> {
         place: Place,
         ty: MirTy,
         mutable: bool,
+        by_ref: bool,
     ) {
         let tree = self.tree(module);
         let source = self.source(module);
@@ -1500,14 +1534,44 @@ impl<'g> Lowerer<'g> {
                     }
                 }
                 if let Some(sub) = subpattern {
-                    self.bind_pattern(module, builder, sub, place.clone(), ty.clone(), mutable);
+                    self.bind_pattern(
+                        module,
+                        builder,
+                        sub,
+                        place.clone(),
+                        ty.clone(),
+                        mutable,
+                        by_ref,
+                    );
                 }
                 if let Some(name) = name {
-                    let local = match &place {
-                        Place::Local(id) => *id,
-                        _ => self.copy_place(builder, &place, ty.clone(), tree.span(pattern)),
-                    };
-                    builder.bind(&name, local, ty, mutable);
+                    if by_ref
+                        && !matches!(place, Place::Local(_))
+                        && !matches!(ty, MirTy::Ref { .. })
+                    {
+                        // Ergonomic ref binding: bind a reference to the
+                        // payload/field place (borrow-checked as a loan
+                        // from the scrutinee root).
+                        let ref_ty = MirTy::Ref {
+                            mutable,
+                            inner: Box::new(ty.clone()),
+                        };
+                        let local = builder.assign_new(
+                            ref_ty.clone(),
+                            Rvalue::Ref {
+                                place: place.clone(),
+                                mutable,
+                            },
+                            tree.span(pattern),
+                        );
+                        builder.bind(&name, local, ref_ty, mutable);
+                    } else {
+                        let local = match &place {
+                            Place::Local(id) => *id,
+                            _ => self.copy_place(builder, &place, ty.clone(), tree.span(pattern)),
+                        };
+                        builder.bind(&name, local, ty, mutable);
+                    }
                 }
             }
             NodeKind::TuplePattern => {
@@ -1528,15 +1592,16 @@ impl<'g> Lowerer<'g> {
                         Place::Field(Box::new(place.clone()), index),
                         child_ty,
                         false,
+                        by_ref,
                     );
                 }
             }
             NodeKind::Pattern | NodeKind::PathExpr => {
-                self.bind_path_pattern(module, builder, pattern, place, ty);
+                self.bind_path_pattern(module, builder, pattern, place, ty, by_ref);
             }
             NodeKind::OrPattern => {
                 if let Some(first) = syntax::child_nodes(tree, pattern).first().copied() {
-                    self.bind_pattern(module, builder, first, place, ty, mutable);
+                    self.bind_pattern(module, builder, first, place, ty, mutable, by_ref);
                 }
             }
             _ => {}
@@ -1550,9 +1615,13 @@ impl<'g> Lowerer<'g> {
         pattern: NodeId,
         place: Place,
         ty: MirTy,
+        by_ref: bool,
     ) {
         let tree = self.tree(module);
         let source = self.source(module);
+        // An explicit `&` pattern binds by value (deref copy), even
+        // under an ergonomic scrutinee.
+        let by_ref = by_ref && !syntax::has_direct_token(tree, pattern, TokenKind::Amp);
         let path_node = if tree.kind(pattern) == NodeKind::Pattern {
             syntax::first_child_of_kind(tree, pattern, NodeKind::PathExpr).unwrap_or(pattern)
         } else {
@@ -1596,6 +1665,7 @@ impl<'g> Lowerer<'g> {
                                 true,
                                 adt,
                                 index,
+                                by_ref,
                             );
                         }
                     }
@@ -1605,6 +1675,18 @@ impl<'g> Lowerer<'g> {
                             .get(payload_index)
                             .cloned()
                             .unwrap_or(MirTy::Error);
+                        if by_ref {
+                            self.bind_pattern(
+                                module,
+                                builder,
+                                *payload_node,
+                                Place::EnumPayload(Box::new(place.clone()), index, payload_index),
+                                payload_ty,
+                                false,
+                                true,
+                            );
+                            continue;
+                        }
                         let root = place.root();
                         let payload = builder.assign_new(
                             payload_ty.clone(),
@@ -1621,6 +1703,7 @@ impl<'g> Lowerer<'g> {
                             *payload_node,
                             Place::Local(payload),
                             payload_ty,
+                            false,
                             false,
                         );
                     }
@@ -1652,6 +1735,7 @@ impl<'g> Lowerer<'g> {
                         false,
                         adt,
                         0,
+                        by_ref,
                     );
                 }
             }
@@ -1672,6 +1756,7 @@ impl<'g> Lowerer<'g> {
         is_variant: bool,
         adt: AdtId,
         variant: usize,
+        by_ref: bool,
     ) {
         let tree = self.tree(module);
         let source = self.source(module);
@@ -1684,23 +1769,44 @@ impl<'g> Lowerer<'g> {
         let field_ty = field_tys.get(field_index).cloned().unwrap_or(MirTy::Error);
         let subpatterns = syntax::child_nodes(tree, field_node);
         let field_place = if is_variant {
-            let root = place.root();
-            let payload = builder.assign_new(
-                field_ty.clone(),
-                Rvalue::EnumPayload {
-                    value: root,
-                    variant,
-                    index: field_index,
-                },
-                tree.span(field_node),
-            );
-            let _ = adt;
-            Place::Local(payload)
+            if by_ref {
+                Place::EnumPayload(Box::new(place.clone()), variant, field_index)
+            } else {
+                let root = place.root();
+                let payload = builder.assign_new(
+                    field_ty.clone(),
+                    Rvalue::EnumPayload {
+                        value: root,
+                        variant,
+                        index: field_index,
+                    },
+                    tree.span(field_node),
+                );
+                let _ = adt;
+                Place::Local(payload)
+            }
         } else {
             Place::Field(Box::new(place), field_index)
         };
         if let Some(sub) = subpatterns.first() {
-            self.bind_pattern(module, builder, *sub, field_place, field_ty, false);
+            self.bind_pattern(module, builder, *sub, field_place, field_ty, false, by_ref);
+        } else if by_ref
+            && !matches!(field_place, Place::Local(_))
+            && !matches!(field_ty, MirTy::Ref { .. })
+        {
+            let ref_ty = MirTy::Ref {
+                mutable: false,
+                inner: Box::new(field_ty.clone()),
+            };
+            let local = builder.assign_new(
+                ref_ty.clone(),
+                Rvalue::Ref {
+                    place: field_place,
+                    mutable: false,
+                },
+                tree.span(field_node),
+            );
+            builder.bind(&name, local, ref_ty, false);
         } else {
             let local = match &field_place {
                 Place::Local(id) => *id,
@@ -1854,6 +1960,30 @@ impl<'g> Lowerer<'g> {
 
     fn place_ty_of_expr(&mut self, module: ModuleId, builder: &Builder, node: NodeId) -> MirTy {
         let tree = self.tree(module);
+        if tree.kind(node) == NodeKind::FieldExpr {
+            let source = self.source(module);
+            if let Some(base_node) = syntax::child_nodes(tree, node).first().copied()
+                && let Some((field_name, _)) = field_token(tree, source, node)
+            {
+                let base_ty = self.place_ty_of_expr(module, builder, base_node);
+                return match base_ty.deref_ref().clone() {
+                    MirTy::Tuple(elems) => field_name
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| elems.get(i).cloned())
+                        .unwrap_or(MirTy::Error),
+                    MirTy::Adt { id, args, .. } => self
+                        .checker
+                        .adts
+                        .get(id.0 as usize)
+                        .and_then(|def| def.fields.iter().find(|f| f.name == field_name))
+                        .map(|field| self.mir_ty_template(field.ty).substitute(&args))
+                        .unwrap_or(MirTy::Error),
+                    _ => MirTy::Error,
+                };
+            }
+            return MirTy::Error;
+        }
         // Method-call receivers that are themselves calls (`s.trim().len()`):
         // type by the callee's return type.
         if tree.kind(node) == NodeKind::Call
@@ -3158,6 +3288,20 @@ impl<'g> Lowerer<'g> {
                     );
                 };
                 let inner = self.place_ty(builder, &place);
+                // Unsizing: `&string` where `&str` is expected takes the
+                // fat view (the `StrAsStr` value already is the `&str`).
+                if inner == MirTy::String
+                    && matches!(&expected, Some(MirTy::Ref { inner: expected_inner, .. }) if matches!(&**expected_inner, MirTy::Str))
+                {
+                    let ty = expected.clone().unwrap();
+                    return builder.assign_new(
+                        ty,
+                        Rvalue::StrAsStr {
+                            string: place.clone(),
+                        },
+                        span,
+                    );
+                }
                 // Unsizing: `&array` where `&[T]` is expected materializes
                 // a slice struct, then references it.
                 let slice_elem = match &expected {
@@ -3326,13 +3470,25 @@ impl<'g> Lowerer<'g> {
                 .get(adt.0 as usize)
                 .and_then(|def| variant_index_of(def, "Err"))
                 .unwrap_or(1);
+            // The Err payload has the *error* type (args[1]), not the
+            // Ok payload extracted above for the success path.
+            let err_ty = args.get(1).cloned().unwrap_or(MirTy::Error);
+            let err_payload = builder.assign_new(
+                err_ty,
+                Rvalue::EnumPayload {
+                    value: operand,
+                    variant: err_variant,
+                    index: 0,
+                },
+                span,
+            );
             builder.assign_new(
                 builder.ret.clone(),
                 Rvalue::Variant {
                     adt,
                     variant: err_variant,
                     ty: builder.ret.clone(),
-                    fields: vec![payload],
+                    fields: vec![err_payload],
                 },
                 span,
             )
@@ -4080,6 +4236,7 @@ impl<'g> Lowerer<'g> {
             && matches!(
                 field_name.as_str(),
                 "is_empty"
+                    | "as_str"
                     | "push"
                     | "push_str"
                     | "chars"
@@ -4096,7 +4253,6 @@ impl<'g> Lowerer<'g> {
                     let local = self.lower_expr(module, builder, recv_node, None);
                     Place::Local(local)
                 });
-            let str_local = self.copy_place(builder, &place, self.place_ty(builder, &place), span);
             let ref_str_ty = MirTy::Ref {
                 mutable: false,
                 inner: Box::new(MirTy::Str),
@@ -4115,6 +4271,13 @@ impl<'g> Lowerer<'g> {
                 None => MirTy::Error,
             };
             return match field_name.as_str() {
+                "as_str" => builder.assign_new(
+                    ref_str_ty.clone(),
+                    Rvalue::StrAsStr {
+                        string: place.clone(),
+                    },
+                    span,
+                ),
                 "is_empty" => {
                     let len_local = builder.assign_new(MirTy::Int, Rvalue::Len(place), span);
                     let zero = self.int_const(builder, 0, MirTy::Int, span);
@@ -4132,33 +4295,35 @@ impl<'g> Lowerer<'g> {
                 }
                 "push" => {
                     let ch = arg0(self, builder, MirTy::Char);
-                    let updated = builder.assign_new(
+                    let _updated = builder.assign_new(
                         MirTy::String,
                         Rvalue::StrPushChar {
-                            string: str_local,
+                            string: place.clone(),
                             ch,
                         },
                         span,
                     );
-                    builder.emit(place, Rvalue::Use(updated), span);
+                    // (generation updates the receiver place in place)
                     self.unit_local(builder, span)
                 }
                 "push_str" => {
                     let src = arg0(self, builder, ref_str_ty.clone());
-                    let updated = builder.assign_new(
+                    let _updated = builder.assign_new(
                         MirTy::String,
                         Rvalue::StrPushStr {
-                            string: str_local,
+                            string: place.clone(),
                             src,
                         },
                         span,
                     );
-                    builder.emit(place, Rvalue::Use(updated), span);
+                    // (generation updates the receiver place in place)
                     self.unit_local(builder, span)
                 }
                 "chars" => builder.assign_new(
                     vec_of(MirTy::Char),
-                    Rvalue::StrChars { string: str_local },
+                    Rvalue::StrChars {
+                        string: place.clone(),
+                    },
                     span,
                 ),
                 "bytes" => builder.assign_new(
@@ -4166,7 +4331,9 @@ impl<'g> Lowerer<'g> {
                         mutable: false,
                         inner: Box::new(MirTy::Slice(Box::new(MirTy::U8))),
                     },
-                    Rvalue::StrBytes { string: str_local },
+                    Rvalue::StrBytes {
+                        string: place.clone(),
+                    },
                     span,
                 ),
                 "split" => {
@@ -4174,7 +4341,7 @@ impl<'g> Lowerer<'g> {
                     builder.assign_new(
                         vec_of(MirTy::String),
                         Rvalue::StrSplit {
-                            string: str_local,
+                            string: place.clone(),
                             sep,
                         },
                         span,
@@ -4182,7 +4349,9 @@ impl<'g> Lowerer<'g> {
                 }
                 "trim" => builder.assign_new(
                     ref_str_ty.clone(),
-                    Rvalue::StrTrim { string: str_local },
+                    Rvalue::StrTrim {
+                        string: place.clone(),
+                    },
                     span,
                 ),
                 "find" => {
@@ -4198,7 +4367,7 @@ impl<'g> Lowerer<'g> {
                     builder.assign_new(
                         option_ty,
                         Rvalue::StrFind {
-                            string: str_local,
+                            string: place.clone(),
                             needle,
                         },
                         span,
@@ -4215,7 +4384,7 @@ impl<'g> Lowerer<'g> {
                     builder.assign_new(
                         MirTy::String,
                         Rvalue::StrReplace {
-                            string: str_local,
+                            string: place.clone(),
                             from,
                             to,
                         },
@@ -4295,7 +4464,6 @@ impl<'g> Lowerer<'g> {
                     Place::Local(local)
                 });
             let vec_ty = self.place_ty(builder, &place);
-            let vec_local = self.copy_place(builder, &place, vec_ty.clone(), span);
             let recv_adt_name = recv_deref
                 .adt()
                 .map(|(id, _)| self.checker.adts[id.0 as usize].name.clone())
@@ -4361,7 +4529,7 @@ impl<'g> Lowerer<'g> {
                     builder.assign_new(
                         option_ty,
                         Rvalue::VecGet {
-                            vec: vec_local,
+                            vec: place.clone(),
                             index: index_local,
                         },
                         span,
@@ -4369,15 +4537,15 @@ impl<'g> Lowerer<'g> {
                 }
                 ("Vec", "clear") => {
                     let zero = self.int_const(builder, 0, MirTy::Int, span);
-                    let updated = builder.assign_new(
+                    let _updated = builder.assign_new(
                         vec_ty.clone(),
                         Rvalue::VecWithLen {
-                            vec: vec_local,
+                            vec: place.clone(),
                             len: zero,
                         },
                         span,
                     );
-                    builder.emit(place, Rvalue::Use(updated), span);
+                    // (generation updates the receiver place in place)
                     self.unit_local(builder, span)
                 }
                 ("Vec", "extend") => {
@@ -4397,15 +4565,15 @@ impl<'g> Lowerer<'g> {
                     for extra in args.iter().skip(1) {
                         self.lower_expr(module, builder, *extra, None);
                     }
-                    let updated = builder.assign_new(
+                    let _updated = builder.assign_new(
                         vec_ty.clone(),
                         Rvalue::VecExtend {
-                            vec: vec_local,
+                            vec: place.clone(),
                             src: src_local,
                         },
                         span,
                     );
-                    builder.emit(place, Rvalue::Use(updated), span);
+                    // (generation updates the receiver place in place)
                     self.unit_local(builder, span)
                 }
                 ("Vec", "iter") => {
@@ -4418,7 +4586,7 @@ impl<'g> Lowerer<'g> {
                             mutable: false,
                             inner: Box::new(MirTy::Slice(Box::new(elem_ty))),
                         },
-                        Rvalue::VecSlice { vec: vec_local },
+                        Rvalue::VecSlice { vec: place.clone() },
                         span,
                     )
                 }
@@ -4440,15 +4608,15 @@ impl<'g> Lowerer<'g> {
                     for extra in args.iter().skip(1) {
                         self.lower_expr(module, builder, *extra, None);
                     }
-                    let updated = builder.assign_new(
+                    let _updated = builder.assign_new(
                         vec_ty.clone(),
                         Rvalue::VecPush {
-                            vec: vec_local,
+                            vec: place.clone(),
                             value: arg_local,
                         },
                         span,
                     );
-                    builder.emit(place, Rvalue::Use(updated), span);
+                    // (generation updates the receiver place in place)
                     self.unit_local(builder, span)
                 }
                 ("Vec", "pop") => {
@@ -4465,7 +4633,7 @@ impl<'g> Lowerer<'g> {
                         None => self.mir_ty_clone(sig.ret),
                     };
                     let popped =
-                        builder.assign_new(option_ty, Rvalue::VecPop { vec: vec_local }, span);
+                        builder.assign_new(option_ty, Rvalue::VecPop { vec: place.clone() }, span);
                     let len_local =
                         builder.assign_new(MirTy::Int, Rvalue::Len(place.clone()), span);
                     let zero = self.int_const(builder, 0, MirTy::Int, span);
@@ -4500,15 +4668,15 @@ impl<'g> Lowerer<'g> {
                         },
                         span,
                     );
-                    let updated = builder.assign_new(
+                    let _updated = builder.assign_new(
                         vec_ty.clone(),
                         Rvalue::VecWithLen {
-                            vec: vec_local,
+                            vec: place.clone(),
                             len: new_len,
                         },
                         span,
                     );
-                    builder.emit(place, Rvalue::Use(updated), span);
+                    // (generation updates the receiver place in place)
                     popped
                 }
                 ("Map", "insert") => {
@@ -4530,13 +4698,13 @@ impl<'g> Lowerer<'g> {
                     let replaced = builder.assign_new(
                         option_of(val_ty),
                         Rvalue::MapInsert {
-                            map: vec_local,
+                            map: place.clone(),
                             key: key_local,
                             value: value_local,
                         },
                         span,
                     );
-                    builder.emit(place, Rvalue::Use(vec_local), span);
+                    // (generation updates the receiver place in place)
                     replaced
                 }
                 ("Map", "get") => {
@@ -4557,7 +4725,7 @@ impl<'g> Lowerer<'g> {
                             inner: Box::new(val_ty),
                         }),
                         Rvalue::MapGet {
-                            map: vec_local,
+                            map: place.clone(),
                             key: key_local,
                         },
                         span,
@@ -4578,7 +4746,7 @@ impl<'g> Lowerer<'g> {
                     let got = builder.assign_new(
                         option_of(val_ty),
                         Rvalue::MapGet {
-                            map: vec_local,
+                            map: place.clone(),
                             key: key_local,
                         },
                         span,
@@ -4612,12 +4780,12 @@ impl<'g> Lowerer<'g> {
                     let removed = builder.assign_new(
                         option_of(val_ty),
                         Rvalue::MapRemove {
-                            map: vec_local,
+                            map: place.clone(),
                             key: key_local,
                         },
                         span,
                     );
-                    builder.emit(place, Rvalue::Use(vec_local), span);
+                    // (generation updates the receiver place in place)
                     removed
                 }
                 _ => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
@@ -4637,10 +4805,28 @@ impl<'g> Lowerer<'g> {
                         let inner = self.place_ty(builder, &place);
                         if matches!(inner, MirTy::Ref { .. }) {
                             // The receiver is already a reference (`self`
-                            // inside a `&self` method): pass it through
-                            // instead of borrowing it again (`&&T`).
-                            let _ = place;
-                            self.lower_expr(module, builder, recv_node, None)
+                            // inside a `&self` method): pass a reborrow
+                            // through instead of borrowing again (`&&T`)
+                            // or moving the `&mut` local.
+                            let (mutable_inner, mutability) = match &inner {
+                                MirTy::Ref {
+                                    mutable: m,
+                                    inner: inn,
+                                } => ((**inn).clone(), *m),
+                                _ => (inner.clone(), false),
+                            };
+                            let reborrow_ty = MirTy::Ref {
+                                mutable: mutability,
+                                inner: Box::new(mutable_inner),
+                            };
+                            builder.assign_new(
+                                reborrow_ty,
+                                Rvalue::Ref {
+                                    place: Place::Deref(Box::new(place.clone())),
+                                    mutable: mutability,
+                                },
+                                span,
+                            )
                         } else {
                             let ty = MirTy::Ref {
                                 mutable,
@@ -4998,6 +5184,45 @@ fn lower_arg_locals(
         .enumerate()
         .map(|(index, arg)| {
             let expected = param_tys.get(index).cloned();
+            // Reference-to-reference arguments reborrow instead of
+            // copying (a `Use` of `&mut` would read as a move), and a
+            // `string` argument to `&str` takes the fat view.
+            let tree = lowerer.tree(module);
+            if tree.kind(*arg) == NodeKind::PathExpr
+                && let Some(expected_ty) = &expected
+            {
+                let source = lowerer.source(module);
+                let segments = syntax::path_segments(tree, source, *arg);
+                if segments.len() == 1
+                    && let Some(binding) = builder.lookup(&segments[0].0)
+                {
+                    let span = tree.span(*arg);
+                    if binding.ty == *expected_ty
+                        && matches!(binding.ty, MirTy::Ref { .. })
+                    {
+                        let mutable = matches!(binding.ty, MirTy::Ref { mutable: true, .. });
+                        return builder.assign_new(
+                            binding.ty.clone(),
+                            Rvalue::Ref {
+                                place: Place::Deref(Box::new(Place::Local(binding.local))),
+                                mutable,
+                            },
+                            span,
+                        );
+                    }
+                    if binding.ty == MirTy::String
+                        && matches!(expected_ty, MirTy::Ref { inner, .. } if matches!(&**inner, MirTy::Str))
+                    {
+                        return builder.assign_new(
+                            expected_ty.clone(),
+                            Rvalue::StrAsStr {
+                                string: Place::Local(binding.local),
+                            },
+                            span,
+                        );
+                    }
+                }
+            }
             lowerer.lower_expr(module, builder, *arg, expected)
         })
         .collect()
@@ -5122,6 +5347,7 @@ impl<'g> Lowerer<'g> {
                     Place::Local(cond),
                     builder.local_ty(cond),
                     false,
+                    false,
                 );
             }
             let value = self.lower_block(module, builder, block, expected.clone());
@@ -5187,6 +5413,31 @@ impl<'g> Lowerer<'g> {
         };
         let scrut = self.lower_expr(module, builder, scrutinee, None);
         let scrut_ty = builder.local_ty(scrut);
+        // Ergonomics: matching `&Enum` tests through a deref copy but
+        // binds payload references into the original scrutinee place.
+        let (test_place, test_ty, bind_place, bind_ty, by_ref, bind_mutable) = match &scrut_ty {
+            MirTy::Ref { mutable, inner } if matches!(&**inner, MirTy::Adt { .. }) => {
+                let inner = (**inner).clone();
+                let deref_copy =
+                    builder.assign_new(inner.clone(), Rvalue::Deref(Place::Local(scrut)), span);
+                (
+                    Place::Local(deref_copy),
+                    inner.clone(),
+                    Place::Deref(Box::new(Place::Local(scrut))),
+                    inner,
+                    true,
+                    *mutable,
+                )
+            }
+            _ => (
+                Place::Local(scrut),
+                scrut_ty.clone(),
+                Place::Local(scrut),
+                scrut_ty.clone(),
+                false,
+                false,
+            ),
+        };
         let result = builder.temp(expected.clone().unwrap_or(MirTy::Error), span);
         let merge = builder.new_block();
         let mut next_block = builder.new_block();
@@ -5211,8 +5462,8 @@ impl<'g> Lowerer<'g> {
                 module,
                 builder,
                 pattern,
-                Place::Local(scrut),
-                scrut_ty.clone(),
+                test_place.clone(),
+                test_ty.clone(),
                 body_block,
                 after_block,
             );
@@ -5222,9 +5473,10 @@ impl<'g> Lowerer<'g> {
                 module,
                 builder,
                 pattern,
-                Place::Local(scrut),
-                scrut_ty.clone(),
-                false,
+                bind_place.clone(),
+                bind_ty.clone(),
+                bind_mutable,
+                by_ref,
             );
             let mut proceed = true;
             if has_guard {
@@ -5749,6 +6001,11 @@ impl<'g> Lowerer<'g> {
         let span = tree.span(node);
         let label = label_token(tree, source, node);
         let result = builder.temp(expected.unwrap_or(MirTy::Error), span);
+        // The break path reads `result` without assigning it; a unit
+        // loop's result is `()` on every path, so initialize it here.
+        if builder.local_ty(result) == MirTy::Unit {
+            builder.emit(Place::Local(result), Rvalue::Const(Constant::Unit), span);
+        }
         let header = builder.new_block();
         let body = builder.new_block();
         let merge = builder.new_block();
@@ -5813,6 +6070,7 @@ impl<'g> Lowerer<'g> {
                 pattern,
                 Place::Local(cond),
                 builder.local_ty(cond),
+                false,
                 false,
             );
         }
@@ -5931,7 +6189,7 @@ impl<'g> Lowerer<'g> {
         builder.set_current(body);
         builder.push_scope();
         let elem_place = Place::Index(Box::new(base_place.clone()), index_local);
-        self.bind_pattern(module, builder, pattern, elem_place, elem_ty, false);
+        self.bind_pattern(module, builder, pattern, elem_place, elem_ty, false, false);
         builder.loops.push(LoopFrame {
             label,
             header,

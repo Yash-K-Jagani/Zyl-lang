@@ -260,6 +260,24 @@ impl<'p> Interpreter<'p> {
                 cast_value(&value, &from_ty, ty, span)?
             }
             Rvalue::Ref { place, .. } => {
+                // Reborrow through an existing reference aliases the
+                // same cell (e.g. `&mut` params forwarded onward).
+                if let Place::Deref(base) = place
+                    && let Place::Local(id) = &**base
+                    && let Value::Ref(cell) = &locals[id.0 as usize]
+                {
+                    return Ok(Value::Ref(cell.clone()));
+                }
+                // `string` locals become their borrow cell so writes
+                // through `&mut string` params reach the caller (other
+                // aggregates already share storage via `Rc` fields).
+                if let Place::Local(id) = place
+                    && matches!(locals[id.0 as usize], Value::Str(_))
+                {
+                    let cell = Rc::new(RefCell::new(locals[id.0 as usize].clone()));
+                    locals[id.0 as usize] = Value::Ref(cell.clone());
+                    return Ok(Value::Ref(cell));
+                }
                 let value = self.get_place(func, locals, place, span)?;
                 Value::Ref(Rc::new(RefCell::new(value)))
             }
@@ -336,6 +354,14 @@ impl<'p> Interpreter<'p> {
                 self.eval_call(func, callee, &arg_values, args, ty, span)?
             }
             Rvalue::ArenaNew => Value::Arena(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::StrAsStr { string } => match &self.get_place(func, locals, string, span)? {
+                Value::Str(s) => Value::Str(s.clone()),
+                Value::Ref(cell) => match &*cell.borrow() {
+                    Value::Str(s) => Value::Str(s.clone()),
+                    other => other.clone(),
+                },
+                other => other.clone(),
+            },
             Rvalue::StrFromBytes { src } => {
                 let option_id = self
                     .program
@@ -393,7 +419,7 @@ impl<'p> Interpreter<'p> {
                     },
                 }
             }
-            Rvalue::VecSlice { vec } => match &locals[vec.0 as usize] {
+            Rvalue::VecSlice { vec } => match &self.get_place(func, locals, vec, span)? {
                 Value::Array(data) => Value::Slice {
                     len: data.borrow().len(),
                     data: data.clone(),
@@ -402,20 +428,23 @@ impl<'p> Interpreter<'p> {
                 other => other.clone(),
             },
             Rvalue::StrPushChar { string, ch } => {
-                let mut text = match &locals[string.0 as usize] {
-                    Value::Str(s) => s.clone(),
-                    _ => String::new(),
-                };
+                let mut text = deref_str_value(&self.get_place(func, locals, string, span)?);
                 if let Value::Char(c) = locals[ch.0 as usize] {
                     text.push(c);
                 }
-                Value::Str(text)
+                let out = Value::Str(text);
+                match string {
+                    Place::Local(id) if matches!(locals[id.0 as usize], Value::Ref(_)) => {
+                        if let Value::Ref(cell) = &locals[id.0 as usize] {
+                            *cell.borrow_mut() = out.clone();
+                        }
+                    }
+                    _ => self.set_place(func, locals, string, out.clone(), span)?,
+                }
+                out
             }
             Rvalue::StrPushStr { string, src } => {
-                let mut text = match &locals[string.0 as usize] {
-                    Value::Str(s) => s.clone(),
-                    _ => String::new(),
-                };
+                let mut text = deref_str_value(&self.get_place(func, locals, string, span)?);
                 match &locals[src.0 as usize] {
                     Value::Str(s) => text.push_str(s),
                     Value::Ref(cell) => {
@@ -425,33 +454,33 @@ impl<'p> Interpreter<'p> {
                     }
                     _ => {}
                 }
-                Value::Str(text)
-            }
-            Rvalue::StrChars { string } => match &locals[string.0 as usize] {
-                Value::Str(s) => {
-                    Value::Array(Rc::new(RefCell::new(s.chars().map(Value::Char).collect())))
+                let out = Value::Str(text);
+                match string {
+                    Place::Local(id) if matches!(locals[id.0 as usize], Value::Ref(_)) => {
+                        if let Value::Ref(cell) = &locals[id.0 as usize] {
+                            *cell.borrow_mut() = out.clone();
+                        }
+                    }
+                    _ => self.set_place(func, locals, string, out.clone(), span)?,
                 }
-                _ => Value::Array(Rc::new(RefCell::new(Vec::new()))),
-            },
-            Rvalue::StrBytes { string } => match &locals[string.0 as usize] {
-                Value::Str(s) => Value::Slice {
+                out
+            }
+            Rvalue::StrChars { string } => {
+                let s = deref_str_value(&self.get_place(func, locals, string, span)?);
+                Value::Array(Rc::new(RefCell::new(s.chars().map(Value::Char).collect())))
+            }
+            Rvalue::StrBytes { string } => {
+                let s = deref_str_value(&self.get_place(func, locals, string, span)?);
+                Value::Slice {
                     data: Rc::new(RefCell::new(
                         s.bytes().map(|b| Value::Int(b as u128)).collect(),
                     )),
                     start: 0,
                     len: s.len(),
-                },
-                _ => Value::Slice {
-                    data: Rc::new(RefCell::new(Vec::new())),
-                    start: 0,
-                    len: 0,
-                },
-            },
+                }
+            }
             Rvalue::StrSplit { string, sep } => {
-                let text = match &locals[string.0 as usize] {
-                    Value::Str(s) => s.clone(),
-                    _ => String::new(),
-                };
+                let text = deref_str_value(&self.get_place(func, locals, string, span)?);
                 let needle = match &locals[sep.0 as usize] {
                     Value::Str(s) => s.clone(),
                     Value::Ref(cell) => match &*cell.borrow() {
@@ -469,13 +498,13 @@ impl<'p> Interpreter<'p> {
                 };
                 Value::Array(Rc::new(RefCell::new(pieces)))
             }
-            Rvalue::StrTrim { string } => match &locals[string.0 as usize] {
-                Value::Str(s) => Value::Str(
+            Rvalue::StrTrim { string } => {
+                let s = deref_str_value(&self.get_place(func, locals, string, span)?);
+                Value::Str(
                     s.trim_matches(|c: char| c.is_ascii_whitespace())
                         .to_string(),
-                ),
-                other => other.clone(),
-            },
+                )
+            }
             Rvalue::StrFind { string, needle } => {
                 let option_id = self
                     .program
@@ -484,10 +513,7 @@ impl<'p> Interpreter<'p> {
                     .find(|def| def.name == "Option")
                     .map(|def| def.id)
                     .unwrap_or(zyl_sema::ty::AdtId(0));
-                let text = match &locals[string.0 as usize] {
-                    Value::Str(s) => s.clone(),
-                    _ => String::new(),
-                };
+                let text = deref_str_value(&self.get_place(func, locals, string, span)?);
                 let needle = match &locals[needle.0 as usize] {
                     Value::Str(s) => s.clone(),
                     Value::Ref(cell) => match &*cell.borrow() {
@@ -520,7 +546,7 @@ impl<'p> Interpreter<'p> {
                         _ => String::new(),
                     }
                 }
-                let text = arg_str(&locals[string.0 as usize]);
+                let text = arg_str(&self.get_place(func, locals, string, span)?);
                 let from_s = arg_str(&locals[from.0 as usize]);
                 let to_s = arg_str(&locals[to.0 as usize]);
                 if from_s.is_empty() {
@@ -540,7 +566,7 @@ impl<'p> Interpreter<'p> {
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = locals[key.0 as usize].clone();
                 let value_v = locals[value.0 as usize].clone();
-                match &locals[map.0 as usize] {
+                match &self.get_place(func, locals, map, span)? {
                     Value::Array(entries) => {
                         let mut borrowed = entries.borrow_mut();
                         for entry in borrowed.iter_mut() {
@@ -575,7 +601,7 @@ impl<'p> Interpreter<'p> {
                     .map(|def| def.id)
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = &locals[key.0 as usize];
-                match &locals[map.0 as usize] {
+                match &self.get_place(func, locals, map, span)? {
                     Value::Array(entries) => {
                         for entry in entries.borrow().iter() {
                             if let Value::Tuple(pair) = entry
@@ -608,7 +634,7 @@ impl<'p> Interpreter<'p> {
                     .map(|def| def.id)
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = locals[key.0 as usize].clone();
-                match &locals[map.0 as usize] {
+                match &self.get_place(func, locals, map, span)? {
                     Value::Array(entries) => {
                         let found = entries
                             .borrow()
@@ -640,7 +666,7 @@ impl<'p> Interpreter<'p> {
                 }
             }
             Rvalue::VecNew { .. } => Value::Array(Rc::new(RefCell::new(Vec::new()))),
-            Rvalue::VecPush { vec, value } => match &locals[vec.0 as usize] {
+            Rvalue::VecPush { vec, value } => match &self.get_place(func, locals, vec, span)? {
                 Value::Array(data) => {
                     data.borrow_mut().push(locals[value.0 as usize].clone());
                     Value::Array(data.clone())
@@ -655,7 +681,7 @@ impl<'p> Interpreter<'p> {
                     .find(|def| def.name == "Option")
                     .map(|def| def.id)
                     .unwrap_or(zyl_sema::ty::AdtId(0));
-                match &locals[vec.0 as usize] {
+                match &self.get_place(func, locals, vec, span)? {
                     Value::Array(data) => {
                         let popped = data.borrow().last().cloned();
                         match popped {
@@ -695,7 +721,7 @@ impl<'p> Interpreter<'p> {
                     Value::Int(bits) => *bits as usize,
                     _ => usize::MAX,
                 };
-                match &locals[vec.0 as usize] {
+                match &self.get_place(func, locals, vec, span)? {
                     Value::Array(data) => {
                         let borrowed = data.borrow();
                         match borrowed.get(at) {
@@ -727,7 +753,7 @@ impl<'p> Interpreter<'p> {
                     },
                     _ => Vec::new(),
                 };
-                match &locals[vec.0 as usize] {
+                match &self.get_place(func, locals, vec, span)? {
                     Value::Array(data) => {
                         data.borrow_mut().extend(additions);
                         Value::Array(data.clone())
@@ -743,7 +769,7 @@ impl<'p> Interpreter<'p> {
                     Value::Int(bits) => *bits as usize,
                     _ => 0,
                 };
-                match &locals[vec.0 as usize] {
+                match &self.get_place(func, locals, vec, span)? {
                     Value::Array(data) => {
                         data.borrow_mut().truncate(new_len);
                         Value::Array(data.clone())
@@ -1217,6 +1243,15 @@ impl<'p> Interpreter<'p> {
                 let at = locals[index.0 as usize].clone();
                 index_value(&value, &at, span)
             }
+            Place::EnumPayload(base, _variant, index) => {
+                let value = self.get_place(_func, locals, base, span)?;
+                match &value {
+                    Value::Enum { fields, .. } => {
+                        Ok(fields.borrow().get(*index).cloned().unwrap_or(Value::Unit))
+                    }
+                    _ => Ok(Value::Unit),
+                }
+            }
         }
     }
 
@@ -1254,6 +1289,22 @@ impl<'p> Interpreter<'p> {
                 let target = self.get_place(func, locals, base, span)?;
                 let at = locals[index.0 as usize].clone();
                 set_index(&target, &at, value, span)
+            }
+            Place::EnumPayload(base, _variant, index) => {
+                let target = self.get_place(func, locals, base, span)?;
+                match &target {
+                    Value::Enum { fields, .. } => {
+                        let mut borrowed = fields.borrow_mut();
+                        if *index < borrowed.len() {
+                            borrowed[*index] = value;
+                        }
+                        Ok(())
+                    }
+                    _ => Err(Panic {
+                        message: "assignment to a non-enum payload".to_string(),
+                        span,
+                    }),
+                }
             }
         }
     }
@@ -1298,6 +1349,17 @@ fn const_value(constant: &Constant) -> Value {
 }
 
 /// Map key equality in the interpreter (scalar keys by value).
+fn deref_str_value(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.clone(),
+        Value::Ref(cell) => match &*cell.borrow() {
+            Value::Str(s) => s.clone(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
 fn key_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => x == y,

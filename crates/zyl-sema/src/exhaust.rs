@@ -27,6 +27,11 @@ impl<'g> Checker<'g> {
     ) {
         let tree = self.tree_of(module);
         let source = self.source_of(module);
+        // Ergonomic matching: `&Enum` scrutinees cover like `Enum`.
+        let scrutinee_ty = match self.interner.get(scrutinee_ty).clone() {
+            Ty::Ref { inner, .. } => inner,
+            _ => scrutinee_ty,
+        };
         let mut covered_variants: HashSet<usize> = HashSet::new();
         let mut covered_literals: HashSet<String> = HashSet::new();
         let mut covered_bool: HashSet<bool> = HashSet::new();

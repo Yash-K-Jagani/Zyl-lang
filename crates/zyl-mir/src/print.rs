@@ -805,6 +805,21 @@ impl Parser {
     fn parse_place(&mut self) -> Result<Place, String> {
         let mut place = if self.eat_sym("*") {
             Place::Deref(Box::new(self.parse_place()?))
+        } else if self.eat_ident("payload") {
+            self.expect_sym("(")?;
+            let base = self.parse_place()?;
+            self.expect_sym(",")?;
+            let variant: usize = self
+                .expect_num()?
+                .parse()
+                .map_err(|_| "bad payload variant")?;
+            self.expect_sym(",")?;
+            let index: usize = self
+                .expect_num()?
+                .parse()
+                .map_err(|_| "bad payload index")?;
+            self.expect_sym(")")?;
+            Place::EnumPayload(Box::new(base), variant, index)
         } else {
             Place::Local(self.parse_local_id()?)
         };
@@ -867,7 +882,7 @@ impl Parser {
         }
         if self.eat_ident("vec_push") {
             self.expect_sym("(")?;
-            let vec = self.parse_local_id()?;
+            let vec = self.parse_place()?;
             self.expect_sym(",")?;
             let value = self.parse_local_id()?;
             self.expect_sym(")")?;
@@ -875,19 +890,19 @@ impl Parser {
         }
         if self.eat_ident("vec_pop") {
             self.expect_sym("(")?;
-            let vec = self.parse_local_id()?;
+            let vec = self.parse_place()?;
             self.expect_sym(")")?;
             return Ok(Rvalue::VecPop { vec });
         }
         if self.eat_ident("vec_slice") {
             self.expect_sym("(")?;
-            let vec = self.parse_local_id()?;
+            let vec = self.parse_place()?;
             self.expect_sym(")")?;
             return Ok(Rvalue::VecSlice { vec });
         }
         if self.eat_ident("str_push_char") {
             self.expect_sym("(")?;
-            let string = self.parse_local_id()?;
+            let string = self.parse_place()?;
             self.expect_sym(",")?;
             let ch = self.parse_local_id()?;
             self.expect_sym(")")?;
@@ -895,7 +910,7 @@ impl Parser {
         }
         if self.eat_ident("str_push_str") {
             self.expect_sym("(")?;
-            let string = self.parse_local_id()?;
+            let string = self.parse_place()?;
             self.expect_sym(",")?;
             let src = self.parse_local_id()?;
             self.expect_sym(")")?;
@@ -903,19 +918,19 @@ impl Parser {
         }
         if self.eat_ident("str_chars") {
             self.expect_sym("(")?;
-            let string = self.parse_local_id()?;
+            let string = self.parse_place()?;
             self.expect_sym(")")?;
             return Ok(Rvalue::StrChars { string });
         }
         if self.eat_ident("str_bytes") {
             self.expect_sym("(")?;
-            let string = self.parse_local_id()?;
+            let string = self.parse_place()?;
             self.expect_sym(")")?;
             return Ok(Rvalue::StrBytes { string });
         }
         if self.eat_ident("str_split") {
             self.expect_sym("(")?;
-            let string = self.parse_local_id()?;
+            let string = self.parse_place()?;
             self.expect_sym(",")?;
             let sep = self.parse_local_id()?;
             self.expect_sym(")")?;
@@ -923,17 +938,23 @@ impl Parser {
         }
         if self.eat_ident("str_trim") {
             self.expect_sym("(")?;
-            let string = self.parse_local_id()?;
+            let string = self.parse_place()?;
             self.expect_sym(")")?;
             return Ok(Rvalue::StrTrim { string });
         }
         if self.eat_ident("str_find") {
             self.expect_sym("(")?;
-            let string = self.parse_local_id()?;
+            let string = self.parse_place()?;
             self.expect_sym(",")?;
             let needle = self.parse_local_id()?;
             self.expect_sym(")")?;
             return Ok(Rvalue::StrFind { string, needle });
+        }
+        if self.eat_ident("str_as_str") {
+            self.expect_sym("(")?;
+            let string = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::StrAsStr { string });
         }
         if self.eat_ident("str_from_bytes") {
             self.expect_sym("(")?;
@@ -943,7 +964,7 @@ impl Parser {
         }
         if self.eat_ident("str_replace") {
             self.expect_sym("(")?;
-            let string = self.parse_local_id()?;
+            let string = self.parse_place()?;
             self.expect_sym(",")?;
             let from = self.parse_local_id()?;
             self.expect_sym(",")?;
@@ -961,7 +982,7 @@ impl Parser {
         }
         if self.eat_ident("map_insert") {
             self.expect_sym("(")?;
-            let map = self.parse_local_id()?;
+            let map = self.parse_place()?;
             self.expect_sym(",")?;
             let key = self.parse_local_id()?;
             self.expect_sym(",")?;
@@ -971,7 +992,7 @@ impl Parser {
         }
         if self.eat_ident("map_get") {
             self.expect_sym("(")?;
-            let map = self.parse_local_id()?;
+            let map = self.parse_place()?;
             self.expect_sym(",")?;
             let key = self.parse_local_id()?;
             self.expect_sym(")")?;
@@ -979,7 +1000,7 @@ impl Parser {
         }
         if self.eat_ident("map_remove") {
             self.expect_sym("(")?;
-            let map = self.parse_local_id()?;
+            let map = self.parse_place()?;
             self.expect_sym(",")?;
             let key = self.parse_local_id()?;
             self.expect_sym(")")?;
@@ -987,7 +1008,7 @@ impl Parser {
         }
         if self.eat_ident("vec_get") {
             self.expect_sym("(")?;
-            let vec = self.parse_local_id()?;
+            let vec = self.parse_place()?;
             self.expect_sym(",")?;
             let index = self.parse_local_id()?;
             self.expect_sym(")")?;
@@ -995,7 +1016,7 @@ impl Parser {
         }
         if self.eat_ident("vec_extend") {
             self.expect_sym("(")?;
-            let vec = self.parse_local_id()?;
+            let vec = self.parse_place()?;
             self.expect_sym(",")?;
             let src = self.parse_local_id()?;
             self.expect_sym(")")?;
@@ -1003,7 +1024,7 @@ impl Parser {
         }
         if self.eat_ident("vec_with_len") {
             self.expect_sym("(")?;
-            let vec = self.parse_local_id()?;
+            let vec = self.parse_place()?;
             self.expect_sym(",")?;
             let len = self.parse_local_id()?;
             self.expect_sym(")")?;
@@ -1242,6 +1263,11 @@ impl Parser {
                 index,
             },
             Place::Deref(inner) => Rvalue::Deref(*inner),
+            Place::EnumPayload(base, variant, index) => Rvalue::EnumPayload {
+                value: base.root(),
+                variant,
+                index,
+            },
         })
     }
 

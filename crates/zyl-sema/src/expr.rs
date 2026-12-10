@@ -1784,6 +1784,7 @@ impl<'g> Checker<'g> {
         };
         Some(match name {
             "is_empty" => (vec![], bool_ty),
+            "as_str" => (vec![], ref_str),
             "push" => (vec![char_ty], self.unit_ty()),
             "push_str" => (vec![ref_str], self.unit_ty()),
             "chars" => (vec![], vec_of(self, char_ty)?),

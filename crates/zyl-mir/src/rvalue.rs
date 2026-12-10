@@ -191,27 +191,27 @@ pub enum Rvalue {
     /// `Vec::push`: the updated vector value after appending `value`
     /// to `vec` (the caller writes it back to the receiver place).
     VecPush {
-        vec: LocalId,
+        vec: Place,
         value: LocalId,
     },
     /// `Vec::pop`: `Option<T>` of the last element; length is unchanged
     /// here — the caller writes back `VecWithLen`.
     VecPop {
-        vec: LocalId,
+        vec: Place,
     },
     /// The same vector with its length replaced (pop write-back).
     VecWithLen {
-        vec: LocalId,
+        vec: Place,
         len: LocalId,
     },
     /// `Vec::get`: `Option<&T>` at `index` (`None` out of bounds).
     VecGet {
-        vec: LocalId,
+        vec: Place,
         index: LocalId,
     },
     /// `Vec::extend`: the updated vector after appending `src`.
     VecExtend {
-        vec: LocalId,
+        vec: Place,
         src: LocalId,
     },
     /// `Map::new()`: the empty map value for `Map<key, val>`.
@@ -222,65 +222,69 @@ pub enum Rvalue {
     /// `Map::insert`: `Option<V>` (old value); the map local's buffer
     /// triple is updated in place by generation.
     MapInsert {
-        map: LocalId,
+        map: Place,
         key: LocalId,
         value: LocalId,
     },
     /// `Map::get`: `Option<&V>` for `key`, if present.
     MapGet {
-        map: LocalId,
+        map: Place,
         key: LocalId,
     },
     /// `Map::remove`: `Option<V>`; the map local is updated in place.
     MapRemove {
-        map: LocalId,
+        map: Place,
         key: LocalId,
     },
     /// `Vec::iter`: a slice view of the vector buffer.
     VecSlice {
-        vec: LocalId,
+        vec: Place,
     },
     /// `string::push(char)`: the updated string.
     StrPushChar {
-        string: LocalId,
+        string: Place,
         ch: LocalId,
     },
     /// `string::push_str(&str)`: the updated string.
     StrPushStr {
-        string: LocalId,
+        string: Place,
         src: LocalId,
     },
     /// `string::chars()`: `Vec<char>` decoded from UTF-8.
     StrChars {
-        string: LocalId,
+        string: Place,
     },
     /// `string::bytes()`: `&[u8]` view of the bytes.
     StrBytes {
-        string: LocalId,
+        string: Place,
     },
     /// `string::split(&str)`: `Vec<string>` pieces in order.
     StrSplit {
-        string: LocalId,
+        string: Place,
         sep: LocalId,
     },
     /// `string::trim()`: `&str` view with ASCII whitespace trimmed.
     StrTrim {
-        string: LocalId,
+        string: Place,
     },
     /// `string::find(&str)`: `Option<int>` byte index.
     StrFind {
-        string: LocalId,
+        string: Place,
         needle: LocalId,
     },
     /// `string::replace(&str, &str)`: the new string.
     StrReplace {
-        string: LocalId,
+        string: Place,
         from: LocalId,
         to: LocalId,
     },
     /// `from_bytes(&[u8])`: `Option<string>` (None on invalid UTF-8).
     StrFromBytes {
         src: LocalId,
+    },
+    /// `string::as_str()`: the borrowed fat view of an owned string.
+    StrAsStr {
+        string: Place,
     },
     Call {
         callee: Callee,
@@ -407,46 +411,47 @@ impl fmt::Display for Rvalue {
             }
             Rvalue::VecNew { elem } => write!(f, "vec_new({elem})"),
             Rvalue::VecPush { vec, value } => {
-                write!(f, "vec_push(_{}, _{})", vec.0, value.0)
+                write!(f, "vec_push({vec}, _{})", value.0)
             }
-            Rvalue::VecPop { vec } => write!(f, "vec_pop(_{})", vec.0),
+            Rvalue::VecPop { vec } => write!(f, "vec_pop({vec})"),
             Rvalue::VecWithLen { vec, len } => {
-                write!(f, "vec_with_len(_{}, _{})", vec.0, len.0)
+                write!(f, "vec_with_len({vec}, _{})", len.0)
             }
             Rvalue::VecGet { vec, index } => {
-                write!(f, "vec_get(_{}, _{})", vec.0, index.0)
+                write!(f, "vec_get({vec}, _{})", index.0)
             }
             Rvalue::VecExtend { vec, src } => {
-                write!(f, "vec_extend(_{}, _{})", vec.0, src.0)
+                write!(f, "vec_extend({vec}, _{})", src.0)
             }
             Rvalue::MapNew { key, val } => write!(f, "map_new({key}, {val})"),
             Rvalue::MapInsert { map, key, value } => {
-                write!(f, "map_insert(_{}, _{}, _{})", map.0, key.0, value.0)
+                write!(f, "map_insert({map}, _{}, _{})", key.0, value.0)
             }
-            Rvalue::MapGet { map, key } => write!(f, "map_get(_{}, _{})", map.0, key.0),
+            Rvalue::MapGet { map, key } => write!(f, "map_get({map}, _{})", key.0),
             Rvalue::MapRemove { map, key } => {
-                write!(f, "map_remove(_{}, _{})", map.0, key.0)
+                write!(f, "map_remove({map}, _{})", key.0)
             }
-            Rvalue::VecSlice { vec } => write!(f, "vec_slice(_{})", vec.0),
+            Rvalue::VecSlice { vec } => write!(f, "vec_slice({vec})"),
             Rvalue::StrPushChar { string, ch } => {
-                write!(f, "str_push_char(_{}, _{})", string.0, ch.0)
+                write!(f, "str_push_char({string}, _{})", ch.0)
             }
             Rvalue::StrPushStr { string, src } => {
-                write!(f, "str_push_str(_{}, _{})", string.0, src.0)
+                write!(f, "str_push_str({string}, _{})", src.0)
             }
-            Rvalue::StrChars { string } => write!(f, "str_chars(_{})", string.0),
-            Rvalue::StrBytes { string } => write!(f, "str_bytes(_{})", string.0),
+            Rvalue::StrChars { string } => write!(f, "str_chars({string})"),
+            Rvalue::StrBytes { string } => write!(f, "str_bytes({string})"),
             Rvalue::StrSplit { string, sep } => {
-                write!(f, "str_split(_{}, _{})", string.0, sep.0)
+                write!(f, "str_split({string}, _{})", sep.0)
             }
-            Rvalue::StrTrim { string } => write!(f, "str_trim(_{})", string.0),
+            Rvalue::StrTrim { string } => write!(f, "str_trim({string})"),
             Rvalue::StrFind { string, needle } => {
-                write!(f, "str_find(_{}, _{})", string.0, needle.0)
+                write!(f, "str_find({string}, _{})", needle.0)
             }
             Rvalue::StrReplace { string, from, to } => {
-                write!(f, "str_replace(_{}, _{}, _{})", string.0, from.0, to.0)
+                write!(f, "str_replace({string}, _{}, _{})", from.0, to.0)
             }
             Rvalue::StrFromBytes { src } => write!(f, "str_from_bytes(_{})", src.0),
+            Rvalue::StrAsStr { string } => write!(f, "str_as_str({string})"),
             Rvalue::Call { callee, args, .. } => {
                 write!(f, "call {callee}(")?;
                 for (index, arg) in args.iter().enumerate() {

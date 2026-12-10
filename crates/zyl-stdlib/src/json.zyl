@@ -1,0 +1,461 @@
+// std::json — a JSON value model, parser, and serializer in pure Zyl
+// (no unsafe). Numbers keep their source lexeme: `Num(text)` round-trips
+// byte-for-byte and `num_value` evaluates it on demand, so formatting
+// floats is never a correctness question here.
+//
+// Parse errors are small integer codes: 1 unexpected character,
+// 2 unterminated string, 3 bad number, 4 trailing characters,
+// 5 bad literal, 6 bad escape, 7 unexpected end of input.
+
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(string),
+    Str(string),
+    Arr(Vec<Json>),
+    Obj(Vec<(string, Json)>),
+}
+
+impl Json {
+    /// Object member lookup (insertion order, first match wins).
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(pairs) => {
+                let mut i = 0;
+                while i < pairs.len() {
+                    if str_eq(pairs[i].0.as_str(), key) {
+                        return Option::Some(&pairs[i].1);
+                    }
+                    i = i + 1;
+                }
+                Option::None
+            }
+            Json::Null => Option::None,
+            Json::Bool(_) => Option::None,
+            Json::Num(_) => Option::None,
+            Json::Str(_) => Option::None,
+            Json::Arr(_) => Option::None,
+        }
+    }
+
+    /// Array element by index.
+    pub fn at(&self, index: int) -> Option<&Json> {
+        match self {
+            Json::Arr(items) => {
+                if index >= 0 && index < items.len() {
+                    Option::Some(&items[index])
+                } else {
+                    Option::None
+                }
+            }
+            Json::Null => Option::None,
+            Json::Bool(_) => Option::None,
+            Json::Num(_) => Option::None,
+            Json::Str(_) => Option::None,
+            Json::Obj(_) => Option::None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Option::Some(s.as_str()),
+            Json::Null => Option::None,
+            Json::Bool(_) => Option::None,
+            Json::Num(_) => Option::None,
+            Json::Arr(_) => Option::None,
+            Json::Obj(_) => Option::None,
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        match self {
+            Json::Null => true,
+            Json::Bool(_) => false,
+            Json::Num(_) => false,
+            Json::Str(_) => false,
+            Json::Arr(_) => false,
+            Json::Obj(_) => false,
+        }
+    }
+}
+
+struct Parser {
+    chars: Vec<char>,
+    pos: int,
+}
+
+impl Parser {
+    fn peek(&self) -> char {
+        if self.pos < self.chars.len() {
+            self.chars[self.pos]
+        } else {
+            '\0'
+        }
+    }
+
+    fn bump(&mut self) -> char {
+        let c = self.peek();
+        if self.pos < self.chars.len() {
+            self.pos = self.pos + 1;
+        }
+        c
+    }
+
+    fn skip_ws(&mut self) -> () {
+        loop {
+            let c = self.peek();
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect(&mut self, want: char) -> Result<(), int> {
+        if self.bump() == want {
+            Result::Ok(())
+        } else {
+            Result::Err(1)
+        }
+    }
+
+    fn value(&mut self) -> Result<Json, int> {
+        self.skip_ws();
+        if self.pos >= self.chars.len() {
+            return Result::Err(7);
+        }
+        let c = self.peek();
+        if c == 'n' {
+            return self.literal("null", Json::Null);
+        }
+        if c == 't' {
+            return self.literal("true", Json::Bool(true));
+        }
+        if c == 'f' {
+            return self.literal("false", Json::Bool(false));
+        }
+        if c == '"' {
+            let s = self.string_value()?;
+            return Result::Ok(Json::Str(s));
+        }
+        if c == '[' {
+            return self.array();
+        }
+        if c == '{' {
+            return self.object();
+        }
+        if c == '-' || is_digit(c) {
+            return self.number();
+        }
+        Result::Err(1)
+    }
+
+    fn literal(&mut self, word: &str, value: Json) -> Result<Json, int> {
+        let wc = word.chars();
+        let mut i = 0;
+        while i < wc.len() {
+            if self.bump() != wc[i] {
+                return Result::Err(5);
+            }
+            i = i + 1;
+        }
+        Result::Ok(value)
+    }
+
+    fn string_value(&mut self) -> Result<string, int> {
+        self.expect('"')?;
+        let mut out = string_new();
+        loop {
+            if self.pos >= self.chars.len() {
+                return Result::Err(2);
+            }
+            let c = self.bump();
+            if c == '"' {
+                break;
+            }
+            if c == '\\' {
+                if self.pos >= self.chars.len() {
+                    return Result::Err(2);
+                }
+                let e = self.bump();
+                if e == '"' {
+                    out.push('"');
+                } else if e == '\\' {
+                    out.push('\\');
+                } else if e == '/' {
+                    out.push('/');
+                } else if e == 'b' {
+                    out.push(8 as char);
+                } else if e == 'f' {
+                    out.push(12 as char);
+                } else if e == 'n' {
+                    out.push('\n');
+                } else if e == 'r' {
+                    out.push('\r');
+                } else if e == 't' {
+                    out.push('\t');
+                } else if e == 'u' {
+                    let cp = self.hex4()?;
+                    out.push(cp as char);
+                } else {
+                    return Result::Err(6);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Result::Ok(out)
+    }
+
+    fn hex4(&mut self) -> Result<int, int> {
+        let mut v = 0;
+        let mut i = 0;
+        while i < 4 {
+            if self.pos >= self.chars.len() {
+                return Result::Err(6);
+            }
+            let c = self.bump();
+            let d = hex_digit(c);
+            if d < 0 {
+                return Result::Err(6);
+            }
+            v = v * 16 + d;
+            i = i + 1;
+        }
+        Result::Ok(v)
+    }
+
+    fn number(&mut self) -> Result<Json, int> {
+        let mut out = string_new();
+        if self.peek() == '-' {
+            out.push(self.bump());
+        }
+        if self.peek() == '0' {
+            out.push(self.bump());
+        } else if is_digit19(self.peek()) {
+            while is_digit(self.peek()) {
+                out.push(self.bump());
+            }
+        } else {
+            return Result::Err(3);
+        }
+        if self.peek() == '.' {
+            out.push(self.bump());
+            if !is_digit(self.peek()) {
+                return Result::Err(3);
+            }
+            while is_digit(self.peek()) {
+                out.push(self.bump());
+            }
+        }
+        let c = self.peek();
+        if c == 'e' || c == 'E' {
+            out.push(self.bump());
+            let s = self.peek();
+            if s == '+' || s == '-' {
+                out.push(self.bump());
+            }
+            if !is_digit(self.peek()) {
+                return Result::Err(3);
+            }
+            while is_digit(self.peek()) {
+                out.push(self.bump());
+            }
+        }
+        Result::Ok(Json::Num(out))
+    }
+
+    fn array(&mut self) -> Result<Json, int> {
+        self.expect('[')?;
+        let mut items: Vec<Json> = Vec::new();
+        self.skip_ws();
+        if self.peek() == ']' {
+            self.bump();
+            return Result::Ok(Json::Arr(items));
+        }
+        loop {
+            let item = self.value()?;
+            items.push(item);
+            self.skip_ws();
+            let c = self.bump();
+            if c == ']' {
+                break;
+            }
+            if c != ',' {
+                return Result::Err(1);
+            }
+        }
+        Result::Ok(Json::Arr(items))
+    }
+
+    fn object(&mut self) -> Result<Json, int> {
+        self.expect('{')?;
+        let mut pairs: Vec<(string, Json)> = Vec::new();
+        self.skip_ws();
+        if self.peek() == '}' {
+            self.bump();
+            return Result::Ok(Json::Obj(pairs));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != '"' {
+                return Result::Err(1);
+            }
+            let key = self.string_value()?;
+            self.skip_ws();
+            self.expect(':')?;
+            let val = self.value()?;
+            pairs.push((key, val));
+            self.skip_ws();
+            let c = self.bump();
+            if c == '}' {
+                break;
+            }
+            if c != ',' {
+                return Result::Err(1);
+            }
+        }
+        Result::Ok(Json::Obj(pairs))
+    }
+}
+
+fn string_new() -> string {
+    ""
+}
+
+fn str_eq(a: &str, b: &str) -> bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn is_digit(c: char) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn is_digit19(c: char) -> bool {
+    c >= '1' && c <= '9'
+}
+
+fn hex_digit(c: char) -> int {
+    if c >= '0' && c <= '9' {
+        return c as int - '0' as int;
+    }
+    if c >= 'a' && c <= 'f' {
+        return c as int - 'a' as int + 10;
+    }
+    if c >= 'A' && c <= 'F' {
+        return c as int - 'A' as int + 10;
+    }
+    0 - 1
+}
+
+/// Parse JSON text into a value. Trailing non-whitespace is an error.
+pub fn parse(text: &str) -> Result<Json, int> {
+    let mut p = Parser {
+        chars: text.chars(),
+        pos: 0,
+    };
+    let v = p.value()?;
+    p.skip_ws();
+    if p.pos < p.chars.len() {
+        return Result::Err(4);
+    }
+    Result::Ok(v)
+}
+
+fn escape_into(out: &mut string, s: &str) -> () {
+    out.push('"');
+    let cs = s.chars();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c == '"' {
+            out.push_str("\\\"");
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else if c == '\n' {
+            out.push_str("\\n");
+        } else if c == '\r' {
+            out.push_str("\\r");
+        } else if c == '\t' {
+            out.push_str("\\t");
+        } else if c < ' ' {
+            out.push_str("\\u00");
+            out.push(hex_char(c as int / 16));
+            out.push(hex_char(c as int % 16));
+        } else {
+            out.push(c);
+        }
+        i = i + 1;
+    }
+    out.push('"');
+}
+
+fn hex_char(v: int) -> char {
+    if v < 10 {
+        let d = '0' as int + v;
+        return d as char;
+    }
+    let d = 'a' as int + v - 10;
+    d as char
+}
+
+fn write_into(out: &mut string, v: &Json) -> () {
+    match v {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => {
+            if *b {
+                out.push_str("true");
+            } else {
+                out.push_str("false");
+            }
+        }
+        Json::Num(text) => out.push_str(text.as_str()),
+        Json::Str(s) => escape_into(out, s.as_str()),
+        Json::Arr(items) => {
+            out.push('[');
+            let mut i = 0;
+            while i < items.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_into(out, &items[i]);
+                i = i + 1;
+            }
+            out.push(']');
+        }
+        Json::Obj(pairs) => {
+            out.push('{');
+            let mut i = 0;
+            while i < pairs.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                escape_into(out, pairs[i].0.as_str());
+                out.push(':');
+                write_into(out, &pairs[i].1);
+                i = i + 1;
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Serialize a value back to JSON text (compact, order-preserving).
+pub fn stringify(v: &Json) -> string {
+    let mut out = string_new();
+    write_into(&mut out, v);
+    out
+}

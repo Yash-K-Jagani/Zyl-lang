@@ -7,8 +7,14 @@
 
 /// Embedded Zyl sources keyed by module path segments.
 pub fn sources() -> Vec<(Vec<String>, &'static str)> {
-    vec![(
-        vec!["std".to_string(), "io".to_string()],
-        include_str!("io.zyl"),
-    )]
+    vec![
+        (
+            vec!["std".to_string(), "io".to_string()],
+            include_str!("io.zyl"),
+        ),
+        (
+            vec!["std".to_string(), "json".to_string()],
+            include_str!("json.zyl"),
+        ),
+    ]
 }

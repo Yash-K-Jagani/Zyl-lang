@@ -1,0 +1,58 @@
+// std::json: parse, inspect, and serialize round-trip.
+fn main() -> () {
+    let text = "{\"name\": \"zyl\", \"n\": 42, \"ok\": true, \"items\": [1, 2.5, null], \"nested\": {\"x\": \"y\\n\"}}";
+    match std::json::parse(text) {
+        Result::Ok(v) => {
+            print(std::json::stringify(&v));
+            match v.get("name") {
+                Option::Some(s) => match s.as_str() {
+                    Option::Some(text) => print(text),
+                    Option::None => print("notstr"),
+                },
+                Option::None => print("missing"),
+            }
+            match v.get("items") {
+                Option::Some(a) => {
+                    match a.at(1) {
+                        Option::Some(x) => print(std::json::stringify(x)),
+                        Option::None => print("none"),
+                    }
+                }
+                Option::None => print("missing"),
+            }
+            match v.get("nested") {
+                Option::Some(o) => {
+                    match o.get("x") {
+                        Option::Some(s) => match s.as_str() {
+                            Option::Some(text) => print(text),
+                            Option::None => print("notstr"),
+                        },
+                        Option::None => print("missing"),
+                    }
+                }
+                Option::None => print("missing"),
+            }
+            match v.get("nope") {
+                Option::Some(_) => print(true),
+                Option::None => print(false),
+            }
+            print(v.is_null());
+        }
+        Result::Err(code) => {
+            print("err ");
+            print(code);
+        }
+    }
+    match std::json::parse("[1,") {
+        Result::Ok(_) => print("unexpected"),
+        Result::Err(code) => print(code),
+    }
+    match std::json::parse("{} extra") {
+        Result::Ok(_) => print("unexpected"),
+        Result::Err(code) => print(code),
+    }
+    match std::json::parse("\"bad\\q\"") {
+        Result::Ok(_) => print("unexpected"),
+        Result::Err(code) => print(code),
+    }
+}

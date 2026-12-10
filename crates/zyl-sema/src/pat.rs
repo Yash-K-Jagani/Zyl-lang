@@ -20,8 +20,31 @@ pub struct ArmInfo {
 impl<'g> Checker<'g> {
     /// Check `pattern` against `ty`, binding names in `env`'s top scope.
     pub fn check_pattern(&mut self, module: ModuleId, pattern: NodeId, ty: TyId, env: &mut Env) {
+        self.check_pattern_inner(module, pattern, ty, env, false, false);
+    }
+
+    /// Ergonomic matching: against a `&T` scrutinee (and no explicit
+    /// `&` pattern), payload bindings become references (`by_ref`),
+    /// mirroring MIR's payload places.
+    fn check_pattern_inner(
+        &mut self,
+        module: ModuleId,
+        pattern: NodeId,
+        ty: TyId,
+        env: &mut Env,
+        by_ref: bool,
+        by_ref_mutable: bool,
+    ) {
         let tree = self.tree_of(module);
         let source = self.source_of(module);
+        if !by_ref
+            && let Ty::Ref { mutable, inner } = self.interner.get(ty).clone()
+            && !(tree.kind(pattern) == NodeKind::Pattern
+                && syntax::has_direct_token(tree, pattern, TokenKind::Amp))
+        {
+            self.check_pattern_inner(module, pattern, inner, env, true, mutable);
+            return;
+        }
         match tree.kind(pattern) {
             NodeKind::OrPattern => {
                 // Each alternative binds independently; keep the first
@@ -29,10 +52,24 @@ impl<'g> Checker<'g> {
                 let alternatives = syntax::child_nodes(tree, pattern);
                 for (index, alternative) in alternatives.iter().enumerate() {
                     if index == 0 {
-                        self.check_pattern(module, *alternative, ty, env);
+                        self.check_pattern_inner(
+                            module,
+                            *alternative,
+                            ty,
+                            env,
+                            by_ref,
+                            by_ref_mutable,
+                        );
                     } else {
                         env.push_scope();
-                        self.check_pattern(module, *alternative, ty, env);
+                        self.check_pattern_inner(
+                            module,
+                            *alternative,
+                            ty,
+                            env,
+                            by_ref,
+                            by_ref_mutable,
+                        );
                         env.pop_scope();
                     }
                 }
@@ -58,11 +95,19 @@ impl<'g> Checker<'g> {
                 }
                 if let Some(sub) = subpattern {
                     // `name @ subpattern`
-                    self.check_pattern(module, sub, ty, env);
+                    self.check_pattern_inner(module, sub, ty, env, by_ref, by_ref_mutable);
                     let _ = after_at;
                 }
                 if let Some((name, span)) = name {
-                    self.bind_pattern_name(env, name, span, ty);
+                    let bind_ty = if by_ref && !matches!(self.interner.get(ty), Ty::Ref { .. }) {
+                        self.interner.intern(Ty::Ref {
+                            mutable: by_ref_mutable,
+                            inner: ty,
+                        })
+                    } else {
+                        ty
+                    };
+                    self.bind_pattern_name(env, name, span, bind_ty);
                 }
             }
             NodeKind::LiteralPattern => {
@@ -72,7 +117,7 @@ impl<'g> Checker<'g> {
                 self.check_range_pattern(module, pattern, ty);
             }
             NodeKind::TuplePattern => {
-                self.check_tuple_pattern(module, pattern, ty, env);
+                self.check_tuple_pattern(module, pattern, ty, env, by_ref, by_ref_mutable);
             }
             NodeKind::Pattern => {
                 // Path pattern with payload, or an `&` pattern wrapper.
@@ -82,14 +127,14 @@ impl<'g> Checker<'g> {
                         _ => ty,
                     };
                     if let Some(child) = syntax::child_nodes(tree, pattern).last() {
-                        self.check_pattern(module, *child, inner, env);
+                        self.check_pattern_inner(module, *child, inner, env, false, false);
                     }
                     return;
                 }
-                self.check_path_pattern(module, pattern, ty, env);
+                self.check_path_pattern(module, pattern, ty, env, by_ref, by_ref_mutable);
             }
             NodeKind::PathExpr => {
-                self.check_path_pattern(module, pattern, ty, env);
+                self.check_path_pattern(module, pattern, ty, env, by_ref, by_ref_mutable);
             }
             _ => {
                 // Struct patterns and others arrive as Pattern/PathExpr
@@ -216,7 +261,15 @@ impl<'g> Checker<'g> {
         }
     }
 
-    fn check_tuple_pattern(&mut self, module: ModuleId, pattern: NodeId, ty: TyId, env: &mut Env) {
+    fn check_tuple_pattern(
+        &mut self,
+        module: ModuleId,
+        pattern: NodeId,
+        ty: TyId,
+        env: &mut Env,
+        by_ref: bool,
+        by_ref_mutable: bool,
+    ) {
         let tree = self.tree_of(module);
         let children = syntax::child_nodes(tree, pattern);
         match self.interner.get(ty).clone() {
@@ -237,7 +290,7 @@ impl<'g> Checker<'g> {
                     return;
                 }
                 for (child, elem_ty) in children.iter().zip(elems.iter()) {
-                    self.check_pattern(module, *child, *elem_ty, env);
+                    self.check_pattern_inner(module, *child, *elem_ty, env, by_ref, by_ref_mutable);
                 }
             }
             Ty::Unit => {
@@ -247,7 +300,7 @@ impl<'g> Checker<'g> {
             }
             Ty::Array(elem, _) | Ty::Slice(elem) => {
                 for child in &children {
-                    self.check_pattern(module, *child, elem, env);
+                    self.check_pattern_inner(module, *child, elem, env, by_ref, by_ref_mutable);
                 }
             }
             _ => {
@@ -258,7 +311,15 @@ impl<'g> Checker<'g> {
         }
     }
 
-    fn check_path_pattern(&mut self, module: ModuleId, pattern: NodeId, ty: TyId, env: &mut Env) {
+    fn check_path_pattern(
+        &mut self,
+        module: ModuleId,
+        pattern: NodeId,
+        ty: TyId,
+        env: &mut Env,
+        by_ref: bool,
+        by_ref_mutable: bool,
+    ) {
         let tree = self.tree_of(module);
         let source = self.source_of(module);
         // Find the path node: for `Pattern` wrappers it is the PathExpr
@@ -319,6 +380,8 @@ impl<'g> Checker<'g> {
                             adt,
                             &variant.fields,
                             env,
+                            by_ref,
+                            by_ref_mutable,
                         );
                     }
                 } else {
@@ -339,7 +402,14 @@ impl<'g> Checker<'g> {
                         );
                     }
                     for (child, field_ty) in payload_nodes.iter().zip(field_tys.iter()) {
-                        self.check_pattern(module, *child, *field_ty, env);
+                        self.check_pattern_inner(
+                            module,
+                            *child,
+                            *field_ty,
+                            env,
+                            by_ref,
+                            by_ref_mutable,
+                        );
                     }
                 }
             }
@@ -354,7 +424,15 @@ impl<'g> Checker<'g> {
                 }
                 let fields = self.adts[id.0 as usize].fields.clone();
                 for field_node in &payload_nodes {
-                    self.check_named_field_pattern(module, *field_node, id, &fields, env);
+                    self.check_named_field_pattern(
+                        module,
+                        *field_node,
+                        id,
+                        &fields,
+                        env,
+                        by_ref,
+                        by_ref_mutable,
+                    );
                 }
                 let _ = adt_unused(id);
             }
@@ -370,6 +448,7 @@ impl<'g> Checker<'g> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_named_field_pattern(
         &mut self,
         module: ModuleId,
@@ -377,6 +456,8 @@ impl<'g> Checker<'g> {
         _adt: crate::ty::AdtId,
         fields: &[crate::check::FieldDef],
         env: &mut Env,
+        by_ref: bool,
+        by_ref_mutable: bool,
     ) {
         let tree = self.tree_of(module);
         let source = self.source_of(module);
@@ -396,10 +477,18 @@ impl<'g> Checker<'g> {
         let field_ty = field.ty;
         let subpatterns = syntax::child_nodes(tree, field_node);
         if let Some(sub) = subpatterns.first() {
-            self.check_pattern(module, *sub, field_ty, env);
+            self.check_pattern_inner(module, *sub, field_ty, env, by_ref, by_ref_mutable);
         } else if !name.is_empty() {
-            // Shorthand `Rect { w }` binds `w`.
-            self.bind_pattern_name(env, name, name_span, field_ty);
+            // Shorthand `Rect { w }` binds `w` (by ref under `&`).
+            let bind_ty = if by_ref && !matches!(self.interner.get(field_ty), Ty::Ref { .. }) {
+                self.interner.intern(Ty::Ref {
+                    mutable: by_ref_mutable,
+                    inner: field_ty,
+                })
+            } else {
+                field_ty
+            };
+            self.bind_pattern_name(env, name, name_span, bind_ty);
         }
     }
 

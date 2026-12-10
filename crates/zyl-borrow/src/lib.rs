@@ -193,7 +193,10 @@ fn check_arenas(func: &Function, diagnostics: &mut Vec<Diagnostic>) {
 fn place_root(place: &Place) -> LocalId {
     match place {
         Place::Local(local) => *local,
-        Place::Field(base, _) | Place::Index(base, _) | Place::Deref(base) => place_root(base),
+        Place::Field(base, _)
+        | Place::Index(base, _)
+        | Place::Deref(base)
+        | Place::EnumPayload(base, _, _) => place_root(base),
     }
 }
 
@@ -208,6 +211,7 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
                 out.push(*index);
             }
             Place::Deref(base) => place_locals(base, out),
+            Place::EnumPayload(base, _, _) => place_locals(base, out),
         }
     }
     let mut out = Vec::new();
@@ -247,57 +251,58 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
         }
         Rvalue::ArenaAlloc { value: local, .. } => out.push(*local),
         Rvalue::VecPush { vec, value } => {
-            out.push(*vec);
+            place_locals(vec, &mut out);
             out.push(*value);
         }
-        Rvalue::VecPop { vec } => out.push(*vec),
+        Rvalue::VecPop { vec } => place_locals(vec, &mut out),
         Rvalue::VecWithLen { vec, len } => {
-            out.push(*vec);
+            place_locals(vec, &mut out);
             out.push(*len);
         }
         Rvalue::VecGet { vec, index } => {
-            out.push(*vec);
+            place_locals(vec, &mut out);
             out.push(*index);
         }
         Rvalue::VecExtend { vec, src } => {
-            out.push(*vec);
+            place_locals(vec, &mut out);
             out.push(*src);
         }
         Rvalue::MapInsert { map, key, value } => {
-            out.push(*map);
+            place_locals(map, &mut out);
             out.push(*key);
             out.push(*value);
         }
         Rvalue::MapGet { map, key } | Rvalue::MapRemove { map, key } => {
-            out.push(*map);
+            place_locals(map, &mut out);
             out.push(*key);
         }
-        Rvalue::VecSlice { vec } => out.push(*vec),
+        Rvalue::VecSlice { vec } => place_locals(vec, &mut out),
         Rvalue::StrPushChar { string, ch } => {
-            out.push(*string);
+            place_locals(string, &mut out);
             out.push(*ch);
         }
         Rvalue::StrPushStr { string, src } => {
-            out.push(*string);
+            place_locals(string, &mut out);
             out.push(*src);
         }
         Rvalue::StrChars { string } | Rvalue::StrBytes { string } | Rvalue::StrTrim { string } => {
-            out.push(*string);
+            place_locals(string, &mut out);
         }
         Rvalue::StrSplit { string, sep } => {
-            out.push(*string);
+            place_locals(string, &mut out);
             out.push(*sep);
         }
         Rvalue::StrFind { string, needle } => {
-            out.push(*string);
+            place_locals(string, &mut out);
             out.push(*needle);
         }
         Rvalue::StrReplace { string, from, to } => {
-            out.push(*string);
+            place_locals(string, &mut out);
             out.push(*from);
             out.push(*to);
         }
         Rvalue::StrFromBytes { src } => out.push(*src),
+        Rvalue::StrAsStr { string } => place_locals(string, &mut out),
         Rvalue::MapNew { .. } => {}
         Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew => {}
     }
@@ -359,6 +364,23 @@ impl<'p> FunctionChecker<'p> {
                 MirTy::Array(elem, _) => (**elem).clone(),
                 _ => MirTy::Error,
             },
+            Place::EnumPayload(base, variant, index) => {
+                let base_ty = self.place_ty(base);
+                match base_ty.deref_ref() {
+                    MirTy::Adt { id, args, .. } => self
+                        .program
+                        .adt(*id)
+                        .and_then(|def| def.variants.get(*variant))
+                        .map(|v| {
+                            zyl_mir::Program::instantiate(&v.fields, args)
+                                .get(*index)
+                                .cloned()
+                                .unwrap_or(MirTy::Error)
+                        })
+                        .unwrap_or(MirTy::Error),
+                    _ => MirTy::Error,
+                }
+            }
         }
     }
 
@@ -484,7 +506,7 @@ impl<'p> FunctionChecker<'p> {
         }
         // Moves out of rvalue sources.
         let mut moved: Vec<Place> = Vec::new();
-        collect_moves(self.program, value, &mut moved);
+        collect_moves(self.program, self.func, value, &mut moved);
         for place in &moved {
             let ty = self.place_ty(place);
             if !is_copy(&ty) {
@@ -500,9 +522,10 @@ impl<'p> FunctionChecker<'p> {
             // Fresh binding of a whole local re-initializes its fields.
             state.retain(|key, _| match key {
                 Place::Local(other) => *other != *id,
-                Place::Field(base, _) | Place::Index(base, _) | Place::Deref(base) => {
-                    base.root() != *id
-                }
+                Place::Field(base, _)
+                | Place::Index(base, _)
+                | Place::Deref(base)
+                | Place::EnumPayload(base, _, _) => base.root() != *id,
             });
             state.insert(Place::Local(*id), Status::Init);
         }
@@ -859,58 +882,59 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
         }
         Rvalue::VecNew { .. } => {}
         Rvalue::VecPush { vec, value } => {
-            out.push(Place::Local(*vec));
+            out.push((*vec).clone());
             out.push(Place::Local(*value));
         }
-        Rvalue::VecPop { vec } => out.push(Place::Local(*vec)),
+        Rvalue::VecPop { vec } => out.push((*vec).clone()),
         Rvalue::VecWithLen { vec, len } => {
-            out.push(Place::Local(*vec));
+            out.push((*vec).clone());
             out.push(Place::Local(*len));
         }
         Rvalue::VecGet { vec, index } => {
-            out.push(Place::Local(*vec));
+            out.push((*vec).clone());
             out.push(Place::Local(*index));
         }
         Rvalue::VecExtend { vec, src } => {
-            out.push(Place::Local(*vec));
+            out.push((*vec).clone());
             out.push(Place::Local(*src));
         }
         Rvalue::MapNew { .. } => {}
         Rvalue::MapInsert { map, key, value } => {
-            out.push(Place::Local(*map));
+            out.push((*map).clone());
             out.push(Place::Local(*key));
             out.push(Place::Local(*value));
         }
         Rvalue::MapGet { map, key } | Rvalue::MapRemove { map, key } => {
-            out.push(Place::Local(*map));
+            out.push((*map).clone());
             out.push(Place::Local(*key));
         }
-        Rvalue::VecSlice { vec } => out.push(Place::Local(*vec)),
+        Rvalue::VecSlice { vec } => out.push((*vec).clone()),
         Rvalue::StrPushChar { string, ch } => {
-            out.push(Place::Local(*string));
+            out.push((*string).clone());
             out.push(Place::Local(*ch));
         }
         Rvalue::StrPushStr { string, src } => {
-            out.push(Place::Local(*string));
+            out.push((*string).clone());
             out.push(Place::Local(*src));
         }
         Rvalue::StrChars { string } | Rvalue::StrBytes { string } | Rvalue::StrTrim { string } => {
-            out.push(Place::Local(*string));
+            out.push((*string).clone());
         }
         Rvalue::StrSplit { string, sep } => {
-            out.push(Place::Local(*string));
+            out.push((*string).clone());
             out.push(Place::Local(*sep));
         }
         Rvalue::StrFind { string, needle } => {
-            out.push(Place::Local(*string));
+            out.push((*string).clone());
             out.push(Place::Local(*needle));
         }
         Rvalue::StrReplace { string, from, to } => {
-            out.push(Place::Local(*string));
+            out.push((*string).clone());
             out.push(Place::Local(*from));
             out.push(Place::Local(*to));
         }
         Rvalue::StrFromBytes { src } => out.push(Place::Local(*src)),
+        Rvalue::StrAsStr { string } => out.push((*string).clone()),
         Rvalue::ArenaNew | Rvalue::Const(_) => {}
     }
     out
@@ -918,20 +942,31 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
 
 /// Places a value moves out of when evaluated (Use and call arguments
 /// whose parameter types are not Copy).
-fn collect_moves(program: &Program, value: &Rvalue, out: &mut Vec<Place>) {
+fn collect_moves(program: &Program, func: &Function, value: &Rvalue, out: &mut Vec<Place>) {
     match value {
         Rvalue::Use(local) | Rvalue::BoxCast { operand: local, .. } => {
             out.push(Place::Local(*local))
         }
         Rvalue::Field { place, index } => out.push(Place::Field(Box::new(place.clone()), *index)),
         Rvalue::Index { place, index } => out.push(Place::Index(Box::new(place.clone()), *index)),
-        Rvalue::Deref(place) => out.push(Place::Deref(Box::new(place.clone()))),
+        Rvalue::Deref(place) => {
+            // Dereferencing a reference local copies through the loan;
+            // it does not move the root (match ergonomics relies on
+            // this for its deref test copy).
+            let through_ref = matches!(place, Place::Local(id) if matches!(func.local_ty(*id), MirTy::Ref { .. }));
+            if !through_ref {
+                out.push(Place::Deref(Box::new(place.clone())));
+            }
+        }
         Rvalue::Call { callee, args, .. } => {
             if let Callee::Fn(index) = callee
                 && let Some(callee_func) = program.functions.get(*index)
             {
                 for (arg, param) in args.iter().zip(callee_func.params.iter()) {
-                    if !is_copy(&param.ty) {
+                    // Reference parameters reborrow: passing an existing
+                    // `&mut` (e.g. `self` to another `&mut self` method)
+                    // does not move the caller's reference.
+                    if !is_copy(&param.ty) && !matches!(param.ty, MirTy::Ref { .. }) {
                         out.push(Place::Local(*arg));
                     }
                 }

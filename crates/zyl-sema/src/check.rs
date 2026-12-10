@@ -1130,12 +1130,19 @@ impl<'g> Checker<'g> {
     }
 
     /// Whether `actual` unsizes to `expected`: `&[T; N]` → `&[T]`
-    /// (same mutability and element type).
+    /// (same mutability and element type), or `&string` → `&str`.
     pub fn is_unsizing_of(&self, actual: TyId, expected: TyId) -> bool {
         match (
             self.interner.get(actual).clone(),
             self.interner.get(expected).clone(),
         ) {
+            (
+                Ty::String,
+                Ty::Ref {
+                    mutable: false,
+                    inner: ei,
+                },
+            ) => matches!(self.interner.get(ei), Ty::Str),
             (
                 Ty::Ref {
                     mutable: am,
@@ -1145,12 +1152,16 @@ impl<'g> Checker<'g> {
                     mutable: em,
                     inner: ei,
                 },
-            ) if am == em => match (self.interner.get(ai), self.interner.get(ei)) {
-                (Ty::Array(elem, _), Ty::Slice(expected_elem)) => {
-                    self.types_equal(*elem, *expected_elem)
-                }
-                _ => false,
-            },
+            ) if am == em => {
+                (matches!(self.interner.get(ai), Ty::String)
+                    && matches!(self.interner.get(ei), Ty::Str))
+                    || match (self.interner.get(ai), self.interner.get(ei)) {
+                        (Ty::Array(elem, _), Ty::Slice(expected_elem)) => {
+                            self.types_equal(*elem, *expected_elem)
+                        }
+                        _ => false,
+                    }
+            }
             _ => false,
         }
     }

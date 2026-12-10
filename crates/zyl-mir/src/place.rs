@@ -26,6 +26,10 @@ pub enum Place {
     Field(Box<Place>, usize),
     Index(Box<Place>, LocalId),
     Deref(Box<Place>),
+    /// One payload field of an enum value: `(base, variant, index)`.
+    /// Distinct from `Field` so payload places keep their variant
+    /// identity for borrow checking and printing.
+    EnumPayload(Box<Place>, usize, usize),
 }
 
 impl Place {
@@ -36,7 +40,10 @@ impl Place {
     pub fn root(&self) -> LocalId {
         match self {
             Place::Local(id) => *id,
-            Place::Field(base, _) | Place::Index(base, _) | Place::Deref(base) => base.root(),
+            Place::Field(base, _)
+            | Place::Index(base, _)
+            | Place::Deref(base)
+            | Place::EnumPayload(base, _, _) => base.root(),
         }
     }
 }
@@ -48,6 +55,9 @@ impl fmt::Display for Place {
             Place::Field(base, index) => write!(f, "{base}.{index}"),
             Place::Index(base, index) => write!(f, "{base}[_{}]", index.0),
             Place::Deref(base) => write!(f, "*{base}"),
+            Place::EnumPayload(base, variant, index) => {
+                write!(f, "payload({base}, {variant}, {index})")
+            }
         }
     }
 }

@@ -15,6 +15,7 @@ fn std_agrees_across_engines() {
     assert_agrees("vec");
     assert_agrees("map");
     assert_agrees("string");
+    assert_agrees("json");
 }
 
 /// `std::io` file wrappers are native-only (extern C calls); the

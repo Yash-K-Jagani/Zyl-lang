@@ -81,6 +81,24 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
 - Tests: `tests/std/io.zyl` native round-trip (interp refusal
   asserted); `tests/std/read_line.zyl` differential over stdin.
 
+## Done — `std::json` and match ergonomics
+
+- Pure-Zyl JSON: value model (`Num` keeps its lexeme), recursive
+  descent parser with coded errors, compact order-preserving
+  serializer, `get`/`at`/`as_str`/`is_null` accessors.
+- Match ergonomics (language feature): matching `&Enum` binds
+  payload references through new `Place::EnumPayload` payload places
+  (MIR + codegen addressing + interp + borrow loans); explicit `&`
+  patterns still bind by value. Exhaustiveness peels references.
+- `string` gains `as_str()`; `&string` unsizes to `&str` in calls.
+- Fixed a latent `?`-propagation bug: the Err path reused the Ok
+  payload extraction, overflowing the error payload slot for
+  large-enum results (native corruption, interpreter unaffected).
+- Fixed MIR receiver typing for chained calls (`s.trim().len()`)
+  and loop result temps on the break path. `&mut` call arguments
+  are reborrows in MIR lowering and the borrow checker.
+- `tests/std/json.zyl` byte-identical across engines.
+
 ## Next
 
 - More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,
