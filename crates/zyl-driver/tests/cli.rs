@@ -499,6 +499,53 @@ fn query_callers_impls_effects_and_type() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn json_surfaces_for_run_test_and_build() {
+    let dir = tempdir();
+    std::fs::write(dir.join("ok.zyl"), "fn main() -> () { print(1); }\n").unwrap();
+    std::fs::write(
+        dir.join("bad.zyl"),
+        "fn main() -> () { let x: int = \"s\"; }\n",
+    )
+    .unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["run", "--engine=interp", "--json", "ok.zyl"])
+        .output()
+        .expect("run --json");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("\"exit_code\":0"), "{stdout}");
+    assert!(stdout.contains("\"schema\":1"), "{stdout}");
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["test", "--engine=interp", "--json", "."])
+        .output()
+        .expect("test --json");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.starts_with('['), "{stdout}");
+    assert!(stdout.contains("\"pass\":true"), "{stdout}");
+    assert!(stdout.contains("\"diagnostics\":["), "{stdout}");
+
+    if zyl_driver::link::native_link_available()
+        && zyl_driver::link::find_runtime_archive().is_some()
+    {
+        let output = zyl()
+            .current_dir(&dir)
+            .args(["build", "--json", "ok.zyl", "-o", "ok.bin"])
+            .output()
+            .expect("build --json");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{stdout}");
+        assert!(stdout.contains("\"schema\":1"), "{stdout}");
+        assert!(stdout.contains("\"output\":"), "{stdout}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn tempdir() -> PathBuf {
     let base = std::env::temp_dir().join(format!(
         "zyl-test-{}-{}",

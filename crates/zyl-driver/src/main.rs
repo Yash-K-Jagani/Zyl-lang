@@ -1,7 +1,9 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use zyl_common::{Diagnostic, SourceMap, Span, json::diagnostic_to_json, render::render_human};
+use zyl_common::{
+    Diagnostic, SourceMap, Span, json::diagnostic_to_json, json::quote, render::render_human,
+};
 use zyl_driver::{check, doc, doctor, exit, explain, fix, format, link, query, run};
 
 fn main() {
@@ -284,6 +286,33 @@ fn cmd_fmt(args: &[String]) -> i32 {
     }
 }
 
+/// JSON surface for `run`: program output passes through as-is, then
+/// one schema-1 envelope line reports the exit code and stderr.
+fn finish_outcome_json(result: Result<run::Outcome, run::Failure>) -> i32 {
+    match result {
+        Ok(outcome) => {
+            if let Some(stdout) = &outcome.stdout {
+                print!("{stdout}");
+            }
+            eprint!("{}", outcome.stderr);
+            println!(
+                "{{\"schema\":1,\"exit_code\":{},\"stderr\":{}}}",
+                outcome.exit_code,
+                quote(&outcome.stderr)
+            );
+            outcome.exit_code
+        }
+        Err(run::Failure::Diagnostics(map, diagnostics)) => {
+            emit(&map, &diagnostics, true);
+            exit::DIAGNOSTICS
+        }
+        Err(run::Failure::Internal(message)) => {
+            eprintln!("{{\"schema\":1,\"error\":{}}}", quote(&message));
+            exit::INTERNAL
+        }
+    }
+}
+
 fn finish_outcome(result: Result<run::Outcome, run::Failure>) -> i32 {
     match result {
         Ok(outcome) => {
@@ -307,6 +336,7 @@ fn finish_outcome(result: Result<run::Outcome, run::Failure>) -> i32 {
 fn cmd_run(args: &[String]) -> i32 {
     let mut engine = run::Engine::Native;
     let mut engine_seen = false;
+    let mut json = false;
     let mut path: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
@@ -327,6 +357,8 @@ fn cmd_run(args: &[String]) -> i32 {
                 None => return usage_error("`--engine` takes `native`, `jit`, or `interp`"),
             };
             engine_seen = true;
+        } else if arg == "--json" {
+            json = true;
         } else if arg.starts_with('-') {
             return usage_error(&format!("`run` does not take `{arg}`"));
         } else if path.is_none() {
@@ -340,11 +372,17 @@ fn cmd_run(args: &[String]) -> i32 {
     let Some(path) = path else {
         return usage_error("`run` takes exactly one file");
     };
-    finish_outcome(run::run_path(&path, engine, None))
+    let result = run::run_path(&path, engine, None);
+    if json {
+        finish_outcome_json(result)
+    } else {
+        finish_outcome(result)
+    }
 }
 
 fn cmd_test(args: &[String]) -> i32 {
     let mut engine = run::Engine::Native;
+    let mut json = false;
     let mut path: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
@@ -363,6 +401,8 @@ fn cmd_test(args: &[String]) -> i32 {
                 Some(engine) => engine,
                 None => return usage_error("`--engine` takes `native`, `jit`, or `interp`"),
             };
+        } else if arg == "--json" {
+            json = true;
         } else if arg.starts_with('-') {
             return usage_error(&format!("`test` does not take `{arg}`"));
         } else if path.is_none() {
@@ -402,31 +442,72 @@ fn cmd_test(args: &[String]) -> i32 {
     }
     let mut passed = 0usize;
     let mut failed = 0usize;
+    let mut entries: Vec<String> = Vec::new();
     for file in &files {
         let display = file.display().to_string();
         match run::run_path(file, engine, Some(&[])) {
             Ok(outcome) if outcome.exit_code == 0 => {
                 passed += 1;
-                println!("pass {display}");
+                if json {
+                    entries.push(format!(
+                        "{{\"file\":{},\"pass\":true,\"exit_code\":0,\"schema\":1}}",
+                        quote(&display)
+                    ));
+                } else {
+                    println!("pass {display}");
+                }
             }
             Ok(outcome) => {
                 failed += 1;
-                println!("FAIL {display} (exit {})", outcome.exit_code);
-                eprint!("{}", outcome.stderr);
+                if json {
+                    entries.push(format!(
+                        "{{\"file\":{},\"pass\":false,\"exit_code\":{},\"stderr\":{},\"schema\":1}}",
+                        quote(&display),
+                        outcome.exit_code,
+                        quote(&outcome.stderr)
+                    ));
+                } else {
+                    println!("FAIL {display} (exit {})", outcome.exit_code);
+                    eprint!("{}", outcome.stderr);
+                }
             }
             Err(run::Failure::Diagnostics(map, diagnostics)) => {
                 failed += 1;
-                println!("FAIL {display}");
-                emit(&map, &diagnostics, false);
+                if json {
+                    let objects: Vec<String> = diagnostics
+                        .iter()
+                        .map(|diagnostic| diagnostic_to_json(diagnostic, &map))
+                        .collect();
+                    entries.push(format!(
+                        "{{\"file\":{},\"pass\":false,\"diagnostics\":[{}],\"schema\":1}}",
+                        quote(&display),
+                        objects.join(",")
+                    ));
+                } else {
+                    println!("FAIL {display}");
+                    emit(&map, &diagnostics, false);
+                }
             }
             Err(run::Failure::Internal(message)) => {
                 failed += 1;
-                println!("FAIL {display}");
-                eprintln!("zyl: {message}");
+                if json {
+                    entries.push(format!(
+                        "{{\"file\":{},\"pass\":false,\"error\":{},\"schema\":1}}",
+                        quote(&display),
+                        quote(&message)
+                    ));
+                } else {
+                    println!("FAIL {display}");
+                    eprintln!("zyl: {message}");
+                }
             }
         }
     }
-    println!("{passed} passed, {failed} failed");
+    if json {
+        println!("[{}]", entries.join(","));
+    } else {
+        println!("{passed} passed, {failed} failed");
+    }
     if failed > 0 {
         exit::DIAGNOSTICS
     } else {
@@ -495,6 +576,7 @@ fn cmd_doc(args: &[String]) -> i32 {
 
 fn cmd_build(args: &[String]) -> i32 {
     let mut out: Option<PathBuf> = None;
+    let mut json = false;
     let mut mode = run::EmitMode::Binary;
     let mut release = false;
     let mut sanitize: Option<String> = None;
@@ -511,6 +593,7 @@ fn cmd_build(args: &[String]) -> i32 {
                 out = Some(PathBuf::from(value));
             }
             "--release" => release = true,
+            "--json" => json = true,
             _ if arg.starts_with("--emit=") => {
                 mode = match &arg["--emit=".len()..] {
                     "obj" => run::EmitMode::Object,
@@ -546,7 +629,35 @@ fn cmd_build(args: &[String]) -> i32 {
         return usage_error("`build` takes exactly one file");
     };
     let _ = link::find_runtime_archive;
-    finish_outcome(run::build_path(&path, mode, out, release, sanitize))
+    let result = run::build_path(&path, mode, out, release, sanitize);
+    if json {
+        match result {
+            Ok(outcome) => {
+                let output = outcome
+                    .stdout
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                println!(
+                    "{{\"schema\":1,\"output\":{},\"exit_code\":{}}}",
+                    quote(&output),
+                    outcome.exit_code
+                );
+                outcome.exit_code
+            }
+            Err(run::Failure::Diagnostics(map, diagnostics)) => {
+                emit(&map, &diagnostics, true);
+                exit::DIAGNOSTICS
+            }
+            Err(run::Failure::Internal(message)) => {
+                eprintln!("{{\"schema\":1,\"error\":{}}}", quote(&message));
+                exit::INTERNAL
+            }
+        }
+    } else {
+        finish_outcome(result)
+    }
 }
 
 fn emit(map: &SourceMap, diagnostics: &[Diagnostic], json: bool) {
@@ -746,14 +857,14 @@ usage:
   zyl check <file>... [--json] [--level=check|strict|prove]
   zyl bindgen <header.h>
   zyl fmt <file> [--check] [--stdout]
-  zyl run [--engine=native|jit|interp] <file>
-  zyl test [--engine=native|jit|interp] <dir-or-file>
+  zyl run [--engine=native|jit|interp] <file> [--json]
+  zyl test [--engine=native|jit|interp] <dir-or-file> [--json]
   zyl doc [--check] [dir]
   zyl fix <file>
   zyl explain <CODE>
   zyl query <callers|impls|effects> <target> [file-or-dir] [--json]
   zyl query type <file>:<byte-offset> [--json]
-  zyl build <file> [-o <path>] [--release] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
+  zyl build <file> [-o <path>] [--release] [--json] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
         doctor::ZYL_VERSION
     );
 }

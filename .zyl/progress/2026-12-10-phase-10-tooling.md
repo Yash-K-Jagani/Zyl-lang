@@ -36,6 +36,17 @@
 - `why-type` is deferred: per-expression type provenance is not
   retained by the checker yet (recorded exception).
 
+## Done — JSON parity across commands
+
+- `run --json`: program output passes through, then one schema-1
+  envelope line (`exit_code`, `stderr`); diagnostics print as JSON.
+- `test --json`: one schema-1 array line, per-file `pass` results
+  with `exit_code`/`stderr`/`diagnostics` as applicable.
+- `build --json`: schema-1 object with the produced output text;
+  diagnostics print as JSON lines.
+- `check`, `run`, `build`, `test`, `query`, and `explain` failures
+  now all speak schema v1.
+
 ## Next
 
 - `--json` parity for `run`/`build`/`test` (schema v1 currently on
