@@ -230,6 +230,48 @@ pub enum Rvalue {
         map: LocalId,
         key: LocalId,
     },
+    /// `Vec::iter`: a slice view of the vector buffer.
+    VecSlice {
+        vec: LocalId,
+    },
+    /// `string::push(char)`: the updated string.
+    StrPushChar {
+        string: LocalId,
+        ch: LocalId,
+    },
+    /// `string::push_str(&str)`: the updated string.
+    StrPushStr {
+        string: LocalId,
+        src: LocalId,
+    },
+    /// `string::chars()`: `Vec<char>` decoded from UTF-8.
+    StrChars {
+        string: LocalId,
+    },
+    /// `string::bytes()`: `&[u8]` view of the bytes.
+    StrBytes {
+        string: LocalId,
+    },
+    /// `string::split(&str)`: `Vec<string>` pieces in order.
+    StrSplit {
+        string: LocalId,
+        sep: LocalId,
+    },
+    /// `string::trim()`: `&str` view with ASCII whitespace trimmed.
+    StrTrim {
+        string: LocalId,
+    },
+    /// `string::find(&str)`: `Option<int>` byte index.
+    StrFind {
+        string: LocalId,
+        needle: LocalId,
+    },
+    /// `string::replace(&str, &str)`: the new string.
+    StrReplace {
+        string: LocalId,
+        from: LocalId,
+        to: LocalId,
+    },
     Call {
         callee: Callee,
         args: Vec<LocalId>,
@@ -374,6 +416,25 @@ impl fmt::Display for Rvalue {
             Rvalue::MapGet { map, key } => write!(f, "map_get(_{}, _{})", map.0, key.0),
             Rvalue::MapRemove { map, key } => {
                 write!(f, "map_remove(_{}, _{})", map.0, key.0)
+            }
+            Rvalue::VecSlice { vec } => write!(f, "vec_slice(_{})", vec.0),
+            Rvalue::StrPushChar { string, ch } => {
+                write!(f, "str_push_char(_{}, _{})", string.0, ch.0)
+            }
+            Rvalue::StrPushStr { string, src } => {
+                write!(f, "str_push_str(_{}, _{})", string.0, src.0)
+            }
+            Rvalue::StrChars { string } => write!(f, "str_chars(_{})", string.0),
+            Rvalue::StrBytes { string } => write!(f, "str_bytes(_{})", string.0),
+            Rvalue::StrSplit { string, sep } => {
+                write!(f, "str_split(_{}, _{})", string.0, sep.0)
+            }
+            Rvalue::StrTrim { string } => write!(f, "str_trim(_{})", string.0),
+            Rvalue::StrFind { string, needle } => {
+                write!(f, "str_find(_{}, _{})", string.0, needle.0)
+            }
+            Rvalue::StrReplace { string, from, to } => {
+                write!(f, "str_replace(_{}, _{}, _{})", string.0, from.0, to.0)
             }
             Rvalue::Call { callee, args, .. } => {
                 write!(f, "call {callee}(")?;

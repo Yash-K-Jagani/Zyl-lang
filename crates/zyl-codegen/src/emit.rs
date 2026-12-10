@@ -68,6 +68,13 @@ struct RuntimeFns {
     map_insert: (Function, Type),
     map_get: (Function, Type),
     map_remove: (Function, Type),
+    str_push_char: (Function, Type),
+    str_push_str: (Function, Type),
+    str_find: (Function, Type),
+    str_trim: (Function, Type),
+    str_replace: (Function, Type),
+    str_split: (Function, Type),
+    str_chars: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -204,6 +211,21 @@ impl<'p> Codegen<'p> {
                     i32t,
                     &[ptr, i64t, i64t, i64t, i64t, i64t, ptr, ptr, ptr, ptr],
                 )?,
+                str_push_char: declare(
+                    "zyl_str_push_char",
+                    ptr,
+                    &[ptr, i64t, i64t, i32t, ptr, ptr],
+                )?,
+                str_push_str: declare("zyl_str_push_str", ptr, &[ptr, i64t, i64t, ptr, i64t, ptr])?,
+                str_find: declare("zyl_str_find", i64t, &[ptr, i64t, ptr, i64t])?,
+                str_trim: declare("zyl_str_trim", void, &[ptr, i64t, ptr, ptr])?,
+                str_replace: declare(
+                    "zyl_str_replace",
+                    ptr,
+                    &[ptr, i64t, ptr, i64t, ptr, i64t, ptr, ptr],
+                )?,
+                str_split: declare("zyl_str_split", ptr, &[ptr, i64t, ptr, i64t, ptr, ptr, ptr])?,
+                str_chars: declare("zyl_str_chars", ptr, &[ptr, i64t, ptr, ptr, ptr])?,
             }
         };
         Ok(Self {
@@ -462,7 +484,10 @@ impl<'p> Codegen<'p> {
             for stmt in &block.stmts {
                 match stmt {
                     Stmt::Assign { place, value, span } => {
-                        let computed = self.gen_rvalue(&mut state, value, *span)?;
+                        let computed = {
+                            let dest_ty = self.place_ty_of(&state, place);
+                            self.gen_rvalue(&mut state, value, *span, Some(&dest_ty))?
+                        };
                         let addr = self.gen_place_addr(&mut state, place, *span)?;
                         self.builder.store(computed, addr);
                     }
@@ -708,10 +733,11 @@ impl<'p> Codegen<'p> {
         state: &mut FnState,
         rvalue: &Rvalue,
         span: Span,
+        dest_ty: Option<&MirTy>,
     ) -> Result<Value, String> {
         Ok(match rvalue {
             Rvalue::Use(local) => self.gen_use(state, *local, span)?,
-            Rvalue::Const(constant) => self.gen_const(state, constant, span)?,
+            Rvalue::Const(constant) => self.gen_const(state, constant, span, dest_ty)?,
             Rvalue::Binary {
                 op,
                 lhs,
@@ -1074,6 +1100,206 @@ impl<'p> Codegen<'p> {
                 self.builder
                     .call(memcpy_ty, memcpy_fn, &[dst, src_ptr, bytes], "");
                 self.build_aggregate(state, &vec_ty, &[new_ptr, needed, new_cap], span)?
+            }
+            Rvalue::VecSlice { vec } => {
+                let vec_ty = state.func.local_ty(*vec);
+                let elem_ty = match &vec_ty {
+                    MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
+                    _ => MirTy::Error,
+                };
+                let (_e, ptr, len, _cap) = self.vec_parts(state, *vec, span)?;
+                let slice_ty = MirTy::Slice(Box::new(elem_ty));
+                let slice_llvm = self.ty(&slice_ty);
+                let slot = self.builder.alloca(slice_llvm, "sliceslot");
+                let slice_val = self.build_aggregate(state, &slice_ty, &[ptr, len], span)?;
+                self.builder.store(slice_val, slot);
+                slot
+            }
+            Rvalue::StrPushChar { string, ch } => {
+                let (ptr, len, cap) = self.str_parts(state, *string, span)?;
+                let i64t = self.ctx.int64();
+                let out_cap = self.builder.alloca(i64t, "strcap");
+                let out_len = self.builder.alloca(i64t, "strlen");
+                let ch_val = self.gen_use(state, *ch, span)?;
+                let (callee, ty) = self.runtime.str_push_char;
+                let new_ptr = self.builder.call(
+                    ty,
+                    callee,
+                    &[ptr, len, cap, ch_val, out_cap, out_len],
+                    "strpushchar",
+                );
+                let new_cap = self.builder.load(i64t, out_cap, "newcap");
+                let new_len = self.builder.load(i64t, out_len, "newlen");
+                self.build_aggregate(state, &MirTy::String, &[new_ptr, new_len, new_cap], span)?
+            }
+            Rvalue::StrPushStr { string, src } => {
+                let (ptr, len, cap) = self.str_parts(state, *string, span)?;
+                let (src_ptr, src_len) = self.str_arg_parts(state, *src, span)?;
+                let i64t = self.ctx.int64();
+                let out_cap = self.builder.alloca(i64t, "strcap");
+                let (callee, ty) = self.runtime.str_push_str;
+                let new_ptr = self.builder.call(
+                    ty,
+                    callee,
+                    &[ptr, len, cap, src_ptr, src_len, out_cap],
+                    "strpushstr",
+                );
+                let new_cap = self.builder.load(i64t, out_cap, "newcap");
+                let new_len = self.builder.add(len, src_len, "newlen");
+                self.build_aggregate(state, &MirTy::String, &[new_ptr, new_len, new_cap], span)?
+            }
+            Rvalue::StrChars { string } => {
+                let (ptr, len, _cap) = self.str_parts(state, *string, span)?;
+                let i64t = self.ctx.int64();
+                let out_ptr = self.builder.alloca(self.ctx.ptr_ty(), "charsptr");
+                let out_len = self.builder.alloca(i64t, "charslen");
+                let out_cap = self.builder.alloca(i64t, "charscap");
+                let (callee, ty) = self.runtime.str_chars;
+                self.builder.call(
+                    ty,
+                    callee,
+                    &[ptr, len, out_ptr, out_len, out_cap],
+                    "strchars",
+                );
+                let buf = self.builder.load(self.ctx.ptr_ty(), out_ptr, "charsbuf");
+                let out_len_v = self.builder.load(i64t, out_len, "charslen");
+                let out_cap_v = self.builder.load(i64t, out_cap, "charscap");
+                let vec_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Vec")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(2));
+                self.build_aggregate(
+                    state,
+                    &MirTy::Adt {
+                        id: vec_id,
+                        name: "Vec".to_string(),
+                        args: vec![MirTy::Char],
+                    },
+                    &[buf, out_len_v, out_cap_v],
+                    span,
+                )?
+            }
+            Rvalue::StrBytes { string } => {
+                let (ptr, len, _cap) = self.str_parts(state, *string, span)?;
+                let slice_ty = MirTy::Slice(Box::new(MirTy::U8));
+                let slice_llvm = self.ty(&slice_ty);
+                let slot = self.builder.alloca(slice_llvm, "bytesslot");
+                let slice_val = self.build_aggregate(state, &slice_ty, &[ptr, len], span)?;
+                self.builder.store(slice_val, slot);
+                slot
+            }
+            Rvalue::StrSplit { string, sep } => {
+                let (ptr, len, _cap) = self.str_parts(state, *string, span)?;
+                let (sep_ptr, sep_len) = self.str_arg_parts(state, *sep, span)?;
+                let i64t = self.ctx.int64();
+                let out_ptr = self.builder.alloca(self.ctx.ptr_ty(), "splitptr");
+                let out_len = self.builder.alloca(i64t, "splitlen");
+                let out_cap = self.builder.alloca(i64t, "splitcap");
+                let (callee, ty) = self.runtime.str_split;
+                self.builder.call(
+                    ty,
+                    callee,
+                    &[ptr, len, sep_ptr, sep_len, out_ptr, out_len, out_cap],
+                    "strsplit",
+                );
+                let buf = self.builder.load(self.ctx.ptr_ty(), out_ptr, "splitbuf");
+                let out_len_v = self.builder.load(i64t, out_len, "splitlen");
+                let out_cap_v = self.builder.load(i64t, out_cap, "splitcap");
+                let vec_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Vec")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(2));
+                self.build_aggregate(
+                    state,
+                    &MirTy::Adt {
+                        id: vec_id,
+                        name: "Vec".to_string(),
+                        args: vec![MirTy::String],
+                    },
+                    &[buf, out_len_v, out_cap_v],
+                    span,
+                )?
+            }
+            Rvalue::StrTrim { string } => {
+                let (ptr, len, _cap) = self.str_parts(state, *string, span)?;
+                let out_ptr = self.builder.alloca(self.ctx.ptr_ty(), "trimptr");
+                let out_len = self.builder.alloca(self.ctx.int64(), "trimlen");
+                let (callee, ty) = self.runtime.str_trim;
+                self.builder
+                    .call(ty, callee, &[ptr, len, out_ptr, out_len], "");
+                let t_ptr = self.builder.load(self.ctx.ptr_ty(), out_ptr, "trimmedptr");
+                let t_len = self.builder.load(self.ctx.int64(), out_len, "trimmedlen");
+                let str_llvm = self.ty(&MirTy::Str);
+                let slot = self.builder.alloca(str_llvm, "trimslot");
+                let fat = self.build_aggregate(state, &MirTy::Str, &[t_ptr, t_len], span)?;
+                self.builder.store(fat, slot);
+                slot
+            }
+            Rvalue::StrFind { string, needle } => {
+                let (ptr, len, _cap) = self.str_parts(state, *string, span)?;
+                let (n_ptr, n_len) = self.str_arg_parts(state, *needle, span)?;
+                let (callee, ty) = self.runtime.str_find;
+                let idx = self
+                    .builder
+                    .call(ty, callee, &[ptr, len, n_ptr, n_len], "strfind");
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(0));
+                let whole = MirTy::Adt {
+                    id: option_id,
+                    name: "Option".to_string(),
+                    args: vec![MirTy::Int],
+                };
+                let whole_llvm = self.ty(&whole);
+                let slot = self.builder.alloca(whole_llvm, "findslot");
+                let i64t = self.ctx.int64();
+                let found =
+                    self.builder
+                        .icmp(ICMP_SGE, idx, self.ctx.const_int(i64t, 0, false), "found");
+                let then_block = self.ctx.append_block(state.llvm_fn, "find.some");
+                let else_block = self.ctx.append_block(state.llvm_fn, "find.none");
+                let join_block = self.ctx.append_block(state.llvm_fn, "find.join");
+                self.builder.cond_br(found, then_block, else_block);
+                self.builder.position_at_end(then_block);
+                let some_val = self.build_variant(state, &whole, 0, &[idx], span)?;
+                self.builder.store(some_val, slot);
+                self.builder.br(join_block);
+                self.builder.position_at_end(else_block);
+                let none_val = self.build_variant(state, &whole, 1, &[], span)?;
+                self.builder.store(none_val, slot);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                self.builder.load(whole_llvm, slot, "findresult")
+            }
+            Rvalue::StrReplace { string, from, to } => {
+                let (ptr, len, _cap) = self.str_parts(state, *string, span)?;
+                let (from_ptr, from_len) = self.str_arg_parts(state, *from, span)?;
+                let (to_ptr, to_len) = self.str_arg_parts(state, *to, span)?;
+                let i64t = self.ctx.int64();
+                let out_len = self.builder.alloca(i64t, "replacelen");
+                let out_cap = self.builder.alloca(i64t, "replacecap");
+                let (callee, ty) = self.runtime.str_replace;
+                let new_ptr = self.builder.call(
+                    ty,
+                    callee,
+                    &[
+                        ptr, len, from_ptr, from_len, to_ptr, to_len, out_len, out_cap,
+                    ],
+                    "strreplace",
+                );
+                let new_len = self.builder.load(i64t, out_len, "newlen");
+                let new_cap = self.builder.load(i64t, out_cap, "newcap");
+                self.build_aggregate(state, &MirTy::String, &[new_ptr, new_len, new_cap], span)?
             }
             Rvalue::MapNew { key, val } => {
                 let map_id = self
@@ -1458,6 +1684,7 @@ impl<'p> Codegen<'p> {
         state: &mut FnState,
         constant: &Constant,
         _span: Span,
+        dest_ty: Option<&MirTy>,
     ) -> Result<Value, String> {
         Ok(match constant {
             Constant::Bool(value) => self
@@ -1466,7 +1693,15 @@ impl<'p> Codegen<'p> {
             Constant::Int { value, ty } => self.const_like(ty, *value),
             Constant::Float(value) => self.ctx.const_real(self.ctx.double_ty(), *value),
             Constant::Char(value) => self.ctx.const_int(self.ctx.int32(), *value as u128, false),
-            Constant::Str(text) => self.build_string_value(state, text, &MirTy::String)?,
+            Constant::Str(text) => {
+                // `&str` destinations get the fat (ptr, len) form; the
+                // alloca is sized by the destination type.
+                let ty = match dest_ty {
+                    Some(MirTy::Str) => MirTy::Str,
+                    _ => MirTy::String,
+                };
+                self.build_string_value(state, text, &ty)?
+            }
             Constant::Unit => self.ctx.undef(self.ctx.struct_ty(&[])),
         })
     }
@@ -1488,7 +1723,10 @@ impl<'p> Codegen<'p> {
         value = self.builder.insert_value(value, ptr, 0, "str0");
         value = self.builder.insert_value(value, len, 1, "str1");
         if matches!(ty, MirTy::String) {
-            value = self.builder.insert_value(value, len, 2, "str2");
+            // Capacity 0 marks a static literal buffer: growth copies
+            // out of it without freeing (zyl_vec_ensure's cap==0 path).
+            let zero = self.ctx.const_int(self.ctx.int64(), 0, false);
+            value = self.builder.insert_value(value, zero, 2, "str2");
         }
         Ok(value)
     }
@@ -2181,6 +2419,50 @@ impl<'p> Codegen<'p> {
         Ok((func, fn_ty))
     }
 
+    /// Load the `(ptr, len, cap)` triple of a `string` local.
+    fn str_parts(
+        &mut self,
+        state: &mut FnState,
+        local: LocalId,
+        span: Span,
+    ) -> Result<(Value, Value, Value), String> {
+        let value = self.gen_use(state, local, span)?;
+        Ok((
+            self.builder.extract_value(value, 0, "strptr"),
+            self.builder.extract_value(value, 1, "strlen"),
+            self.builder.extract_value(value, 2, "strcap"),
+        ))
+    }
+
+    /// `(ptr, len)` of an `&str` argument local (fat value or ref to it).
+    fn str_arg_parts(
+        &mut self,
+        state: &mut FnState,
+        local: LocalId,
+        span: Span,
+    ) -> Result<(Value, Value), String> {
+        let ty = state.func.local_ty(local);
+        match &ty {
+            MirTy::Str | MirTy::String => {
+                let value = self.gen_use(state, local, span)?;
+                Ok((
+                    self.builder.extract_value(value, 0, "argptr"),
+                    self.builder.extract_value(value, 1, "arglen"),
+                ))
+            }
+            MirTy::Ref { inner, .. } if matches!(&**inner, MirTy::Str) => {
+                let addr = self.gen_use(state, local, span)?;
+                let fat_ty = self.ty(inner);
+                let value = self.builder.load(fat_ty, addr, "argfat");
+                Ok((
+                    self.builder.extract_value(value, 0, "argptr"),
+                    self.builder.extract_value(value, 1, "arglen"),
+                ))
+            }
+            _ => Err(format!("expected `&str` argument, found `{ty}`")),
+        }
+    }
+
     fn gen_box_cast(
         &mut self,
         state: &mut FnState,
@@ -2313,6 +2595,14 @@ impl<'p> Codegen<'p> {
 
     fn gen_print(&mut self, _state: &mut FnState, value: Value, ty: &MirTy, span: Span) {
         let _ = span;
+        // References print through: load the pointee first (the
+        // `deref_ref` match below would extract from the pointer).
+        if let MirTy::Ref { inner, .. } = ty {
+            let inner_ty = self.ty(inner);
+            let loaded = self.builder.load(inner_ty, value, "printderef");
+            self.gen_print(_state, loaded, inner, span);
+            return;
+        }
         match ty.deref_ref() {
             MirTy::Bool => {
                 let i32t = self.ctx.int32();
@@ -2405,6 +2695,9 @@ fn index_elem_ty(base_ty: &MirTy) -> MirTy {
         MirTy::Slice(elem) => (**elem).clone(),
         MirTy::Array(elem, _) => (**elem).clone(),
         MirTy::Str | MirTy::String => MirTy::U8,
+        MirTy::Adt { name, args, .. } if name == "Vec" => {
+            args.first().cloned().unwrap_or(MirTy::Error)
+        }
         _ => MirTy::Error,
     }
 }

@@ -842,6 +842,15 @@ impl<'g> Checker<'g> {
                 unit,
                 true,
             ),
+            (
+                "iter",
+                vec![param("self", ref_vec, ParamKind::SelfRef)],
+                self.interner.intern(Ty::Ref {
+                    mutable: false,
+                    inner: slice_t,
+                }),
+                true,
+            ),
         ];
         let mut ids = Vec::new();
         for (name, params, ret, is_method) in specs {

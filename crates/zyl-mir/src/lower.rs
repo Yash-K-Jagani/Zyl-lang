@@ -1853,6 +1853,115 @@ impl<'g> Lowerer<'g> {
     }
 
     fn place_ty_of_expr(&mut self, module: ModuleId, builder: &Builder, node: NodeId) -> MirTy {
+        let tree = self.tree(module);
+        // Method-call receivers that are themselves calls (`s.trim().len()`):
+        // type by the callee's return type.
+        if tree.kind(node) == NodeKind::Call
+            && let Some(callee) = syntax::child_nodes(tree, node).first().copied()
+        {
+            let source = self.source(module);
+            if tree.kind(callee) == NodeKind::FieldExpr {
+                let recv_node = syntax::child_nodes(tree, callee).first().copied();
+                let (name, _) = field_token(tree, source, callee).unwrap_or_default();
+                // Intrinsic string methods have concrete signatures.
+                let intrinsic_ret = match name.as_str() {
+                    "is_empty" => Some(MirTy::Bool),
+                    "trim" => Some(MirTy::Ref {
+                        mutable: false,
+                        inner: Box::new(MirTy::Str),
+                    }),
+                    "find" => self
+                        .checker
+                        .prelude
+                        .get("Option")
+                        .copied()
+                        .map(|id| MirTy::Adt {
+                            id,
+                            name: "Option".to_string(),
+                            args: vec![MirTy::Int],
+                        }),
+                    "chars" => self
+                        .checker
+                        .prelude
+                        .get("Vec")
+                        .copied()
+                        .map(|id| MirTy::Adt {
+                            id,
+                            name: "Vec".to_string(),
+                            args: vec![MirTy::Char],
+                        }),
+                    "bytes" => Some(MirTy::Ref {
+                        mutable: false,
+                        inner: Box::new(MirTy::Slice(Box::new(MirTy::U8))),
+                    }),
+                    "split" => self
+                        .checker
+                        .prelude
+                        .get("Vec")
+                        .copied()
+                        .map(|id| MirTy::Adt {
+                            id,
+                            name: "Vec".to_string(),
+                            args: vec![MirTy::String],
+                        }),
+                    "replace" => Some(MirTy::String),
+                    _ => None,
+                };
+                if let Some(ret) = intrinsic_ret {
+                    return ret;
+                }
+                if let Some(recv_node) = recv_node {
+                    let recv_ty = self.place_ty_of_expr(module, builder, recv_node);
+                    if let Some((fn_id, trait_impl)) =
+                        self.resolve_call_method(&recv_ty.deref_ref().clone(), &name)
+                    {
+                        let ret = self.mir_ty_template(self.checker.fns[fn_id].sig.ret);
+                        let ret = match trait_impl {
+                            Some(imp) => self
+                                .impl_bindings(
+                                    &self.checker.trait_impls[imp].clone(),
+                                    &recv_ty.deref_ref().clone(),
+                                )
+                                .map(|subs| ret.substitute(&subs))
+                                .unwrap_or(ret),
+                            None => ret,
+                        };
+                        return ret;
+                    }
+                }
+            } else if tree.kind(callee) == NodeKind::PathExpr {
+                let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, callee)
+                    .into_iter()
+                    .map(|(text, span, _)| (text, span))
+                    .collect();
+                if segments.len() == 1 {
+                    self.checker.current_module = module;
+                    let resolved = self.checker.resolve_path(module, &segments, false);
+                    self.checker.current_module = self.graph.root;
+                    if let Some(zyl_sema::resolve::Resolved::Fn(id)) = resolved {
+                        return self.mir_ty_template(self.checker.fns[id].sig.ret);
+                    }
+                }
+            }
+            return MirTy::Error;
+        }
+        if tree.kind(node) == NodeKind::Index {
+            // Peek cannot build an index place (it needs a lowered
+            // index local); type it from the base instead.
+            let base = syntax::child_nodes(tree, node).first().copied();
+            if let Some(base_node) = base {
+                let base_ty = self.place_ty_of_expr(module, builder, base_node);
+                return match base_ty.deref_ref() {
+                    MirTy::Slice(elem) => (**elem).clone(),
+                    MirTy::Array(elem, _) => (**elem).clone(),
+                    MirTy::String => MirTy::U8,
+                    MirTy::Adt { name, args, .. } if name == "Vec" => {
+                        args.first().cloned().unwrap_or(MirTy::Error)
+                    }
+                    _ => MirTy::Error,
+                };
+            }
+        }
         match self.lower_place_peek(module, builder, node) {
             Some(place) => self.place_ty(builder, &place),
             None => MirTy::Error,
@@ -2110,6 +2219,21 @@ impl<'g> Lowerer<'g> {
             }
             TokenKind::Str | TokenKind::RawStr | TokenKind::ByteStr => {
                 let text = decode_string_token(token.text(source), token.kind);
+                // `&str` parameters take a pointer to a fat temp.
+                if matches!(expected.as_ref(), Some(MirTy::Ref { inner, .. }) if matches!(inner.as_ref(), MirTy::Str))
+                {
+                    let fat =
+                        self.const_local(builder, Constant::Str(text), MirTy::Str, token.span);
+                    let ty = expected.clone().unwrap();
+                    return builder.assign_new(
+                        ty,
+                        Rvalue::Ref {
+                            place: Place::Local(fat),
+                            mutable: false,
+                        },
+                        token.span,
+                    );
+                }
                 let ty = expected
                     .filter(|ty| matches!(ty, MirTy::String | MirTy::Str))
                     .unwrap_or(MirTy::String);
@@ -3903,6 +4027,157 @@ impl<'g> Lowerer<'g> {
             let inner = recv_ty.deref_ref().clone();
             return builder.assign_new(inner, Rvalue::Deref(place), span);
         }
+        // Intrinsic `string` methods: lowered to string rvalues on the
+        // receiver place (mirrors the sema branch).
+        if matches!(recv_ty.deref_ref(), MirTy::String)
+            && matches!(
+                field_name.as_str(),
+                "is_empty"
+                    | "push"
+                    | "push_str"
+                    | "chars"
+                    | "bytes"
+                    | "split"
+                    | "trim"
+                    | "find"
+                    | "replace"
+            )
+        {
+            let place = self
+                .lower_place(module, builder, recv_node)
+                .unwrap_or_else(|| {
+                    let local = self.lower_expr(module, builder, recv_node, None);
+                    Place::Local(local)
+                });
+            let str_local = self.copy_place(builder, &place, MirTy::String, span);
+            let ref_str_ty = MirTy::Ref {
+                mutable: false,
+                inner: Box::new(MirTy::Str),
+            };
+            let arg0 = |lowerer: &mut Self, builder: &mut Builder, ty: MirTy| match args.first() {
+                Some(arg) => lowerer.lower_expr(module, builder, *arg, Some(ty)),
+                None => lowerer.unit_local(builder, span),
+            };
+            let vec_id = self.checker.prelude.get("Vec").copied();
+            let vec_of = |elem: MirTy| match vec_id {
+                Some(id) => MirTy::Adt {
+                    id,
+                    name: "Vec".to_string(),
+                    args: vec![elem],
+                },
+                None => MirTy::Error,
+            };
+            return match field_name.as_str() {
+                "is_empty" => {
+                    let len_local = builder.assign_new(MirTy::Int, Rvalue::Len(place), span);
+                    let zero = self.int_const(builder, 0, MirTy::Int, span);
+                    builder.assign_new(
+                        MirTy::Bool,
+                        Rvalue::Binary {
+                            op: BinOp::Eq,
+                            lhs: len_local,
+                            rhs: zero,
+                            checked: false,
+                            ty: MirTy::Int,
+                        },
+                        span,
+                    )
+                }
+                "push" => {
+                    let ch = arg0(self, builder, MirTy::Char);
+                    let updated = builder.assign_new(
+                        MirTy::String,
+                        Rvalue::StrPushChar {
+                            string: str_local,
+                            ch,
+                        },
+                        span,
+                    );
+                    builder.emit(place, Rvalue::Use(updated), span);
+                    self.unit_local(builder, span)
+                }
+                "push_str" => {
+                    let src = arg0(self, builder, ref_str_ty.clone());
+                    let updated = builder.assign_new(
+                        MirTy::String,
+                        Rvalue::StrPushStr {
+                            string: str_local,
+                            src,
+                        },
+                        span,
+                    );
+                    builder.emit(place, Rvalue::Use(updated), span);
+                    self.unit_local(builder, span)
+                }
+                "chars" => builder.assign_new(
+                    vec_of(MirTy::Char),
+                    Rvalue::StrChars { string: str_local },
+                    span,
+                ),
+                "bytes" => builder.assign_new(
+                    MirTy::Ref {
+                        mutable: false,
+                        inner: Box::new(MirTy::Slice(Box::new(MirTy::U8))),
+                    },
+                    Rvalue::StrBytes { string: str_local },
+                    span,
+                ),
+                "split" => {
+                    let sep = arg0(self, builder, ref_str_ty.clone());
+                    builder.assign_new(
+                        vec_of(MirTy::String),
+                        Rvalue::StrSplit {
+                            string: str_local,
+                            sep,
+                        },
+                        span,
+                    )
+                }
+                "trim" => builder.assign_new(
+                    ref_str_ty.clone(),
+                    Rvalue::StrTrim { string: str_local },
+                    span,
+                ),
+                "find" => {
+                    let needle = arg0(self, builder, ref_str_ty.clone());
+                    let option_ty = match self.checker.prelude.get("Option").copied() {
+                        Some(id) => MirTy::Adt {
+                            id,
+                            name: "Option".to_string(),
+                            args: vec![MirTy::Int],
+                        },
+                        None => MirTy::Error,
+                    };
+                    builder.assign_new(
+                        option_ty,
+                        Rvalue::StrFind {
+                            string: str_local,
+                            needle,
+                        },
+                        span,
+                    )
+                }
+                "replace" => {
+                    let from = arg0(self, builder, ref_str_ty.clone());
+                    let to = match args.get(1) {
+                        Some(arg) => {
+                            self.lower_expr(module, builder, *arg, Some(ref_str_ty.clone()))
+                        }
+                        None => self.unit_local(builder, span),
+                    };
+                    builder.assign_new(
+                        MirTy::String,
+                        Rvalue::StrReplace {
+                            string: str_local,
+                            from,
+                            to,
+                        },
+                        span,
+                    )
+                }
+                _ => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
+            };
+        }
         // `Box<dyn Trait>` receiver: same vtable dispatch as `&dyn`.
         if let MirTy::Adt {
             name,
@@ -4085,6 +4360,20 @@ impl<'g> Lowerer<'g> {
                     );
                     builder.emit(place, Rvalue::Use(updated), span);
                     self.unit_local(builder, span)
+                }
+                ("Vec", "iter") => {
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    builder.assign_new(
+                        MirTy::Ref {
+                            mutable: false,
+                            inner: Box::new(MirTy::Slice(Box::new(elem_ty))),
+                        },
+                        Rvalue::VecSlice { vec: vec_local },
+                        span,
+                    )
                 }
                 ("Vec", "push") => {
                     let elem_ty = match &sig.params.get(1) {

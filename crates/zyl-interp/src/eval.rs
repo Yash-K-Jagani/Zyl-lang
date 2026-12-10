@@ -330,6 +330,142 @@ impl<'p> Interpreter<'p> {
                 self.eval_call(func, callee, &arg_values, args, ty, span)?
             }
             Rvalue::ArenaNew => Value::Arena(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::VecSlice { vec } => match &locals[vec.0 as usize] {
+                Value::Array(data) => Value::Slice {
+                    len: data.borrow().len(),
+                    data: data.clone(),
+                    start: 0,
+                },
+                other => other.clone(),
+            },
+            Rvalue::StrPushChar { string, ch } => {
+                let mut text = match &locals[string.0 as usize] {
+                    Value::Str(s) => s.clone(),
+                    _ => String::new(),
+                };
+                if let Value::Char(c) = locals[ch.0 as usize] {
+                    text.push(c);
+                }
+                Value::Str(text)
+            }
+            Rvalue::StrPushStr { string, src } => {
+                let mut text = match &locals[string.0 as usize] {
+                    Value::Str(s) => s.clone(),
+                    _ => String::new(),
+                };
+                match &locals[src.0 as usize] {
+                    Value::Str(s) => text.push_str(s),
+                    Value::Ref(cell) => {
+                        if let Value::Str(s) = &*cell.borrow() {
+                            text.push_str(s);
+                        }
+                    }
+                    _ => {}
+                }
+                Value::Str(text)
+            }
+            Rvalue::StrChars { string } => match &locals[string.0 as usize] {
+                Value::Str(s) => {
+                    Value::Array(Rc::new(RefCell::new(s.chars().map(Value::Char).collect())))
+                }
+                _ => Value::Array(Rc::new(RefCell::new(Vec::new()))),
+            },
+            Rvalue::StrBytes { string } => match &locals[string.0 as usize] {
+                Value::Str(s) => Value::Slice {
+                    data: Rc::new(RefCell::new(
+                        s.bytes().map(|b| Value::Int(b as u128)).collect(),
+                    )),
+                    start: 0,
+                    len: s.len(),
+                },
+                _ => Value::Slice {
+                    data: Rc::new(RefCell::new(Vec::new())),
+                    start: 0,
+                    len: 0,
+                },
+            },
+            Rvalue::StrSplit { string, sep } => {
+                let text = match &locals[string.0 as usize] {
+                    Value::Str(s) => s.clone(),
+                    _ => String::new(),
+                };
+                let needle = match &locals[sep.0 as usize] {
+                    Value::Str(s) => s.clone(),
+                    Value::Ref(cell) => match &*cell.borrow() {
+                        Value::Str(s) => s.clone(),
+                        _ => String::new(),
+                    },
+                    _ => String::new(),
+                };
+                let pieces: Vec<Value> = if needle.is_empty() {
+                    vec![Value::Str(text)]
+                } else {
+                    text.split(&needle)
+                        .map(|p| Value::Str(p.to_string()))
+                        .collect()
+                };
+                Value::Array(Rc::new(RefCell::new(pieces)))
+            }
+            Rvalue::StrTrim { string } => match &locals[string.0 as usize] {
+                Value::Str(s) => Value::Str(
+                    s.trim_matches(|c: char| c.is_ascii_whitespace())
+                        .to_string(),
+                ),
+                other => other.clone(),
+            },
+            Rvalue::StrFind { string, needle } => {
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(zyl_sema::ty::AdtId(0));
+                let text = match &locals[string.0 as usize] {
+                    Value::Str(s) => s.clone(),
+                    _ => String::new(),
+                };
+                let needle = match &locals[needle.0 as usize] {
+                    Value::Str(s) => s.clone(),
+                    Value::Ref(cell) => match &*cell.borrow() {
+                        Value::Str(s) => s.clone(),
+                        _ => String::new(),
+                    },
+                    _ => String::new(),
+                };
+                match text.find(&needle) {
+                    Some(index) => Value::Enum {
+                        adt: option_id,
+                        variant: 0,
+                        fields: Rc::new(RefCell::new(vec![Value::Int(index as u128)])),
+                    },
+                    None => Value::Enum {
+                        adt: option_id,
+                        variant: 1,
+                        fields: Rc::new(RefCell::new(Vec::new())),
+                    },
+                }
+            }
+            Rvalue::StrReplace { string, from, to } => {
+                fn arg_str(v: &Value) -> String {
+                    match v {
+                        Value::Str(s) => s.clone(),
+                        Value::Ref(cell) => match &*cell.borrow() {
+                            Value::Str(s) => s.clone(),
+                            _ => String::new(),
+                        },
+                        _ => String::new(),
+                    }
+                }
+                let text = arg_str(&locals[string.0 as usize]);
+                let from_s = arg_str(&locals[from.0 as usize]);
+                let to_s = arg_str(&locals[to.0 as usize]);
+                if from_s.is_empty() {
+                    Value::Str(text)
+                } else {
+                    Value::Str(text.replace(&from_s, &to_s))
+                }
+            }
             Rvalue::MapNew { .. } => Value::Array(Rc::new(RefCell::new(Vec::new()))),
             Rvalue::MapInsert { map, key, value } => {
                 let option_id = self

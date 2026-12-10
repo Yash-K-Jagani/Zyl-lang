@@ -879,6 +879,72 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Rvalue::VecPop { vec });
         }
+        if self.eat_ident("vec_slice") {
+            self.expect_sym("(")?;
+            let vec = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::VecSlice { vec });
+        }
+        if self.eat_ident("str_push_char") {
+            self.expect_sym("(")?;
+            let string = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let ch = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::StrPushChar { string, ch });
+        }
+        if self.eat_ident("str_push_str") {
+            self.expect_sym("(")?;
+            let string = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let src = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::StrPushStr { string, src });
+        }
+        if self.eat_ident("str_chars") {
+            self.expect_sym("(")?;
+            let string = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::StrChars { string });
+        }
+        if self.eat_ident("str_bytes") {
+            self.expect_sym("(")?;
+            let string = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::StrBytes { string });
+        }
+        if self.eat_ident("str_split") {
+            self.expect_sym("(")?;
+            let string = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let sep = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::StrSplit { string, sep });
+        }
+        if self.eat_ident("str_trim") {
+            self.expect_sym("(")?;
+            let string = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::StrTrim { string });
+        }
+        if self.eat_ident("str_find") {
+            self.expect_sym("(")?;
+            let string = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let needle = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::StrFind { string, needle });
+        }
+        if self.eat_ident("str_replace") {
+            self.expect_sym("(")?;
+            let string = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let from = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let to = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::StrReplace { string, from, to });
+        }
         if self.eat_ident("map_new") {
             self.expect_sym("(")?;
             let key = self.parse_ty()?;

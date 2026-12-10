@@ -272,6 +272,31 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*map);
             out.push(*key);
         }
+        Rvalue::VecSlice { vec } => out.push(*vec),
+        Rvalue::StrPushChar { string, ch } => {
+            out.push(*string);
+            out.push(*ch);
+        }
+        Rvalue::StrPushStr { string, src } => {
+            out.push(*string);
+            out.push(*src);
+        }
+        Rvalue::StrChars { string } | Rvalue::StrBytes { string } | Rvalue::StrTrim { string } => {
+            out.push(*string);
+        }
+        Rvalue::StrSplit { string, sep } => {
+            out.push(*string);
+            out.push(*sep);
+        }
+        Rvalue::StrFind { string, needle } => {
+            out.push(*string);
+            out.push(*needle);
+        }
+        Rvalue::StrReplace { string, from, to } => {
+            out.push(*string);
+            out.push(*from);
+            out.push(*to);
+        }
         Rvalue::MapNew { .. } => {}
         Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew => {}
     }
@@ -858,6 +883,31 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
         Rvalue::MapGet { map, key } | Rvalue::MapRemove { map, key } => {
             out.push(Place::Local(*map));
             out.push(Place::Local(*key));
+        }
+        Rvalue::VecSlice { vec } => out.push(Place::Local(*vec)),
+        Rvalue::StrPushChar { string, ch } => {
+            out.push(Place::Local(*string));
+            out.push(Place::Local(*ch));
+        }
+        Rvalue::StrPushStr { string, src } => {
+            out.push(Place::Local(*string));
+            out.push(Place::Local(*src));
+        }
+        Rvalue::StrChars { string } | Rvalue::StrBytes { string } | Rvalue::StrTrim { string } => {
+            out.push(Place::Local(*string));
+        }
+        Rvalue::StrSplit { string, sep } => {
+            out.push(Place::Local(*string));
+            out.push(Place::Local(*sep));
+        }
+        Rvalue::StrFind { string, needle } => {
+            out.push(Place::Local(*string));
+            out.push(Place::Local(*needle));
+        }
+        Rvalue::StrReplace { string, from, to } => {
+            out.push(Place::Local(*string));
+            out.push(Place::Local(*from));
+            out.push(Place::Local(*to));
         }
         Rvalue::ArenaNew | Rvalue::Const(_) => {}
     }

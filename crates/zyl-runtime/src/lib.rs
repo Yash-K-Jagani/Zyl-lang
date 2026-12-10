@@ -466,6 +466,281 @@ pub extern "C" fn zyl_map_remove(
     0
 }
 
+/// Append one Unicode scalar (UTF-8 encoded) to a string buffer.
+/// Returns the (possibly grown) buffer; capacity via `out_cap`.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffers from generated code.
+pub extern "C" fn zyl_str_push_char(
+    ptr: *mut c_void,
+    len: usize,
+    cap: usize,
+    ch: u32,
+    out_cap: *mut usize,
+    out_len: *mut usize,
+) -> *mut c_void {
+    let mut buf = [0u8; 4];
+    let encoded = match char::from_u32(ch) {
+        Some(c) => {
+            let s = c.encode_utf8(&mut buf);
+            s.len()
+        }
+        None => 0,
+    };
+    let new_ptr = zyl_vec_ensure(ptr, len, cap, 1, 1, len + encoded, out_cap);
+    if !new_ptr.is_null() && encoded > 0 {
+        // SAFETY: ensure grew the buffer to len+encoded bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), (new_ptr as *mut u8).add(len), encoded);
+        }
+    }
+    // SAFETY: out_len is a valid out-pointer from generated code.
+    unsafe {
+        out_len.write(len + encoded);
+    }
+    new_ptr
+}
+
+/// Append a byte string to a string buffer.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffers from generated code.
+pub extern "C" fn zyl_str_push_str(
+    ptr: *mut c_void,
+    len: usize,
+    cap: usize,
+    src: *const c_void,
+    src_len: usize,
+    out_cap: *mut usize,
+) -> *mut c_void {
+    let new_ptr = zyl_vec_ensure(ptr, len, cap, 1, 1, len + src_len, out_cap);
+    if !new_ptr.is_null() && src_len > 0 && !src.is_null() {
+        // SAFETY: ensure grew the buffer; src is src_len valid bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src as *const u8, (new_ptr as *mut u8).add(len), src_len);
+        }
+    }
+    new_ptr
+}
+
+/// Byte substring search: index of first match, or -1. Empty needle
+/// matches at 0 (like Rust).
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffers from generated code.
+pub extern "C" fn zyl_str_find(
+    ptr: *const c_void,
+    len: usize,
+    needle: *const c_void,
+    needle_len: usize,
+) -> i64 {
+    if needle_len == 0 {
+        return 0;
+    }
+    if needle_len > len || ptr.is_null() || needle.is_null() {
+        return -1;
+    }
+    // SAFETY: valid byte ranges per the caller contract.
+    let haystack = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+    let needle = unsafe { std::slice::from_raw_parts(needle as *const u8, needle_len) };
+    haystack
+        .windows(needle_len)
+        .position(|w| w == needle)
+        .map_or(-1, |i| i as i64)
+}
+
+/// Trim ASCII whitespace from both ends; writes the view to the outs.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffer + outs from generated code.
+pub extern "C" fn zyl_str_trim(
+    ptr: *const c_void,
+    len: usize,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) {
+    if ptr.is_null() {
+        // SAFETY: outs are valid out-pointers from generated code.
+        unsafe {
+            out_ptr.write(std::ptr::null());
+            out_len.write(0);
+        }
+        return;
+    }
+    // SAFETY: valid byte range per the caller contract.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(len);
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(start, |i| i + 1);
+    // SAFETY: outs are valid out-pointers from generated code.
+    unsafe {
+        out_ptr.write((ptr as *const u8).add(start));
+        out_len.write(end - start);
+    }
+}
+
+/// Replace all non-overlapping occurrences. Returns a fresh buffer;
+/// length and capacity go to the outs (capacity == length here).
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffers from generated code.
+pub extern "C" fn zyl_str_replace(
+    ptr: *const c_void,
+    len: usize,
+    from: *const c_void,
+    from_len: usize,
+    to: *const c_void,
+    to_len: usize,
+    out_len: *mut usize,
+    out_cap: *mut usize,
+) -> *mut c_void {
+    // SAFETY: valid byte ranges per the caller contract.
+    let (s, f, t) = unsafe {
+        (
+            std::slice::from_raw_parts(ptr as *const u8, len),
+            std::slice::from_raw_parts(from as *const u8, from_len),
+            std::slice::from_raw_parts(to as *const u8, to_len),
+        )
+    };
+    let replaced = replace_bytes(s, f, t);
+    let new_ptr = zyl_alloc(replaced.len().max(1), 1);
+    if !new_ptr.is_null() {
+        // SAFETY: fresh buffer of the right size.
+        unsafe {
+            std::ptr::copy_nonoverlapping(replaced.as_ptr(), new_ptr as *mut u8, replaced.len());
+            out_len.write(replaced.len());
+            out_cap.write(replaced.len().max(1));
+        }
+    }
+    new_ptr
+}
+
+fn replace_bytes(s: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    if from.is_empty() {
+        return s.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + from.len() <= s.len() {
+        if &s[i..i + from.len()] == from {
+            out.extend_from_slice(to);
+            i += from.len();
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&s[i..]);
+    out
+}
+
+/// Split by a byte separator into string triples
+/// `(ptr, len, cap)` (24 bytes each). Empty separator is rejected by
+/// the caller (sema), matching Rust's `split` on an empty pattern
+/// panic-free behavior here: it yields the whole string once.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffers from generated code.
+pub extern "C" fn zyl_str_split(
+    ptr: *const c_void,
+    len: usize,
+    sep: *const c_void,
+    sep_len: usize,
+    out_ptr: *mut *mut c_void,
+    out_len: *mut usize,
+    out_cap: *mut usize,
+) -> *mut c_void {
+    // SAFETY: valid byte ranges per the caller contract.
+    let (s, needle) = unsafe {
+        (
+            std::slice::from_raw_parts(ptr as *const u8, len),
+            std::slice::from_raw_parts(sep as *const u8, sep_len),
+        )
+    };
+    let mut pieces: Vec<&[u8]> = Vec::new();
+    if needle.is_empty() {
+        pieces.push(s);
+    } else {
+        let mut start = 0;
+        let mut i = 0;
+        while i + needle.len() <= s.len() {
+            if &s[i..i + needle.len()] == needle {
+                pieces.push(&s[start..i]);
+                i += needle.len();
+                start = i;
+            } else {
+                i += 1;
+            }
+        }
+        pieces.push(&s[start..]);
+    }
+    let count = pieces.len();
+    let buf = zyl_alloc(count * 24, 8);
+    if buf.is_null() {
+        return buf;
+    }
+    for (index, piece) in pieces.iter().enumerate() {
+        let piece_ptr = zyl_alloc(piece.len().max(1), 1);
+        if !piece_ptr.is_null() && !piece.is_empty() {
+            // SAFETY: fresh buffer, piece bytes valid.
+            unsafe {
+                std::ptr::copy_nonoverlapping(piece.as_ptr(), piece_ptr as *mut u8, piece.len());
+            }
+        }
+        // SAFETY: buf holds `count` triples.
+        unsafe {
+            let slot = (buf as *mut u8).add(index * 24);
+            (slot as *mut *mut c_void).write(piece_ptr);
+            (slot as *mut usize).add(1).write(piece.len());
+            (slot as *mut usize).add(2).write(piece.len().max(1));
+        }
+    }
+    // SAFETY: outs are valid out-pointers from generated code.
+    unsafe {
+        out_ptr.write(buf);
+        out_len.write(count);
+        out_cap.write(count);
+    }
+    buf
+}
+
+/// Decode UTF-8 bytes into a fresh `u32` codepoint buffer.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffer from generated code.
+pub extern "C" fn zyl_str_chars(
+    ptr: *const c_void,
+    len: usize,
+    out_ptr: *mut *mut c_void,
+    out_len: *mut usize,
+    out_cap: *mut usize,
+) -> *mut c_void {
+    let bytes = if ptr.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: valid byte range per the caller contract.
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }
+    };
+    let text = String::from_utf8_lossy(bytes);
+    let chars: Vec<u32> = text.chars().map(|c| c as u32).collect();
+    let buf = zyl_alloc((chars.len() * 4).max(4), 4);
+    if !buf.is_null() && !chars.is_empty() {
+        // SAFETY: fresh buffer of the right size.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                chars.as_ptr() as *const u8,
+                buf as *mut u8,
+                chars.len() * 4,
+            );
+        }
+    }
+    // SAFETY: outs are valid out-pointers from generated code.
+    unsafe {
+        out_ptr.write(buf);
+        out_len.write(chars.len());
+        out_cap.write(chars.len());
+    }
+    buf
+}
+
 /// Byte copy for `Vec::extend` (both buffers valid for `n` bytes).
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: generated code passes valid buffers.

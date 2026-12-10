@@ -1709,6 +1709,54 @@ impl<'g> Checker<'g> {
         }
     }
 
+    /// Argument/return types for intrinsic `string` methods:
+    /// `(params after self, return type)`.
+    fn string_method_sig(&mut self, name: &str) -> Option<(Vec<TyId>, TyId)> {
+        let char_ty = self.interner.prim(Ty::Char);
+        let u8_ty = self.interner.prim(Ty::U8);
+        let int_ty = self.interner.int_ty();
+        let string_ty = self.interner.prim(Ty::String);
+        let str_inner = self.interner.prim(Ty::Str);
+        let ref_str = self.interner.intern(Ty::Ref {
+            mutable: false,
+            inner: str_inner,
+        });
+        let bool_ty = self.interner.prim(Ty::Bool);
+        let vec_of = |checker: &mut Self, elem: TyId| {
+            let vec_id = checker.prelude.get("Vec").copied()?;
+            Some(checker.interner.intern(Ty::Adt(vec_id, vec![elem])))
+        };
+        let option_of = |checker: &mut Self, elem: TyId| {
+            let id = checker.prelude.get("Option").copied()?;
+            Some(checker.interner.intern(Ty::Adt(id, vec![elem])))
+        };
+        Some(match name {
+            "is_empty" => (vec![], bool_ty),
+            "push" => (vec![char_ty], self.unit_ty()),
+            "push_str" => (vec![ref_str], self.unit_ty()),
+            "chars" => (vec![], vec_of(self, char_ty)?),
+            "bytes" => {
+                let slice = self.interner.intern(Ty::Slice(u8_ty));
+                let ret = self.interner.intern(Ty::Ref {
+                    mutable: false,
+                    inner: slice,
+                });
+                (vec![], ret)
+            }
+            "split" => (vec![ref_str], vec_of(self, string_ty)?),
+            "trim" => {
+                let ret = self.interner.intern(Ty::Ref {
+                    mutable: false,
+                    inner: str_inner,
+                });
+                (vec![], ret)
+            }
+            "find" => (vec![ref_str], option_of(self, int_ty)?),
+            "replace" => (vec![ref_str, ref_str], string_ty),
+            _ => return None,
+        })
+    }
+
     fn infer_method_call(
         &mut self,
         module: ModuleId,
@@ -1745,6 +1793,32 @@ impl<'g> Checker<'g> {
                 }
                 self.infer_args_discarded(module, args, env);
                 return self.interner.int_ty();
+            }
+        }
+        // Intrinsic `string` methods (std::string surface): typed here,
+        // lowered to string rvalues in MIR.
+        {
+            let derefed_str = match self.interner.get(recv_ty).clone() {
+                Ty::Ref { inner, .. } => inner,
+                _ => recv_ty,
+            };
+            if matches!(self.interner.get(derefed_str), Ty::String)
+                && let Some((params, ret)) = self.string_method_sig(&field_name)
+            {
+                if args.len() != params.len() {
+                    self.diag(
+                        "E2006",
+                        format!("expected {} arguments, found {}", params.len(), args.len()),
+                        field_span,
+                    );
+                    self.infer_args_discarded(module, args, env);
+                } else {
+                    for (arg, param_ty) in args.iter().zip(params.iter()) {
+                        let ty = self.infer_expr(module, *arg, env, Some(*param_ty));
+                        self.expect_ty(tree.span(*arg), ty, *param_ty);
+                    }
+                }
+                return ret;
             }
         }
         // Intrinsic copy-out: `x.to_owned()` / `x.into_owned()` on a

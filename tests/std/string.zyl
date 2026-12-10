@@ -1,0 +1,48 @@
+// Prelude string basics: push/push_str, find, replace, trim, split,
+// chars, bytes. Both engines must agree byte-for-byte.
+fn main() -> () {
+    let mut s = "hello";
+    print(s.len());
+    print(s.is_empty());
+    s.push('!');
+    print(s);
+    s.push_str(" world");
+    print(s);
+    match s.find("o w") {
+        Option::Some(i) => print(i),
+        Option::None => print(0 - 1),
+    }
+    match s.find("zzz") {
+        Option::Some(i) => print(i),
+        Option::None => print(0 - 1),
+    }
+    match s.find("world") {
+        Option::Some(i) => print(i),
+        Option::None => print(0 - 1),
+    }
+    let t = s.replace("world", "zyl");
+    print(t);
+    print(s.trim());
+    let parts = s.split(" ");
+    print(parts.len());
+    print(parts[0]);
+    print(parts[1]);
+    let cs = s.chars();
+    print(cs.len());
+    print(cs[0]);
+    // iter() over a Vec<char> yields a slice view of the same buffer.
+    let mut total = 0;
+    let mut j = 0;
+    let view = cs.iter();
+    while j < view.len() {
+        total = total + 1;
+        j = j + 1;
+    }
+    print(total);
+    let bs = s.bytes();
+    print(bs.len());
+    print(bs[0]);
+    let padded = "  padded  ";
+    print(padded.trim().len());
+    print(padded.trim());
+}

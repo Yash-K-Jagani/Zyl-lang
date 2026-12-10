@@ -26,8 +26,22 @@ at all. This slice builds the foundation both engines share:
 Also fixed a pre-existing MIR-text ambiguity: unchecked `- _a, _b`
 was parsed as negation (comma-lookahead disambiguates, like `*`).
 
-## Done — Vec surface continues: get/clear/extend
+## Done — string intrinsics and Vec::iter
 
+- `string` methods: `is_empty`, `push`, `push_str`, `chars`, `bytes`,
+  `split`, `trim`, `find`, `replace` (runtime helpers in Rust; interp
+  twins). String literal buffers carry `cap = 0` as the static-marker:
+  growth copies out without freeing.
+- `Vec::iter()` returns a slice view (`VecSlice` rvalue).
+- Fixes along the way: `&str` literals materialize as fat temps +
+  reference (MIR); codegen `print` loads through references first;
+  `gen_const` sizes string constants by destination type (a 24-byte
+  triple previously overflowed a 16-byte fat alloca at O0);
+  `place_ty_of_expr` types index receivers and call results
+  (`s.trim().len()` chains).
+- `tests/std/string.zyl` byte-identical across engines.
+
+## Done — Vec surface continues: get/clear/extend
 - `get(i) -> Option<&T>` (borrow-checked, `None` out of bounds
   including negative), `clear()`, `extend(&[T])` as intrinsics with
   MIR rvalues `VecGet`/`VecExtend` (+ `VecWithLen` reuse for clear).
