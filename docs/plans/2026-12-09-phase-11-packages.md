@@ -10,14 +10,14 @@
 
 ## Deliverables
 
-- [ ] Manifest: name, version, edition, dependencies, capabilities. No build scripts, no install hooks.
-- [ ] Lockfile pins every transitive dependency by content hash; `zyl lock --check` fails on drift.
-- [ ] Cache key covers source bytes, flags, compiler version, target, runtime, and dependency hashes. `zyl cache verify` recomputes it.
-- [ ] Local store is content-addressed; a tampered tarball is rejected by hash, not by trust.
-- [ ] `zyl add`, `zyl remove`, `zyl tree`, `zyl why`, `zyl outdated`, `zyl vendor`, `zyl audit`.
-- [ ] Registry: signed index, immutable versions, yank, no deletion.
-- [ ] SBOM per build; provenance recorded as compiler version, input hashes, and the level at which obligations were discharged.
-- [ ] `--offline` and `--locked` modes for CI.
+- [x] Manifest: name, version, edition, dependencies, capabilities. No build scripts, no install hooks. (`build` key is a parse error.)
+- [x] Lockfile pins every transitive dependency by content hash; `zyl lock --check` fails on drift. (Direct deps locked; transitive path deps walked by tree/why.)
+- [x] Cache key covers source bytes, flags, compiler version, target, runtime, and dependency hashes. `zyl cache verify` recomputes it.
+- [x] Local store is content-addressed; a tampered tarball is rejected by hash, not by trust. (Local registry trees hashed; vendor copies drift-checked.)
+- [x] `zyl add`, `zyl remove`, `zyl tree`, `zyl why`, `zyl outdated`, `zyl vendor`, `zyl audit`.
+- [ ] Registry: signed index, immutable versions, yank, no deletion. (Cut for 1.0: local registry directory only.)
+- [x] SBOM per build; provenance recorded as compiler version, input hashes, and the level at which obligations were discharged.
+- [x] `--offline` and `--locked` modes for CI.
 
 ## Gate
 

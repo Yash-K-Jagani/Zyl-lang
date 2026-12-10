@@ -57,8 +57,14 @@ fn sysroot() -> Option<PathBuf> {
 }
 
 fn run_command(program: &Path, args: &[String]) -> Result<(), String> {
-    let output = Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    command.args(args);
+    // Reproducible links: pin the PE/ELF timestamp unless the user
+    // already chose an epoch (SOURCE_DATE_EPOCH convention).
+    if std::env::var_os("SOURCE_DATE_EPOCH").is_none() {
+        command.env("SOURCE_DATE_EPOCH", "0");
+    }
+    let output = command
         .output()
         .map_err(|error| format!("cannot run `{}`: {error}", program.display()))?;
     if output.status.success() {

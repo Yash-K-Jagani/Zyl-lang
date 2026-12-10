@@ -86,6 +86,56 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "zyl lsp",
         summary: "Run the language server on stdio (diagnostics, hover, definition, references, completion, code actions).",
     },
+    CommandSpec {
+        name: "new",
+        usage: "zyl new <name>",
+        summary: "Create a project directory with zyl.toml and src/main.zyl.",
+    },
+    CommandSpec {
+        name: "lock",
+        usage: "zyl lock [--check]",
+        summary: "Regenerate zyl.lock, or verify it against the manifest with --check.",
+    },
+    CommandSpec {
+        name: "add",
+        usage: "zyl add <name@version|name@path>",
+        summary: "Add a dependency to zyl.toml and re-pin the lockfile.",
+    },
+    CommandSpec {
+        name: "remove",
+        usage: "zyl remove <name>",
+        summary: "Remove a dependency from zyl.toml and re-pin the lockfile.",
+    },
+    CommandSpec {
+        name: "tree",
+        usage: "zyl tree",
+        summary: "Print the dependency tree.",
+    },
+    CommandSpec {
+        name: "why",
+        usage: "zyl why <name>",
+        summary: "Print the dependency chain that pulls in a package.",
+    },
+    CommandSpec {
+        name: "outdated",
+        usage: "zyl outdated",
+        summary: "List registry dependencies with newer versions in the local registry.",
+    },
+    CommandSpec {
+        name: "vendor",
+        usage: "zyl vendor",
+        summary: "Copy dependency sources into vendor/ for offline builds.",
+    },
+    CommandSpec {
+        name: "audit",
+        usage: "zyl audit",
+        summary: "Verify lockfile hashes and write zyl.sbom.json.",
+    },
+    CommandSpec {
+        name: "cache",
+        usage: "zyl cache verify",
+        summary: "Recompute the build cache key and compare with the recorded entry.",
+    },
 ];
 
 const GLOBAL_FLAGS: &[&str] = &["--help", "--version", "-h", "-V"];

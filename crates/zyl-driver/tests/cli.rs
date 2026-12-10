@@ -579,6 +579,93 @@ fn completions_and_man_come_from_the_command_table() {
     assert!(stdout.contains("i128"), "{stdout}");
 }
 
+#[test]
+fn package_flow_new_add_lock_audit_and_drift() {
+    let dir = tempdir();
+    // A path dependency and a local registry entry.
+    let lib = dir.join("libtext");
+    std::fs::create_dir_all(lib.join("src")).unwrap();
+    std::fs::write(
+        lib.join("zyl.toml"),
+        "[package]\nname = \"text\"\nversion = \"1.2\"\nedition = \"2027\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lib.join("src").join("lib.zyl"),
+        "pub fn shout() -> int { 1 }\n",
+    )
+    .unwrap();
+    let registry_text = dir.join("registry").join("text").join("1.2");
+    std::fs::create_dir_all(registry_text.join("src")).unwrap();
+    std::fs::copy(lib.join("zyl.toml"), registry_text.join("zyl.toml")).unwrap();
+    std::fs::copy(
+        lib.join("src").join("lib.zyl"),
+        registry_text.join("src").join("lib.zyl"),
+    )
+    .unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["new", "demo"])
+        .output()
+        .expect("run new");
+    assert_eq!(output.status.code(), Some(0));
+
+    let demo = dir.join("demo");
+    let env_registry = dir.join("registry");
+    let run_in_demo = |args: &[&str]| {
+        zyl()
+            .current_dir(&demo)
+            .env("ZYL_REGISTRY", &env_registry)
+            .args(args)
+            .output()
+            .expect("run zyl in demo")
+    };
+
+    let output = run_in_demo(&["add", "text@1.2"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run_in_demo(&["lock", "--check"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    // Tamper with the registry copy: the lock must drift.
+    let lib_file = registry_text.join("src").join("lib.zyl");
+    let original = std::fs::read_to_string(&lib_file).unwrap();
+    std::fs::write(&lib_file, format!("{original}// tampered\n")).unwrap();
+    let output = run_in_demo(&["lock", "--check"]);
+    assert_eq!(output.status.code(), Some(1), "drift must fail");
+    std::fs::write(&lib_file, &original).unwrap();
+
+    let output = run_in_demo(&["audit"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(demo.join("zyl.sbom.json").is_file());
+
+    let output = run_in_demo(&["cache", "verify"]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = run_in_demo(&["cache", "verify"]);
+    assert_eq!(output.status.code(), Some(0), "second verify matches");
+
+    let output = run_in_demo(&["remove", "text"]);
+    assert_eq!(output.status.code(), Some(0));
+    let lock = std::fs::read_to_string(demo.join("zyl.lock")).unwrap();
+    assert!(!lock.contains("text"), "{lock}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn tempdir() -> PathBuf {
     let base = std::env::temp_dir().join(format!(
         "zyl-test-{}-{}",

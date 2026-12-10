@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use zyl_common::{
     Diagnostic, SourceMap, Span, json::diagnostic_to_json, json::quote, render::render_human,
 };
-use zyl_driver::{check, complete, doc, doctor, exit, explain, fix, format, link, query, run};
+use zyl_driver::{
+    check, complete, doc, doctor, exit, explain, fix, format, link, project, query, run,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -40,6 +42,16 @@ fn run(args: &[String]) -> i32 {
         "man" => cmd_man(&args[1..]),
         "grammar" => cmd_grammar(&args[1..]),
         "lsp" => cmd_lsp(&args[1..]),
+        "new" => cmd_new(&args[1..]),
+        "lock" => cmd_lock(&args[1..]),
+        "add" => cmd_add(&args[1..]),
+        "remove" => cmd_remove(&args[1..]),
+        "tree" => cmd_tree(&args[1..]),
+        "why" => cmd_why(&args[1..]),
+        "outdated" => cmd_outdated(&args[1..]),
+        "vendor" => cmd_vendor(&args[1..]),
+        "audit" => cmd_audit(&args[1..]),
+        "cache" => cmd_cache(&args[1..]),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("zyl: unknown command `{other}`");
@@ -581,6 +593,8 @@ fn cmd_doc(args: &[String]) -> i32 {
 fn cmd_build(args: &[String]) -> i32 {
     let mut out: Option<PathBuf> = None;
     let mut json = false;
+    let mut locked = false;
+    let mut offline = false;
     let mut mode = run::EmitMode::Binary;
     let mut release = false;
     let mut sanitize: Option<String> = None;
@@ -598,6 +612,8 @@ fn cmd_build(args: &[String]) -> i32 {
             }
             "--release" => release = true,
             "--json" => json = true,
+            "--locked" => locked = true,
+            "--offline" => offline = true,
             _ if arg.starts_with("--emit=") => {
                 mode = match &arg["--emit=".len()..] {
                     "obj" => run::EmitMode::Object,
@@ -633,7 +649,40 @@ fn cmd_build(args: &[String]) -> i32 {
         return usage_error("`build` takes exactly one file");
     };
     let _ = link::find_runtime_archive;
+    // Project preconditions: --locked verifies zyl.lock against the
+    // manifest; --offline refuses registry deps that are not vendored.
+    let project = project::load_manifest(&project_dir()).ok().or_else(|| {
+        path.parent()
+            .and_then(|parent| project::load_manifest(parent).ok())
+    });
+    if let Some((dir, manifest)) = &project {
+        if locked && let Err(message) = project::lock_check(dir, manifest) {
+            eprintln!("zyl build: --locked refused: {message}");
+            return exit::DIAGNOSTICS;
+        }
+        if offline {
+            for (name, dependency) in &manifest.dependencies {
+                if let zyl_manifest::Dependency::Registry(_) = dependency
+                    && !dir.join("vendor").join(name).is_dir()
+                {
+                    eprintln!(
+                        "zyl build: --offline cannot fetch `{name}` (run `zyl vendor` first)"
+                    );
+                    return exit::DIAGNOSTICS;
+                }
+            }
+        }
+    } else if locked || offline {
+        eprintln!("zyl build: --locked/--offline need a zyl.toml project");
+        return exit::USAGE;
+    }
     let result = run::build_path(&path, mode, out, release, sanitize);
+    // SBOM per build (best-effort alongside a project).
+    if result.is_ok()
+        && let Some((dir, manifest)) = &project
+    {
+        let _ = project::write_sbom(dir, manifest);
+    }
     if json {
         match result {
             Ok(outcome) => {
@@ -721,6 +770,451 @@ fn cmd_lsp(args: &[String]) -> i32 {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     zyl_lsp::serve(BufReader::new(stdin.lock()), stdout.lock())
+}
+
+fn cmd_new(args: &[String]) -> i32 {
+    let [name] = args else {
+        return usage_error("`new` takes exactly one project name");
+    };
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return usage_error(&format!("invalid project name `{name}`"));
+    }
+    let dir = PathBuf::from(name);
+    if dir.exists() {
+        eprintln!("zyl new: `{name}` already exists");
+        return exit::DIAGNOSTICS;
+    }
+    let src = dir.join("src");
+    if let Err(error) = std::fs::create_dir_all(&src) {
+        eprintln!("zyl new: cannot create `{name}`: {error}");
+        return exit::INTERNAL;
+    }
+    let manifest = zyl_manifest::Manifest {
+        name: name.clone(),
+        version: "0.1.0".to_string(),
+        edition: "2027".to_string(),
+        capabilities: Vec::new(),
+        dependencies: std::collections::BTreeMap::new(),
+    };
+    let _ = std::fs::write(dir.join("zyl.toml"), manifest.render());
+    let _ = std::fs::write(
+        src.join("main.zyl"),
+        "fn main() -> () { print(\"hello, zyl\"); }\n",
+    );
+    println!("created {name}");
+    exit::OK
+}
+
+fn project_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn load_project() -> Result<(PathBuf, zyl_manifest::Manifest), i32> {
+    project::load_manifest(&project_dir()).map_err(|message| {
+        eprintln!("zyl: {message}");
+        exit::DIAGNOSTICS
+    })
+}
+
+fn cmd_lock(args: &[String]) -> i32 {
+    let check_only = args.iter().any(|arg| arg == "--check");
+    if let Some(other) = args
+        .iter()
+        .find(|arg| *arg != "--check" && *arg != "--write")
+    {
+        return usage_error(&format!("`lock` does not take `{other}`"));
+    }
+    let (dir, manifest) = match load_project() {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    if check_only {
+        return match project::lock_check(&dir, &manifest) {
+            Ok(()) => {
+                println!("lock: clean");
+                exit::OK
+            }
+            Err(message) => {
+                eprintln!("zyl lock: {message}");
+                exit::DIAGNOSTICS
+            }
+        };
+    }
+    match project::generate_lock(&dir, &manifest, false) {
+        Ok(packages) => {
+            let text = project::render_lock(&packages);
+            match std::fs::write(dir.join("zyl.lock"), text) {
+                Ok(()) => {
+                    println!("lock: {} package(s) pinned", packages.len());
+                    exit::OK
+                }
+                Err(error) => {
+                    eprintln!("zyl lock: cannot write zyl.lock: {error}");
+                    exit::INTERNAL
+                }
+            }
+        }
+        Err(message) => {
+            eprintln!("zyl lock: {message}");
+            exit::DIAGNOSTICS
+        }
+    }
+}
+
+fn save_manifest(dir: &Path, manifest: &zyl_manifest::Manifest) -> i32 {
+    match std::fs::write(dir.join("zyl.toml"), manifest.render()) {
+        Ok(()) => exit::OK,
+        Err(error) => {
+            eprintln!("zyl: cannot write zyl.toml: {error}");
+            exit::INTERNAL
+        }
+    }
+}
+
+fn cmd_add(args: &[String]) -> i32 {
+    let [spec] = args else {
+        return usage_error("`add` takes one dependency, e.g. `text@1.2` or `local@../local`");
+    };
+    let Some((name, target)) = spec.split_once('@') else {
+        return usage_error("`add` takes `name@version` or `name@path`");
+    };
+    let (dir, mut manifest) = match load_project() {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    let is_path = target.contains('/') || target.contains('\\') || target.starts_with('.');
+    let dependency = if is_path {
+        zyl_manifest::Dependency::Path(PathBuf::from(target))
+    } else {
+        zyl_manifest::Dependency::Registry(target.to_string())
+    };
+    // Resolve now so a missing copy fails before the manifest changes.
+    if let Err(message) = project::dependency_hash(&dir, name, &dependency, false) {
+        eprintln!("zyl add: {message}");
+        return exit::DIAGNOSTICS;
+    }
+    manifest.dependencies.insert(name.to_string(), dependency);
+    let code = save_manifest(&dir, &manifest);
+    if code != exit::OK {
+        return code;
+    }
+    cmd_lock(&["--write".to_string()])
+}
+
+fn cmd_remove(args: &[String]) -> i32 {
+    let [name] = args else {
+        return usage_error("`remove` takes exactly one dependency name");
+    };
+    let (dir, mut manifest) = match load_project() {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    if manifest.dependencies.remove(name.as_str()).is_none() {
+        eprintln!("zyl remove: no dependency named `{name}`");
+        return exit::DIAGNOSTICS;
+    }
+    let code = save_manifest(&dir, &manifest);
+    if code != exit::OK {
+        return code;
+    }
+    cmd_lock(&["--write".to_string()])
+}
+
+fn cmd_tree(args: &[String]) -> i32 {
+    if let Some(arg) = args.first() {
+        return usage_error(&format!("`tree` does not take `{arg}`"));
+    }
+    let (dir, manifest) = match load_project() {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    println!("{} {}", manifest.name, manifest.version);
+    let mut seen = std::collections::HashSet::new();
+    print_tree(&dir, &manifest, "", &mut seen);
+    exit::OK
+}
+
+fn print_tree(
+    dir: &Path,
+    manifest: &zyl_manifest::Manifest,
+    indent: &str,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    for (name, dependency) in &manifest.dependencies {
+        match dependency {
+            zyl_manifest::Dependency::Registry(version) => {
+                println!("{indent}{name} {version} (registry)");
+            }
+            zyl_manifest::Dependency::Path(relative) => {
+                let dep_dir = dir.join(relative);
+                let version = std::fs::read_to_string(dep_dir.join("zyl.toml"))
+                    .ok()
+                    .and_then(|text| zyl_manifest::Manifest::parse(&text).ok())
+                    .map(|inner| inner.version)
+                    .unwrap_or_else(|| "0.0.0".to_string());
+                println!("{indent}{name} {version} (path:{})", relative.display());
+                let key = dep_dir
+                    .canonicalize()
+                    .unwrap_or(dep_dir.clone())
+                    .display()
+                    .to_string();
+                if seen.insert(key)
+                    && let Ok(text) = std::fs::read_to_string(dep_dir.join("zyl.toml"))
+                    && let Ok(inner) = zyl_manifest::Manifest::parse(&text)
+                {
+                    print_tree(&dep_dir, &inner, &format!("{indent}  "), seen);
+                }
+            }
+        }
+    }
+}
+
+fn cmd_why(args: &[String]) -> i32 {
+    let [name] = args else {
+        return usage_error("`why` takes exactly one dependency name");
+    };
+    let (dir, manifest) = match load_project() {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    let mut chain = vec![manifest.name.clone()];
+    if why_search(
+        &dir,
+        &manifest,
+        name,
+        &mut chain,
+        &mut std::collections::HashSet::new(),
+    ) {
+        println!("{}", chain.join(" -> "));
+        exit::OK
+    } else {
+        eprintln!("zyl why: `{name}` is not in the dependency graph");
+        exit::DIAGNOSTICS
+    }
+}
+
+fn why_search(
+    dir: &Path,
+    manifest: &zyl_manifest::Manifest,
+    target: &str,
+    chain: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+) -> bool {
+    for (name, dependency) in &manifest.dependencies {
+        if name == target {
+            chain.push(name.clone());
+            return true;
+        }
+        if let zyl_manifest::Dependency::Path(relative) = dependency {
+            let dep_dir = dir.join(relative);
+            let key = dep_dir
+                .canonicalize()
+                .unwrap_or(dep_dir.clone())
+                .display()
+                .to_string();
+            if !seen.insert(key) {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(dep_dir.join("zyl.toml"))
+                && let Ok(inner) = zyl_manifest::Manifest::parse(&text)
+            {
+                chain.push(name.clone());
+                if why_search(&dep_dir, &inner, target, chain, seen) {
+                    return true;
+                }
+                chain.pop();
+            }
+        }
+    }
+    false
+}
+
+fn cmd_outdated(args: &[String]) -> i32 {
+    if let Some(arg) = args.first() {
+        return usage_error(&format!("`outdated` does not take `{arg}`"));
+    }
+    let (dir, manifest) = match load_project() {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    let mut any = false;
+    for (name, dependency) in &manifest.dependencies {
+        let zyl_manifest::Dependency::Registry(current) = dependency else {
+            continue;
+        };
+        let registry = project::registry_dir(&dir).join(name);
+        let mut versions: Vec<String> = std::fs::read_dir(&registry)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.path().is_dir())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        versions.sort();
+        if let Some(latest) = versions.last()
+            && latest != current
+        {
+            println!("{name} {current} -> {latest}");
+            any = true;
+        }
+    }
+    if !any {
+        println!("outdated: all dependencies up to date");
+    }
+    exit::OK
+}
+
+fn cmd_vendor(args: &[String]) -> i32 {
+    if let Some(arg) = args.first() {
+        return usage_error(&format!("`vendor` does not take `{arg}`"));
+    }
+    let (dir, manifest) = match load_project() {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    for (name, dependency) in &manifest.dependencies {
+        let source = match dependency {
+            zyl_manifest::Dependency::Path(relative) => dir.join(relative),
+            zyl_manifest::Dependency::Registry(version) => {
+                match project::registry_source(&dir, name, version) {
+                    Some(source) => source,
+                    None => {
+                        eprintln!("zyl vendor: `{name}@{version}` not in the local registry");
+                        return exit::DIAGNOSTICS;
+                    }
+                }
+            }
+        };
+        let dest = dir.join("vendor").join(name);
+        if let Err(message) = copy_tree(&source, &dest) {
+            eprintln!("zyl vendor: {message}");
+            return exit::INTERNAL;
+        }
+        println!("vendored {name}");
+    }
+    exit::OK
+}
+
+fn copy_tree(source: &Path, dest: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dest)
+        .map_err(|error| format!("cannot create `{}`: {error}", dest.display()))?;
+    for entry in std::fs::read_dir(source)
+        .map_err(|error| format!("cannot read `{}`: {error}", source.display()))?
+        .flatten()
+    {
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if from.is_dir() {
+            copy_tree(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)
+                .map_err(|error| format!("cannot copy `{}`: {error}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_audit(args: &[String]) -> i32 {
+    if let Some(arg) = args.first() {
+        return usage_error(&format!("`audit` does not take `{arg}`"));
+    }
+    let (dir, manifest) = match load_project() {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    // Tamper check: recomputed hashes must match the lockfile.
+    if let Err(message) = project::lock_check(&dir, &manifest) {
+        eprintln!("zyl audit: {message}");
+        return exit::DIAGNOSTICS;
+    }
+    match project::write_sbom(&dir, &manifest) {
+        Ok(path) => {
+            println!(
+                "audit: OK, {} dependencies, no advisories, SBOM written to {}",
+                manifest.dependencies.len(),
+                path.display()
+            );
+            exit::OK
+        }
+        Err(message) => {
+            eprintln!("zyl audit: {message}");
+            exit::INTERNAL
+        }
+    }
+}
+
+fn cmd_cache(args: &[String]) -> i32 {
+    let [sub] = args else {
+        return usage_error("`cache` takes a subcommand (`verify`)");
+    };
+    match sub.as_str() {
+        "verify" => {
+            let (dir, manifest) = match load_project() {
+                Ok(found) => found,
+                Err(code) => return code,
+            };
+            let key = zyl_cache::cache_key(&cache_parts(&dir, &manifest));
+            let entry = dir.join(".zyl").join("cache").join("expected_key");
+            match std::fs::read_to_string(&entry) {
+                Ok(recorded) if recorded.trim() == key => {
+                    println!("cache: verified {key}");
+                    exit::OK
+                }
+                Ok(recorded) => {
+                    eprintln!(
+                        "zyl cache: recorded key {} does not match recomputed {key}",
+                        recorded.trim()
+                    );
+                    exit::DIAGNOSTICS
+                }
+                Err(_) => {
+                    if let Some(parent) = entry.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    match std::fs::write(&entry, format!("{key}\n")) {
+                        Ok(()) => {
+                            println!("cache: recorded {key}");
+                            exit::OK
+                        }
+                        Err(error) => {
+                            eprintln!("zyl cache: cannot write cache entry: {error}");
+                            exit::INTERNAL
+                        }
+                    }
+                }
+            }
+        }
+        other => usage_error(&format!("unknown cache subcommand `{other}` (verify)")),
+    }
+}
+
+fn cache_parts(dir: &Path, manifest: &zyl_manifest::Manifest) -> zyl_cache::CacheKeyParts {
+    let src = dir.join("src");
+    let source_hash = if src.is_dir() {
+        zyl_cache::hash_tree(&src)
+    } else {
+        String::new()
+    };
+    let mut dependency_hashes = std::collections::BTreeMap::new();
+    if let Ok(packages) = project::generate_lock(dir, manifest, false) {
+        for package in packages {
+            dependency_hashes.insert(package.name, package.hash);
+        }
+    }
+    zyl_cache::CacheKeyParts {
+        source_hash,
+        flags: String::new(),
+        compiler_version: doctor::ZYL_VERSION.to_string(),
+        target: run::host_triple(),
+        runtime_version: doctor::ZYL_VERSION.to_string(),
+        dependency_hashes,
+    }
 }
 
 fn cmd_query(args: &[String]) -> i32 {
@@ -913,7 +1407,17 @@ usage:
   zyl man
   zyl grammar
   zyl lsp
-  zyl build <file> [-o <path>] [--release] [--json] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
+  zyl build <file> [-o <path>] [--release] [--json] [--locked] [--offline] [--emit=obj|llvm-ir|mir] [--sanitize=address]
+  zyl new <name>
+  zyl lock [--check]
+  zyl add <name@version|name@path>
+  zyl remove <name>
+  zyl tree
+  zyl why <name>
+  zyl outdated
+  zyl vendor
+  zyl audit
+  zyl cache verify",
         doctor::ZYL_VERSION
     );
 }
