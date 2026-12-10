@@ -45,11 +45,26 @@ impl Label {
     }
 }
 
-/// One textual replacement. `span` is a byte range in the same file.
+/// One textual replacement. `span` is a byte range in the same file;
+/// `expected` is the text currently at that range (empty for an
+/// insertion), so an applier can refuse stale fixes by comparing both
+/// the text and its [`text_hash`].
 #[derive(Clone, Debug)]
 pub struct Edit {
     pub span: Span,
+    pub expected: String,
     pub replacement: String,
+}
+
+/// FNV-1a 64-bit hash of `text`, as 16 lowercase hex digits. For
+/// staleness detection in fix application, not security.
+pub fn text_hash(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// The smallest fix, expressed as edits rather than advice.

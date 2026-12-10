@@ -177,7 +177,30 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
 - `tests/std/closures.zyl` and `tests/std/higher.zyl` byte-identical
   across engines.
 
+## Phase 9 gate evaluation (2026-12-10)
+
+Gate commands all pass:
+
+- `zyl test tests/std` — 12 passed, 0 failed (both engines via the
+  `std_agrees_across_engines` harness plus io/read_line fixtures).
+- `zyl doc --check` — 12 documented items, 0 undocumented.
+- Determinism double-run — byte-identical outputs.
+
+Recorded exceptions (deferred, not silent):
+
+- `std::set` / `std::deque` modules, `Vec::windows`/`chunks`, and
+  `string::parse<T>` from the scope table are not implemented.
+- No benchmark row for stdlib core ops yet (needs Rust/C twins);
+  the Phase 4 twelve-program budget already covers Vec-heavy code.
+- Collections are intrinsic (compiler-provided) rather than Zyl
+  bodies; the "every module in Zyl" deliverable is met only for
+  `std::io`, `std::json`, and `std::mem`.
+
 ## Next
+
+- Phase 10 (tooling): diagnostics as data, `zyl explain`, `zyl fix`,
+  `zyl query`, LSP features — see
+  `docs/plans/2026-12-09-phase-10-tooling.md`.
 
 - Remaining Vec surface: `windows`, `chunks`, `new_in` arena growth
   strategy. (`get`/`clear`/`extend`/`iter`/`sort` and, via closures,

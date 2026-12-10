@@ -27,7 +27,7 @@ repair. One root cause produces one primary error. No cascades.
 One diagnostic is one line, one JSON object, no pretty printing:
 
 ```json
-{"code":"E0001","severity":"error","message":"unexpected token `}`","primary":{"span":{"file":"broken.zyl","start":0,"end":1},"message":"this build has no parser yet"},"secondary":[],"help":"the parser arrives in Phase 2; until then only an empty file is accepted","fix":null}
+{"code":"E0001","severity":"error","message":"unexpected token `}`","primary":{"span":{"file":"broken.zyl","start":0,"end":1},"message":"this build has no parser yet"},"secondary":[],"help":"the parser arrives in Phase 2; until then only an empty file is accepted","fix":null,"schema":1}
 ```
 
 Field order is fixed as shown. Consumers must not depend on whitespace, but may
@@ -54,8 +54,18 @@ A **span** is `{ "file": string, "start": integer, "end": integer }`:
   arithmetic in a renderer.
 
 A **fix** is `{ "description": string, "edits": edit[] }`. An **edit** is
-`{ "span": span, "replacement": string }`. Applying every edit yields the
-smallest repair the compiler knows. Edits do not overlap.
+`{ "span": span, "expected": string, "expected_hash": string, "replacement": string }`.
+`expected` is the text currently at the span (empty for an insertion) and
+`expected_hash` is its FNV-1a 64-bit hash as 16 hex digits: a fix applier
+validates both before writing, so a file changed since the check is refused,
+never corrupted. Applying every edit yields the smallest repair the compiler
+knows. Edits do not overlap.
+
+### Schema version
+
+Every diagnostic object ends with `"schema": 1`. Changes to this form are
+additive-only within a schema version; a breaking change bumps the version
+and is recorded here with a migration note.
 
 ## Code space
 

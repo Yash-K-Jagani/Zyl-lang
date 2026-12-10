@@ -106,6 +106,7 @@ impl<'g> Checker<'g> {
                     line_col.0, line_col.1
                 ),
                 Span::empty(lhs_span.file, lhs_span.end),
+                "",
                 format!(" as {rhs_name}{direction}"),
             ));
             // The direction belongs in the help, not the inserted text:

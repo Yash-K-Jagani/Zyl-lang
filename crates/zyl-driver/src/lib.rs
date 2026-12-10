@@ -4,6 +4,8 @@ pub mod check;
 pub mod doc;
 pub mod doctor;
 pub mod exit;
+pub mod explain;
+pub mod fix;
 pub mod format;
 pub mod link;
 pub mod run;

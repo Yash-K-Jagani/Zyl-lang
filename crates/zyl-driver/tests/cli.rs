@@ -339,6 +339,94 @@ fn run_on_a_missing_file_is_a_diagnostic() {
     assert!(stdout.contains("error[E"), "{stdout}");
 }
 
+#[test]
+fn explain_prints_the_contract_row_and_refuses_unknown_codes() {
+    let output = zyl()
+        .args(["explain", "E2002"])
+        .output()
+        .expect("run explain");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("E2002"), "{stdout}");
+    assert!(stdout.contains("Operator operands"), "{stdout}");
+
+    let output = zyl()
+        .args(["explain", "E9999"])
+        .output()
+        .expect("run explain unknown");
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn fix_applies_the_structured_fix_then_checks_clean() {
+    let dir = tempdir();
+    let file = dir.join("seeded.zyl");
+    std::fs::write(
+        &file,
+        "fn f() -> int {\n    let x = 1;\n    x;\n}\nfn main() -> () { print(f()); }\n",
+    )
+    .unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["fix", "seeded.zyl"])
+        .output()
+        .expect("run zyl fix");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stdout} {stderr}");
+    let fixed = std::fs::read_to_string(&file).unwrap();
+    assert!(fixed.contains("    x\n"), "{fixed}");
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["check", "seeded.zyl"])
+        .output()
+        .expect("run zyl check after fix");
+    assert_eq!(output.status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fix_refuses_paths_outside_the_workspace() {
+    let dir = tempdir();
+    let other = tempdir();
+    let file = other.join("seeded.zyl");
+    std::fs::write(&file, "fn main() -> () {}\n").unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .arg("fix")
+        .arg(&file)
+        .output()
+        .expect("run zyl fix outside");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("outside the workspace"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+#[test]
+fn fix_application_refuses_stale_text() {
+    use zyl_common::{Edit, FileId, Fix, Span};
+    let fix = Fix {
+        description: "remove the ;".to_string(),
+        edits: vec![Edit {
+            span: Span::new(FileId(0), 5, 6),
+            expected: ";".to_string(),
+            replacement: String::new(),
+        }],
+    };
+    // The file changed since the check: `;` became `:` at the span.
+    let stale = "let y:";
+    let error = zyl_driver::fix::apply_fix(stale, &fix).expect_err("must refuse");
+    assert!(error.contains("expected"), "{error}");
+    // Matching text applies cleanly.
+    let fresh = zyl_driver::fix::apply_fix("let x;", &fix).expect("applies");
+    assert_eq!(fresh, "let x");
+}
+
 fn tempdir() -> PathBuf {
     let base = std::env::temp_dir().join(format!(
         "zyl-test-{}-{}",

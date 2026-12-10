@@ -520,6 +520,7 @@ impl<'g> Checker<'g> {
                 description: format!("replace `{name}` with `{suggestion}`"),
                 edits: vec![zyl_common::Edit {
                     span,
+                    expected: name.to_string(),
                     replacement: suggestion.to_string(),
                 }],
             });

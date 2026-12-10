@@ -19,6 +19,7 @@ fn sample() -> (SourceMap, Diagnostic) {
         description: "insert ` as float` after `a` at 2:13".to_string(),
         edits: vec![Edit {
             span: Span::empty(file, 25),
+            expected: String::new(),
             replacement: " as float".to_string(),
         }],
     });
@@ -71,7 +72,8 @@ fn json_is_stable() {
         r#""secondary":[{"span":{"file":"sample.zyl","start":24,"end":25},"message":"`a` is `int`"}],"#,
         r#""help":"convert one side explicitly","#,
         r#""fix":{"description":"insert ` as float` after `a` at 2:13","#,
-        r#""edits":[{"span":{"file":"sample.zyl","start":25,"end":25},"replacement":" as float"}]}}"#
+        r#""edits":[{"span":{"file":"sample.zyl","start":25,"end":25},"expected":"","expected_hash":"cbf29ce484222325","replacement":" as float"}]}"#,
+        r#","schema":1}"#
     );
     assert_eq!(json, expected);
 }

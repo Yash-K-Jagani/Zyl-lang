@@ -514,6 +514,7 @@ impl<'g> Checker<'g> {
                     .with_fix(crate::infer::make_fix(
                         format!("remove the `;` at {line}:{col}"),
                         span,
+                        ";",
                         String::new(),
                     )),
                 );

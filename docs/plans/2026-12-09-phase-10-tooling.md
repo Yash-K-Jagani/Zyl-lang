@@ -13,9 +13,9 @@
 ### Diagnostics as data
 
 - [ ] `--json` schema v1 for `check`, `run`, `build`, `test`, `query`, `explain`. Additive-only changes.
-- [ ] Every diagnostic carries: code, severity, message, primary span, secondary spans, help, and a fix expressed as edits with byte spans and expected text hashes.
-- [ ] A fix applier validates the file before and after; it refuses on a hash mismatch. No shell, no path outside the workspace.
-- [ ] `zyl explain E0311` prints the same page the `docs:` line links to, offline.
+- [x] Every diagnostic carries: code, severity, message, primary span, secondary spans, help, and a fix expressed as edits with byte spans and expected text hashes.
+- [x] A fix applier validates the file before and after; it refuses on a hash mismatch. No shell, no path outside the workspace.
+- [x] `zyl explain E0311` prints the same page the `docs:` line links to, offline.
 
 ### Semantic queries
 

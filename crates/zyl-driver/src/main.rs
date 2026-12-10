@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use zyl_common::{Diagnostic, SourceMap, Span, json::diagnostic_to_json, render::render_human};
-use zyl_driver::{check, doc, doctor, exit, format, link, run};
+use zyl_driver::{check, doc, doctor, exit, explain, fix, format, link, run};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -31,6 +31,8 @@ fn run(args: &[String]) -> i32 {
         "run" => cmd_run(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "doc" => cmd_doc(&args[1..]),
+        "fix" => cmd_fix(&args[1..]),
+        "explain" => cmd_explain(&args[1..]),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("zyl: unknown command `{other}`");
@@ -564,6 +566,100 @@ fn usage_error(message: &str) -> i32 {
     exit::USAGE
 }
 
+fn cmd_explain(args: &[String]) -> i32 {
+    let [code] = args else {
+        return usage_error("`explain` takes exactly one diagnostic code");
+    };
+    match explain::explain(code) {
+        Some(page) => {
+            println!("{page}");
+            exit::OK
+        }
+        None => {
+            eprintln!("zyl explain: unknown diagnostic code `{code}`");
+            exit::DIAGNOSTICS
+        }
+    }
+}
+
+fn cmd_fix(args: &[String]) -> i32 {
+    let [path] = args else {
+        return usage_error("`fix` takes exactly one file");
+    };
+    let path = PathBuf::from(path);
+    // Containment: never write outside the workspace (cwd).
+    let Ok(canonical) = path.canonicalize() else {
+        eprintln!("zyl fix: cannot read `{}`", path.display());
+        return exit::DIAGNOSTICS;
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let Ok(cwd) = cwd.canonicalize() else {
+        eprintln!("zyl fix: cannot resolve the workspace directory");
+        return exit::INTERNAL;
+    };
+    if !canonical.starts_with(&cwd) {
+        eprintln!(
+            "zyl fix: refusing to write `{}` outside the workspace",
+            path.display()
+        );
+        return exit::USAGE;
+    }
+
+    let display = path.display().to_string();
+    let mut applied = 0usize;
+    loop {
+        if applied >= 16 {
+            eprintln!("zyl fix: stopped after 16 fixes; issues remain");
+            return exit::DIAGNOSTICS;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("zyl fix: cannot read `{display}`: {error}");
+                return exit::DIAGNOSTICS;
+            }
+        };
+        let (map, diagnostics) = check::check_path(&path);
+        let Some(diagnostic) = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.fix.is_some())
+            .find(|diagnostic| {
+                diagnostic.fix.as_ref().unwrap().edits.iter().all(|edit| {
+                    map.name(edit.span) == display && map.get(edit.span.file).text() == text
+                })
+            })
+        else {
+            if applied == 0 {
+                eprintln!("zyl fix: no structured fix available for `{display}`");
+                return exit::DIAGNOSTICS;
+            }
+            println!("fixed {applied} issue(s) in {display}");
+            return if diagnostics.iter().any(|d| d.is_error()) {
+                exit::DIAGNOSTICS
+            } else {
+                exit::OK
+            };
+        };
+        let fix = diagnostic.fix.as_ref().expect("fix checked above");
+        let new_text = match fix::apply_fix(&text, fix) {
+            Ok(new_text) => new_text,
+            Err(message) => {
+                eprintln!("zyl fix: refusing to apply fix in `{display}`: {message}");
+                return exit::DIAGNOSTICS;
+            }
+        };
+        if new_text == text {
+            eprintln!("zyl fix: fix in `{display}` made no change");
+            return exit::DIAGNOSTICS;
+        }
+        if let Err(error) = std::fs::write(&path, &new_text) {
+            eprintln!("zyl fix: cannot write `{display}`: {error}");
+            return exit::INTERNAL;
+        }
+        applied += 1;
+    }
+}
+
 fn print_usage() {
     println!(
         "zyl {} — the Zyl compiler
@@ -576,6 +672,8 @@ usage:
   zyl run [--engine=native|jit|interp] <file>
   zyl test [--engine=native|jit|interp] <dir-or-file>
   zyl doc [--check] [dir]
+  zyl fix <file>
+  zyl explain <CODE>
   zyl build <file> [-o <path>] [--release] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
         doctor::ZYL_VERSION
     );

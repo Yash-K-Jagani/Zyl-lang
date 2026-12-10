@@ -42,6 +42,14 @@ pub fn diagnostic_to_json(diagnostic: &Diagnostic, map: &SourceMap) -> String {
                 out.push_str("{\"span\":");
                 span_to_json(&mut out, edit.span, map);
                 out.push(',');
+                field(&mut out, "expected", &quote(&edit.expected));
+                out.push(',');
+                field(
+                    &mut out,
+                    "expected_hash",
+                    &quote(&crate::diagnostic::text_hash(&edit.expected)),
+                );
+                out.push(',');
                 field(&mut out, "replacement", &quote(&edit.replacement));
                 out.push('}');
             }
@@ -49,7 +57,7 @@ pub fn diagnostic_to_json(diagnostic: &Diagnostic, map: &SourceMap) -> String {
         }
         None => out.push_str("null"),
     }
-    out.push('}');
+    out.push_str(",\"schema\":1}");
     out
 }
 

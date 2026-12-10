@@ -174,9 +174,18 @@ pub fn is_literal_token(kind: TokenKind) -> bool {
     )
 }
 
-pub fn make_fix(description: String, span: Span, replacement: String) -> Fix {
+pub fn make_fix(
+    description: String,
+    span: Span,
+    expected: impl Into<String>,
+    replacement: String,
+) -> Fix {
     Fix {
         description,
-        edits: vec![zyl_common::Edit { span, replacement }],
+        edits: vec![zyl_common::Edit {
+            span,
+            expected: expected.into(),
+            replacement,
+        }],
     }
 }
