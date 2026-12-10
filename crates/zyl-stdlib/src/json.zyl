@@ -7,6 +7,8 @@
 // 2 unterminated string, 3 bad number, 4 trailing characters,
 // 5 bad literal, 6 bad escape, 7 unexpected end of input.
 
+/// A JSON value. Numbers keep their source lexeme (`Num`), so
+/// serialization round-trips byte-for-byte.
 pub enum Json {
     Null,
     Bool(bool),
@@ -56,6 +58,7 @@ impl Json {
         }
     }
 
+    /// The string payload, if this value is a string.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Option::Some(s.as_str()),
@@ -67,6 +70,7 @@ impl Json {
         }
     }
 
+    /// Whether this value is JSON `null`.
     pub fn is_null(&self) -> bool {
         match self {
             Json::Null => true,

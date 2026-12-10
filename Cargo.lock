@@ -58,6 +58,7 @@ dependencies = [
  "zyl-common",
  "zyl-fmt",
  "zyl-interp",
+ "zyl-lexer",
  "zyl-mir",
  "zyl-parser",
  "zyl-sema",

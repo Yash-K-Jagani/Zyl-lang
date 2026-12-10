@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use zyl_common::{Diagnostic, SourceMap, Span, json::diagnostic_to_json, render::render_human};
-use zyl_driver::{check, doctor, exit, format, link, run};
+use zyl_driver::{check, doc, doctor, exit, format, link, run};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -30,6 +30,7 @@ fn run(args: &[String]) -> i32 {
         "fmt" => cmd_fmt(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "test" => cmd_test(&args[1..]),
+        "doc" => cmd_doc(&args[1..]),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("zyl: unknown command `{other}`");
@@ -430,6 +431,65 @@ fn cmd_test(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_doc(args: &[String]) -> i32 {
+    let mut check_only = false;
+    let mut path: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            other if other.starts_with('-') => {
+                return usage_error(&format!("`doc` does not take `{other}`"));
+            }
+            other => {
+                if path.is_some() {
+                    return usage_error("`doc` takes exactly one directory");
+                }
+                path = Some(PathBuf::from(other));
+            }
+        }
+    }
+    let dir = match path {
+        Some(path) => path,
+        None => {
+            // Default: the stdlib sources when run from the repo root.
+            let candidate = PathBuf::from("crates/zyl-stdlib/src");
+            if candidate.is_dir() {
+                candidate
+            } else {
+                return usage_error("`doc` needs a directory (or run from the repo root)");
+            }
+        }
+    };
+    match doc::collect(&dir) {
+        Ok(items) => {
+            let missing = doc::undocumented(&items);
+            if check_only {
+                if missing.is_empty() {
+                    println!("doc: {} documented items, 0 undocumented", items.len());
+                    exit::OK
+                } else {
+                    for line in &missing {
+                        eprintln!("undocumented: {line}");
+                    }
+                    eprintln!("doc: {} undocumented item(s)", missing.len());
+                    exit::DIAGNOSTICS
+                }
+            } else {
+                print!("{}", doc::render(&items));
+                if missing.is_empty() {
+                    exit::OK
+                } else {
+                    exit::DIAGNOSTICS
+                }
+            }
+        }
+        Err(message) => {
+            eprintln!("zyl: {message}");
+            exit::INTERNAL
+        }
+    }
+}
+
 fn cmd_build(args: &[String]) -> i32 {
     let mut out: Option<PathBuf> = None;
     let mut mode = run::EmitMode::Binary;
@@ -515,6 +575,7 @@ usage:
   zyl fmt <file> [--check] [--stdout]
   zyl run [--engine=native|jit|interp] <file>
   zyl test [--engine=native|jit|interp] <dir-or-file>
+  zyl doc [--check] [dir]
   zyl build <file> [-o <path>] [--release] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
         doctor::ZYL_VERSION
     );

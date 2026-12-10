@@ -39,6 +39,41 @@ fn test_command_runs_directory_programs() {
 }
 
 #[test]
+fn doc_check_requires_doc_comments() {
+    let dir = tempdir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("a.zyl"),
+        "/// Documented.\npub fn documented() -> () {}\n\npub fn bare() -> () {}\n",
+    )
+    .unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["doc", "--check", "."])
+        .output()
+        .expect("run zyl doc --check");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout} {stderr}");
+    assert!(stderr.contains("bare"), "{stderr}");
+
+    std::fs::write(
+        dir.join("a.zyl"),
+        "/// Documented.\npub fn documented() -> () {}\n\n/// Also documented.\npub fn bare() -> () {}\n",
+    )
+    .unwrap();
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["doc", "--check", "."])
+        .output()
+        .expect("run zyl doc --check clean");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("2 documented items"), "{stdout}");
+}
+
+#[test]
 fn doctor_reports_the_toolchain_and_exits_zero() {
     let output = zyl().arg("doctor").output().expect("run zyl doctor");
     let stdout = String::from_utf8_lossy(&output.stdout);

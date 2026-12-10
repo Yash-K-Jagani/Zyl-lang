@@ -141,6 +141,13 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
 - MIR receiver typing handles paren/literal/binary/unary/call
   receivers for chained method calls.
 
+## Done — `zyl doc` catalogue
+
+- `zyl doc [--check] [dir]` (default `crates/zyl-stdlib/src`):
+  prints every public item with signature and preceding `///` docs;
+  `--check` exits 1 listing undocumented items. All std pub items
+  documented (12 items).
+
 ## Next
 
 - More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,
