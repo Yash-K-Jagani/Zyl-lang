@@ -8,3 +8,4 @@ license.workspace = true
 zyl-common.workspace = true
 zyl-lexer.workspace = true
 zyl-parser.workspace = true
+zyl-verify.workspace = true

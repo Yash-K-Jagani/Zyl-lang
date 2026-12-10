@@ -19,21 +19,21 @@ Contracts after `unsafe` because the verifier must see raw pointers and arena bo
 - [x] `requires` is a precondition; `ensures` is a postcondition with `result` bound; `invariant` is checked at its statement point on every iteration (including the first).
 - [x] At `check`: every clause becomes a runtime check at the boundary, reporting `contract violated: <clause>` with the function and span.
 - [x] At `strict`: the same, plus every internal call (free-fn and method calls to non-generic callees; generic callees keep entry checks until discharge exists).
-- [ ] At `prove`: clauses are verified; an undischargeable clause is `E6xxx` naming the obligation, the missing fact, and the remedy. (Solver slice.)
+- [x] At `prove`: clauses are verified where the fragment allows; an undischargeable clause is `E6004` naming the obligation and the remedy. Discharge sites today: call-site `requires` (from caller `requires` + constants), `ensures` from `requires` with `result` := tail translation, `invariant` from `requires`. Branch-sensitive ensures, float clauses, pure-call reasoning, and generic call sites remain runtime checks (documented in `docs/contracts.md`).
 
 ### Task 2: The decidable fragment
 
-- [ ] Accepted logic: `&&`, `||`, `!`; integer and float comparisons; linear arithmetic over parameters and `result`; `min`, `max`, `abs`; range membership; calls to functions marked `pure`.
-- [ ] Everything else is a runtime check, never a compile error at `check`/`strict`.
+- [x] Accepted logic: `&&`, `||`, `!`; integer comparisons; linear arithmetic over parameters and `result`. (Float comparisons, `min`/`max`/`abs` reasoning, range membership and `pure` calls are atoms/outside today — later slices.)
+- [x] Everything else is a runtime check, never a compile error at `check`/`strict`.
 - [ ] `pure` functions are total by declaration and checked for side effects; a `pure` function that allocates, prints, or faults is `E6xxx`.
-- [ ] The fragment is documented in `docs/contracts.md` with one example per accepted form and one per rejection.
+- [x] The fragment is documented in `docs/contracts.md` with one example per accepted form and one per rejection.
 
 ### Task 3: Solver
 
-- [ ] Decide linear constraints over integers and reals with interval propagation, equality elimination and a bounded Fourier–Motzkin; boolean structure by exhaustive case split with a small cap.
+- [x] Decide linear integer constraints with bounded Fourier–Motzkin (exact integer strictness via `+1`); boolean structure by bounded case split. (Interval propagation / equality elimination as separate passes are subsumed by FM at this scale.)
 - [ ] A clause outside the cap is reported as "runtime-checked", not "unproven"; the distinction is visible in `--json`.
-- [ ] No external solver crate. The solver is a module in `zyl-verify` with its own test corpus.
-- [ ] Termination: a fuel counter bounds every decision; exhaustion is a runtime check, never a hang.
+- [x] No external solver crate. The solver is a module in `zyl-verify` with its own test corpus.
+- [x] Termination: a fuel counter bounds every decision; exhaustion reports `Unknown` (undischarged at `prove`), never a hang.
 
 ### Task 4: Refinement newtypes
 

@@ -33,13 +33,30 @@ pub fn lower_graph(graph: &ModuleGraph) -> Result<Program, Vec<Diagnostic>> {
     lower_graph_with_cap(graph, max_instances())
 }
 
+/// `lower_graph` with a CLI-imposed default contract level, so MIR
+/// sees the same `prove` discharge decisions as the checker.
+pub fn lower_graph_level(
+    graph: &ModuleGraph,
+    level: Option<u8>,
+) -> Result<Program, Vec<Diagnostic>> {
+    lower_graph_inner(graph, max_instances(), level)
+}
+
 /// `lower_graph` with an explicit monomorphization cap (tests use this; the
 /// driver uses the environment/default ceiling).
 pub fn lower_graph_with_cap(
     graph: &ModuleGraph,
     max_instances: usize,
 ) -> Result<Program, Vec<Diagnostic>> {
-    let checked = zyl_sema::check_retain(graph);
+    lower_graph_inner(graph, max_instances, None)
+}
+
+fn lower_graph_inner(
+    graph: &ModuleGraph,
+    max_instances: usize,
+    level: Option<u8>,
+) -> Result<Program, Vec<Diagnostic>> {
+    let checked = zyl_sema::check_retain_level(graph, level);
     if checked.diagnostics.iter().any(|d| d.is_error()) {
         return Err(checked.diagnostics);
     }
@@ -1375,7 +1392,11 @@ impl<'g> Lowerer<'g> {
                         let message = format!("contract violated: {word} {text} in `{fn_name}`");
                         let span = tree.span(expr);
                         let cond = self.lower_expr(module, builder, expr, Some(MirTy::Bool));
-                        if !builder.terminated() {
+                        let discharged = self
+                            .checker
+                            .proved_sites
+                            .contains(&zyl_sema::prove::span_key(span));
+                        if !builder.terminated() && !discharged {
                             builder.blocks[builder.current.0 as usize].stmts.push(
                                 Stmt::ContractCheck {
                                     cond,
@@ -3303,7 +3324,7 @@ impl<'g> Lowerer<'g> {
                         self.fn_map.get(&id).copied()
                     };
                     if mir_index.is_some() {
-                        self.emit_caller_requires(builder, id, &arg_locals);
+                        self.emit_caller_requires(builder, id, &arg_locals, span);
                     }
                     return match mir_index {
                         Some(index) => builder.assign_new(
@@ -3398,7 +3419,19 @@ impl<'g> Lowerer<'g> {
         builder: &mut Builder,
         callee_id: usize,
         arg_locals: &[LocalId],
+        call_span: Span,
     ) {
+        let Some(caller_id) = self.current_fn else {
+            return;
+        };
+        if self.checker.fns[caller_id].level == 2
+            && self
+                .checker
+                .proved_sites
+                .contains(&zyl_sema::prove::span_key(call_span))
+        {
+            return;
+        }
         let Some(caller_id) = self.current_fn else {
             return;
         };
@@ -3507,9 +3540,12 @@ impl<'g> Lowerer<'g> {
                 }
             })
             .collect();
-        for (word, expr) in clauses {
+        for (index, (word, expr)) in clauses.into_iter().enumerate() {
             let is_ensures = word == "ensures";
             if is_ensures != ensures {
+                continue;
+            }
+            if self.checker.proved_clauses.contains(&(fn_id, index)) {
                 continue;
             }
             let clause_text = syntax::node_text_owned(tree, source, expr);
@@ -3898,7 +3934,7 @@ impl<'g> Lowerer<'g> {
             self.fn_map.get(&method_id).copied()
         };
         if method_slot.is_some() {
-            self.emit_caller_requires(builder, method_id, &arg_locals);
+            self.emit_caller_requires(builder, method_id, &arg_locals, span);
         }
         match method_slot {
             Some(index) => builder.assign_new(

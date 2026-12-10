@@ -99,12 +99,14 @@ pub fn fn_level_raw(tree: &Tree, source: &str, id: NodeId) -> Option<String> {
 }
 
 /// Contract strictness for an item: 0 = check (default), 1 = strict,
-/// 2 = prove. Unknown words fall back to 0 and are diagnosed in sema.
-pub fn fn_level(tree: &Tree, source: &str, id: NodeId) -> u8 {
+/// 2 = prove. Unknown words fall back to `default` and are diagnosed
+/// in sema.
+pub fn fn_level(tree: &Tree, source: &str, id: NodeId, default: u8) -> u8 {
     match fn_level_raw(tree, source, id).as_deref() {
         Some("strict") => 1,
         Some("prove") => 2,
-        _ => 0,
+        Some("check") => 0,
+        _ => default,
     }
 }
 

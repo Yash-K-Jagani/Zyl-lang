@@ -206,6 +206,7 @@ restructuring (split the borrow, copy, pass a borrow, take ownership).
 | `E6001` | A contract clause is not a `bool` proposition. |
 | `E6002` | Unknown `@level(...)` value (expected `check`, `strict` or `prove`). |
 | `E6003` | A refinement literal is outside its range (Phase 8 refinement slice). |
+| `E6004` | A contract obligation cannot be discharged at `@level(prove)`; the diagnostic names the clause and the missing fact. |
 
 ### Module codes (E7xxx)
 

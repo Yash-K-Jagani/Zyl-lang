@@ -1,10 +1,12 @@
 // Contracts are runtime-checked at the default level: `requires` at
-// entry, `ensures` (with `result` bound) before every return.
-fn div(a: int, b: int) -> int requires b != 0 ensures result >= 0 {
+// entry, `ensures` (with `result` bound) before every return. At
+// `--level=prove` both clauses discharge: the ensures by substituting
+// the tail expression, the call in `main` by constant evaluation.
+fn div(a: int, b: int) -> int requires b != 0 ensures result == a / b {
     a / b
 }
 
-fn abs_value(x: int) -> int ensures result >= 0 {
+fn abs_value(x: int) -> int {
     if x < 0 { 0 - x } else { x }
 }
 

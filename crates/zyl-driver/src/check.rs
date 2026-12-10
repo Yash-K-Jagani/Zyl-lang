@@ -25,12 +25,18 @@ pub fn check_source(name: &str, text: &str) -> (SourceMap, Vec<Diagnostic>) {
 
 /// Check the crate rooted at `path` (a `.zyl` file or a crate directory).
 pub fn check_path(path: &Path) -> (SourceMap, Vec<Diagnostic>) {
+    check_path_level(path, None)
+}
+
+/// `check_path` with a CLI-imposed default contract level
+/// (`zyl check --level=prove`).
+pub fn check_path_level(path: &Path, level: Option<u8>) -> (SourceMap, Vec<Diagnostic>) {
     let (graph, _) = zyl_sema::load(path);
-    let checked = zyl_sema::check_retain(&graph);
+    let checked = zyl_sema::check_retain_level(&graph, level);
     if checked.diagnostics.iter().any(|d| d.is_error()) {
         return (graph.source_map.clone(), checked.diagnostics);
     }
-    match zyl_mir::lower_graph(&graph) {
+    match zyl_mir::lower_graph_level(&graph, level) {
         Ok(program) => {
             let mut diagnostics = checked.diagnostics;
             diagnostics.extend(zyl_borrow::check_program(&program));

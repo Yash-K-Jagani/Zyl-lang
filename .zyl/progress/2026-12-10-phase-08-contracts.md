@@ -37,7 +37,28 @@
   cached across functions by message+span; the key now includes the
   function (LLVM blocks cannot cross functions).
 
+## Done — the solver and `prove` discharge (Tasks 2–3, first slice)
+
+- `zyl-verify`: in-house solver, no dependencies. Boolean case-split
+  (bounded) + Fourier–Motzkin over rationals with exact integer
+  strictness (`a < b` ⇔ `a - b + 1 ≤ 0`); fuel-bounded, `Unknown` on
+  exhaustion. Own unit tests.
+- Sema translator (`crates/zyl-sema/src/prove.rs`): checked syntax →
+  `Prop`; nonlinear/call/field terms are atoms keyed by source text.
+- Discharge at `prove`: call-site `requires` from caller `requires` +
+  constants; `ensures` from `requires` with `result` := linear tail;
+  `invariant` from `requires`. Failures are `E6004` naming the clause.
+  Discharged clauses/sites are recorded (`proved_clauses`/
+  `proved_sites`) and MIR skips their runtime checks.
+- `zyl check --level=<check|strict|prove>` threads a default level
+  through driver → sema → MIR (`lower_graph_level`).
+- `docs/contracts.md` documents the fragment.
+- Gate so far: `--level=prove div.zyl` discharges; `--level=prove
+  violate.zyl` is `E6004` on `div(10, 0)`; runtime behavior unchanged.
+
 ## Next
 
-- The decidable fragment + solver in `zyl-verify`, then `prove` discharge
-  and refinement newtypes.
+- Refinement newtypes (Task 4): `type Percent = int where 0..=100;`
+  with checked constructor (`E6003`).
+- Later: float clauses, `pure` functions, branch-sensitive ensures,
+  JSON runtime-checked-vs-unproven distinction.

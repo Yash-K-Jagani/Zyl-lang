@@ -137,6 +137,7 @@ dependencies = [
  "zyl-common",
  "zyl-lexer",
  "zyl-parser",
+ "zyl-verify",
 ]
 
 [[package]]

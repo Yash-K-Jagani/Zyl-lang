@@ -16,12 +16,13 @@ pub mod intern;
 pub mod layout;
 pub mod module;
 pub mod pat;
+pub mod prove;
 pub mod resolve;
 pub mod syntax;
 pub mod traits;
 pub mod ty;
 
-pub use check::{Checked, check_graph, check_retain};
+pub use check::{Checked, check_graph, check_retain, check_retain_level};
 pub use module::{ModuleGraph, ModuleId, load};
 
 use zyl_common::{Diagnostic, SourceMap};

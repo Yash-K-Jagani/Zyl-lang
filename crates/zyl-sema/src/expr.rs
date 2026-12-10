@@ -66,7 +66,9 @@ impl<'g> Checker<'g> {
             let scope_names = self.fn_scope_names(index);
             let saved_scope = std::mem::replace(&mut self.type_param_scope, scope_names);
             self.check_contracts(module, node, ret, &mut env);
+            self.discharge_ensures(index, module, node);
             self.check_block(module, block, &mut env, Some(ret));
+            self.discharge_call_sites(index, module, block);
             self.type_param_scope = saved_scope;
         }
         self.current_fn = None;
@@ -140,6 +142,176 @@ impl<'g> Checker<'g> {
                     .with_help("compare values: `requires b != 0`"),
                 );
             }
+        }
+    }
+
+    /// `@level(prove)`: discharge this function's `ensures` clauses.
+    /// `result` substitutes the tail expression when it translates
+    /// linearly (atoms for `a / b` and friends); hypotheses are the
+    /// function's own `requires`. Failures are `E6004`.
+    fn discharge_ensures(&mut self, fn_id: usize, module: ModuleId, node: NodeId) {
+        if self.fns[fn_id].level < 2 {
+            return;
+        }
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let clauses = crate::prove::fn_clauses(self, fn_id);
+        if !clauses.iter().any(|(_, word, _, _)| word == "ensures") {
+            return;
+        }
+        // Tail expression of the body block, if it is a plain final expr.
+        let tail_lin = syntax::first_child_of_kind(tree, node, NodeKind::Block)
+            .and_then(|block| syntax::child_nodes(tree, block).last().copied())
+            .and_then(|stmt| {
+                if tree.kind(stmt) == NodeKind::ExprStmt
+                    && !syntax::has_direct_token(tree, stmt, TokenKind::Semi)
+                {
+                    syntax::child_nodes(tree, stmt).first().copied()
+                } else {
+                    None
+                }
+            })
+            .and_then(|tail| crate::prove::translate_lin(self, module, tail, &Default::default()));
+        let mut subst = crate::prove::Subst::new();
+        if let Some(lin) = tail_lin {
+            subst.insert("result".to_string(), lin);
+        }
+        let hyps = self.requires_hypotheses(fn_id);
+        let name = self.fns[fn_id].name.clone();
+        for (index, word, expr, clause_module) in clauses {
+            if word != "ensures" {
+                continue;
+            }
+            let proved = crate::prove::translate_bool(self, clause_module, expr, &subst)
+                .is_some_and(|goal| zyl_verify::prove(&hyps, &goal) == zyl_verify::Outcome::Proved);
+            if proved {
+                self.proved_clauses.insert((fn_id, index));
+            } else {
+                let text = syntax::node_text_owned(tree, source, expr);
+                self.undischarged(tree.span(expr), &format!("`ensures {text}` of `{name}`"));
+            }
+        }
+    }
+
+    /// This function's `requires` clauses as solver hypotheses.
+    fn requires_hypotheses(&self, fn_id: usize) -> Vec<zyl_verify::Prop> {
+        crate::prove::fn_clauses(self, fn_id)
+            .into_iter()
+            .filter(|(_, word, _, _)| word == "requires")
+            .filter_map(|(_, _, expr, module)| {
+                crate::prove::translate_bool(self, module, expr, &Default::default())
+            })
+            .collect()
+    }
+
+    fn undischarged(&mut self, span: Span, what: &str) {
+        self.diagnostics.push(
+            Diagnostic::error(
+                "E6004",
+                format!("cannot discharge {what} at `@level(prove)`"),
+                span,
+            )
+            .with_primary_label("no proof in the decidable fragment")
+            .with_help("strengthen `requires`, add an `invariant`, or drop to `@level(strict)`"),
+        );
+    }
+
+    /// `@level(prove)`: walk the body and discharge every free-function
+    /// call's `requires` obligations. Closure bodies and invariant
+    /// clauses are separate obligations (invariants discharge where
+    /// they are checked).
+    fn discharge_call_sites(&mut self, caller_id: usize, module: ModuleId, block: NodeId) {
+        if self.fns[caller_id].level < 2 {
+            return;
+        }
+        let hyps = self.requires_hypotheses(caller_id);
+        let mut stack = vec![block];
+        while let Some(node) = stack.pop() {
+            let tree = self.tree_of(module);
+            for child in syntax::child_nodes(tree, node) {
+                match tree.kind(child) {
+                    NodeKind::Closure | NodeKind::Contract => {}
+                    NodeKind::Call => {
+                        self.discharge_one_call(caller_id, module, child, &hyps);
+                        stack.push(child);
+                    }
+                    _ => stack.push(child),
+                }
+            }
+        }
+    }
+
+    fn discharge_one_call(
+        &mut self,
+        _caller_id: usize,
+        module: ModuleId,
+        call: NodeId,
+        hyps: &[zyl_verify::Prop],
+    ) {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let children = syntax::child_nodes(tree, call);
+        let (Some(callee), args) = (children.first().copied(), &children[1..]) else {
+            return;
+        };
+        if tree.kind(callee) != NodeKind::PathExpr {
+            return;
+        }
+        let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, callee)
+            .into_iter()
+            .map(|(text, span, _)| (text, span))
+            .collect();
+        if segments.len() != 1 {
+            return;
+        }
+        let Some(Resolved::Fn(callee_id)) = self.resolve_path(module, &segments, false) else {
+            return;
+        };
+        if self.fn_is_generic(callee_id) {
+            // Generic callees keep entry checks (documented slice limit).
+            return;
+        }
+        let clauses = crate::prove::fn_clauses(self, callee_id);
+        let requires: Vec<_> = clauses
+            .into_iter()
+            .filter(|(_, word, _, _)| word == "requires")
+            .collect();
+        if requires.is_empty() {
+            return;
+        }
+        let params = self.fns[callee_id].sig.params.clone();
+        let mut subst = crate::prove::Subst::new();
+        let mut translatable = true;
+        for (param, arg) in params.iter().zip(args.iter()) {
+            match crate::prove::translate_lin(self, module, *arg, &Default::default()) {
+                Some(lin) => {
+                    subst.insert(param.name.clone(), lin);
+                }
+                None => translatable = false,
+            }
+        }
+        let callee_name = self.fns[callee_id].name.clone();
+        let mut all_proved = translatable;
+        for (_, _, expr, clause_module) in &requires {
+            let goal = crate::prove::translate_bool(self, *clause_module, *expr, &subst);
+            let proved =
+                goal.is_some_and(|g| zyl_verify::prove(hyps, &g) == zyl_verify::Outcome::Proved);
+            if !proved {
+                all_proved = false;
+                let text = syntax::node_text_owned(
+                    self.tree_of(*clause_module),
+                    self.source_of(*clause_module),
+                    *expr,
+                );
+                self.undischarged(
+                    tree.span(call),
+                    &format!("`requires {text}` of `{callee_name}`"),
+                );
+            }
+        }
+        if all_proved {
+            self.proved_sites
+                .insert(crate::prove::span_key(tree.span(call)));
         }
     }
 
@@ -225,6 +397,31 @@ impl<'g> Checker<'g> {
                                 .with_primary_label("contract clauses are propositions")
                                 .with_help("compare values: `invariant i <= n`"),
                             );
+                        }
+                        // At `prove`, an invariant must discharge from
+                        // the function's `requires` (loop-local facts
+                        // beyond that are a later slice).
+                        if let Some(fn_id) = self.current_fn
+                            && self.fns[fn_id].level >= 2
+                        {
+                            let hyps = self.requires_hypotheses(fn_id);
+                            let proved = crate::prove::translate_bool(
+                                self,
+                                module,
+                                expr,
+                                &Default::default(),
+                            )
+                            .is_some_and(|goal| {
+                                zyl_verify::prove(&hyps, &goal) == zyl_verify::Outcome::Proved
+                            });
+                            if proved {
+                                self.proved_sites
+                                    .insert(crate::prove::span_key(tree.span(expr)));
+                            } else {
+                                let text =
+                                    syntax::node_text_owned(tree, self.source_of(module), expr);
+                                self.undischarged(tree.span(expr), &format!("`invariant {text}`"));
+                            }
                         }
                     }
                 }

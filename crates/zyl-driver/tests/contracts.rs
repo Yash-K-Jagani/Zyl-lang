@@ -31,6 +31,34 @@ fn contracts_agree_across_engines() {
     );
 }
 
+/// `zyl check --level=prove` discharges what it can and rejects the
+/// rest with `E6004` naming the obligation.
+#[test]
+fn prove_level_cli() {
+    let div = contracts_dir().join("div.zyl");
+    let output = Command::new(env!("CARGO_BIN_EXE_zyl"))
+        .args(["check", "--level=prove"])
+        .arg(&div)
+        .output()
+        .expect("run zyl check --level=prove");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+
+    let violate = contracts_dir().join("violate.zyl");
+    let output = Command::new(env!("CARGO_BIN_EXE_zyl"))
+        .args(["check", "--level=prove"])
+        .arg(&violate)
+        .output()
+        .expect("run zyl check --level=prove violate");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("error[E6004]"), "{stdout}");
+    assert!(
+        stdout.contains("cannot discharge `requires b != 0` of `div`"),
+        "{stdout}"
+    );
+}
+
 fn assert_agrees(name: &str, exit_code: i32, panic_text: Option<&str>) {
     let program = contracts_dir().join(format!("{name}.zyl"));
     let expected = read(&contracts_dir().join(format!("{name}.out")));

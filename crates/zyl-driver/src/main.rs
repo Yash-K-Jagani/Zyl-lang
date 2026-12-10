@@ -59,15 +59,37 @@ fn cmd_doctor(args: &[String]) -> i32 {
 
 fn cmd_check(args: &[String]) -> i32 {
     let mut json = false;
+    let mut level: Option<u8> = None;
     let mut paths: Vec<PathBuf> = Vec::new();
-    for arg in args {
-        match arg.as_str() {
-            "--json" => json = true,
-            other if other.starts_with('-') => {
-                return usage_error(&format!("`check` does not take `{other}`"));
-            }
-            other => paths.push(PathBuf::from(other)),
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if let Some(value) = arg.strip_prefix("--level=") {
+            level = Some(match parse_level(value) {
+                Some(level) => level,
+                None => {
+                    return usage_error("`--level` takes `check`, `strict`, or `prove`");
+                }
+            });
+        } else if arg == "--level" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return usage_error("`--level` needs a value");
+            };
+            level = Some(match parse_level(value) {
+                Some(level) => level,
+                None => {
+                    return usage_error("`--level` takes `check`, `strict`, or `prove`");
+                }
+            });
+        } else if arg == "--json" {
+            json = true;
+        } else if arg.starts_with('-') {
+            return usage_error(&format!("`check` does not take `{arg}`"));
+        } else {
+            paths.push(PathBuf::from(arg));
         }
+        index += 1;
     }
     if paths.is_empty() {
         return usage_error("`check` takes at least one file");
@@ -91,7 +113,7 @@ fn cmd_check(args: &[String]) -> i32 {
             errors += 1;
             continue;
         }
-        let (map, diagnostics) = check::check_path(path);
+        let (map, diagnostics) = check::check_path_level(path, level);
         for diagnostic in &diagnostics {
             if diagnostic.is_error() {
                 errors += 1;
@@ -117,6 +139,15 @@ fn cmd_check(args: &[String]) -> i32 {
         exit::DIAGNOSTICS
     } else {
         exit::OK
+    }
+}
+
+fn parse_level(word: &str) -> Option<u8> {
+    match word {
+        "check" => Some(0),
+        "strict" => Some(1),
+        "prove" => Some(2),
+        _ => None,
     }
 }
 
@@ -387,7 +418,7 @@ fn print_usage() {
 
 usage:
   zyl doctor [--json]
-  zyl check <file>... [--json]
+  zyl check <file>... [--json] [--level=check|strict|prove]
   zyl bindgen <header.h>
   zyl fmt <file> [--check] [--stdout]
   zyl run [--engine=native|jit|interp] <file>

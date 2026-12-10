@@ -303,6 +303,15 @@ pub struct Checker<'g> {
     /// File of the module currently being checked (for token text lookups
     /// the passes always re-derive it from the graph instead).
     pub current_module: ModuleId,
+    /// Default contract level (CLI `--level`) for items without an
+    /// explicit `@level(...)`: 0 check, 1 strict, 2 prove.
+    pub default_level: u8,
+    /// `(fn id, clause index among the fn's Contract children)` pairs
+    /// discharged at `prove` — MIR skips their runtime checks.
+    pub proved_clauses: HashSet<(usize, usize)>,
+    /// `(file, start, end)` spans of call sites and invariant clauses
+    /// discharged at `prove` — MIR skips their runtime checks.
+    pub proved_sites: HashSet<(u32, u32, u32)>,
 }
 
 impl<'g> Checker<'g> {
@@ -334,6 +343,9 @@ impl<'g> Checker<'g> {
             type_param_scope: Vec::new(),
             feature_spans: HashSet::new(),
             current_module: graph.root,
+            default_level: 0,
+            proved_clauses: HashSet::new(),
+            proved_sites: HashSet::new(),
         }
     }
 
@@ -477,15 +489,22 @@ pub struct Checked<'g> {
 
 /// Like [`check_graph`], but retains the checker for later passes.
 pub fn check_retain<'g>(graph: &'g ModuleGraph) -> Checked<'g> {
-    let indexed = run_checks(graph);
+    check_retain_level(graph, None)
+}
+
+/// Like [`check_retain`], with a CLI-imposed default contract level for
+/// items that carry no explicit `@level(...)`.
+pub fn check_retain_level<'g>(graph: &'g ModuleGraph, level: Option<u8>) -> Checked<'g> {
+    let indexed = run_checks(graph, level.unwrap_or(0));
     Checked {
         checker: indexed.0,
         diagnostics: indexed.1,
     }
 }
 
-fn run_checks(graph: &ModuleGraph) -> (Checker<'_>, Vec<Diagnostic>) {
+fn run_checks(graph: &ModuleGraph, default_level: u8) -> (Checker<'_>, Vec<Diagnostic>) {
     let mut checker = Checker::new(graph);
+    checker.default_level = default_level;
     checker.register_prelude();
     checker.collect_declarations();
     checker.process_imports();
@@ -515,7 +534,7 @@ fn run_checks(graph: &ModuleGraph) -> (Checker<'_>, Vec<Diagnostic>) {
 }
 
 pub fn check_graph(graph: &ModuleGraph) -> Vec<Diagnostic> {
-    run_checks(graph).1
+    run_checks(graph, 0).1
 }
 
 impl<'g> Checker<'g> {

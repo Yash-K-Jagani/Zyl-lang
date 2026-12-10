@@ -123,7 +123,7 @@ impl<'g> Checker<'g> {
             impl_self_ty: None,
             trait_id: None,
             bounds: Vec::new(),
-            level: syntax::fn_level(tree, self.source_of(module), item),
+            level: syntax::fn_level(tree, self.source_of(module), item, self.default_level),
         });
         self.register_item(module, name, ItemDef::Fn(id), name_span, false);
     }
@@ -284,7 +284,7 @@ impl<'g> Checker<'g> {
                 impl_self_ty: None,
                 trait_id: None,
                 bounds: Vec::new(),
-                level: syntax::fn_level(tree, self.source_of(module), member),
+                level: syntax::fn_level(tree, self.source_of(module), member, self.default_level),
             });
             methods.push(id);
         }
@@ -387,7 +387,7 @@ impl<'g> Checker<'g> {
                 impl_self_ty: Some(self_ty),
                 trait_id: Some(id),
                 bounds: Vec::new(),
-                level: syntax::fn_level(tree, self.source_of(module), member),
+                level: syntax::fn_level(tree, self.source_of(module), member, self.default_level),
             });
             methods.push(fn_id);
         }

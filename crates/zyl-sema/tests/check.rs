@@ -504,6 +504,37 @@ fn arena_allocations() {
 }
 
 #[test]
+fn prove_discharge() {
+    // Ensures discharged from requires by tail substitution.
+    assert!(
+        error_codes("@level(prove)\nfn f(x: int) -> int requires x >= 0 ensures result >= 0 { x }")
+            .is_empty()
+    );
+    // Not entailed: E6004 names the clause.
+    assert_codes(
+        "@level(prove)\nfn f(x: int) -> int ensures result >= 0 { x }",
+        &["E6004"],
+    );
+    // Call-site obligations discharge from constants and hypotheses.
+    assert!(
+        error_codes(
+            "fn f(x: int) -> int requires x > 0 { x }\n@level(prove)\nfn g() -> int { f(1) }"
+        )
+        .is_empty()
+    );
+    assert_codes(
+        "fn f(x: int) -> int requires x > 0 { x }\n@level(prove)\nfn g() -> int { f(0) }",
+        &["E6004"],
+    );
+    assert!(
+        error_codes(
+            "fn f(x: int) -> int requires x > 0 { x }\n@level(prove)\nfn g(y: int) -> int requires y > 0 { f(y) }"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn contracts_are_checked() {
     // Clauses must be `bool` propositions.
     assert_codes("fn f(x: int) -> int requires x { x }", &["E6001"]);
