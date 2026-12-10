@@ -19,8 +19,8 @@
 
 ### Semantic queries
 
-- [ ] `zyl query type <pos>`, `query effects <fn>`, `query callers <fn>`, `query why-type <expr>`, `query impls <trait>`.
-- [ ] A JSON response per query with spans and stable identifiers.
+- [ ] `zyl query type <pos>`, `query effects <fn>`, `query callers <fn>`, `query impls <trait>` done; `query why-type <expr>` deferred (no retained provenance).
+- [x] A JSON response per query with spans and stable identifiers.
 - [ ] The index is built from the same HIR as the checker; a query never re-implements a rule.
 
 ### LSP

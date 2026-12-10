@@ -1,0 +1,17 @@
+trait Greeter {
+    fn greet(&self) -> int;
+}
+struct Loud { }
+impl Greeter for Loud {
+    fn greet(&self) -> int { 7 }
+}
+unsafe fn dangerous() -> int requires true { 1 }
+fn parse() -> int { 3 }
+fn use_it() -> int {
+    let g = Loud { };
+    g.greet() + parse()
+}
+fn main() -> () {
+    print(use_it());
+    print(parse());
+}

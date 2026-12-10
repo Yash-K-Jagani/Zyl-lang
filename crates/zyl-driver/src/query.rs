@@ -1,0 +1,194 @@
+//! Semantic queries (`zyl query …`).
+//!
+//! Every query consumes the retained checker and the lowered MIR —
+//! the same model the compiler itself used — never a second resolver.
+//! Results carry the MIR symbol as the stable identifier and the
+//! source span the answer came from.
+
+use std::path::Path;
+
+use zyl_common::{SourceMap, Span, json::quote};
+use zyl_mir::{Callee, Program, Rvalue, Stmt};
+
+/// One query answer.
+#[derive(Clone, Debug)]
+pub struct Hit {
+    /// Stable identifier (MIR symbol, type name, or local name).
+    pub label: String,
+    /// The fact found, in stable machine-readable form.
+    pub detail: String,
+    pub span: Option<Span>,
+}
+
+fn lower(graph: &zyl_sema::ModuleGraph, checked: &zyl_sema::Checked) -> Result<Program, String> {
+    if let Some(error) = checked.diagnostics.iter().find(|d| d.is_error()) {
+        return Err(format!(
+            "cannot query a program with errors: {} {}",
+            error.code, error.message
+        ));
+    }
+    zyl_mir::lower_graph(graph).map_err(|diagnostics| {
+        diagnostics
+            .first()
+            .map(|d| format!("cannot query: {} {}", d.code, d.message))
+            .unwrap_or_else(|| "cannot query: lowering failed".to_string())
+    })
+}
+
+fn short_name(symbol: &str) -> &str {
+    symbol.rsplit('.').next().unwrap_or(symbol)
+}
+
+/// `query callers <fn>`: every MIR call site of a function whose short
+/// name (or symbol tail) matches `target`, with the calling function.
+pub fn callers(path: &Path, target: &str) -> Result<(SourceMap, Vec<Hit>), String> {
+    let (graph, _) = zyl_sema::load_with_std(path, &zyl_stdlib::sources());
+    let checked = zyl_sema::check_retain(&graph);
+    let program = lower(&graph, &checked)?;
+    let targets: Vec<usize> = program
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, func)| {
+            func.name == target
+                || func.symbol == target
+                || short_name(&func.symbol) == target
+                || func.symbol.ends_with(&format!(".{target}"))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if targets.is_empty() {
+        return Err(format!("no function named `{target}`"));
+    }
+    let mut hits = Vec::new();
+    for func in &program.functions {
+        for block in &func.blocks {
+            for stmt in &block.stmts {
+                if let Stmt::Assign { value, span, .. } = stmt
+                    && let Rvalue::Call {
+                        callee: Callee::Fn(index),
+                        ..
+                    } = value
+                    && targets.contains(index)
+                {
+                    hits.push(Hit {
+                        label: func.symbol.clone(),
+                        detail: program.functions[*index].symbol.clone(),
+                        span: Some(*span),
+                    });
+                }
+            }
+        }
+    }
+    Ok((checked.checker.graph.source_map.clone(), hits))
+}
+
+/// `query impls <trait>`: every `impl Trait for Type` in scope.
+pub fn impls(path: &Path, trait_name: &str) -> Result<(SourceMap, Vec<Hit>), String> {
+    let (graph, _) = zyl_sema::load_with_std(path, &zyl_stdlib::sources());
+    let checked = zyl_sema::check_retain(&graph);
+    let checker = &checked.checker;
+    let Some(trait_id) = checker.traits.iter().position(|def| def.name == trait_name) else {
+        return Err(format!("no trait named `{trait_name}`"));
+    };
+    let mut hits = Vec::new();
+    for imp in checker
+        .trait_impls
+        .iter()
+        .filter(|imp| imp.trait_id.0 as usize == trait_id)
+    {
+        hits.push(Hit {
+            label: checker.ty_name(imp.self_ty),
+            detail: format!("impl {trait_name}"),
+            span: Some(imp.name_span),
+        });
+    }
+    Ok((checked.checker.graph.source_map.clone(), hits))
+}
+
+/// `query effects <fn>`: the effect surface of a function declaration.
+pub fn effects(path: &Path, target: &str) -> Result<(SourceMap, Vec<Hit>), String> {
+    let (graph, _) = zyl_sema::load_with_std(path, &zyl_stdlib::sources());
+    let checked = zyl_sema::check_retain(&graph);
+    let checker = &checked.checker;
+    let mut hits = Vec::new();
+    for func in checker.fns.iter().filter(|func| func.name == target) {
+        let mut detail = String::from("unsafe=");
+        detail.push_str(if func.is_unsafe { "true" } else { "false" });
+        detail.push_str(" extern=");
+        detail.push_str(if func.is_extern { "true" } else { "false" });
+        detail.push_str(" intrinsic=");
+        detail.push_str(if func.intrinsic { "true" } else { "false" });
+        detail.push_str(" requires=");
+        detail.push_str(if func.has_requires { "true" } else { "false" });
+        detail.push_str(&format!(" level={}", func.level));
+        hits.push(Hit {
+            label: func.name.clone(),
+            detail,
+            span: Some(func.name_span),
+        });
+    }
+    if hits.is_empty() {
+        return Err(format!("no function named `{target}`"));
+    }
+    Ok((checked.checker.graph.source_map.clone(), hits))
+}
+
+/// `query type <file>:<byte-offset>`: the MIR type of the innermost
+/// local whose span covers the offset.
+pub fn type_at(path: &Path, file: &str, offset: u32) -> Result<(SourceMap, Vec<Hit>), String> {
+    let (graph, _) = zyl_sema::load_with_std(path, &zyl_stdlib::sources());
+    let checked = zyl_sema::check_retain(&graph);
+    let program = lower(&graph, &checked)?;
+    let map = &graph.source_map;
+    let mut best: Option<(u32, Hit)> = None;
+    for func in &program.functions {
+        for local in &func.locals {
+            let span = local.span;
+            if map.name(span) != file {
+                continue;
+            }
+            let covers = span.start <= offset && offset < span.end
+                || (span.is_empty() && span.start == offset);
+            if covers {
+                let size = span.end.saturating_sub(span.start);
+                if best.as_ref().is_none_or(|(best_size, _)| size < *best_size) {
+                    best = Some((
+                        size,
+                        Hit {
+                            label: if local.name.is_empty() {
+                                func.symbol.clone()
+                            } else {
+                                local.name.clone()
+                            },
+                            detail: format!("{}", local.ty),
+                            span: Some(span),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    Ok((map.clone(), best.map(|(_, hit)| hit).into_iter().collect()))
+}
+
+/// One hit as a schema-v1 JSON object.
+pub fn hit_to_json(hit: &Hit, map: &SourceMap) -> String {
+    let mut out = String::from("{");
+    out.push_str(&format!("\"label\":{}", quote(&hit.label)));
+    out.push_str(&format!(",\"detail\":{}", quote(&hit.detail)));
+    out.push_str(",\"span\":");
+    match &hit.span {
+        Some(span) => {
+            out.push_str(&format!(
+                "{{\"file\":{},\"start\":{},\"end\":{}}}",
+                quote(map.name(*span)),
+                span.start,
+                span.end
+            ));
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"schema\":1}");
+    out
+}

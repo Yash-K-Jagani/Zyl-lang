@@ -1,8 +1,8 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use zyl_common::{Diagnostic, SourceMap, Span, json::diagnostic_to_json, render::render_human};
-use zyl_driver::{check, doc, doctor, exit, explain, fix, format, link, run};
+use zyl_driver::{check, doc, doctor, exit, explain, fix, format, link, query, run};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,6 +33,7 @@ fn run(args: &[String]) -> i32 {
         "doc" => cmd_doc(&args[1..]),
         "fix" => cmd_fix(&args[1..]),
         "explain" => cmd_explain(&args[1..]),
+        "query" => cmd_query(&args[1..]),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("zyl: unknown command `{other}`");
@@ -566,6 +567,82 @@ fn usage_error(message: &str) -> i32 {
     exit::USAGE
 }
 
+fn cmd_query(args: &[String]) -> i32 {
+    let mut json = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in args {
+        if arg == "--json" {
+            json = true;
+        } else if arg.starts_with('-') {
+            return usage_error(&format!("`query` does not take `{arg}`"));
+        } else {
+            positional.push(arg);
+        }
+    }
+    let Some(kind) = positional.first().copied() else {
+        return usage_error("`query` takes a kind: callers, impls, effects, or type");
+    };
+    let target = match positional.get(1) {
+        Some(target) => *target,
+        None => return usage_error(&format!("`query {kind}` takes a target")),
+    };
+    let result = match kind {
+        "callers" | "impls" | "effects" => {
+            let path = positional
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            match kind {
+                "callers" => query::callers(&path, target),
+                "impls" => query::impls(&path, target),
+                _ => query::effects(&path, target),
+            }
+        }
+        "type" => {
+            let Some((file, offset)) = target.rsplit_once(':') else {
+                return usage_error("`query type` takes `<file>:<byte-offset>`");
+            };
+            let Ok(offset) = offset.parse::<u32>() else {
+                return usage_error("`query type` offset must be a byte offset");
+            };
+            query::type_at(Path::new(file), file, offset)
+        }
+        other => return usage_error(&format!("unknown query kind `{other}`")),
+    };
+    let (map, hits) = match result {
+        Ok(found) => found,
+        Err(message) => {
+            eprintln!("zyl query: {message}");
+            return exit::DIAGNOSTICS;
+        }
+    };
+    if json {
+        let objects: Vec<String> = hits
+            .iter()
+            .map(|hit| query::hit_to_json(hit, &map))
+            .collect();
+        println!("[{}]", objects.join(","));
+    } else {
+        for hit in &hits {
+            match &hit.span {
+                Some(span) => {
+                    let (line, col) = map.line_col(*span);
+                    println!(
+                        "{}:{}:{} {} {}",
+                        map.name(*span),
+                        line,
+                        col,
+                        hit.label,
+                        hit.detail
+                    );
+                }
+                None => println!("{} {}", hit.label, hit.detail),
+            }
+        }
+    }
+    exit::OK
+}
+
 fn cmd_explain(args: &[String]) -> i32 {
     let [code] = args else {
         return usage_error("`explain` takes exactly one diagnostic code");
@@ -674,6 +751,8 @@ usage:
   zyl doc [--check] [dir]
   zyl fix <file>
   zyl explain <CODE>
+  zyl query <callers|impls|effects> <target> [file-or-dir] [--json]
+  zyl query type <file>:<byte-offset> [--json]
   zyl build <file> [-o <path>] [--release] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
         doctor::ZYL_VERSION
     );

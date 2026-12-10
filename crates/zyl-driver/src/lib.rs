@@ -8,4 +8,5 @@ pub mod explain;
 pub mod fix;
 pub mod format;
 pub mod link;
+pub mod query;
 pub mod run;

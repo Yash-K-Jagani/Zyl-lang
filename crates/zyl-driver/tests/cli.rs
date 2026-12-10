@@ -427,6 +427,78 @@ fn fix_application_refuses_stale_text() {
     assert_eq!(fresh, "let x");
 }
 
+#[test]
+fn query_callers_impls_effects_and_type() {
+    let dir = tempdir();
+    std::fs::write(
+        dir.join("probe.zyl"),
+        concat!(
+            "trait Greeter { fn greet(&self) -> int; }\n",
+            "struct Loud { }\n",
+            "impl Greeter for Loud { fn greet(&self) -> int { 7 } }\n",
+            "unsafe fn dangerous() -> int requires true { 1 }\n",
+            "fn parse() -> int { 3 }\n",
+            "fn use_it() -> int { let g = Loud { }; g.greet() + parse() }\n",
+            "fn main() -> () { print(use_it()); print(parse()); }\n",
+        ),
+    )
+    .unwrap();
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["query", "callers", "parse", "probe.zyl", "--json"])
+        .output()
+        .expect("run query callers");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains("\"span\":{\"file\":\"probe.zyl\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("crate.use_it"), "{stdout}");
+    assert!(stdout.contains("crate.main"), "{stdout}");
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["query", "impls", "Greeter", "probe.zyl"])
+        .output()
+        .expect("run query impls");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("Loud impl Greeter"), "{stdout}");
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["query", "effects", "dangerous", "probe.zyl", "--json"])
+        .output()
+        .expect("run query effects");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("unsafe=true"), "{stdout}");
+    assert!(stdout.contains("requires=true"), "{stdout}");
+
+    // Byte offset of `parse()` call inside use_it.
+    let text = std::fs::read_to_string(dir.join("probe.zyl")).unwrap();
+    let offset = text.rfind("parse()").unwrap();
+    let target = format!("probe.zyl:{offset}");
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["query", "type", &target, "--json"])
+        .output()
+        .expect("run query type");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("\"detail\":\"int\""), "{stdout}");
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["query", "callers", "nope", "probe.zyl"])
+        .output()
+        .expect("run query unknown");
+    assert_eq!(output.status.code(), Some(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn tempdir() -> PathBuf {
     let base = std::env::temp_dir().join(format!(
         "zyl-test-{}-{}",

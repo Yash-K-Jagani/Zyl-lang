@@ -21,6 +21,21 @@
   removes the stray `;` (E2003) using only the structured fix, after
   which `zyl check` exits 0.
 
+## Done — semantic queries, first slice
+
+- `zyl query callers <fn> [path] [--json]`: MIR call sites (trait
+  dispatch already resolved by lowering), stable MIR symbols as
+  identifiers, JSON is an array of schema-1 hits with `span.file`
+  (the gate's `jq '.[].span.file'` shape).
+- `zyl query impls <trait>`: every `impl Trait for Type` from the
+  retained checker, with self type and impl span.
+- `zyl query effects <fn>`: `unsafe`/`extern`/`intrinsic`/`requires`/
+  contract level from the retained `FnDef`.
+- `zyl query type <file>:<byte-offset>`: MIR type of the innermost
+  local covering the offset.
+- `why-type` is deferred: per-expression type provenance is not
+  retained by the checker yet (recorded exception).
+
 ## Next
 
 - `--json` parity for `run`/`build`/`test` (schema v1 currently on
