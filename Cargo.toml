@@ -20,6 +20,7 @@ zyl-borrow = { path = "crates/zyl-borrow" }
 zyl-bindgen = { path = "crates/zyl-bindgen" }
 zyl-verify = { path = "crates/zyl-verify" }
 zyl-stdlib = { path = "crates/zyl-stdlib" }
+zyl-lsp = { path = "crates/zyl-lsp" }
 unicode-width = "0.2"
 
 [profile.release]

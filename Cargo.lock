@@ -59,6 +59,7 @@ dependencies = [
  "zyl-fmt",
  "zyl-interp",
  "zyl-lexer",
+ "zyl-lsp",
  "zyl-mir",
  "zyl-parser",
  "zyl-sema",
@@ -97,6 +98,13 @@ dependencies = [
 [[package]]
 name = "zyl-lsp"
 version = "0.1.0"
+dependencies = [
+ "zyl-common",
+ "zyl-lexer",
+ "zyl-mir",
+ "zyl-sema",
+ "zyl-stdlib",
+]
 
 [[package]]
 name = "zyl-manifest"

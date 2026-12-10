@@ -36,7 +36,7 @@ pub fn check_path_level(path: &Path, level: Option<u8>) -> (SourceMap, Vec<Diagn
     if checked.diagnostics.iter().any(|d| d.is_error()) {
         return (graph.source_map.clone(), checked.diagnostics);
     }
-    match zyl_mir::lower_graph_level(&graph, level) {
+    match zyl_mir::lower_checked(&graph, checked.checker) {
         Ok(program) => {
             let mut diagnostics = checked.diagnostics;
             diagnostics.extend(zyl_borrow::check_program(&program));

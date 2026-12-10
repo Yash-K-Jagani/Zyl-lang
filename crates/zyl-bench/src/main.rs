@@ -175,7 +175,7 @@ fn feedback_row() -> (f64, f64) {
     let mut text = String::with_capacity(4_000_000);
     for i in 0..8000 {
         text.push_str(&format!(
-            "fn f{i}(x: int) -> int {{\n    let y = x * 3 + {i};\n    if y > x {{\n        y\n    }} else {{\n        x\n    }}\n}}\n"
+            "fn func{i}(x: int) -> int {{\n    let y = x * 3 + {i};\n    if y > x {{\n        y\n    }} else {{\n        x\n    }}\n}}\n"
         ));
     }
     let main_path = src.join("main.zyl");
@@ -194,6 +194,48 @@ fn feedback_row() -> (f64, f64) {
     (cold, incremental)
 }
 
+fn feedback_only() {
+    // Edit->diag latency: apply a one-line edit to a ~56k-line
+    // synthetic workspace (8,000 small functions), re-check, repeat.
+    // The checker is whole-program today, so this measures full
+    // recheck latency after an edit — reported honestly.
+    let dir = std::env::temp_dir().join(format!("zyl-bench-feedback-{}", std::process::id()));
+    let src = dir.join("src");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&src).expect("feedback dirs");
+    let mut text = String::with_capacity(4_000_000);
+    for i in 0..8000 {
+        text.push_str(&format!(
+            "fn func{i}(x: int) -> int {{\n    let y = x * 3 + {i};\n    if y > x {{\n        y\n    }} else {{\n        x\n    }}\n}}\n"
+        ));
+    }
+    let main_path = src.join("main.zyl");
+    std::fs::write(&main_path, &text).expect("feedback source");
+    let zyl = zyl_exe();
+    let mut samples: Vec<f64> = Vec::new();
+    for edit in 0..5 {
+        let edited = text.replacen(
+            &format!("x * 3 + {};", edit),
+            &format!("x * 3 + {};", edit + 1),
+            1,
+        );
+        std::fs::write(&main_path, &edited).expect("feedback edit");
+        let started = Instant::now();
+        let (_, ok) = run_capture(&zyl, &["check", main_path.to_string_lossy().as_ref()])
+            .unwrap_or((String::new(), false));
+        let _ = ok;
+        samples.push(started.elapsed().as_secs_f64() * 1000.0);
+        text = edited;
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p50 = samples[samples.len() / 2];
+    let p95 = samples[((samples.len() as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(samples.len() - 1)];
+    println!("edit->diag p50 {p50:.0}ms  p95 {p95:.0}ms   (56k-line workspace, full recheck)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let check = args.iter().any(|arg| arg == "--check");
@@ -204,6 +246,11 @@ fn main() {
         .and_then(|index| args.get(index + 1))
         .and_then(|value| value.parse().ok())
         .unwrap_or(10);
+
+    if args.iter().any(|arg| arg == "--feedback-only") {
+        feedback_only();
+        return;
+    }
 
     let out_dir = std::env::temp_dir().join(format!("zyl-bench-out-{}", std::process::id()));
     std::fs::create_dir_all(&out_dir).expect("bench out dir");

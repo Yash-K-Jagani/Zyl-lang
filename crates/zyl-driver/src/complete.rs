@@ -81,6 +81,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "zyl grammar",
         summary: "Print the TextMate editor grammar generated from the lexer tables.",
     },
+    CommandSpec {
+        name: "lsp",
+        usage: "zyl lsp",
+        summary: "Run the language server on stdio (diagnostics, hover, definition, references, completion, code actions).",
+    },
 ];
 
 const GLOBAL_FLAGS: &[&str] = &["--help", "--version", "-h", "-V"];

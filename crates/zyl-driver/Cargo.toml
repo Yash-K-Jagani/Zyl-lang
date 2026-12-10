@@ -20,4 +20,5 @@ zyl-interp.workspace = true
 zyl-borrow.workspace = true
 zyl-bindgen.workspace = true
 zyl-stdlib.workspace = true
+zyl-lsp.workspace = true
 

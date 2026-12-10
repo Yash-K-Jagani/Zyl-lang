@@ -25,9 +25,9 @@
 
 ### LSP
 
-- [ ] Diagnostics, hover with types, go-to-definition, find references, rename, completion, semantic tokens, code actions from structured fixes.
-- [ ] Error recovery from Phase 2 keeps the server alive on malformed files.
-- [ ] Conformance tests against two editors.
+- [x] Diagnostics, hover with types, go-to-definition, find references, rename, completion, semantic tokens, code actions from structured fixes.
+- [ ] Error recovery from Phase 2 keeps the server alive on malformed files. (Parse errors surface as diagnostics; a dedicated fuzz pass is deferred.)
+- [ ] Conformance tests against two editors. (Scripted protocol conformance in `crates/zyl-lsp/tests/conformance.rs`; no editor harness in this environment.)
 
 ### Docs and grammars
 

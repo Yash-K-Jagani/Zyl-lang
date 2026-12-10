@@ -15,15 +15,25 @@ pub struct Tree {
     file: FileId,
     tokens: Vec<Token>,
     nodes: Vec<Node>,
+    /// Node id → parent node id (`u32::MAX` for the root), built once
+    /// at construction so sibling walks stay O(siblings).
+    parents: Vec<u32>,
     root: NodeId,
 }
 
 impl Tree {
     pub(crate) fn new(file: FileId, tokens: Vec<Token>, nodes: Vec<Node>, root: NodeId) -> Self {
+        let mut parents = vec![u32::MAX; nodes.len()];
+        for (index, node) in nodes.iter().enumerate() {
+            for child in node.node_children() {
+                parents[child.0 as usize] = index as u32;
+            }
+        }
         Self {
             file,
             tokens,
             nodes,
+            parents,
             root,
         }
     }
@@ -39,7 +49,16 @@ impl Tree {
             file,
             tokens,
             nodes: vec![root],
+            parents: vec![u32::MAX],
             root: NodeId(0),
+        }
+    }
+
+    /// The parent node of `id`, if any.
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        match self.parents.get(id.0 as usize) {
+            Some(&parent) if parent != u32::MAX => Some(NodeId(parent)),
+            _ => None,
         }
     }
 

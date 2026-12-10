@@ -51,29 +51,19 @@ pub fn has_direct_kw(tree: &Tree, id: NodeId, keyword: Keyword) -> bool {
 /// preceding the item, so this finds the nearest preceding attribute
 /// with only trivia between it and the item.
 pub fn fn_level_raw(tree: &Tree, source: &str, id: NodeId) -> Option<String> {
-    let target_start =
-        first_significant_token(tree, id).map_or(tree.span(id).start, |(_, _, span)| span.start);
+    // Walk preceding siblings backwards: the nearest attribute wins;
+    // any sibling carrying a significant token (another item) blocks.
+    let parent = tree.parent(id)?;
+    let siblings: Vec<NodeId> = tree.child_nodes(parent).collect();
+    let position = siblings.iter().position(|sibling| *sibling == id)?;
     let mut attr: Option<NodeId> = None;
-    let mut attr_end = 0u32;
-    for index in 0..tree.node_count() as u32 {
-        let candidate = NodeId(index);
-        if tree.kind(candidate) != NodeKind::Attribute {
-            continue;
+    for sibling in siblings[..position].iter().rev() {
+        if tree.kind(*sibling) == NodeKind::Attribute {
+            attr = Some(*sibling);
+            break;
         }
-        let span = tree.span(candidate);
-        if span.end > target_start || span.end < attr_end {
-            continue;
-        }
-        // Only trivia may intervene (no token of the previous item).
-        let blocked = tree.tokens().iter().any(|token| {
-            token.span.start >= span.end
-                && token.span.end <= target_start
-                && !token.kind.is_trivia()
-                && token.kind != TokenKind::Eof
-        });
-        if !blocked {
-            attr = Some(candidate);
-            attr_end = span.end;
+        if first_significant_token(tree, *sibling).is_some() {
+            break;
         }
     }
     let attr = attr?;

@@ -5,3 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+zyl-common.workspace = true
+zyl-lexer.workspace = true
+zyl-mir.workspace = true
+zyl-sema.workspace = true
+zyl-stdlib.workspace = true

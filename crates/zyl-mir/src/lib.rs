@@ -16,7 +16,7 @@ pub use block::{
     AdtDef, AdtKind, BasicBlock, BlockId, FieldDef, Function, Param, ParamKind, Program, Stmt,
     Terminator, VTableDef, VariantDef,
 };
-pub use lower::{lower_graph, lower_graph_level, lower_graph_with_cap};
+pub use lower::{lower_checked, lower_graph, lower_graph_level, lower_graph_with_cap};
 pub use place::{LocalDef, LocalId, Place};
 pub use rvalue::{BinOp, Callee, Constant, Rvalue, UnOp};
 pub use ty::{MirTy, PayloadTy, layout_of};

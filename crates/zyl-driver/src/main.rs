@@ -39,6 +39,7 @@ fn run(args: &[String]) -> i32 {
         "completions" => cmd_completions(&args[1..]),
         "man" => cmd_man(&args[1..]),
         "grammar" => cmd_grammar(&args[1..]),
+        "lsp" => cmd_lsp(&args[1..]),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("zyl: unknown command `{other}`");
@@ -712,6 +713,16 @@ fn cmd_grammar(args: &[String]) -> i32 {
     exit::OK
 }
 
+fn cmd_lsp(args: &[String]) -> i32 {
+    if let Some(arg) = args.first() {
+        return usage_error(&format!("`lsp` does not take `{arg}`"));
+    }
+    use std::io::BufReader;
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    zyl_lsp::serve(BufReader::new(stdin.lock()), stdout.lock())
+}
+
 fn cmd_query(args: &[String]) -> i32 {
     let mut json = false;
     let mut positional: Vec<&str> = Vec::new();
@@ -901,6 +912,7 @@ usage:
   zyl completions <bash|zsh|fish|powershell>
   zyl man
   zyl grammar
+  zyl lsp
   zyl build <file> [-o <path>] [--release] [--json] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
         doctor::ZYL_VERSION
     );

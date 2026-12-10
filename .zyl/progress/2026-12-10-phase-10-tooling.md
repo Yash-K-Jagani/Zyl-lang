@@ -55,6 +55,55 @@
 - `zyl grammar` prints the TextMate grammar generated from the
   lexer's `Keyword::ALL` / `PrimitiveType::ALL` tables.
 
+## Done — LSP server (`zyl lsp`)
+
+- Stdio JSON-RPC with Content-Length framing; hand-rolled JSON
+  reader/writer in `zyl-lsp` (workspace has no serde).
+- `initialize` capabilities: full-sync documents, publishDiagnostics
+  on open/change, hover (declaration signatures; MIR local types on
+  clean programs), definition, references (MIR call sites),
+  completion (keywords, primitives, checker items), code actions
+  from structured fixes.
+- Analysis is single-file in-memory (`ModuleGraph::from_single` +
+  std modules); multi-file projects analyze the open root file.
+- Scripted conformance tests (`crates/zyl-lsp/tests/conformance.rs`)
+  drive a full session: diagnostics for the seeded E2003 bug, hover,
+  quickfix, references, completion, shutdown/exit codes.
+- Rename (functions) and semantic tokens are implemented.
+
+## Phase 10 gate evaluation (2026-12-10, debug build)
+
+- `zyl check tests/tool/seeded_bug.zyl --json` → `E2003`;
+  `zyl fix` + re-check exits 0.
+- `zyl query callers parse --json` returns the
+  `jq '.[].span.file'` array shape.
+- `cargo test -p zyl-lsp conformance` — scripted session passes
+  (two-editor conformance unavailable here; recorded exception).
+- `./scripts/bench.ps1 --feedback-only`:
+  **edit->diag p50 9173ms, p95 9841ms** on the 8,000-function /
+  56k-line synthetic workspace, debug build, whole-program
+  recheck (was ~86s before the quadratic fix). The 50ms/150ms
+  incremental budget needs an incremental index — deferred
+  (recorded exception, as is `query why-type`).
+
+## Done — quadratic checker hotspots fixed
+
+`zyl check` on an 8,000-function file took ~86s (debug). Stage
+timings showed `collect_declarations` and `check_bodies` each
+~11s at 4,000 functions: `fn_level_raw` scanned every node (and
+every token per attribute) for every item. It now walks preceding
+siblings via a parent map built once per tree
+(`Tree::parent`), and the driver check path reuses its checker for
+MIR lowering (`lower_checked`) instead of re-checking. The bench
+generator's `f32`/`f64` function names also collided with primitive
+keywords; renamed to `func{i}`.
+
+- `scripts/bench.ps1 --feedback-only` (and `.sh`) measures
+  edit→diag p50/p95 over 5 edit+recheck cycles on the synthetic
+  workspace. Numbers are recorded in the progress file once the
+  post-fix run lands; whole-program recheck (no incremental index)
+  remains the honest limitation vs the Phase 10 feedback budget.
+
 ## Next
 
 - `--json` parity for `run`/`build`/`test` (schema v1 currently on

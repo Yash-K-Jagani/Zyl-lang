@@ -60,8 +60,26 @@ fn lower_graph_inner(
     if checked.diagnostics.iter().any(|d| d.is_error()) {
         return Err(checked.diagnostics);
     }
+    lower_checked_inner(graph, checked.checker, max_instances)
+}
+
+/// Lower an already-checked graph, reusing the caller's checker
+/// instead of re-running semantic checks (the driver check path
+/// checks once for diagnostics, then lowers).
+pub fn lower_checked(
+    graph: &ModuleGraph,
+    checker: Checker<'_>,
+) -> Result<Program, Vec<Diagnostic>> {
+    lower_checked_inner(graph, checker, max_instances())
+}
+
+fn lower_checked_inner(
+    graph: &ModuleGraph,
+    checker: Checker<'_>,
+    max_instances: usize,
+) -> Result<Program, Vec<Diagnostic>> {
     let mut lowerer = Lowerer {
-        checker: checked.checker,
+        checker,
         graph,
         fn_map: HashMap::new(),
         instances: Vec::new(),
