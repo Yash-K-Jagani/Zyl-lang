@@ -39,10 +39,10 @@ The standard library is the first consumer. Building collections on non-generic 
 
 ### Task 4: Operator traits
 
-- [ ] `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Eq`, `Ord`, `Index`, `IndexMut` exactly as the design lists.
-- [ ] `!=` is derived from `Eq`; implementing `!=` separately is an error.
-- [ ] No `Deref`. A test asserts that a `Deref`-shaped impl does not compile.
-- [ ] Operator lowering is the same code path as a method call; no special semantics.
+- [x] `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Eq`, `Ord`, `Index`, `IndexMut` exactly as the design lists. (`Ord` is `cmp`-based; `Index`/`IndexMut` take the element as a trait parameter.)
+- [x] `!=` is derived from `Eq`; implementing `!=` separately is an error (`E3004` — `ne` is not a declared method).
+- [x] No `Deref`. A test asserts that a `Deref`-shaped impl does not compile as a coercion (`E2019`, no autoderef).
+- [x] Operator lowering is the same code path as a method call; no special semantics.
 
 ## Gate
 

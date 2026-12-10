@@ -167,6 +167,82 @@ impl<'g> Checker<'g> {
         out
     }
 
+    /// The impl (or bound declaration) providing operator `method` of
+    /// prelude trait `trait_name` for `lhs_ty`, if any. Used by binary
+    /// operator checking: inherent methods named like operators do not
+    /// count — the prelude trait must be implemented.
+    pub fn operator_impl_fn(
+        &mut self,
+        lhs_ty: TyId,
+        trait_name: &str,
+        method: &str,
+    ) -> Option<usize> {
+        let trait_id = self.prelude_traits.get(trait_name).copied()?;
+        let bare = match self.interner.get(lhs_ty).clone() {
+            Ty::Ref { inner, .. } => inner,
+            _ => lhs_ty,
+        };
+        if let Ty::Param(index) = self.interner.get(bare).clone() {
+            let current = self.current_fn?;
+            let mut candidates = self.fns[current].bounds.clone();
+            if let Some(owner_trait) = self.fns[current].trait_id {
+                candidates.extend(self.traits[owner_trait.0 as usize].bounds.iter().cloned());
+            }
+            if candidates
+                .iter()
+                .any(|bound| bound.param == index && bound.trait_id == trait_id)
+            {
+                return self.trait_method_named(trait_id, method);
+            }
+            return None;
+        }
+        match self.lookup_method(lhs_ty, method) {
+            MethodLookup::Found { fn_id, trait_impl } => {
+                if trait_impl.is_some() && self.fns[fn_id].trait_id == Some(trait_id) {
+                    Some(fn_id)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The matching impl of prelude trait `trait_name` for `ty`, with its
+    /// trait arguments substituted by the receiver bindings.
+    pub fn trait_impl_args(&mut self, trait_name: &str, ty: TyId) -> Option<Vec<TyId>> {
+        let trait_id = self.prelude_traits.get(trait_name).copied()?;
+        let bare = match self.interner.get(ty).clone() {
+            Ty::Ref { inner, .. } => inner,
+            _ => ty,
+        };
+        let impls = self.trait_impls.clone();
+        for imp in &impls {
+            if imp.trait_id != trait_id {
+                continue;
+            }
+            let mut subs: HashMap<u32, TyId> = HashMap::new();
+            if !self.strict_unify(imp.self_ty, bare, &mut subs) {
+                continue;
+            }
+            if !imp
+                .generic_params
+                .iter()
+                .enumerate()
+                .all(|(index, _)| subs.contains_key(&(index as u32)))
+            {
+                continue;
+            }
+            return Some(
+                imp.trait_args
+                    .iter()
+                    .map(|arg| self.substitute(*arg, &subs))
+                    .collect(),
+            );
+        }
+        None
+    }
+
     /// Whether a trait method has a body (a default method).
     pub fn trait_method_has_default(&self, fn_id: usize) -> bool {
         let def = &self.fns[fn_id];

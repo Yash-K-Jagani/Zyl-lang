@@ -307,6 +307,7 @@ impl Add for Vec2 {
 
 Rules:
 
+- Signatures follow the Rust shapes: arithmetic takes `self` and `other: Self` by value and returns `Self`; `Eq::eq` and `cmp` borrow; `Ord` is `cmp`-based (`<`/`<=`/`>`/`>=` compare its sign against 0, so `Ord: Eq` holds by construction); `Index<Elem>`/`IndexMut<Elem>` carry the element type as a trait parameter.
 - `Eq` and `Ord` must be consistent: `a == b` implies neither `a < b` nor `b < a`.
 - No `Deref` coercion. Rust's `Deref` is implicit conversion and violates **R1**.
 - No `Copy` + `Drop` on the same type (**R8**).

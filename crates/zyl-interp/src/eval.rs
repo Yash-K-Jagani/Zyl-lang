@@ -237,7 +237,10 @@ impl<'p> Interpreter<'p> {
                 let value = self.get_place(func, locals, place, span)?;
                 Value::Ref(Rc::new(RefCell::new(value)))
             }
-            Rvalue::Deref(place) => self.get_place(func, locals, place, span)?,
+            Rvalue::Deref(place) => match self.get_place(func, locals, place, span)? {
+                Value::Ref(cell) => cell.borrow().clone(),
+                other => other,
+            },
             Rvalue::Field { place, index } => {
                 let value = self.get_place(func, locals, place, span)?;
                 field_value(&value, *index, span)?

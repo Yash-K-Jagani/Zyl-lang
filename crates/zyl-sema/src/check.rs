@@ -19,6 +19,12 @@ pub const E_FEATURE: &str = "E0000";
 
 pub const PRELUDE: [&str; 6] = ["Option", "Result", "Vec", "Map", "Range", "Box"];
 
+/// Prelude trait names (the closed operator-trait set). Like `PRELUDE`,
+/// these cannot be redefined by user code (`E1004`).
+pub const PRELUDE_TRAITS: [&str; 10] = [
+    "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Eq", "Ord", "Index", "IndexMut",
+];
+
 pub use crate::ty::TraitId;
 
 /// One declared bound (`T: Ord`, from an inline bound or a `where`
@@ -262,7 +268,12 @@ pub struct Checker<'g> {
     pub used_dyn_traits: HashSet<TraitId>,
     /// (`TraitId` as u32, method) pairs already reported object-unsafe.
     pub dyn_safety_reported: HashSet<(u32, String)>,
+    /// True while inferring an assignment target that is an index
+    /// expression (so trait indexing requires `IndexMut`, not `Index`).
+    pub index_write_context: bool,
     pub prelude: HashMap<String, AdtId>,
+    /// Prelude (operator) trait name → id.
+    pub prelude_traits: HashMap<String, TraitId>,
     pub diagnostics: Vec<Diagnostic>,
     /// Unknown (module, name) pairs already reported, for one-error-per-cause.
     pub reported_unknown: HashSet<(ModuleId, String)>,
@@ -296,7 +307,9 @@ impl<'g> Checker<'g> {
             current_self_ty: None,
             used_dyn_traits: HashSet::new(),
             dyn_safety_reported: HashSet::new(),
+            index_write_context: false,
             prelude: HashMap::new(),
+            prelude_traits: HashMap::new(),
             diagnostics: Vec::new(),
             reported_unknown: HashSet::new(),
             type_param_scope: Vec::new(),
@@ -559,6 +572,155 @@ impl<'g> Checker<'g> {
                 bounds: Vec::new(),
             });
             self.prelude.insert(name.to_string(), id);
+        }
+        self.register_prelude_traits();
+    }
+
+    /// Register the closed operator-trait set as prelude traits with
+    /// synthetic (source-less, pre-resolved) method signatures.
+    fn register_prelude_traits(&mut self) {
+        let dummy_span = Span::empty(FileId(0), 0);
+        let param0 = self.interner.intern(Ty::Param(0));
+        let param1 = self.interner.intern(Ty::Param(1));
+        let bool_ty = self.interner.intern(Ty::Bool);
+        let int_ty = self.interner.intern(Ty::Int);
+        let ref_self = self.interner.intern(Ty::Ref {
+            mutable: false,
+            inner: param0,
+        });
+        let ref_mut_self = self.interner.intern(Ty::Ref {
+            mutable: true,
+            inner: param0,
+        });
+        let ref_elem = self.interner.intern(Ty::Ref {
+            mutable: false,
+            inner: param1,
+        });
+        let ref_mut_elem = self.interner.intern(Ty::Ref {
+            mutable: true,
+            inner: param1,
+        });
+        // (trait name, own generic params, [(method, receiver kind, param tys, ret)])
+        type MethodSpec = (&'static str, ParamKind, Vec<TyId>, TyId);
+        let specs: Vec<(&str, Vec<String>, Vec<MethodSpec>)> = vec![
+            (
+                "Add",
+                Vec::new(),
+                vec![("add", ParamKind::SelfValue, vec![param0], param0)],
+            ),
+            (
+                "Sub",
+                Vec::new(),
+                vec![("sub", ParamKind::SelfValue, vec![param0], param0)],
+            ),
+            (
+                "Mul",
+                Vec::new(),
+                vec![("mul", ParamKind::SelfValue, vec![param0], param0)],
+            ),
+            (
+                "Div",
+                Vec::new(),
+                vec![("div", ParamKind::SelfValue, vec![param0], param0)],
+            ),
+            (
+                "Rem",
+                Vec::new(),
+                vec![("rem", ParamKind::SelfValue, vec![param0], param0)],
+            ),
+            (
+                "Neg",
+                Vec::new(),
+                vec![("neg", ParamKind::SelfValue, vec![], param0)],
+            ),
+            (
+                "Eq",
+                Vec::new(),
+                vec![("eq", ParamKind::SelfRef, vec![ref_self], bool_ty)],
+            ),
+            (
+                "Ord",
+                Vec::new(),
+                vec![("cmp", ParamKind::SelfRef, vec![ref_self], int_ty)],
+            ),
+            (
+                "Index",
+                vec!["Elem".to_string()],
+                vec![("index", ParamKind::SelfRef, vec![int_ty], ref_elem)],
+            ),
+            (
+                "IndexMut",
+                vec!["Elem".to_string()],
+                vec![(
+                    "index_mut",
+                    ParamKind::SelfMutRef,
+                    vec![int_ty],
+                    ref_mut_elem,
+                )],
+            ),
+        ];
+        let mut ids: HashMap<&str, TraitId> = HashMap::new();
+        for (name, generic_params, methods) in &specs {
+            let trait_id = TraitId(self.traits.len() as u32);
+            ids.insert(name, trait_id);
+            let mut owner = vec!["Self".to_string()];
+            owner.extend(generic_params.iter().cloned());
+            let mut method_ids: Vec<usize> = Vec::new();
+            for (method_name, receiver_kind, param_tys, ret) in methods {
+                let mut params: Vec<ParamDef> = vec![ParamDef {
+                    name: "self".to_string(),
+                    ty: match receiver_kind {
+                        ParamKind::SelfValue => param0,
+                        ParamKind::SelfRef => ref_self,
+                        ParamKind::SelfMutRef => ref_mut_self,
+                        ParamKind::Normal => param0,
+                    },
+                    kind: *receiver_kind,
+                    span: dummy_span,
+                }];
+                for (index, ty) in param_tys.iter().enumerate() {
+                    params.push(ParamDef {
+                        name: format!("arg{index}"),
+                        ty: *ty,
+                        kind: ParamKind::Normal,
+                        span: dummy_span,
+                    });
+                }
+                let fn_id = self.fns.len();
+                self.fns.push(FnDef {
+                    name: method_name.to_string(),
+                    module: self.graph.root,
+                    node: NodeId(0),
+                    sig: FnSig { params, ret: *ret },
+                    name_span: dummy_span,
+                    is_method: true,
+                    self_adt: None,
+                    has_arrow: true,
+                    sig_resolved: true,
+                    generic_params: Vec::new(),
+                    owner_generic_params: owner.clone(),
+                    impl_self_ty: Some(param0),
+                    trait_id: Some(trait_id),
+                    bounds: Vec::new(),
+                });
+                method_ids.push(fn_id);
+            }
+            self.traits.push(TraitDef {
+                name: name.to_string(),
+                module: self.graph.root,
+                node: NodeId(0),
+                name_span: dummy_span,
+                prelude: true,
+                generic_params: generic_params.clone(),
+                supertraits: Vec::new(),
+                methods: method_ids,
+                assoc_types: Vec::new(),
+                bounds: Vec::new(),
+            });
+            self.prelude_traits.insert(name.to_string(), trait_id);
+        }
+        if let (Some(eq), Some(ord)) = (ids.get("Eq").copied(), ids.get("Ord").copied()) {
+            self.traits[ord.0 as usize].supertraits = vec![eq];
         }
     }
 

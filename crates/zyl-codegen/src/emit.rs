@@ -659,8 +659,10 @@ impl<'p> Codegen<'p> {
             }
             Rvalue::Ref { place, .. } => self.gen_place_addr(state, place, span)?,
             Rvalue::Deref(place) => {
-                let addr = self.gen_place_addr(state, place, span)?;
-                let ty = self.place_ty_of(state, place);
+                // `place` holds the reference; load through it.
+                let deref_place = Place::Deref(Box::new(place.clone()));
+                let addr = self.gen_place_addr(state, &deref_place, span)?;
+                let ty = self.place_ty_of(state, &deref_place);
                 let llvm_ty = self.ty(&ty);
                 self.builder.load(llvm_ty, addr, "deref")
             }

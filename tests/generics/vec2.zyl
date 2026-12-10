@@ -1,0 +1,24 @@
+struct Vec2 { x: float, y: float }
+
+impl Add for Vec2 {
+    fn add(self, other: Vec2) -> Vec2 {
+        Vec2 { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+impl Neg for Vec2 {
+    fn neg(self) -> Vec2 {
+        Vec2 { x: 0.0 - self.x, y: 0.0 - self.y }
+    }
+}
+
+fn main() -> () {
+    let a = Vec2 { x: 1.5, y: 2.0 };
+    let b = Vec2 { x: 3.0, y: 4.5 };
+    let c = a + b;
+    print(c.x);
+    print(c.y);
+    let n = -a;
+    print(n.x);
+    print(n.y);
+}

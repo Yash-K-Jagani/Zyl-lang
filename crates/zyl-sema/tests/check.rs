@@ -379,6 +379,42 @@ impl Shape for Circle { fn area(&self) -> float { self.r } }
 }
 
 #[test]
+fn operator_traits() {
+    // Orphan rule with prelude traits: a prelude type cannot take one.
+    assert_codes(
+        "impl Add for Option<int> { fn add(self, other: Option<int>) -> Option<int> { self } }",
+        &["E3001"],
+    );
+    // `!=` is derived from `Eq`: a separate `ne` is not a trait method.
+    assert_codes(
+        "struct S { } impl Eq for S { fn eq(&self, other: &S) -> bool { true } fn ne(&self, other: &S) -> bool { false } }",
+        &["E3004"],
+    );
+    // Ordinary operator use compiles.
+    let ok = "\
+struct V { x: int }
+impl Add for V { fn add(self, other: V) -> V { V { x: self.x + other.x } } }
+fn use_it() -> int { let a = V { x: 1 }; let b = V { x: 2 }; (a + b).x }
+";
+    assert!(error_codes(ok).is_empty(), "{:?}", diagnostics(ok));
+    // Mul/Div/Rem take the same path as Add/Sub.
+    let more = "\
+struct V { x: int }
+impl Mul for V { fn mul(self, other: V) -> V { V { x: self.x * other.x } } }
+impl Div for V { fn div(self, other: V) -> V { V { x: self.x / other.x } } }
+impl Rem for V { fn rem(self, other: V) -> V { V { x: self.x % other.x } } }
+fn use_it() -> int { let a = V { x: 6 }; let b = V { x: 2 }; ((a * b) / b).x + ((a % b).x) }
+";
+    assert!(error_codes(more).is_empty(), "{:?}", diagnostics(more));
+    // No `Deref` coercion: a Deref-shaped impl does not make the inner
+    // type's methods callable on the outer value.
+    assert_codes(
+        "struct Inner { } impl Inner { fn m(&self) -> int { 1 } } struct Outer { inner: Inner } trait Deref { fn deref(&self) -> &Inner; } impl Deref for Outer { fn deref(&self) -> &Inner { &self.inner } } fn use_it(o: Outer) -> int { o.m() }",
+        &["E2019"],
+    );
+}
+
+#[test]
 fn unused_type_parameters_are_e3011() {
     assert_codes("fn f<T>() -> int { 0 }", &["E3011"]);
     assert_codes("struct S<T> { x: int }", &["E3011"]);

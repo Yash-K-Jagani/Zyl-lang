@@ -136,7 +136,40 @@
 - Sema: boxing cast compiles; boxing a reference is `E2009`.
 - MIR round-trip covers `box_dyn` casts.
 
+## Done - operator traits
+
+- The closed set is registered as prelude traits with synthetic,
+  pre-resolved signatures: arithmetic by value, `Eq::eq(&self, &Self)`,
+  `Ord::cmp` (supertrait `Eq`), `Index<Elem>`/`IndexMut<Elem>` with the
+  element as a trait parameter. Prelude trait names cannot be
+  redefined (`E1004`); `impl Add for Option<int>` is the orphan rule
+  (`E3001`, fixture `tests/generics/orphan.zyl`).
+- Sema dispatches binary/unary/index/compound-assignment operators to
+  the trait impl (or a declared bound on a type parameter); `!=` is
+  `!eq(...)` with no `ne` method. MIR lowers operators to ordinary
+  calls through the same slot resolution as method calls. Indexing a
+  trait type is a call returning `&Elem`, place = deref of the result.
+- Fixed pre-existing deref bugs found along the way: `Rvalue::Deref`
+  semantics are now uniform (the place holds the reference) across
+  MIR constructors, codegen, interp, and the text format (`*place`).
+
+## Known limits
+
+- Interp references are copies: writing through `IndexMut` to a
+  primitive element does not propagate back in the interpreter
+  (native is correct). Differential fixtures avoid that pattern.
+- Associated-type projection (`T::Item`) still pending (Task 2 note).
+
+## Tests (operator slice)
+
+- `tests/generics/vec2.zyl`, `operators.zyl`, `stack.zyl`: interp and
+  native agree byte-for-byte.
+- Sema: orphan `E3001`, separate `ne` `E3004`, no-Deref-autoderef
+  `E2019`, Mul/Div/Rem compile.
+- Manual: `IndexMut` write, `&mut dyn` mutation — native correct.
+
 ## Next
 
-Operator-trait set (Task 4), then the phase gate fixtures
-(`stack.zyl`, `vec2.zyl`, `orphan.zyl`).
+Phase 6 gate: run the plan's gate commands end-to-end (stack, shapes,
+vec2, orphan, deep cap), record results, push, and close the phase.
+Then Phase 7 (unsafe/FFI) per plan order.

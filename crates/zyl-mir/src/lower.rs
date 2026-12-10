@@ -1684,6 +1684,72 @@ impl<'g> Lowerer<'g> {
                     let local = self.lower_expr(module, builder, base_node, None);
                     Some(Place::Local(local))
                 })?;
+                // Trait indexing on ADT bases: call `Index` (or `IndexMut`
+                // when only that exists); the place is the dereference of
+                // the returned reference.
+                let base_ty = self.place_ty(builder, &base_place);
+                let base_deref = base_ty.deref_ref().clone();
+                if base_deref.adt().is_some() {
+                    let span = tree.span(node);
+                    let resolved = self
+                        .resolve_operator(&base_deref, "Index", "index")
+                        .map(|(fn_id, imp)| (fn_id, imp, "index", false))
+                        .or_else(|| {
+                            self.resolve_operator(&base_deref, "IndexMut", "index_mut")
+                                .map(|(fn_id, imp)| (fn_id, imp, "index_mut", true))
+                        });
+                    if let Some((fn_id, trait_impl, method, mutable)) = resolved {
+                        let sig = self.checker.fns[fn_id].sig.clone();
+                        let self_kind = sig
+                            .params
+                            .first()
+                            .map(|param| param.kind)
+                            .unwrap_or(zyl_sema::check::ParamKind::SelfRef);
+                        let recv_arg = if matches!(base_ty, MirTy::Ref { .. })
+                            || self_kind == zyl_sema::check::ParamKind::SelfValue
+                        {
+                            self.copy_place(builder, &base_place, base_ty.clone(), span)
+                        } else {
+                            let ty = MirTy::Ref {
+                                mutable,
+                                inner: Box::new(base_ty.clone()),
+                            };
+                            builder.assign_new(
+                                ty,
+                                Rvalue::Ref {
+                                    place: base_place.clone(),
+                                    mutable,
+                                },
+                                span,
+                            )
+                        };
+                        // Element type: trait argument of the impl.
+                        let elem_ty = trait_impl
+                            .and_then(|imp_index| {
+                                let imp = self.checker.trait_impls[imp_index].clone();
+                                let subst = self.impl_bindings(&imp, &base_deref)?;
+                                imp.trait_args
+                                    .first()
+                                    .map(|arg| self.mir_ty_template(*arg).substitute(&subst))
+                            })
+                            .unwrap_or(MirTy::Error);
+                        let ret_ty = MirTy::Ref {
+                            mutable,
+                            inner: Box::new(elem_ty),
+                        };
+                        let call = self.call_operator(
+                            builder,
+                            fn_id,
+                            trait_impl,
+                            method,
+                            recv_arg,
+                            vec![index],
+                            ret_ty,
+                            span,
+                        );
+                        return Some(Place::Deref(Box::new(Place::Local(call))));
+                    }
+                }
                 Some(Place::Index(Box::new(base_place), index))
             }
             NodeKind::Paren => {
@@ -2225,6 +2291,117 @@ fn decode_string_token(text: &str, kind: TokenKind) -> String {
 }
 
 impl<'g> Lowerer<'g> {
+    /// Resolve an operator-trait method for a concrete receiver type:
+    /// `(fn_id, trait_impl)` only when the method comes from the named
+    /// prelude trait's impl (never an inherent method).
+    fn resolve_operator(
+        &mut self,
+        recv_ty: &MirTy,
+        trait_name: &str,
+        method: &str,
+    ) -> Option<(usize, Option<usize>)> {
+        let trait_id = self.checker.prelude_traits.get(trait_name).copied()?;
+        let (fn_id, trait_impl) = self.resolve_call_method(recv_ty, method)?;
+        if self.checker.fns[fn_id].trait_id == Some(trait_id) {
+            Some((fn_id, trait_impl))
+        } else {
+            None
+        }
+    }
+
+    /// Receiver argument for an operator call: by-value is the value
+    /// itself; `&self`/`&mut self` reborrows the receiver place (or passes
+    /// an existing reference through).
+    fn operator_receiver_arg(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        recv_node: Option<NodeId>,
+        recv_local: LocalId,
+        kind: zyl_sema::check::ParamKind,
+        span: Span,
+    ) -> LocalId {
+        let mutable = kind == zyl_sema::check::ParamKind::SelfMutRef;
+        if kind == zyl_sema::check::ParamKind::Normal {
+            return recv_local;
+        }
+        if kind == zyl_sema::check::ParamKind::SelfValue {
+            return recv_local;
+        }
+        if matches!(builder.local_ty(recv_local), MirTy::Ref { .. }) {
+            return recv_local;
+        }
+        if let Some(node) = recv_node
+            && let Some(place) = self.lower_place(module, builder, node)
+        {
+            let inner = self.place_ty(builder, &place);
+            if !matches!(inner, MirTy::Ref { .. }) {
+                let ty = MirTy::Ref {
+                    mutable,
+                    inner: Box::new(inner),
+                };
+                return builder.assign_new(ty, Rvalue::Ref { place, mutable }, span);
+            }
+        }
+        recv_local
+    }
+
+    /// Argument for a `&T`/`&mut T` normal parameter (operator rhs):
+    /// reborrow the argument place when possible.
+    fn operator_ref_arg(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        mutable: bool,
+        span: Span,
+    ) -> LocalId {
+        if let Some(place) = self.lower_place(module, builder, node) {
+            let inner = self.place_ty(builder, &place);
+            if !matches!(inner, MirTy::Ref { .. }) {
+                let ty = MirTy::Ref {
+                    mutable,
+                    inner: Box::new(inner),
+                };
+                return builder.assign_new(ty, Rvalue::Ref { place, mutable }, span);
+            }
+            // Place already holds a reference: load and pass it through.
+            let local = self.lower_expr(module, builder, node, None);
+            return local;
+        }
+        self.lower_expr(module, builder, node, None)
+    }
+
+    /// Emit a direct call to an operator impl method.
+    #[allow(clippy::too_many_arguments)]
+    fn call_operator(
+        &mut self,
+        builder: &mut Builder,
+        fn_id: usize,
+        trait_impl: Option<usize>,
+        method_name: &str,
+        recv_arg: LocalId,
+        args: Vec<LocalId>,
+        result_ty: MirTy,
+        span: Span,
+    ) -> LocalId {
+        let concrete = builder.local_ty(recv_arg).deref_ref().clone();
+        let slot = self
+            .slot_for_method(fn_id, trait_impl, &concrete, method_name)
+            .unwrap_or(0);
+        let mut all_args = vec![recv_arg];
+        all_args.extend(args);
+        builder.assign_new(
+            result_ty.clone(),
+            Rvalue::Call {
+                callee: Callee::Fn(slot),
+                args: all_args,
+                ty: result_ty,
+            },
+            span,
+        )
+    }
+
     fn lower_binary(
         &mut self,
         module: ModuleId,
@@ -2330,6 +2507,117 @@ impl<'g> Lowerer<'g> {
 
         let lhs = self.lower_expr(module, builder, lhs_node, expected.clone());
         let lhs_ty = builder.local_ty(lhs);
+        // Operator traits: dispatch to the prelude trait impl when the
+        // receiver is a user (ADT) type implementing it.
+        let operator_spec: Option<(&str, &str)> = match op_token.kind {
+            TokenKind::Plus => Some(("Add", "add")),
+            TokenKind::Minus => Some(("Sub", "sub")),
+            TokenKind::Star => Some(("Mul", "mul")),
+            TokenKind::Slash => Some(("Div", "div")),
+            TokenKind::Percent => Some(("Rem", "rem")),
+            TokenKind::EqEq | TokenKind::BangEq => Some(("Eq", "eq")),
+            TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => {
+                Some(("Ord", "cmp"))
+            }
+            _ => None,
+        };
+        if let Some((trait_name, method)) = operator_spec {
+            let recv_deref = lhs_ty.deref_ref().clone();
+            if recv_deref.adt().is_some()
+                && let Some((fn_id, trait_impl)) =
+                    self.resolve_operator(&recv_deref, trait_name, method)
+            {
+                let sig = self.checker.fns[fn_id].sig.clone();
+                let self_kind = sig
+                    .params
+                    .first()
+                    .map(|param| param.kind)
+                    .unwrap_or(zyl_sema::check::ParamKind::Normal);
+                let recv_arg = self.operator_receiver_arg(
+                    module,
+                    builder,
+                    Some(lhs_node),
+                    lhs,
+                    self_kind,
+                    span,
+                );
+                let rhs_param_ty = sig.params.get(1).map(|param| self.mir_ty_clone(param.ty));
+                let rhs_arg = match rhs_param_ty {
+                    Some(MirTy::Ref { mutable, .. }) => {
+                        self.operator_ref_arg(module, builder, rhs_node, mutable, span)
+                    }
+                    Some(ty) => self.lower_expr(module, builder, rhs_node, Some(ty)),
+                    None => self.lower_expr(module, builder, rhs_node, None),
+                };
+                return match op_token.kind {
+                    TokenKind::EqEq => self.call_operator(
+                        builder,
+                        fn_id,
+                        trait_impl,
+                        method,
+                        recv_arg,
+                        vec![rhs_arg],
+                        MirTy::Bool,
+                        span,
+                    ),
+                    TokenKind::BangEq => {
+                        let eq = self.call_operator(
+                            builder,
+                            fn_id,
+                            trait_impl,
+                            method,
+                            recv_arg,
+                            vec![rhs_arg],
+                            MirTy::Bool,
+                            span,
+                        );
+                        builder.assign_new(
+                            MirTy::Bool,
+                            Rvalue::Unary {
+                                op: UnOp::Not,
+                                operand: eq,
+                                ty: MirTy::Bool,
+                            },
+                            span,
+                        )
+                    }
+                    TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => {
+                        let cmp = self.call_operator(
+                            builder,
+                            fn_id,
+                            trait_impl,
+                            method,
+                            recv_arg,
+                            vec![rhs_arg],
+                            MirTy::Int,
+                            span,
+                        );
+                        let zero = self.int_const(builder, 0, MirTy::Int, span);
+                        builder.assign_new(
+                            MirTy::Bool,
+                            Rvalue::Binary {
+                                op: binop_of(op_token.kind).unwrap_or(BinOp::Lt),
+                                lhs: cmp,
+                                rhs: zero,
+                                checked: false,
+                                ty: MirTy::Int,
+                            },
+                            span,
+                        )
+                    }
+                    _ => self.call_operator(
+                        builder,
+                        fn_id,
+                        trait_impl,
+                        method,
+                        recv_arg,
+                        vec![rhs_arg],
+                        lhs_ty.clone(),
+                        span,
+                    ),
+                };
+            }
+        }
         let rhs_expected = if op_token.kind == TokenKind::EqEq
             || op_token.kind == TokenKind::BangEq
             || matches!(
@@ -2433,6 +2721,33 @@ impl<'g> Lowerer<'g> {
         }
         let current = self.copy_place(builder, &place, target_ty.clone(), span);
         let rhs = self.lower_expr(module, builder, rhs_node, Some(target_ty.clone()));
+        // Compound assignment through an operator trait (`v += w`).
+        let compound_spec: Option<(&str, &str)> = match op_kind {
+            TokenKind::PlusEq => Some(("Add", "add")),
+            TokenKind::MinusEq => Some(("Sub", "sub")),
+            TokenKind::StarEq => Some(("Mul", "mul")),
+            TokenKind::SlashEq => Some(("Div", "div")),
+            TokenKind::PercentEq => Some(("Rem", "rem")),
+            _ => None,
+        };
+        if let Some((trait_name, method)) = compound_spec
+            && target_ty.deref_ref().adt().is_some()
+            && let Some((fn_id, trait_impl)) =
+                self.resolve_operator(&target_ty.deref_ref().clone(), trait_name, method)
+        {
+            let computed = self.call_operator(
+                builder,
+                fn_id,
+                trait_impl,
+                method,
+                current,
+                vec![rhs],
+                target_ty.clone(),
+                span,
+            );
+            builder.emit(place, Rvalue::Use(computed), span);
+            return self.unit_local(builder, span);
+        }
         let op = compound_base(op_kind).unwrap_or(BinOp::Add);
         let computed = builder.assign_new(
             target_ty.clone(),
@@ -2551,8 +2866,9 @@ impl<'g> Lowerer<'g> {
             }
             TokenKind::Star => match self.lower_place(module, builder, operand_node) {
                 Some(place) => {
-                    let inner = self.place_ty(builder, &place);
-                    self.copy_place(builder, &place, inner, span)
+                    let inner = self.place_ty(builder, &place).deref_ref().clone();
+                    let deref_place = Place::Deref(Box::new(place));
+                    self.copy_place(builder, &deref_place, inner, span)
                 }
                 None => {
                     let value = self.lower_expr(module, builder, operand_node, None);
@@ -2563,6 +2879,36 @@ impl<'g> Lowerer<'g> {
             TokenKind::Minus | TokenKind::Bang | TokenKind::Tilde => {
                 let operand = self.lower_expr(module, builder, operand_node, expected.clone());
                 let ty = builder.local_ty(operand);
+                if op_token.kind == TokenKind::Minus
+                    && ty.deref_ref().adt().is_some()
+                    && let Some((fn_id, trait_impl)) =
+                        self.resolve_operator(&ty.deref_ref().clone(), "Neg", "neg")
+                {
+                    let sig = self.checker.fns[fn_id].sig.clone();
+                    let self_kind = sig
+                        .params
+                        .first()
+                        .map(|param| param.kind)
+                        .unwrap_or(zyl_sema::check::ParamKind::Normal);
+                    let recv_arg = self.operator_receiver_arg(
+                        module,
+                        builder,
+                        Some(operand_node),
+                        operand,
+                        self_kind,
+                        span,
+                    );
+                    return self.call_operator(
+                        builder,
+                        fn_id,
+                        trait_impl,
+                        "neg",
+                        recv_arg,
+                        Vec::new(),
+                        ty.clone(),
+                        span,
+                    );
+                }
                 // `~x` on integers is `!x` bitwise; MIR spells it Not and
                 // codegen interprets by operand type.
                 let uop = if op_token.kind == TokenKind::Minus {

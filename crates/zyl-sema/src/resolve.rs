@@ -10,8 +10,8 @@ use zyl_lexer::TokenKind;
 use zyl_parser::{NodeId, NodeKind};
 
 use crate::check::{
-    AdtDef, AdtKind, AliasDef, Checker, ConstDef, FnDef, FnSig, ItemDef, PRELUDE, PendingImpl,
-    TraitDef, TraitId,
+    AdtDef, AdtKind, AliasDef, Checker, ConstDef, FnDef, FnSig, ItemDef, PRELUDE, PRELUDE_TRAITS,
+    PendingImpl, TraitDef, TraitId,
 };
 use crate::intern::TyId;
 use crate::module::ModuleId;
@@ -99,7 +99,7 @@ impl<'g> Checker<'g> {
                 else {
                     return;
                 };
-                if PRELUDE.contains(&name.as_str()) {
+                if PRELUDE.contains(&name.as_str()) || PRELUDE_TRAITS.contains(&name.as_str()) {
                     self.diag(
                         "E1004",
                         format!("`{name}` is provided by the prelude and cannot be redefined"),
@@ -262,7 +262,7 @@ impl<'g> Checker<'g> {
         let Some((name, name_span)) = syntax::item_name(tree, source, item) else {
             return;
         };
-        if PRELUDE.contains(&name.as_str()) {
+        if PRELUDE.contains(&name.as_str()) || PRELUDE_TRAITS.contains(&name.as_str()) {
             self.diag(
                 "E1004",
                 format!("`{name}` is provided by the prelude and cannot be redefined"),
@@ -574,6 +574,13 @@ impl<'g> Checker<'g> {
                     return None;
                 }
                 None => {
+                    // Prelude trait fallback at the current module.
+                    if module == current
+                        && is_last
+                        && let Some(trait_id) = self.prelude_traits.get(name).copied()
+                    {
+                        return Some(Resolved::Trait(trait_id));
+                    }
                     // Prelude fallback at the current module.
                     if module == current
                         && let Some(adt_id) = self.prelude.get(name).copied()

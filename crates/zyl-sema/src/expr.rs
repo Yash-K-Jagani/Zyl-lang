@@ -1450,6 +1450,43 @@ impl<'g> Checker<'g> {
                 self.error_ty()
             }
             Ty::Error => self.error_ty(),
+            Ty::Adt(..) => {
+                // Trait indexing: `Index` for reads, `IndexMut` for writes.
+                let trait_name = if self.index_write_context {
+                    "IndexMut"
+                } else {
+                    "Index"
+                };
+                match self.trait_impl_args(trait_name, unwrapped) {
+                    Some(args) => match args.first().copied() {
+                        Some(elem) => elem,
+                        None => self.error_ty(),
+                    },
+                    None => {
+                        if self.index_write_context
+                            && self.trait_impl_args("Index", unwrapped).is_some()
+                        {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "E2008",
+                                    format!(
+                                        "cannot assign through `{}`: it implements `Index` but not `IndexMut`",
+                                        self.ty_name(unwrapped)
+                                    ),
+                                    tree.span(node),
+                                )
+                                .with_primary_label("immutable index")
+                                .with_help("implement `IndexMut` to assign through indexing"),
+                            );
+                            self.error_ty()
+                        } else {
+                            let name = self.ty_name(base_ty);
+                            self.diag("E2021", format!("cannot index `{name}`"), tree.span(*base));
+                            self.error_ty()
+                        }
+                    }
+                }
+            }
             _ => {
                 let name = self.ty_name(base_ty);
                 self.diag("E2021", format!("cannot index `{name}`"), tree.span(*base));
@@ -1830,6 +1867,43 @@ impl<'g> Checker<'g> {
             let rhs_ty = self.infer_expr(module, rhs, env, Some(lhs_ty));
             (lhs_ty, rhs_ty)
         };
+        // Operator traits (closed set): `a + b` is `Add::add(a, b)` when
+        // the left type implements the prelude trait. `<` etc. go through
+        // `Ord::cmp`; `!=` is the negation of `Eq::eq`.
+        let operator: Option<(&str, &str, bool)> = match op_kind {
+            TokenKind::Plus => Some(("Add", "add", false)),
+            TokenKind::Minus => Some(("Sub", "sub", false)),
+            TokenKind::Star => Some(("Mul", "mul", false)),
+            TokenKind::Slash => Some(("Div", "div", false)),
+            TokenKind::Percent => Some(("Rem", "rem", false)),
+            TokenKind::EqEq | TokenKind::BangEq => Some(("Eq", "eq", true)),
+            TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => {
+                Some(("Ord", "cmp", true))
+            }
+            _ => None,
+        };
+        if let Some((trait_name, method, returns_bool)) = operator
+            && self.operator_impl_fn(lhs_ty, trait_name, method).is_some()
+        {
+            if !self.types_equal(lhs_ty, rhs_ty) && !self.is_error_ty(rhs_ty) {
+                let lhs_span = first_token_span(self, module, lhs);
+                let line_col = self.graph.source_map.line_col(lhs_span);
+                self.binary_mismatch(
+                    &op_text,
+                    lhs_ty,
+                    rhs_ty,
+                    op_span,
+                    lhs_span,
+                    &self.node_trimmed(module, lhs),
+                    line_col,
+                );
+            }
+            return if returns_bool {
+                self.bool_ty_id()
+            } else {
+                lhs_ty
+            };
+        }
         let bool_ty = self.bool_ty_id();
         match op_kind {
             TokenKind::AmpAmp | TokenKind::PipePipe => {
@@ -1986,7 +2060,10 @@ impl<'g> Checker<'g> {
     ) -> TyId {
         let tree = self.tree_of(module);
         let source = self.source_of(module);
+        let saved_index_write = self.index_write_context;
+        self.index_write_context = tree.kind(lhs) == NodeKind::Index;
         let lhs_ty = self.infer_expr(module, lhs, env, None);
+        self.index_write_context = saved_index_write;
         // RHS literals take the target's type (R3 range-checking applies).
         let rhs_ty = self.infer_expr(module, rhs, env, Some(lhs_ty));
         // Mutability for plain path targets (R6/R7 companions): fields and
@@ -2021,7 +2098,23 @@ impl<'g> Checker<'g> {
             }
         } else {
             let base_op = op_kind.symbol().unwrap_or("=").trim_end_matches('=');
-            if !self.is_error_ty(lhs_ty) && !self.is_error_ty(rhs_ty) {
+            // Compound assignment through an operator trait (`v += w`).
+            let compound_trait = match base_op {
+                "+" => Some(("Add", "add")),
+                "-" => Some(("Sub", "sub")),
+                "*" => Some(("Mul", "mul")),
+                "/" => Some(("Div", "div")),
+                "%" => Some(("Rem", "rem")),
+                _ => None,
+            };
+            if let Some((trait_name, method)) = compound_trait
+                && !self.is_error_ty(lhs_ty)
+                && self.operator_impl_fn(lhs_ty, trait_name, method).is_some()
+            {
+                if !self.types_equal(lhs_ty, rhs_ty) && !self.is_error_ty(rhs_ty) {
+                    self.expect_ty(tree.span(rhs), rhs_ty, lhs_ty);
+                }
+            } else if !self.is_error_ty(lhs_ty) && !self.is_error_ty(rhs_ty) {
                 self.check_binary_operands(
                     module,
                     _node,
@@ -2134,7 +2227,9 @@ impl<'g> Checker<'g> {
                 if self.is_error_ty(ty) {
                     return ty;
                 }
-                if self.interner.get(ty).is_numeric() {
+                if self.interner.get(ty).is_numeric()
+                    || self.operator_impl_fn(ty, "Neg", "neg").is_some()
+                {
                     ty
                 } else {
                     self.unary_error(op_token, ty, "-");

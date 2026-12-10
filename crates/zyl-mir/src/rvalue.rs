@@ -275,7 +275,7 @@ impl fmt::Display for Rvalue {
                     write!(f, "&{place}")
                 }
             }
-            Rvalue::Deref(place) => write!(f, "{place}"),
+            Rvalue::Deref(place) => write!(f, "*{place}"),
             Rvalue::Field { place, index } => write!(f, "{place}.{index}"),
             Rvalue::Index { place, index } => write!(f, "{place}[_{}]", index.0),
             Rvalue::Len(place) => write!(f, "len {place}"),

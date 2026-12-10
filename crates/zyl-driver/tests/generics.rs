@@ -17,6 +17,9 @@ fn generics_agree_across_engines() {
     assert_agrees("shapes");
     assert_agrees("dynmut");
     assert_agrees("boxdyn");
+    assert_agrees("vec2");
+    assert_agrees("operators");
+    assert_agrees("stack");
 }
 
 fn assert_agrees(name: &str) {

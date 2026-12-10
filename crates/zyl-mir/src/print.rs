@@ -1013,7 +1013,7 @@ impl Parser {
                 place: *base,
                 index,
             },
-            Place::Deref(_) => Rvalue::Deref(place.clone()),
+            Place::Deref(inner) => Rvalue::Deref(*inner),
         })
     }
 
