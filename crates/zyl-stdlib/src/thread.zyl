@@ -9,10 +9,16 @@ pub struct JoinHandle<R> {
     data: *mut R,
 }
 
-/// A nursery: owns every thread it spawns. Leaving the nursery
-/// scope requires `join_all` or `cancel` (both join); handles are
-/// never detached.
+/// A nursery: owns every thread it spawns. Dropping the nursery
+/// without an explicit join joins all children (Drop calls
+/// `join_all`); handles are never detached.
 pub struct Nursery<R> {
     handles: Vec<JoinHandle<R>>,
     cancelled: *mut u8,
+}
+
+impl<R> Drop for Nursery<R> {
+    fn drop(&mut self) -> () {
+        self.join_all();
+    }
 }

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Package a release archive for the current version (Linux).
+# Unsigned: signing requires a maintainer certificate (recorded
+# exception for 1.0 — SHA256SUMS integrity only).
+set -euo pipefail
+
+version="$(cargo metadata --no-deps --format-version 1 \
+  | python3 -c 'import json,sys; pkgs=json.load(sys.stdin)["packages"]; print(next(p["version"] for p in pkgs if p["name"]=="zyl-driver"))')"
+target="$(rustc -vV | sed -n 's/^host: //p')"
+dist="target/release-dist-$target"
+rm -rf "$dist"
+mkdir -p "$dist/bin" "$dist/lib" "$dist/share/doc/zyl"
+
+cargo build -q --release -p zyl-driver -p zyl-runtime
+install -m755 target/release/zyl "$dist/bin/zyl"
+install -m644 target/release/libzyl_runtime.a "$dist/lib/"
+# The zyl binary links LLVM-C dynamically; bundle the shared library
+# the build copied next to the artifacts.
+install -m755 target/release/libLLVM-C.so* "$dist/bin/" 2>/dev/null || true
+install -m644 docs/book.md docs/DIAGNOSTICS.md docs/GRAMMAR.md "$dist/share/doc/zyl/"
+
+archive="zyl-$version-$target.tar.gz"
+tar -czf "$archive" -C "$dist" .
+sha256sum "$archive" > SHA256SUMS
+cat SHA256SUMS

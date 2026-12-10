@@ -4,8 +4,15 @@
 // below are the Zyl surface, and MIR lowers each method to the
 // runtime primitives in `zyl-runtime`. Guards carry the borrow:
 // `get`/`get_mut` borrow from the guard, and `unlock(self)`
-// consumes it, so use-after-unlock does not type-check. (There is
-// no user `Drop` trait yet, so unlocking is explicit consumption.)
+// consumes it, so use-after-unlock does not type-check. Dropping
+// a guard at scope exit releases it (via the intrinsic `release`,
+// guarded by the `active` flag so an explicit unlock is safe).
+
+extern "C" {
+    fn zyl_mutex_destroy(handle: owned *mut u8) -> ();
+    fn zyl_rwlock_destroy(handle: owned *mut u8) -> ();
+    fn zyl_channel_release(handle: owned *mut u8) -> ();
+}
 
 /// A mutual-exclusion lock guarding a `T`.
 pub struct Mutex<T> {
@@ -13,10 +20,24 @@ pub struct Mutex<T> {
     data: *mut T,
 }
 
-/// The locked state of a `Mutex`; unlock by consuming it.
+impl<T> Drop for Mutex<T> {
+    fn drop(&mut self) -> () {
+        unsafe { zyl_mutex_destroy(self.raw); }
+    }
+}
+
+/// The locked state of a `Mutex`; unlock by consuming it or by
+/// letting it drop at scope exit.
 pub struct MutexGuard<T> {
     raw: *mut u8,
     data: *mut T,
+    active: bool,
+}
+
+impl<T> Drop for MutexGuard<T> {
+    fn drop(&mut self) -> () {
+        self.release();
+    }
 }
 
 /// A readers-writer lock guarding a `T`.
@@ -25,16 +46,36 @@ pub struct RwLock<T> {
     data: *mut T,
 }
 
+impl<T> Drop for RwLock<T> {
+    fn drop(&mut self) -> () {
+        unsafe { zyl_rwlock_destroy(self.raw); }
+    }
+}
+
 /// A shared (read) lock guard.
 pub struct RwReadGuard<T> {
     raw: *mut u8,
     data: *mut T,
+    active: bool,
+}
+
+impl<T> Drop for RwReadGuard<T> {
+    fn drop(&mut self) -> () {
+        self.release();
+    }
 }
 
 /// An exclusive (write) lock guard.
 pub struct RwWriteGuard<T> {
     raw: *mut u8,
     data: *mut T,
+    active: bool,
+}
+
+impl<T> Drop for RwWriteGuard<T> {
+    fn drop(&mut self) -> () {
+        self.release();
+    }
 }
 
 /// Memory ordering for atomics, made explicit at every operation.
@@ -65,10 +106,22 @@ pub struct Sender<T> {
     data: *mut T,
 }
 
+impl<T> Drop for Sender<T> {
+    fn drop(&mut self) -> () {
+        unsafe { zyl_channel_release(self.raw); }
+    }
+}
+
 /// The receiving end of a bounded channel.
 pub struct Receiver<T> {
     raw: *mut u8,
     data: *mut T,
+}
+
+impl<T> Drop for Receiver<T> {
+    fn drop(&mut self) -> () {
+        unsafe { zyl_channel_release(self.raw); }
+    }
 }
 
 /// Create a bounded channel with the given capacity (minimum 1).

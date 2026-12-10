@@ -1459,6 +1459,34 @@ pub extern "C" fn zyl_atomic_fetch_add_i64(ptr: *mut c_void, value: i64, orderin
     }
 }
 
+/// One atomic compare-exchange attempt on an i64 slot: writes
+/// `new` iff current == `expected`; returns the previous value
+/// (success iff the returned value equals `expected`).
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_atomic_cas_i64(
+    ptr: *mut c_void,
+    expected: i64,
+    new: i64,
+    ordering: u8,
+) -> i64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: ptr is an i64 allocation (generated code).
+    unsafe {
+        match (*(ptr as *const std::sync::atomic::AtomicI64)).compare_exchange_weak(
+            expected,
+            new,
+            ordering_from(ordering),
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => expected,
+            Err(actual) => actual,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

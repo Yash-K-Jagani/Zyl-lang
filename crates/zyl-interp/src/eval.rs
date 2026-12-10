@@ -69,6 +69,9 @@ struct ChanState {
     queue: VecDeque<Value>,
     capacity: usize,
     closed: bool,
+    /// Number of live endpoint handles (sender + receiver). Mirrors
+    /// the runtime's atomic refcount so `Drop` releases stay paired.
+    refs: i64,
 }
 
 struct RcState {
@@ -1083,20 +1086,32 @@ impl<'p> Interpreter<'p> {
                 };
                 self.struct_named(
                     guard_name,
-                    vec![Value::Int(id as i128 as u128), Value::Ref(data)],
+                    vec![
+                        Value::Int(id as i128 as u128),
+                        Value::Ref(data),
+                        Value::Bool(true),
+                    ],
                 )
             }
             Rvalue::GuardData { place } => self.place_field(func, locals, place, 1, span)?,
             Rvalue::GuardUnlock { place, write } => {
                 let id = Self::handle_id_of(self.place_field(func, locals, place, 0, span)?);
-                if let Some(state) = self.mutexes.get_mut(&id) {
-                    if *write {
-                        state.writer = false;
-                    } else if state.readers > 0 {
-                        state.readers -= 1;
-                    } else {
-                        state.writer = false;
+                let active = matches!(
+                    self.place_field(func, locals, place, 2, span)?,
+                    Value::Bool(true)
+                );
+                if active {
+                    if let Some(state) = self.mutexes.get_mut(&id) {
+                        if *write {
+                            state.writer = false;
+                        } else if state.readers > 0 {
+                            state.readers -= 1;
+                        } else {
+                            state.writer = false;
+                        }
                     }
+                    let active_place = Place::Field(Box::new(place.clone()), 2);
+                    self.set_place(func, locals, &active_place, Value::Bool(false), span)?;
                 }
                 Value::Unit
             }
@@ -1139,6 +1154,30 @@ impl<'p> Interpreter<'p> {
                     other => other.clone(),
                 }
             }
+            Rvalue::AtomicCompareExchange {
+                place,
+                expected,
+                value,
+                ..
+            } => {
+                let raw = self.place_field(func, locals, place, 0, span)?;
+                let expected_v = locals[expected.0 as usize].clone();
+                let new_v = locals[value.0 as usize].clone();
+                match &raw {
+                    Value::Ref(cell) => {
+                        let old = cell.borrow().clone();
+                        let swapped = key_eq(&old, &expected_v);
+                        if swapped {
+                            *cell.borrow_mut() = new_v;
+                        }
+                        Value::Tuple(Rc::new(RefCell::new(vec![old, Value::Bool(swapped)])))
+                    }
+                    other => Value::Tuple(Rc::new(RefCell::new(vec![
+                        other.clone(),
+                        Value::Bool(false),
+                    ]))),
+                }
+            }
             Rvalue::ChanNew { capacity, .. } => {
                 let id = self.fresh_id();
                 let cap = match &locals[capacity.0 as usize] {
@@ -1151,6 +1190,7 @@ impl<'p> Interpreter<'p> {
                         queue: VecDeque::new(),
                         capacity: cap,
                         closed: false,
+                        refs: 2,
                     },
                 );
                 let sender = self.struct_named("Sender", vec![Value::Int(id as i128 as u128)]);
@@ -1330,6 +1370,7 @@ impl<'p> Interpreter<'p> {
                     fields: Rc::new(RefCell::new(vec![
                         Value::Int(id as i128 as u128),
                         Value::Ref(data),
+                        Value::Bool(true),
                     ])),
                 }
             }
@@ -1348,21 +1389,30 @@ impl<'p> Interpreter<'p> {
                     fields: Rc::new(RefCell::new(vec![
                         Value::Int(id as i128 as u128),
                         Value::Ref(data),
+                        Value::Bool(true),
                     ])),
                 }
             }
             Rvalue::RcData { place } => self.place_field(func, locals, place, 1, span)?,
             Rvalue::RcRelease { place } => {
                 let id = Self::handle_id_of(self.place_field(func, locals, place, 0, span)?);
-                let exhausted = match self.rcs.get_mut(&id) {
-                    Some(state) => {
-                        state.count -= 1;
-                        state.count <= 0
+                let active = matches!(
+                    self.place_field(func, locals, place, 2, span)?,
+                    Value::Bool(true)
+                );
+                if active {
+                    let exhausted = match self.rcs.get_mut(&id) {
+                        Some(state) => {
+                            state.count -= 1;
+                            state.count <= 0
+                        }
+                        None => false,
+                    };
+                    if exhausted {
+                        self.rcs.remove(&id);
                     }
-                    None => false,
-                };
-                if exhausted {
-                    self.rcs.remove(&id);
+                    let active_place = Place::Field(Box::new(place.clone()), 2);
+                    self.set_place(func, locals, &active_place, Value::Bool(false), span)?;
                 }
                 Value::Unit
             }
@@ -1614,10 +1664,39 @@ impl<'p> Interpreter<'p> {
         match callee {
             Callee::Fn(index) => {
                 if self.program.functions[*index].is_extern {
+                    // Lifecycle twins for the sync runtime: the
+                    // interpreter's side tables *are* the resources,
+                    // so destroy/release just drops the entry.
+                    let symbol = self.program.functions[*index].symbol.clone();
+                    match symbol.as_str() {
+                        "zyl_mutex_destroy" | "zyl_rwlock_destroy" => {
+                            if let Some(handle) = args.first() {
+                                self.mutexes.remove(&Self::handle_id_of(handle.clone()));
+                            }
+                            return Ok(Value::Unit);
+                        }
+                        "zyl_channel_release" => {
+                            if let Some(handle) = args.first() {
+                                let id = Self::handle_id_of(handle.clone());
+                                let exhausted = match self.channels.get_mut(&id) {
+                                    Some(state) => {
+                                        state.refs -= 1;
+                                        state.refs <= 0
+                                    }
+                                    None => false,
+                                };
+                                if exhausted {
+                                    self.channels.remove(&id);
+                                }
+                            }
+                            return Ok(Value::Unit);
+                        }
+                        _ => {}
+                    }
                     return Err(Panic {
                         message: format!(
                             "external function `{}` is not available in the interpreter",
-                            self.program.functions[*index].symbol
+                            symbol
                         ),
                         span,
                     });

@@ -350,6 +350,7 @@ Borrow rules:
 3. Any number of shared borrows (`&T`); at most one mutable borrow (`&mut T`); shared and mutable exclude each other.
 4. Borrows end at last use (non-lexical), not at scope end.
 5. `Drop` runs at scope exit, reverse declaration order, after borrows end.
+6. A user type joins the drop path by implementing the prelude `Drop` trait (`fn drop(&mut self) -> ()`). Types without an impl are dropped trivially; `Drop` types cannot be `Copy` or arena-allocated (R8, `E4009`).
 
 ### Lifetime policy (the research bet)
 

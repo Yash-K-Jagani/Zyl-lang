@@ -377,6 +377,13 @@ pub enum Rvalue {
         value: LocalId,
         ordering: LocalId,
     },
+    /// `compare_exchange(&mut self, expected, new, ordering) -> (old, swapped)`.
+    AtomicCompareExchange {
+        place: Place,
+        expected: LocalId,
+        value: LocalId,
+        ordering: LocalId,
+    },
     /// `std::sync::channel(cap)`: `(Sender<T>, Receiver<T>)` pair.
     ChanNew {
         elem: MirTy,
@@ -675,6 +682,16 @@ impl fmt::Display for Rvalue {
                 f,
                 "atomic_fetch_add({place}, _{}, _{})",
                 value.0, ordering.0
+            ),
+            Rvalue::AtomicCompareExchange {
+                place,
+                expected,
+                value,
+                ordering,
+            } => write!(
+                f,
+                "atomic_cas({place}, _{}, _{}, _{})",
+                expected.0, value.0, ordering.0
             ),
             Rvalue::ChanNew { elem, capacity } => {
                 write!(f, "chan_new({elem}, _{})", capacity.0)

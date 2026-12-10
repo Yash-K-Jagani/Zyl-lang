@@ -21,8 +21,8 @@ pub const PRELUDE: [&str; 6] = ["Option", "Result", "Vec", "Map", "Range", "Box"
 
 /// Prelude trait names (the closed operator-trait set). Like `PRELUDE`,
 /// these cannot be redefined by user code (`E1004`).
-pub const PRELUDE_TRAITS: [&str; 11] = [
-    "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Eq", "Ord", "Index", "IndexMut", "Error",
+pub const PRELUDE_TRAITS: [&str; 12] = [
+    "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Eq", "Ord", "Index", "IndexMut", "Error", "Drop",
 ];
 
 pub use crate::ty::TraitId;
@@ -1063,6 +1063,7 @@ impl<'g> Checker<'g> {
         let ref_nursery = ref_of(&mut self.interner, nursery_ty, false);
         let ref_mut_nursery = ref_of(&mut self.interner, nursery_ty, true);
         let ref_rc = ref_of(&mut self.interner, rc_ty, false);
+        let ref_mut_rc = ref_of(&mut self.interner, rc_ty, true);
         let method = |checker: &mut Checker,
                       adt: AdtId,
                       name: &str,
@@ -1156,6 +1157,15 @@ impl<'g> Checker<'g> {
         );
         method(
             self,
+            guard_id,
+            "release",
+            vec![param("self", ref_mut_guard, ParamKind::SelfMutRef)],
+            unit,
+            true,
+            unowned.clone(),
+        );
+        method(
+            self,
             rwlock_id,
             "new",
             vec![param("value", t, ParamKind::Normal)],
@@ -1216,6 +1226,15 @@ impl<'g> Checker<'g> {
                 true,
                 unowned.clone(),
             );
+            method(
+                self,
+                guard_id,
+                "release",
+                vec![param("self", ref_mut_guard_loop, ParamKind::SelfMutRef)],
+                unit,
+                true,
+                unowned.clone(),
+            );
         }
         // Atomics (no type parameters on the ADTs).
         let none: Vec<String> = Vec::new();
@@ -1266,6 +1285,21 @@ impl<'g> Checker<'g> {
             true,
             none.clone(),
         );
+        let int_bool_pair = self.interner.intern(Ty::Tuple(vec![int_ty, bool_ty]));
+        method(
+            self,
+            atomic_int_id,
+            "compare_exchange",
+            vec![
+                param("self", ref_mut_atomic_int, ParamKind::SelfMutRef),
+                param("expected", int_ty, ParamKind::Normal),
+                param("new", int_ty, ParamKind::Normal),
+                param("ordering", ordering_ty, ParamKind::Normal),
+            ],
+            int_bool_pair,
+            true,
+            none.clone(),
+        );
         method(
             self,
             atomic_bool_id,
@@ -1297,6 +1331,21 @@ impl<'g> Checker<'g> {
                 param("ordering", ordering_ty, ParamKind::Normal),
             ],
             unit,
+            true,
+            none.clone(),
+        );
+        let bool_bool_pair = self.interner.intern(Ty::Tuple(vec![bool_ty, bool_ty]));
+        method(
+            self,
+            atomic_bool_id,
+            "compare_exchange",
+            vec![
+                param("self", ref_mut_atomic_bool, ParamKind::SelfMutRef),
+                param("expected", bool_ty, ParamKind::Normal),
+                param("new", bool_ty, ParamKind::Normal),
+                param("ordering", ordering_ty, ParamKind::Normal),
+            ],
+            bool_bool_pair,
             true,
             none.clone(),
         );
@@ -1505,6 +1554,15 @@ impl<'g> Checker<'g> {
             true,
             unowned.clone(),
         );
+        method(
+            self,
+            rc_id,
+            "release_ref",
+            vec![param("self", ref_mut_rc, ParamKind::SelfMutRef)],
+            unit,
+            true,
+            unowned.clone(),
+        );
     }
     /// synthetic (source-less, pre-resolved) method signatures.
     fn register_prelude_traits(&mut self) {
@@ -1512,6 +1570,7 @@ impl<'g> Checker<'g> {
         let param0 = self.interner.intern(Ty::Param(0));
         let param1 = self.interner.intern(Ty::Param(1));
         let bool_ty = self.interner.intern(Ty::Bool);
+        let unit_ty = self.unit_ty();
         let int_ty = self.interner.intern(Ty::Int);
         let ref_self = self.interner.intern(Ty::Ref {
             mutable: false,
@@ -1596,6 +1655,11 @@ impl<'g> Checker<'g> {
                     vec![],
                     self.interner.prim(Ty::String),
                 )],
+            ),
+            (
+                "Drop",
+                Vec::new(),
+                vec![("drop", ParamKind::SelfMutRef, vec![], unit_ty)],
             ),
         ];
         let mut ids: HashMap<&str, TraitId> = HashMap::new();
@@ -3000,6 +3064,15 @@ impl<'g> Checker<'g> {
                 Ty::Adt(id, args) => {
                     let def = &checker.adts[id.0 as usize];
                     if def.prelude && matches!(def.name.as_str(), "Vec" | "Map" | "Box") {
+                        return true;
+                    }
+                    // User `Drop` impls make the type a drop type.
+                    if let Some(drop_trait) = checker.prelude_traits.get("Drop").copied()
+                        && checker.trait_impls.iter().any(|imp| {
+                            imp.trait_id == drop_trait
+                                && matches!(checker.interner.get(imp.self_ty), Ty::Adt(impl_id, _) if *impl_id == *id)
+                        })
+                    {
                         return true;
                     }
                     def.fields

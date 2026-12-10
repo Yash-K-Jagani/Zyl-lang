@@ -663,6 +663,19 @@ fn package_flow_new_add_lock_audit_and_drift() {
     assert_eq!(output.status.code(), Some(0));
     let lock = std::fs::read_to_string(demo.join("zyl.lock")).unwrap();
     assert!(!lock.contains("text"), "{lock}");
+
+    // Dependency sources wire into builds: crate::<dep>::item resolves.
+    let output = run_in_demo(&["add", "text@1.2"]);
+    assert_eq!(output.status.code(), Some(0));
+    std::fs::write(
+        demo.join("src").join("main.zyl"),
+        "fn main() -> () { print(crate::text::shout() + 41); }\n",
+    )
+    .unwrap();
+    let output = run_in_demo(&["run", "--engine=interp", "src/main.zyl"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert_eq!(stdout, "42");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -687,6 +700,29 @@ fn rc_capture_across_threads_is_e4011() {
         stdout.contains("cannot be sent between threads"),
         "{stdout}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn why_type_reports_annotation_and_inference() {
+    let dir = tempdir();
+    let source = "fn main() -> () {\n    let mut v: Vec<int> = Vec::new();\n    v.push(1);\n    let w = 2;\n    print(w + v.len());\n}\n";
+    std::fs::write(dir.join("p.zyl"), source).unwrap();
+    let run = |offset: usize| {
+        let output = zyl()
+            .current_dir(&dir)
+            .args(["query", "why-type", &format!("p.zyl:{offset}"), "--json"])
+            .output()
+            .expect("run why-type");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let push_at = source.find("v.push").unwrap();
+    let out = run(push_at);
+    assert!(out.contains("Vec<int>"), "{out}");
+    assert!(out.contains("declared as `Vec<int>`"), "{out}");
+    let w_at = source.rfind("print(w").unwrap();
+    let out = run(w_at);
+    assert!(out.contains("inferred"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

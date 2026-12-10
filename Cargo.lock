@@ -148,6 +148,7 @@ version = "1.0.0"
 dependencies = [
  "zyl-common",
  "zyl-lexer",
+ "zyl-manifest",
  "zyl-parser",
  "zyl-verify",
 ]

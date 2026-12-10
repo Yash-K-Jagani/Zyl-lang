@@ -248,6 +248,38 @@ impl ModuleGraph {
     }
 }
 
+/// Resolve a dependency's source directory: vendored copy first,
+/// then path dependencies (relative to the manifest that declares
+/// them), then the local registry (`$ZYL_REGISTRY` or
+/// `<project>/.zyl/registry`).
+fn resolve_dep_dir(
+    project_dir: &Path,
+    manifest_dir: &Path,
+    name: &str,
+    dependency: &zyl_manifest::Dependency,
+) -> Option<PathBuf> {
+    let vendored = project_dir.join("vendor").join(name);
+    if vendored.is_dir() {
+        return Some(vendored);
+    }
+    match dependency {
+        zyl_manifest::Dependency::Path(relative) => {
+            let dir = manifest_dir.join(relative);
+            dir.is_dir().then_some(dir)
+        }
+        zyl_manifest::Dependency::Registry(version) => {
+            let bases: Vec<PathBuf> = match std::env::var_os("ZYL_REGISTRY") {
+                Some(value) if !value.is_empty() => vec![PathBuf::from(value)],
+                _ => vec![project_dir.join(".zyl").join("registry")],
+            };
+            bases
+                .iter()
+                .map(|base| base.join(name).join(version))
+                .find(|dir| dir.is_dir())
+        }
+    }
+}
+
 /// Load the crate whose root is `root` (a directory, or a `.zyl` file).
 /// Returns the graph and the load diagnostics; semantic checking is a
 /// separate pass (`crate::check`).
@@ -296,6 +328,7 @@ pub fn load(root: &Path) -> (ModuleGraph, Vec<Diagnostic>) {
         by_canonical: HashMap::new(),
     };
     let root_id = loader.load_file_module(&root_file, Vec::new(), None);
+    loader.load_dependencies(&root_file);
     if is_crate_layout(&root_file) {
         loader.scan_unreachable(&root_file);
     }
@@ -363,6 +396,83 @@ struct Loader {
 }
 
 impl Loader {
+    /// Load manifest dependencies (path, vendored, or local-registry
+    /// packages) as top-level modules named by dependency name, so
+    /// `crate::<dep>::item` resolves like any submodule. Transitive
+    /// dependencies flatten to the top level (cycle-guarded).
+    fn load_dependencies(&mut self, root_file: &Path) {
+        // Project dir: first ancestor (within 3 levels) holding zyl.toml.
+        let mut project_dir: Option<PathBuf> = None;
+        let mut current = root_file.parent().map(Path::to_path_buf);
+        for _ in 0..3 {
+            let Some(dir) = current else { break };
+            if dir.join("zyl.toml").is_file() {
+                project_dir = Some(dir);
+                break;
+            }
+            current = dir.parent().map(Path::to_path_buf);
+        }
+        let Some(project_dir) = project_dir else {
+            return;
+        };
+        let mut loaded: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        self.load_dep_manifest(&project_dir, &project_dir, &mut loaded);
+    }
+
+    fn load_dep_manifest(
+        &mut self,
+        project_dir: &Path,
+        manifest_dir: &Path,
+        loaded: &mut std::collections::HashSet<PathBuf>,
+    ) {
+        let Ok(text) = std::fs::read_to_string(manifest_dir.join("zyl.toml")) else {
+            return;
+        };
+        let Ok(manifest) = zyl_manifest::Manifest::parse(&text) else {
+            return;
+        };
+        for (name, dependency) in &manifest.dependencies {
+            let source_dir = resolve_dep_dir(project_dir, manifest_dir, name, dependency);
+            let Some(source_dir) = source_dir else {
+                let file_id = self.source_map.add(manifest_dir.display().to_string(), "");
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E7004",
+                        format!("dependency `{name}` has no sources (run `zyl add` or `zyl vendor`)"),
+                        Span::empty(file_id, 0),
+                    )
+                    .with_help("path dependencies need their directory; registry dependencies need the local registry or a vendored copy"),
+                );
+                continue;
+            };
+            let canonical =
+                std::fs::canonicalize(&source_dir).unwrap_or_else(|_| source_dir.clone());
+            if !loaded.insert(canonical) {
+                continue;
+            }
+            let root_candidate = ["src/lib.zyl", "src/main.zyl", "lib.zyl", "main.zyl"]
+                .iter()
+                .map(|rel| source_dir.join(rel))
+                .find(|candidate| candidate.is_file());
+            match root_candidate {
+                Some(candidate) => {
+                    self.load_file_module(&candidate, vec![name.clone()], None);
+                }
+                None => {
+                    let file_id = self.source_map.add(source_dir.display().to_string(), "");
+                    self.diagnostics.push(Diagnostic::error(
+                        "E7004",
+                        format!("dependency `{name}` has no src/lib.zyl or src/main.zyl"),
+                        Span::empty(file_id, 0),
+                    ));
+                    continue;
+                }
+            }
+            // Transitive dependencies of this package.
+            self.load_dep_manifest(project_dir, &source_dir, loaded);
+        }
+    }
+
     fn load_file_module(
         &mut self,
         path: &Path,

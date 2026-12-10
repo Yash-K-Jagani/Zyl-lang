@@ -9,6 +9,12 @@ fn main() -> () {
     let a = std::sync::AtomicInt::new(10);
     print(a.fetch_add(5, std::sync::Ordering::SeqCst));
     print(a.load(std::sync::Ordering::SeqCst));
+    let (old_v, swapped) = a.compare_exchange(15, 20, std::sync::Ordering::SeqCst);
+    print(old_v);
+    print(swapped);
+    let (_, swapped2) = a.compare_exchange(15, 99, std::sync::Ordering::SeqCst);
+    print(swapped2);
+    print(a.load(std::sync::Ordering::SeqCst));
     let b = std::sync::AtomicBool::new(false);
     b.store(true, std::sync::Ordering::Relaxed);
     print(b.load(std::sync::Ordering::Relaxed));
@@ -53,4 +59,11 @@ fn main() -> () {
     }
     let doubled = n2.join_all();
     print(doubled[0]);
+    {
+        let g2 = m.lock();
+        print(*g2.get());
+    }
+    let g3 = m.lock();
+    print(*g3.get());
+    g3.unlock();
 }

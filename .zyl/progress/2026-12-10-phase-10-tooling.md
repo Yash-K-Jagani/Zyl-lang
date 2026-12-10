@@ -83,8 +83,9 @@
   **edit->diag p50 9173ms, p95 9841ms** on the 8,000-function /
   56k-line synthetic workspace, debug build, whole-program
   recheck (was ~86s before the quadratic fix). The 50ms/150ms
-  incremental budget needs an incremental index — deferred
-  (recorded exception, as is `query why-type`).
+  incremental budget needs an incremental index — still the open
+  exception. (`query why-type` is implemented; see the post-1.0
+  exceptions note.)
 
 ## Done — quadratic checker hotspots fixed
 

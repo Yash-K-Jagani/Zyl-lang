@@ -105,6 +105,7 @@ struct RuntimeFns {
     atomic_load: (Function, Type),
     atomic_store: (Function, Type),
     atomic_fetch_add: (Function, Type),
+    atomic_cas: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -287,6 +288,7 @@ impl<'p> Codegen<'p> {
                 atomic_load: declare("zyl_atomic_load_i64", i64t, &[ptr, i8t])?,
                 atomic_store: declare("zyl_atomic_store_i64", void, &[ptr, i64t, i8t])?,
                 atomic_fetch_add: declare("zyl_atomic_fetch_add_i64", i64t, &[ptr, i64t, i8t])?,
+                atomic_cas: declare("zyl_atomic_cas_i64", i64t, &[ptr, i64t, i64t, i8t])?,
             }
         };
         Ok(Self {
@@ -834,6 +836,23 @@ impl<'p> Codegen<'p> {
         self.set_builder(state, ok_block);
     }
 
+    /// Address of the struct value at `place`, loading through one
+    /// reference level when the place type is a reference (method
+    /// receivers like `&mut self` are stored as pointers).
+    fn deref_place_addr(
+        &mut self,
+        state: &mut FnState,
+        place: &Place,
+        span: Span,
+    ) -> Result<Value, String> {
+        let addr = self.gen_place_addr(state, place, span)?;
+        if matches!(self.place_ty_of(state, place), MirTy::Ref { .. }) {
+            Ok(self.builder.load(self.ctx.ptr_ty(), addr, "derefbase"))
+        } else {
+            Ok(addr)
+        }
+    }
+
     /// Address of struct field `index` of the aggregate at `addr`.
     fn field_addr(&mut self, ty: &MirTy, addr: Value, index: usize) -> Value {
         let agg_ty = self.ty(ty);
@@ -1338,7 +1357,7 @@ impl<'p> Codegen<'p> {
             }
             Rvalue::SyncLock { place, write } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
-                let addr = self.gen_place_addr(state, place, span)?;
+                let addr = self.deref_place_addr(state, place, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1356,11 +1375,12 @@ impl<'p> Codegen<'p> {
                 };
                 self.builder.call(lock_ty, lock_fn, &[raw], "");
                 let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
-                self.build_aggregate(state, &dest, &[raw, data], span)?
+                let true_v = self.ctx.const_int(self.ctx.int1(), 1, false);
+                self.build_aggregate(state, &dest, &[raw, data, true_v], span)?
             }
             Rvalue::GuardData { place } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
-                let addr = self.gen_place_addr(state, place, span)?;
+                let addr = self.deref_place_addr(state, place, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1369,7 +1389,7 @@ impl<'p> Codegen<'p> {
             }
             Rvalue::GuardUnlock { place, write } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
-                let addr = self.gen_place_addr(state, place, span)?;
+                let addr = self.deref_place_addr(state, place, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1384,7 +1404,20 @@ impl<'p> Codegen<'p> {
                     }
                     _ => self.runtime.mutex_unlock,
                 };
+                // `active` flag: explicit unlock(self) consumes the
+                // guard so Drop never re-runs; release() from Drop
+                // checks it here.
+                let active = self.load_field(&place_ty, addr, 2, &MirTy::Bool);
+                let do_block = self.ctx.append_block(state.llvm_fn, "guardunlock.do");
+                let exit_block = self.ctx.append_block(state.llvm_fn, "guardunlock.exit");
+                self.builder.cond_br(active, do_block, exit_block);
+                self.builder.position_at_end(do_block);
                 self.builder.call(unlock_ty, unlock_fn, &[raw], "");
+                let active_addr = self.field_addr(&place_ty, addr, 2);
+                self.builder
+                    .store(self.ctx.const_int(self.ctx.int1(), 0, false), active_addr);
+                self.builder.br(exit_block);
+                self.set_builder(state, exit_block);
                 self.ctx.undef(self.ctx.struct_ty(&[]))
             }
             Rvalue::AtomicNew { value } => {
@@ -1412,7 +1445,7 @@ impl<'p> Codegen<'p> {
             }
             Rvalue::AtomicLoad { place, ordering } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
-                let addr = self.gen_place_addr(state, place, span)?;
+                let addr = self.deref_place_addr(state, place, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1437,7 +1470,7 @@ impl<'p> Codegen<'p> {
                 ordering,
             } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
-                let addr = self.gen_place_addr(state, place, span)?;
+                let addr = self.deref_place_addr(state, place, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1458,7 +1491,7 @@ impl<'p> Codegen<'p> {
                 ordering,
             } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
-                let addr = self.gen_place_addr(state, place, span)?;
+                let addr = self.deref_place_addr(state, place, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1469,6 +1502,42 @@ impl<'p> Codegen<'p> {
                 let (add_fn, add_ty) = self.runtime.atomic_fetch_add;
                 self.builder
                     .call(add_ty, add_fn, &[raw, v, ord], "atomicold")
+            }
+            Rvalue::AtomicCompareExchange {
+                place,
+                expected,
+                value,
+                ordering,
+            } => {
+                let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
+                let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+                let is_bool = matches!(&place_ty, MirTy::Adt { name, .. } if name == "AtomicBool");
+                let addr = self.deref_place_addr(state, place, span)?;
+                let ptr_ty_mir = MirTy::RawPtr {
+                    mutable: false,
+                    inner: Box::new(MirTy::Unit),
+                };
+                let raw = self.load_field(&place_ty, addr, 0, &ptr_ty_mir);
+                let i64t = self.ctx.int64();
+                let mut exp_v = self.gen_use(state, *expected, span)?;
+                let mut new_v = self.gen_use(state, *value, span)?;
+                if is_bool {
+                    exp_v = self.builder.zext(exp_v, i64t, "casexp");
+                    new_v = self.builder.zext(new_v, i64t, "casnew");
+                }
+                let ord = self.atomic_ordering_byte(state, *ordering, span)?;
+                let (cas_fn, cas_ty) = self.runtime.atomic_cas;
+                let old = self
+                    .builder
+                    .call(cas_ty, cas_fn, &[raw, exp_v, new_v, ord], "atomicold");
+                let swapped = self.builder.icmp(ICMP_EQ, old, exp_v, "casswapped");
+                let old_out = if is_bool {
+                    let zero = self.ctx.const_int(i64t, 0, false);
+                    self.builder.icmp(ICMP_NE, old, zero, "casoldbool")
+                } else {
+                    old
+                };
+                self.build_aggregate(state, &dest, &[old_out, swapped], span)?
             }
             Rvalue::ChanNew { elem, capacity } => {
                 let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
@@ -1503,7 +1572,7 @@ impl<'p> Codegen<'p> {
                     MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
                     _ => MirTy::Error,
                 };
-                let addr = self.gen_place_addr(state, sender, span)?;
+                let addr = self.deref_place_addr(state, sender, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1540,7 +1609,7 @@ impl<'p> Codegen<'p> {
                     MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
                     _ => MirTy::Error,
                 };
-                let addr = self.gen_place_addr(state, receiver, span)?;
+                let addr = self.deref_place_addr(state, receiver, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1571,7 +1640,7 @@ impl<'p> Codegen<'p> {
             }
             Rvalue::ChanClose { place } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
-                let addr = self.gen_place_addr(state, place, span)?;
+                let addr = self.deref_place_addr(state, place, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1593,7 +1662,7 @@ impl<'p> Codegen<'p> {
             }
             Rvalue::ThreadJoin { handle } => {
                 let handle_ty = self.place_ty_of(state, handle).deref_ref().clone();
-                let addr = self.gen_place_addr(state, handle, span)?;
+                let addr = self.deref_place_addr(state, handle, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1647,7 +1716,7 @@ impl<'p> Codegen<'p> {
             Rvalue::NurserySpawn { nursery, closure } => {
                 let handle = self.gen_thread_spawn(state, *closure, span)?;
                 let nursery_ty = self.place_ty_of(state, nursery).deref_ref().clone();
-                let nursery_addr = self.gen_place_addr(state, nursery, span)?;
+                let nursery_addr = self.deref_place_addr(state, nursery, span)?;
                 let elem_ty = match &nursery_ty {
                     MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
                     _ => MirTy::Error,
@@ -1669,7 +1738,7 @@ impl<'p> Codegen<'p> {
             Rvalue::NurseryJoinAll { nursery } => {
                 let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
                 let nursery_ty = self.place_ty_of(state, nursery).deref_ref().clone();
-                let nursery_addr = self.gen_place_addr(state, nursery, span)?;
+                let nursery_addr = self.deref_place_addr(state, nursery, span)?;
                 let elem_ty = match &nursery_ty {
                     MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
                     _ => MirTy::Error,
@@ -1678,7 +1747,7 @@ impl<'p> Codegen<'p> {
             }
             Rvalue::NurseryCancel { nursery } => {
                 let nursery_ty = self.place_ty_of(state, nursery).deref_ref().clone();
-                let nursery_addr = self.gen_place_addr(state, nursery, span)?;
+                let nursery_addr = self.deref_place_addr(state, nursery, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1704,7 +1773,7 @@ impl<'p> Codegen<'p> {
             }
             Rvalue::NurseryIsCancelled { nursery } => {
                 let nursery_ty = self.place_ty_of(state, nursery).deref_ref().clone();
-                let nursery_addr = self.gen_place_addr(state, nursery, span)?;
+                let nursery_addr = self.deref_place_addr(state, nursery, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1747,11 +1816,20 @@ impl<'p> Codegen<'p> {
                         .gep(i8t, block, &[self.ctx.const_int(i64t, 16, false)], "rcdata");
                 let v = self.gen_use(state, *value, span)?;
                 self.builder.store(v, data_ptr);
-                self.build_aggregate(state, &dest, &[block, data_ptr], span)?
+                self.build_aggregate(
+                    state,
+                    &dest,
+                    &[
+                        block,
+                        data_ptr,
+                        self.ctx.const_int(self.ctx.int1(), 1, false),
+                    ],
+                    span,
+                )?
             }
             Rvalue::RcClone { place } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
-                let addr = self.gen_place_addr(state, place, span)?;
+                let addr = self.deref_place_addr(state, place, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1764,11 +1842,16 @@ impl<'p> Codegen<'p> {
                     self.builder
                         .add(count, self.ctx.const_int(i64t, 1, false), "rccountinc");
                 self.builder.store(next, raw);
-                self.build_aggregate(state, &place_ty, &[raw, data], span)?
+                self.build_aggregate(
+                    state,
+                    &place_ty,
+                    &[raw, data, self.ctx.const_int(self.ctx.int1(), 1, false)],
+                    span,
+                )?
             }
             Rvalue::RcData { place } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
-                let addr = self.gen_place_addr(state, place, span)?;
+                let addr = self.deref_place_addr(state, place, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -1777,13 +1860,23 @@ impl<'p> Codegen<'p> {
             }
             Rvalue::RcRelease { place } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
-                let addr = self.gen_place_addr(state, place, span)?;
+                let addr = self.deref_place_addr(state, place, span)?;
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
                 };
                 let raw = self.load_field(&place_ty, addr, 0, &ptr_ty_mir);
                 let i64t = self.ctx.int64();
+                // `active` flag: release(self) consumes the value so
+                // Drop never re-runs; release_ref from Drop checks it.
+                let active = self.load_field(&place_ty, addr, 2, &MirTy::Bool);
+                let dec_block = self.ctx.append_block(state.llvm_fn, "rcrelease.dec");
+                let skip_block = self.ctx.append_block(state.llvm_fn, "rcrelease.skip");
+                self.builder.cond_br(active, dec_block, skip_block);
+                self.builder.position_at_end(dec_block);
+                let active_addr = self.field_addr(&place_ty, addr, 2);
+                self.builder
+                    .store(self.ctx.const_int(self.ctx.int1(), 0, false), active_addr);
                 let count = self.builder.load(i64t, raw, "rccount");
                 let next =
                     self.builder
@@ -1814,6 +1907,8 @@ impl<'p> Codegen<'p> {
                     ],
                     "",
                 );
+                self.builder.br(exit_block);
+                self.builder.position_at_end(skip_block);
                 self.builder.br(exit_block);
                 self.set_builder(state, exit_block);
                 self.ctx.undef(self.ctx.struct_ty(&[]))

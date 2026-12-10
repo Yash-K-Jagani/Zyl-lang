@@ -569,14 +569,22 @@ impl<'g> Lowerer<'g> {
         // `Error::message` so the entry wrapper can call it on `Err`.
         self.force_entry_message_instance();
         let mut cursor = 0;
-        while cursor < self.functions.len() {
-            let instance = self.instances[cursor].clone();
-            let func = match &instance.closure {
-                Some(info) => self.lower_closure_instance(info),
-                None => self.lower_function_instance(instance.fn_id, &instance.subst),
-            };
-            self.functions[cursor] = Some(func);
-            cursor += 1;
+        loop {
+            while cursor < self.functions.len() {
+                let instance = self.instances[cursor].clone();
+                let func = match &instance.closure {
+                    Some(info) => self.lower_closure_instance(info),
+                    None => self.lower_function_instance(instance.fn_id, &instance.subst),
+                };
+                self.functions[cursor] = Some(func);
+                cursor += 1;
+            }
+            // Drop methods instantiate lazily like other trait
+            // methods, but nothing calls them — force-instantiate
+            // for every ADT type used by a lowered local.
+            if !self.force_drop_instances() {
+                break;
+            }
         }
         program.functions = self
             .functions
@@ -651,6 +659,83 @@ impl<'g> Lowerer<'g> {
     }
     /// returns `Result<(), E>` and `E` implements `Error` via a trait
     /// impl (builtin scalar/string errors need no instance).
+    /// Force-instantiate `Drop::drop` for every ADT type appearing
+    /// in a lowered local/parameter that has a Drop impl. Returns
+    /// true when new instances were queued.
+    fn force_drop_instances(&mut self) -> bool {
+        fn collect_adts(ty: &MirTy, out: &mut Vec<MirTy>) {
+            match ty {
+                MirTy::Adt { .. } => {
+                    if !out.contains(ty) {
+                        out.push(ty.clone());
+                    }
+                    if let MirTy::Adt { args, .. } = ty {
+                        for arg in args {
+                            collect_adts(arg, out);
+                        }
+                    }
+                }
+                MirTy::Ref { inner, .. } | MirTy::RawPtr { inner, .. } => collect_adts(inner, out),
+                MirTy::Tuple(elems) => {
+                    for elem in elems {
+                        collect_adts(elem, out);
+                    }
+                }
+                MirTy::Array(elem, _) | MirTy::Slice(elem) => collect_adts(elem, out),
+                MirTy::Fn(params, ret) => {
+                    for param in params {
+                        collect_adts(param, out);
+                    }
+                    collect_adts(ret, out);
+                }
+                _ => {}
+            }
+        }
+        let mut tys: Vec<MirTy> = Vec::new();
+        for slot in self.functions.iter().flatten() {
+            for local in &slot.locals {
+                collect_adts(&local.ty, &mut tys);
+            }
+            collect_adts(&slot.ret, &mut tys);
+        }
+        let mut added = false;
+        for ty in tys {
+            let Some((fn_id, trait_impl)) = self.resolve_operator(&ty, "Drop", "drop") else {
+                continue;
+            };
+            if self.fn_map.contains_key(&fn_id) {
+                continue;
+            }
+            let is_default = trait_impl
+                .map(|index| !self.checker.trait_impls[index].methods.contains_key("drop"))
+                .unwrap_or(false);
+            if is_default {
+                continue;
+            }
+            let sig = self.checker.fns[fn_id].sig.clone();
+            let before = self.functions.len();
+            if self.checker.fn_is_generic(fn_id) {
+                let templates: Vec<(zyl_sema::check::ParamKind, TyId)> = sig
+                    .params
+                    .iter()
+                    .map(|param| (param.kind, param.ty))
+                    .collect();
+                let _ = self.instantiate_call(fn_id, &templates, sig.ret, &[], Some(&ty), true);
+            } else {
+                let slot = self.functions.len();
+                self.fn_map.insert(fn_id, slot);
+                self.functions.push(None);
+                self.instances.push(Instance {
+                    fn_id,
+                    subst: Vec::new(),
+                    closure: None,
+                });
+            }
+            added |= self.functions.len() > before;
+        }
+        added
+    }
+
     fn force_entry_message_instance(&mut self) {
         let Some(main_id) =
             self.checker.fns.iter().position(|def| {
@@ -2607,7 +2692,19 @@ impl<'g> Lowerer<'g> {
                                 )
                                 .map(|subs| ret.substitute(&subs))
                                 .unwrap_or(ret),
-                            None => ret,
+                            None => {
+                                // Inherent method: owner (ADT) parameters
+                                // come from the receiver's type arguments.
+                                let subs: Vec<MirTy> = match recv_ty.deref_ref() {
+                                    MirTy::Adt { args, .. } => args.clone(),
+                                    _ => Vec::new(),
+                                };
+                                if subs.is_empty() {
+                                    ret
+                                } else {
+                                    ret.substitute(&subs)
+                                }
+                            }
                         };
                         return ret;
                     }
@@ -5873,8 +5970,11 @@ impl<'g> Lowerer<'g> {
                     )
                 }
                 ("MutexGuard", "unlock")
+                | ("MutexGuard", "release")
                 | ("RwReadGuard", "unlock")
-                | ("RwWriteGuard", "unlock") => {
+                | ("RwReadGuard", "release")
+                | ("RwWriteGuard", "unlock")
+                | ("RwWriteGuard", "release") => {
                     builder.assign_new(
                         MirTy::Unit,
                         Rvalue::GuardUnlock {
@@ -5937,6 +6037,32 @@ impl<'g> Lowerer<'g> {
                         MirTy::Int,
                         Rvalue::AtomicFetchAdd {
                             place: place.clone(),
+                            value,
+                            ordering,
+                        },
+                        span,
+                    )
+                }
+                ("AtomicInt", "compare_exchange") | ("AtomicBool", "compare_exchange") => {
+                    let is_bool = recv_adt_name == "AtomicBool";
+                    let expected = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    let value = match args.get(1) {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    let ordering = match args.get(2) {
+                        Some(arg) => self.lower_expr(module, builder, *arg, None),
+                        None => self.unit_local(builder, span),
+                    };
+                    let elem_ty = if is_bool { MirTy::Bool } else { MirTy::Int };
+                    builder.assign_new(
+                        MirTy::Tuple(vec![elem_ty, MirTy::Bool]),
+                        Rvalue::AtomicCompareExchange {
+                            place: place.clone(),
+                            expected,
                             value,
                             ordering,
                         },
@@ -6086,7 +6212,7 @@ impl<'g> Lowerer<'g> {
                         span,
                     )
                 }
-                ("Rc", "release") => {
+                ("Rc", "release") | ("Rc", "release_ref") => {
                     builder.assign_new(
                         MirTy::Unit,
                         Rvalue::RcRelease {
@@ -7434,7 +7560,7 @@ impl<'g> Lowerer<'g> {
             _ => {
                 let iter_local = self.lower_expr(module, builder, iter_node, None);
                 let iter_ty = builder.local_ty(iter_local);
-                match iter_ty.clone() {
+                match iter_ty.deref_ref().clone() {
                     MirTy::Adt { args, .. } => {
                         let start = builder.assign_new(
                             args.first().cloned().unwrap_or(MirTy::Int),

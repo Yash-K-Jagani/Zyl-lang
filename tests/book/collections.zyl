@@ -4,11 +4,9 @@ fn main() -> () {
     words.push("apple");
     words.push("kiwi");
     words.sort();
-    let mut i = 0;
-    while i < words.len() {
-        print(words[i]);
+    for w in words.iter() {
+        print(w);
         print(" ");
-        i = i + 1;
     }
     let doubled = words.map(|w: string| w.len() * 0);
     print(doubled.len());

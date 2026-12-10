@@ -353,6 +353,17 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*value);
             out.push(*ordering);
         }
+        Rvalue::AtomicCompareExchange {
+            place,
+            expected,
+            value,
+            ordering,
+        } => {
+            place_locals(place, &mut out);
+            out.push(*expected);
+            out.push(*value);
+            out.push(*ordering);
+        }
         Rvalue::ChanNew { capacity, .. } => out.push(*capacity),
         Rvalue::ChanSend { sender, value } => {
             place_locals(sender, &mut out);
@@ -1007,6 +1018,17 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             ordering,
         } => {
             out.push((*place).clone());
+            out.push(Place::Local(*value));
+            out.push(Place::Local(*ordering));
+        }
+        Rvalue::AtomicCompareExchange {
+            place,
+            expected,
+            value,
+            ordering,
+        } => {
+            out.push((*place).clone());
+            out.push(Place::Local(*expected));
             out.push(Place::Local(*value));
             out.push(Place::Local(*ordering));
         }

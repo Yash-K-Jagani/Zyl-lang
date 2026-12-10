@@ -1017,6 +1017,23 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Rvalue::AtomicNew { value });
         }
+        if self.eat_ident("atomic_cas") {
+            self.expect_sym("(")?;
+            let place = self.parse_place()?;
+            self.expect_sym(",")?;
+            let expected = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let value = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let ordering = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::AtomicCompareExchange {
+                place,
+                expected,
+                value,
+                ordering,
+            });
+        }
         if self.eat_ident("atomic_load") {
             self.expect_sym("(")?;
             let place = self.parse_place()?;

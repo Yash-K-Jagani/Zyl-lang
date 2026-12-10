@@ -1248,14 +1248,18 @@ fn cmd_query(args: &[String]) -> i32 {
                 _ => query::effects(&path, target),
             }
         }
-        "type" => {
+        "type" | "why-type" => {
             let Some((file, offset)) = target.rsplit_once(':') else {
                 return usage_error("`query type` takes `<file>:<byte-offset>`");
             };
             let Ok(offset) = offset.parse::<u32>() else {
                 return usage_error("`query type` offset must be a byte offset");
             };
-            query::type_at(Path::new(file), file, offset)
+            if kind == "why-type" {
+                query::why_type(Path::new(file), file, offset)
+            } else {
+                query::type_at(Path::new(file), file, offset)
+            }
         }
         other => return usage_error(&format!("unknown query kind `{other}`")),
     };
