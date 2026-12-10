@@ -469,7 +469,31 @@ impl<'p> Codegen<'p> {
                 allocas: &empty_allocas,
                 current: err_block,
             };
-            self.gen_print(&mut state, field, &first_ty, func.span, true);
+            // `E: Error` types print via `message()`; builtin scalar /
+            // string errors print the payload itself (their message).
+            let message_idx = match &first_ty {
+                MirTy::Adt { id, .. } => self.program.functions.iter().position(|f| {
+                    f.name == "message"
+                        && f.self_adt == Some(*id)
+                        && matches!(f.ret, MirTy::String)
+                        && f.params.first().is_some_and(|param| param.ty == first_ty)
+                }),
+                _ => None,
+            };
+            if let Some(idx) = message_idx {
+                let (m_func, m_ty, _m_params) = self.functions[idx].clone();
+                let text = self.builder.call(m_ty, m_func, &[field], "errmessage");
+                let m_ptr = self.builder.extract_value(text, 0, "errptr");
+                let m_len = self.builder.extract_value(text, 1, "errlen");
+                self.builder.call(
+                    self.runtime.eprint_str.1,
+                    self.runtime.eprint_str.0,
+                    &[m_ptr, m_len],
+                    "",
+                );
+            } else {
+                self.gen_print(&mut state, field, &first_ty, func.span, true);
+            }
             let (nl_ptr, nl_len) = self.global_str_ptr("\n");
             let len_val = self.ctx.const_int(self.ctx.int64(), nl_len as u128, false);
             self.builder.call(

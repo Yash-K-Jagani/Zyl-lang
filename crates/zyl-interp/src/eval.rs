@@ -94,14 +94,35 @@ impl<'p> Interpreter<'p> {
             && *variant == 1
             && let Some(err) = fields.borrow().first().cloned()
         {
+            // `E: Error` ADT payloads print via `message()`; builtin
+            // scalar/string errors print themselves. All to stderr.
+            let adt_id = match &err {
+                Value::Struct { adt, .. } | Value::Enum { adt, .. } => Some(*adt),
+                _ => None,
+            };
+            let message_idx = adt_id.and_then(|adt| {
+                self.program
+                    .functions
+                    .iter()
+                    .position(|f| f.name == "message" && f.self_adt == Some(adt))
+            });
+            if let Some(idx) = message_idx
+                && let Ok(Value::Str(text)) =
+                    self.call_function(idx, vec![err.clone()], Span::default())
+            {
+                self.stderr.push_str(&text);
+                self.stderr.push('\n');
+                return 1;
+            }
             match &err {
                 Value::Int(bits) => {
                     let signed = sign_extend(*bits, 64);
-                    self.output.push_str(&signed.to_string());
+                    self.stderr.push_str(&signed.to_string());
                 }
-                Value::Str(text) => self.output.push_str(text),
-                _ => self.output.push_str(&format_value(self.program, &err)),
+                Value::Str(text) => self.stderr.push_str(text),
+                _ => self.stderr.push_str(&format_value(self.program, &err)),
             }
+            self.stderr.push('\n');
             1
         } else {
             0

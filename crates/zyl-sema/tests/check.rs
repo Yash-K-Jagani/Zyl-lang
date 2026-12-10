@@ -590,6 +590,31 @@ fn refinements_are_checked() {
 }
 
 #[test]
+fn main_error_trait() {
+    // Builtin error types need no impl.
+    assert!(error_codes("fn main() -> Result<(), int> { Err(7) }").is_empty());
+    assert!(error_codes("fn main() -> Result<(), string> { Err(\"x\") }").is_empty());
+    // A user error type must implement `Error`.
+    assert_codes(
+        "enum E { A } fn main() -> Result<(), E> { Err(E::A) }",
+        &["E2016"],
+    );
+    assert!(
+        error_codes(
+            "enum E { A } impl Error for E { fn message(self) -> string { \"a\" } } fn main() -> Result<(), E> { Err(E::A) }"
+        )
+        .is_empty()
+    );
+    // `message()` dispatches through the trait.
+    assert!(
+        error_codes(
+            "enum E { A } impl Error for E { fn message(self) -> string { \"a\" } } fn f(e: E) -> string { e.message() }"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn contracts_are_checked() {
     // Clauses must be `bool` propositions.
     assert_codes("fn f(x: int) -> int requires x { x }", &["E6001"]);

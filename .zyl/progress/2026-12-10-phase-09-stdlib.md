@@ -99,6 +99,16 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
   are reborrows in MIR lowering and the borrow checker.
 - `tests/std/json.zyl` byte-identical across engines.
 
+## Done — prelude `Error` trait
+
+- `Error` joins the prelude traits (`message(self) -> string`);
+  `main -> Result<(), E>` requires `E: Error` (`E2016` otherwise,
+  naming the remedy). Integral and `string` errors are builtin.
+- MIR force-instantiates `message` for the entry error ADT; codegen's
+  entry wrapper calls it and prints to stderr + newline; the
+  interpreter does the same. Scalar/string payloads print directly.
+- `tests/std/main_err.zyl`: both engines print `boom` to stderr, exit 1.
+
 ## Next
 
 - More Vec surface: `get`, `clear`, `extend`, iterators, `sort_by`,

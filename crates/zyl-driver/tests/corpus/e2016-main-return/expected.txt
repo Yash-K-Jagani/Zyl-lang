@@ -1,4 +1,4 @@
-error[E2016]: `main` must return `()` or `Result<(), E>`, found `int`
+error[E2016]: `main` must return `()` or `Result<(), E>` where `E: Error`, found `int`
   --> input.zyl:1:4
   |
 1 | fn main() -> int {

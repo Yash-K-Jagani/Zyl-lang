@@ -72,6 +72,65 @@ fn io_native_roundtrip() {
     let _ = std::fs::remove_file(&scratch);
 }
 
+/// `main -> Result<(), E>` with `E: Error` prints `message()` to
+/// stderr and exits 1 on both engines.
+#[test]
+fn main_error_prints_message() {
+    let program = std_dir().join("main_err.zyl");
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+        .unwrap_or_else(|failure| match failure {
+            zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+                panic!("main_err failed to check: {diagnostics:?}")
+            }
+            zyl_driver::run::Failure::Internal(message) => panic!("main_err: internal: {message}"),
+        });
+    assert_eq!(interp.exit_code, 1, "main_err interp exit");
+    assert_eq!(
+        interp.stdout.as_deref().unwrap_or(""),
+        "",
+        "main_err interp stdout"
+    );
+    assert_eq!(interp.stderr, "boom\n", "main_err interp stderr");
+
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping native main_err check: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping native main_err check: runtime archive not built");
+        return;
+    }
+    let exe = std_dir().join("main_err-test.exe");
+    let built = zyl_driver::run::build_path(
+        &program,
+        zyl_driver::run::EmitMode::Binary,
+        Some(exe.clone()),
+        false,
+        None,
+    );
+    built.unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("main_err failed to build: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("main_err build: {message}"),
+    });
+    let output = Command::new(&exe)
+        .output()
+        .unwrap_or_else(|error| panic!("run main_err: {error}"));
+    assert_eq!(output.status.code(), Some(1), "main_err native exit");
+    assert_eq!(
+        output.stdout, b"",
+        "main_err native stdout: {:?}",
+        output.stdout
+    );
+    assert_eq!(
+        output.stderr, b"boom\n",
+        "main_err native stderr: {:?}",
+        output.stderr
+    );
+    let _ = std::fs::remove_file(&exe);
+}
+
 /// `read_line` is differential: same stdin, same lines, both engines.
 #[test]
 fn read_line_agrees_across_engines() {

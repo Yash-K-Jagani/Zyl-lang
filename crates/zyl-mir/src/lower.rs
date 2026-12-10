@@ -382,6 +382,9 @@ impl<'g> Lowerer<'g> {
                 subst: Vec::new(),
             });
         }
+        // `main -> Result<(), E>`: force-instantiate `E`'s
+        // `Error::message` so the entry wrapper can call it on `Err`.
+        self.force_entry_message_instance();
         let mut cursor = 0;
         while cursor < self.functions.len() {
             let instance = self.instances[cursor].clone();
@@ -443,6 +446,57 @@ impl<'g> Lowerer<'g> {
         self.functions.push(None);
         self.instances.push(Instance { fn_id, subst });
         slot
+    }
+
+    /// Instantiate `message` for the entry error type when `main`
+    /// returns `Result<(), E>` and `E` implements `Error` via a trait
+    /// impl (builtin scalar/string errors need no instance).
+    fn force_entry_message_instance(&mut self) {
+        let Some(main_id) =
+            self.checker.fns.iter().position(|def| {
+                def.name == "main" && def.module == self.graph.root && !def.is_method
+            })
+        else {
+            return;
+        };
+        let ret_id = self.checker.fns[main_id].sig.ret;
+        let err_ty_id = match self.checker.interner.get(ret_id).clone() {
+            SemaTy::Adt(id, args)
+                if self.checker.adts[id.0 as usize].name == "Result" && args.len() == 2 =>
+            {
+                args[1]
+            }
+            _ => return,
+        };
+        let err_mir = self.mir_ty(err_ty_id);
+        if !matches!(err_mir, MirTy::Adt { .. }) {
+            return;
+        }
+        let Some((fn_id, trait_impl)) = self.resolve_operator(&err_mir, "Error", "message") else {
+            return;
+        };
+        if self.fn_map.contains_key(&fn_id) {
+            return;
+        }
+        let sig = self.checker.fns[fn_id].sig.clone();
+        let is_default = trait_impl
+            .map(|index| {
+                !self.checker.trait_impls[index]
+                    .methods
+                    .contains_key("message")
+            })
+            .unwrap_or(false);
+        if is_default {
+            let _ =
+                self.instantiate_default_method(fn_id, trait_impl.unwrap(), &err_mir, &sig, &[]);
+        } else if self.checker.fn_is_generic(fn_id) {
+            let templates: Vec<(zyl_sema::check::ParamKind, TyId)> = sig
+                .params
+                .iter()
+                .map(|param| (param.kind, param.ty))
+                .collect();
+            let _ = self.instantiate_call(fn_id, &templates, sig.ret, &[], Some(&err_mir), true);
+        }
     }
 
     /// Infer a call's type arguments by unifying the callee's parameter

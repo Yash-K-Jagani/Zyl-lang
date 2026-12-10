@@ -131,7 +131,7 @@ in the token stream, so the tree remains lossless and `zyl fmt` can still run.
 | `E2013` | Wrong number of generic type arguments. |
 | `E2014` | Array length is not a constant literal. |
 | `E2015` | Unsized `[T]` used anywhere but behind a reference. |
-| `E2016` | `main` does not return `()` or `Result<(), E>`. |
+| `E2016` | `main` does not return `()` or `Result<(), E>` with `E: Error`. |
 | `E2017` | `break`/`continue` outside a loop, or `break <value>` outside `loop`. |
 | `E2019` | No inherent or trait method with that name on the receiver type. |
 | `E2021` | Type cannot be indexed (including `str`, per R10). |

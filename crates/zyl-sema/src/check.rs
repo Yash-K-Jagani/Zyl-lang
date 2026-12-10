@@ -21,8 +21,8 @@ pub const PRELUDE: [&str; 6] = ["Option", "Result", "Vec", "Map", "Range", "Box"
 
 /// Prelude trait names (the closed operator-trait set). Like `PRELUDE`,
 /// these cannot be redefined by user code (`E1004`).
-pub const PRELUDE_TRAITS: [&str; 10] = [
-    "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Eq", "Ord", "Index", "IndexMut",
+pub const PRELUDE_TRAITS: [&str; 11] = [
+    "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Eq", "Ord", "Index", "IndexMut", "Error",
 ];
 
 pub use crate::ty::TraitId;
@@ -961,6 +961,16 @@ impl<'g> Checker<'g> {
                     ParamKind::SelfMutRef,
                     vec![int_ty],
                     ref_mut_elem,
+                )],
+            ),
+            (
+                "Error",
+                Vec::new(),
+                vec![(
+                    "message",
+                    ParamKind::SelfValue,
+                    vec![],
+                    self.interner.prim(Ty::String),
                 )],
             ),
         ];
@@ -2051,23 +2061,44 @@ impl<'g> Checker<'g> {
         if self.is_error_ty(ret) {
             return;
         }
-        let ok = ret == self.unit_ty()
-            || matches!(
-                self.interner.get(ret),
-                Ty::Adt(id, args) if self.adts[id.0 as usize].prelude
+        // `Result<(), E>` requires `E: Error` (prelude trait); integral
+        // and `string` errors are builtin Error types.
+        let err_ok = |checker: &mut Self, e_ty: TyId| -> bool {
+            let ty = checker.interner.get(e_ty).clone();
+            if ty.is_integral_no_char() || matches!(ty, Ty::String) {
+                return true;
+            }
+            match checker.prelude_traits.get("Error").copied() {
+                Some(error_id) => checker.bound_satisfied(error_id, &[], e_ty, 0),
+                None => false,
+            }
+        };
+        let (shape_ok, bound_ok) = match self.interner.get(ret).clone() {
+            Ty::Adt(id, args)
+                if self.adts[id.0 as usize].prelude
                     && self.adts[id.0 as usize].name == "Result"
-                    && args.first() == Some(&self.unit_ty())
-            );
+                    && args.first() == Some(&self.unit_ty()) =>
+            {
+                (true, args.get(1).is_some_and(|e| err_ok(self, *e)))
+            }
+            _ => (false, false),
+        };
+        let ok = ret == self.unit_ty() || (shape_ok && bound_ok);
         if !ok {
             let found = self.ty_name(ret);
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "E2016",
-                    format!("`main` must return `()` or `Result<(), E>`, found `{found}`"),
-                    def.name_span,
-                )
-                .with_primary_label("invalid `main` signature"),
-            );
+            let mut diagnostic = Diagnostic::error(
+                "E2016",
+                format!(
+                    "`main` must return `()` or `Result<(), E>` where `E: Error`, found `{found}`"
+                ),
+                def.name_span,
+            )
+            .with_primary_label("invalid `main` signature");
+            if shape_ok {
+                diagnostic = diagnostic
+                    .with_help("implement the prelude `Error` trait: `fn message(self) -> string`");
+            }
+            self.diagnostics.push(diagnostic);
         }
     }
 
