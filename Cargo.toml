@@ -23,6 +23,7 @@ zyl-stdlib = { path = "crates/zyl-stdlib" }
 zyl-lsp = { path = "crates/zyl-lsp" }
 zyl-manifest = { path = "crates/zyl-manifest" }
 zyl-cache = { path = "crates/zyl-cache" }
+zyl-crypto = { path = "crates/zyl-crypto" }
 unicode-width = "0.2"
 
 [profile.release]

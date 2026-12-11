@@ -11,4 +11,6 @@ pub mod format;
 pub mod link;
 pub mod project;
 pub mod query;
+pub mod registry;
+pub mod release;
 pub mod run;

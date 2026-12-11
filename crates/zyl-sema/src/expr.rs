@@ -52,6 +52,12 @@ impl<'g> Checker<'g> {
             else {
                 continue;
             };
+            if let Some(filter) = &self.body_filter
+                && zyl_parser::fn_body_pair(self.tree_of(module), self.source_of(module), node)
+                    .is_some_and(|pair| filter.contains(&pair))
+            {
+                continue;
+            }
             self.current_fn = Some(index);
             self.current_self_ty = impl_self_ty;
             let mut env = Env::new(ret, self_adt);

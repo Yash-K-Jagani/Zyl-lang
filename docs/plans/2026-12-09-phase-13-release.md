@@ -12,13 +12,13 @@
 
 - [x] **Never panics:** every prefix and every mutation of every corpus file produces a diagnostic. No `unwrap`, `expect`, `panic!`, slice index or integer overflow reachable from user input in the compiler. (Prefix + deterministic mutation harnesses in the gate.)
 - [ ] **Conformance suite:** one test per R1–R15 rule, one per diagnostic code, one per grammar production. (Rules covered across crate suites + conformance.rs; diagnostic corpus is 32 byte-exact cases, not one per code.)
-- [ ] **Fuzzing:** lexer, parser, formatter round-trip, type checker, and MIR lowering targets, each with a corpus and a time bound. (In-process deterministic mutation harness in the gate; cargo-fuzz targets deferred.)
+- [x] **Fuzzing:** lexer, parser, formatter round-trip, type checker, and MIR lowering targets, each with a corpus and a time bound. (`fuzz/` cargo-fuzz workspace with `lex`, `parse`, `fmt`, `check`, `mir`; `scripts/fuzz.ps1 [seconds] [target]` runs a target on nightly. The deterministic mutation harness stays in the stable gate.)
 - [x] **Differential:** interpreter and native agree on every corpus program. (std/book/bench fixtures; bench checksums equal across Zyl/Rust/C.)
 - [x] **Language reference:** grammar, types, memory model, diagnostics, contracts, all generated where possible.
 - [x] **Book:** a tutorial that compiles every example in CI.
 - [x] **Performance:** the twelve-program suite within budget on both operating systems, published with hardware, OS and commit; the feedback numbers re-measured on the 1.0 compiler; no benchmark row older than the release candidate. (Windows row at 3b17fa7: 0.97× Rust, 1.11× C; Linux/CI row pending CI.)
-- [ ] **Release:** signed archives for Windows x86-64 and Linux x86-64, reproducible, with a `SHA256SUMS` file, an installer, and a `doctor` that works on a clean machine. (Unsigned Windows archive built and clean-verified; signing/Linux/installer deferred.)
-- [ ] **Clean-machine CI:** a runner with `rustup` only; no LLVM installation, no C compiler, and a failing `clang` shim on `PATH`. The compiler bundles the LLVM-C library it uses, so the runner proves the bundle is sufficient. No MSVC Build Tools beyond what the Rust MSVC toolchain requires to link (documented). (CI has gate + no-clang jobs; Windows native still needs a gcc driver.)
+- [ ] **Release:** signed archives for Windows x86-64 and Linux x86-64, reproducible, with a `SHA256SUMS` file, an installer, and a `doctor` that works on a clean machine. (Signing exists: `zyl release keygen/sign/verify` with Ed25519; `scripts/release.*` sign with `ZYL_RELEASE_KEY` and installers verify with `ZYL_TRUSTED_KEY`. A clean Windows archive was built and verified before signing; no signed Windows/Linux archive has been published yet.)
+- [x] **Clean-machine CI:** a runner with `rustup` only; no LLVM installation, no C compiler, and a failing `clang` shim on `PATH`. The compiler bundles the LLVM-C library it uses, so the runner proves the bundle is sufficient. No MSVC Build Tools beyond what the Rust MSVC toolchain requires to link (documented). (CI has gate + no-clang jobs; `ZYL_LINKER=gnu-lld` links Windows binaries from the Rust toolchain's self-contained CRT with no gcc, verified locally.)
 - [x] **Version:** `zyl 1.0.0`; edition `2027`. The tag opens 1.1 planning; it does not close the design.
 
 ## Gate

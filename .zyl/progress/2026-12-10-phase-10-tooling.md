@@ -82,10 +82,11 @@
 - `./scripts/bench.ps1 --feedback-only`:
   **edit->diag p50 9173ms, p95 9841ms** on the 8,000-function /
   56k-line synthetic workspace, debug build, whole-program
-  recheck (was ~86s before the quadratic fix). The 50ms/150ms
-  incremental budget needs an incremental index — still the open
-  exception. (`query why-type` is implemented; see the post-1.0
-  exceptions note.)
+  recheck (was ~86s before the quadratic fix). That was the
+  pre-cache number; the body cache (post-1.0) takes the same
+  workload to **5.3s cold / 1.3s warm** in debug and
+  **1.58s cold / 0.43s warm** in release. The 50ms/150ms target is
+  re-scoped with those measurements; see the post-1.0 exceptions note.
 
 ## Done — quadratic checker hotspots fixed
 
@@ -100,10 +101,11 @@ generator's `f32`/`f64` function names also collided with primitive
 keywords; renamed to `func{i}`.
 
 - `scripts/bench.ps1 --feedback-only` (and `.sh`) measures
-  edit→diag p50/p95 over 5 edit+recheck cycles on the synthetic
-  workspace. Numbers are recorded in the progress file once the
-  post-fix run lands; whole-program recheck (no incremental index)
-  remains the honest limitation vs the Phase 10 feedback budget.
+  cold and warm edit→diag p50/p95 over 5 edit+recheck cycles on the
+  synthetic workspace. The post-fix run is recorded in
+  `.zyl/progress/2026-12-10-post-1.0-exceptions.md`: the on-disk body
+  cache makes the warm path real; the residual floor is process
+  start plus load+parse, which is why the 50ms target is re-scoped.
 
 ## Next
 

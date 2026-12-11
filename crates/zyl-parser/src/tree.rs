@@ -18,15 +18,22 @@ pub struct Tree {
     /// Node id → parent node id (`u32::MAX` for the root), built once
     /// at construction so sibling walks stay O(siblings).
     parents: Vec<u32>,
+    /// Node id → previous node sibling (`u32::MAX` when first), built
+    /// once so attribute scans do not re-walk every sibling.
+    previous: Vec<u32>,
     root: NodeId,
 }
 
 impl Tree {
     pub(crate) fn new(file: FileId, tokens: Vec<Token>, nodes: Vec<Node>, root: NodeId) -> Self {
         let mut parents = vec![u32::MAX; nodes.len()];
+        let mut previous = vec![u32::MAX; nodes.len()];
         for (index, node) in nodes.iter().enumerate() {
+            let mut last = u32::MAX;
             for child in node.node_children() {
                 parents[child.0 as usize] = index as u32;
+                previous[child.0 as usize] = last;
+                last = child.0;
             }
         }
         Self {
@@ -34,6 +41,7 @@ impl Tree {
             tokens,
             nodes,
             parents,
+            previous,
             root,
         }
     }
@@ -50,6 +58,7 @@ impl Tree {
             tokens,
             nodes: vec![root],
             parents: vec![u32::MAX],
+            previous: vec![u32::MAX],
             root: NodeId(0),
         }
     }
@@ -58,6 +67,14 @@ impl Tree {
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         match self.parents.get(id.0 as usize) {
             Some(&parent) if parent != u32::MAX => Some(NodeId(parent)),
+            _ => None,
+        }
+    }
+
+    /// The node immediately preceding `id` under the same parent.
+    pub fn previous_sibling(&self, id: NodeId) -> Option<NodeId> {
+        match self.previous.get(id.0 as usize) {
+            Some(&previous) if previous != u32::MAX => Some(NodeId(previous)),
             _ => None,
         }
     }

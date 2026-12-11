@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Package a release archive for the current version (Linux).
-# Unsigned: signing requires a maintainer certificate (recorded
-# exception for 1.0 — SHA256SUMS integrity only).
+# Package a signed release archive for the current version (Linux).
+# Set ZYL_RELEASE_KEY to a 32-byte hex Ed25519 seed to produce
+# <archive>.sig; without it the archive is packaged but unsigned.
 set -euo pipefail
 
 version="$(cargo metadata --no-deps --format-version 1 \
@@ -22,4 +22,12 @@ install -m644 docs/book.md docs/DIAGNOSTICS.md docs/GRAMMAR.md "$dist/share/doc/
 archive="zyl-$version-$target.tar.gz"
 tar -czf "$archive" -C "$dist" .
 sha256sum "$archive" > SHA256SUMS
+
+if [ -n "${ZYL_RELEASE_KEY:-}" ]; then
+  ./target/release/zyl release sign "$archive" --key "$ZYL_RELEASE_KEY"
+  sha256sum "$archive.sig" >> SHA256SUMS
+  echo "signed $archive"
+else
+  echo "warning: unsigned archive (set ZYL_RELEASE_KEY to sign)" >&2
+fi
 cat SHA256SUMS

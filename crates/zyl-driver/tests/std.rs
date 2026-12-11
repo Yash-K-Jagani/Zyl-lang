@@ -35,7 +35,7 @@ fn io_native_roundtrip() {
     let _ = std::fs::remove_file(&scratch);
     let _ = std::fs::remove_file(std_dir().join("std_io_missing.txt"));
 
-    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
         .unwrap_or_else(|_| panic!("io must check in the interpreter"));
     assert_ne!(
         interp.exit_code, 0,
@@ -84,7 +84,7 @@ fn io_native_roundtrip() {
 #[test]
 fn main_error_prints_message() {
     let program = std_dir().join("../errors/main_err.zyl");
-    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
         .unwrap_or_else(|failure| match failure {
             zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
                 panic!("main_err failed to check: {diagnostics:?}")
@@ -209,7 +209,7 @@ fn assert_agrees(name: &str) {
     let program = std_dir().join(format!("{name}.zyl"));
     let expected = read(&std_dir().join(format!("{name}.out")));
 
-    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
         .unwrap_or_else(|failure| match failure {
             zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
                 panic!("{name} failed to check: {diagnostics:?}")

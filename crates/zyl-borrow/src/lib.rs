@@ -68,6 +68,11 @@ pub fn is_copy(ty: &MirTy) -> bool {
 pub fn check_program(program: &Program) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for func in &program.functions {
+        if func.blocks.is_empty() {
+            // Foreign declarations and incremental-cache stubs carry no
+            // body to analyse.
+            continue;
+        }
         let mut checker = FunctionChecker {
             program,
             func,

@@ -87,7 +87,7 @@ fn assert_agrees(name: &str, exit_code: i32, panic_text: Option<&str>) {
     let program = contracts_dir().join(format!("{name}.zyl"));
     let expected = read(&contracts_dir().join(format!("{name}.out")));
 
-    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
         .unwrap_or_else(|failure| match failure {
             zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
                 panic!("{name} failed to check: {diagnostics:?}")

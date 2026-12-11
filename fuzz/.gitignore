@@ -1,0 +1,5 @@
+# Constructed output
+target/
+corpus/
+artifacts/
+coverage/

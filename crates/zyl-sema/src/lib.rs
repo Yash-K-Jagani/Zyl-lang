@@ -22,7 +22,7 @@ pub mod syntax;
 pub mod traits;
 pub mod ty;
 
-pub use check::{Checked, check_graph, check_retain, check_retain_level};
+pub use check::{Checked, check_graph, check_retain, check_retain_cached, check_retain_level};
 pub use module::{ModuleGraph, ModuleId, load, load_with_std};
 
 use zyl_common::{Diagnostic, SourceMap};

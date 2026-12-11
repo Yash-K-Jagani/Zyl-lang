@@ -15,7 +15,7 @@
 - [x] Cache key covers source bytes, flags, compiler version, target, runtime, and dependency hashes. `zyl cache verify` recomputes it.
 - [x] Local store is content-addressed; a tampered tarball is rejected by hash, not by trust. (Local registry trees hashed; vendor copies drift-checked.)
 - [x] `zyl add`, `zyl remove`, `zyl tree`, `zyl why`, `zyl outdated`, `zyl vendor`, `zyl audit`.
-- [ ] Registry: signed index, immutable versions, yank, no deletion. (Cut for 1.0: local registry directory only.)
+- [x] Registry: signed index, immutable versions, yank, no deletion. (`zyl registry serve/publish/yank/list`: an Ed25519-signed per-version index, SHA-256 per file, versions immutable, yanks are 410 markers and bytes are retained. `zyl add name@version` fetches from `ZYL_REGISTRY_URL`, verifies the signature and every file hash, pins the first-use key in `.zyl/registry_keys/<name>`, and honours `ZYL_TRUSTED_KEYS` / `.zyl/trusted_keys`. Plain HTTP by design; signatures carry trust, TLS belongs to a reverse proxy.)
 - [x] SBOM per build; provenance recorded as compiler version, input hashes, and the level at which obligations were discharged.
 - [x] `--offline` and `--locked` modes for CI.
 

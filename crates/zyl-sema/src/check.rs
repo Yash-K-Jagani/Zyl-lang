@@ -319,6 +319,10 @@ pub struct Checker<'g> {
     pub closure_tys: HashMap<NodeId, TyId>,
     /// Refinement newtypes by ADT id: inclusive `(lo, hi)` range.
     pub refinements: HashMap<AdtId, (i128, i128)>,
+    /// Bodies a previous clean check already verified, as
+    /// `(signature hash, body hash)` pairs. Only the incremental check
+    /// path sets this; `None` checks every body.
+    pub body_filter: Option<HashSet<(u64, u64)>>,
 }
 
 impl<'g> Checker<'g> {
@@ -355,6 +359,7 @@ impl<'g> Checker<'g> {
             proved_sites: HashSet::new(),
             closure_tys: HashMap::new(),
             refinements: HashMap::new(),
+            body_filter: None,
         }
     }
 
@@ -501,8 +506,18 @@ pub fn check_retain<'g>(graph: &'g ModuleGraph) -> Checked<'g> {
     check_retain_level(graph, None)
 }
 
-/// Like [`check_retain`], with a CLI-imposed default contract level for
-/// items that carry no explicit `@level(...)`.
+/// Like [`check_retain`], but reusing bodies a previous clean check
+/// already verified. `clean` holds `(signature hash, body hash)` pairs
+/// from the incremental cache; matching bodies are skipped.
+pub fn check_retain_cached<'g>(graph: &'g ModuleGraph, clean: &HashSet<(u64, u64)>) -> Checked<'g> {
+    let indexed = run_checks_filtered(graph, 0, Some(clean));
+    Checked {
+        checker: indexed.0,
+        diagnostics: indexed.1,
+    }
+}
+
+/// Like [`check_retain`] with an incremental body filter.
 pub fn check_retain_level<'g>(graph: &'g ModuleGraph, level: Option<u8>) -> Checked<'g> {
     let indexed = run_checks(graph, level.unwrap_or(0));
     Checked {
@@ -512,16 +527,40 @@ pub fn check_retain_level<'g>(graph: &'g ModuleGraph, level: Option<u8>) -> Chec
 }
 
 fn run_checks(graph: &ModuleGraph, default_level: u8) -> (Checker<'_>, Vec<Diagnostic>) {
+    run_checks_filtered(graph, default_level, None)
+}
+
+fn run_checks_filtered<'g>(
+    graph: &'g ModuleGraph,
+    default_level: u8,
+    body_filter: Option<&HashSet<(u64, u64)>>,
+) -> (Checker<'g>, Vec<Diagnostic>) {
+    let timings = std::env::var_os("ZYL_TIMINGS").is_some();
+    let mut mark = std::time::Instant::now();
+    let stage = |name: &str, mark: &mut std::time::Instant| {
+        if timings {
+            eprintln!("zyl-sema: {name}: {:?}", mark.elapsed());
+            *mark = std::time::Instant::now();
+        }
+    };
     let mut checker = Checker::new(graph);
     checker.default_level = default_level;
+    checker.body_filter = body_filter.cloned();
     checker.register_prelude();
+    stage("prelude", &mut mark);
     checker.collect_declarations();
+    stage("declarations", &mut mark);
     checker.register_sync_intrinsics();
     checker.process_imports();
+    stage("imports", &mut mark);
     checker.resolve_impl_self_types();
+    stage("impl-self", &mut mark);
     checker.resolve_signatures();
+    stage("signatures", &mut mark);
     checker.check_dyn_object_safety();
+    stage("dyn", &mut mark);
     checker.check_bodies();
+    stage("bodies", &mut mark);
 
     let mut diagnostics = graph.load_diagnostics.clone();
     let mut semantic = std::mem::take(&mut checker.diagnostics);

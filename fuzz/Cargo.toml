@@ -1,0 +1,54 @@
+[package]
+name = "zyl-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zyl-common = { path = "../crates/zyl-common" }
+zyl-lexer = { path = "../crates/zyl-lexer" }
+zyl-parser = { path = "../crates/zyl-parser" }
+zyl-fmt = { path = "../crates/zyl-fmt" }
+zyl-sema = { path = "../crates/zyl-sema" }
+zyl-mir = { path = "../crates/zyl-mir" }
+
+[[bin]]
+name = "lex"
+path = "fuzz_targets/lex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fmt"
+path = "fuzz_targets/fmt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "check"
+path = "fuzz_targets/check.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mir"
+path = "fuzz_targets/mir.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

@@ -53,18 +53,19 @@ pub fn has_direct_kw(tree: &Tree, id: NodeId, keyword: Keyword) -> bool {
 pub fn fn_level_raw(tree: &Tree, source: &str, id: NodeId) -> Option<String> {
     // Walk preceding siblings backwards: the nearest attribute wins;
     // any sibling carrying a significant token (another item) blocks.
-    let parent = tree.parent(id)?;
-    let siblings: Vec<NodeId> = tree.child_nodes(parent).collect();
-    let position = siblings.iter().position(|sibling| *sibling == id)?;
+    // Previous-sibling links are precomputed, so this stays O(1) per
+    // item instead of rescanning every preceding item.
     let mut attr: Option<NodeId> = None;
-    for sibling in siblings[..position].iter().rev() {
-        if tree.kind(*sibling) == NodeKind::Attribute {
-            attr = Some(*sibling);
+    let mut sibling = tree.previous_sibling(id);
+    while let Some(current) = sibling {
+        if tree.kind(current) == NodeKind::Attribute {
+            attr = Some(current);
             break;
         }
-        if first_significant_token(tree, *sibling).is_some() {
+        if first_significant_token(tree, current).is_some() {
             break;
         }
+        sibling = tree.previous_sibling(current);
     }
     let attr = attr?;
     fn collect_idents(tree: &Tree, source: &str, node: NodeId, out: &mut Vec<String>) {

@@ -23,4 +23,5 @@ zyl-stdlib.workspace = true
 zyl-lsp.workspace = true
 zyl-manifest.workspace = true
 zyl-cache.workspace = true
+zyl-crypto.workspace = true
 

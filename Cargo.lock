@@ -49,6 +49,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "zyl-crypto"
+version = "1.0.0"
+
+[[package]]
 name = "zyl-driver"
 version = "1.0.0"
 dependencies = [
@@ -57,6 +61,7 @@ dependencies = [
  "zyl-cache",
  "zyl-codegen",
  "zyl-common",
+ "zyl-crypto",
  "zyl-fmt",
  "zyl-interp",
  "zyl-lexer",

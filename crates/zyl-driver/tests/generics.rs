@@ -26,7 +26,7 @@ fn assert_agrees(name: &str) {
     let program = generics_dir().join(format!("{name}.zyl"));
     let expected = read(&generics_dir().join(format!("{name}.out")));
 
-    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
         .unwrap_or_else(|failure| match failure {
             zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
                 panic!("{name} failed to check: {diagnostics:?}")

@@ -52,6 +52,8 @@ fn run(args: &[String]) -> i32 {
         "vendor" => cmd_vendor(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
         "cache" => cmd_cache(&args[1..]),
+        "release" => cmd_release(&args[1..]),
+        "registry" => cmd_registry(&args[1..]),
         "build" => cmd_build(&args[1..]),
         other => {
             eprintln!("zyl: unknown command `{other}`");
@@ -892,6 +894,27 @@ fn cmd_add(args: &[String]) -> i32 {
     } else {
         zyl_manifest::Dependency::Registry(target.to_string())
     };
+    // A hosted registry can supply a version the project has not seen
+    // yet. Fetch and verify before the manifest changes.
+    if let zyl_manifest::Dependency::Registry(version) = &dependency
+        && project::registry_source(&dir, name, version).is_none()
+        && let Ok(base) = std::env::var("ZYL_REGISTRY_URL")
+        && !base.trim().is_empty()
+    {
+        match zyl_driver::registry::install(&dir, name, version, &base) {
+            Ok(index) => println!(
+                "fetched {}@{} from {} (key {})",
+                index.name,
+                index.version,
+                base,
+                hex_bytes(&index.public_key[..4])
+            ),
+            Err(error) => {
+                eprintln!("zyl add: {error}");
+                return exit::DIAGNOSTICS;
+            }
+        }
+    }
     // Resolve now so a missing copy fails before the manifest changes.
     if let Err(message) = project::dependency_hash(&dir, name, &dependency, false) {
         eprintln!("zyl add: {message}");
@@ -1194,6 +1217,317 @@ fn cmd_cache(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_release(args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return usage_error("`release` takes a subcommand (`keygen`, `sign`, `verify`)");
+    };
+    match sub {
+        "keygen" => match zyl_driver::release::keygen() {
+            Ok((seed, public)) => {
+                println!("secret-key {}", hex_bytes(&seed));
+                println!("public-key {}", hex_bytes(&public));
+                println!(
+                    "keep the secret key offline; put the public key in ZYL_TRUSTED_KEYS or zyl.toml"
+                );
+                exit::OK
+            }
+            Err(error) => {
+                eprintln!("zyl release: cannot read OS entropy: {error}");
+                exit::INTERNAL
+            }
+        },
+        "sign" => {
+            let mut file: Option<&str> = None;
+            let mut key: Option<&str> = None;
+            let mut out: Option<&str> = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--key" => {
+                        key = args.get(index + 1).map(String::as_str);
+                        index += 2;
+                    }
+                    "--out" => {
+                        out = args.get(index + 1).map(String::as_str);
+                        index += 2;
+                    }
+                    other if other.starts_with("--") => {
+                        return usage_error(&format!("unknown sign flag `{other}`"));
+                    }
+                    other => {
+                        if file.is_some() {
+                            return usage_error("`release sign` takes one archive");
+                        }
+                        file = Some(other);
+                        index += 1;
+                    }
+                }
+            }
+            let (Some(file), Some(key)) = (file, key) else {
+                return usage_error(
+                    "usage: zyl release sign <archive> --key <seed-hex> [--out <sig>]",
+                );
+            };
+            let path = Path::new(file);
+            match zyl_driver::release::sign_file(path, key, out.map(Path::new)) {
+                Ok(sig) => {
+                    println!("signed {} -> {}", path.display(), sig.display());
+                    exit::OK
+                }
+                Err(error) => {
+                    eprintln!("zyl release: {error}");
+                    exit::DIAGNOSTICS
+                }
+            }
+        }
+        "verify" => {
+            let mut file: Option<&str> = None;
+            let mut sig: Option<&str> = None;
+            let mut public: Option<&str> = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--sig" => {
+                        sig = args.get(index + 1).map(String::as_str);
+                        index += 2;
+                    }
+                    "--public-key" => {
+                        public = args.get(index + 1).map(String::as_str);
+                        index += 2;
+                    }
+                    other if other.starts_with("--") => {
+                        return usage_error(&format!("unknown verify flag `{other}`"));
+                    }
+                    other => {
+                        if file.is_some() {
+                            return usage_error("`release verify` takes one archive");
+                        }
+                        file = Some(other);
+                        index += 1;
+                    }
+                }
+            }
+            let Some(file) = file else {
+                return usage_error(
+                    "usage: zyl release verify <archive> [--sig <sig>] [--public-key <hex>]",
+                );
+            };
+            match zyl_driver::release::verify_file(Path::new(file), sig.map(Path::new), public) {
+                Ok(record) => {
+                    println!(
+                        "verified {} (sha256 {}, key {})",
+                        file,
+                        record.sha256,
+                        hex_bytes(&record.public_key[..4])
+                    );
+                    exit::OK
+                }
+                Err(error) => {
+                    eprintln!("zyl release: {error}");
+                    exit::DIAGNOSTICS
+                }
+            }
+        }
+        other => usage_error(&format!(
+            "unknown release subcommand `{other}` (keygen, sign, verify)"
+        )),
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn cmd_registry(args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return usage_error("`registry` takes a subcommand (`serve`, `publish`, `yank`, `list`)");
+    };
+    match sub {
+        "serve" => {
+            let mut dir: Option<&str> = None;
+            let mut addr = "127.0.0.1:7878".to_string();
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--addr" => {
+                        let Some(value) = args.get(index + 1) else {
+                            return usage_error("`--addr` needs a value");
+                        };
+                        addr = value.clone();
+                        index += 2;
+                    }
+                    other if other.starts_with("--") => {
+                        return usage_error(&format!("unknown serve flag `{other}`"));
+                    }
+                    other => {
+                        if dir.is_some() {
+                            return usage_error("`registry serve` takes one directory");
+                        }
+                        dir = Some(other);
+                        index += 1;
+                    }
+                }
+            }
+            let Some(dir) = dir else {
+                return usage_error("usage: zyl registry serve <dir> [--addr <host:port>]");
+            };
+            match zyl_driver::registry::start(Path::new(dir), &addr) {
+                Ok((bound, _stop)) => {
+                    println!("serving {dir} on http://{bound} (Ctrl+C to stop)");
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                Err(error) => {
+                    eprintln!("zyl registry: {error}");
+                    exit::INTERNAL
+                }
+            }
+        }
+        "publish" => {
+            let mut dir: Option<&str> = None;
+            let mut key: Option<&str> = None;
+            let mut root: Option<&str> = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--key" => {
+                        key = args.get(index + 1).map(String::as_str);
+                        index += 2;
+                    }
+                    "--registry" => {
+                        root = args.get(index + 1).map(String::as_str);
+                        index += 2;
+                    }
+                    other if other.starts_with("--") => {
+                        return usage_error(&format!("unknown publish flag `{other}`"));
+                    }
+                    other => {
+                        if dir.is_some() {
+                            return usage_error("`registry publish` takes one directory");
+                        }
+                        dir = Some(other);
+                        index += 1;
+                    }
+                }
+            }
+            let Some(dir) = dir else {
+                return usage_error(
+                    "usage: zyl registry publish <dir> --key <seed-hex> [--registry <dir>]",
+                );
+            };
+            let root = match root {
+                Some(root) => PathBuf::from(root),
+                None => match std::env::var_os("ZYL_REGISTRY") {
+                    Some(value) if !value.is_empty() => PathBuf::from(value),
+                    _ => PathBuf::from(dir).join(".zyl").join("registry"),
+                },
+            };
+            let seed = match key {
+                Some(key) => key,
+                None => {
+                    return usage_error(
+                        "usage: zyl registry publish <dir> --key <seed-hex> [--registry <dir>]",
+                    );
+                }
+            };
+            match zyl_driver::registry::publish(Path::new(dir), &root, seed) {
+                Ok(index) => {
+                    println!(
+                        "published {}@{} ({} files, key {}) to {}",
+                        index.name,
+                        index.version,
+                        index.files.len(),
+                        hex_bytes(&index.public_key[..4]),
+                        root.display()
+                    );
+                    exit::OK
+                }
+                Err(error) => {
+                    eprintln!("zyl registry: {error}");
+                    exit::DIAGNOSTICS
+                }
+            }
+        }
+        "yank" => {
+            let mut spec: Option<&str> = None;
+            let mut root: Option<&str> = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--registry" => {
+                        root = args.get(index + 1).map(String::as_str);
+                        index += 2;
+                    }
+                    other if other.starts_with("--") => {
+                        return usage_error(&format!("unknown yank flag `{other}`"));
+                    }
+                    other => {
+                        if spec.is_some() {
+                            return usage_error("`registry yank` takes one `name@version`");
+                        }
+                        spec = Some(other);
+                        index += 1;
+                    }
+                }
+            }
+            let Some(spec) = spec else {
+                return usage_error("usage: zyl registry yank <name@version> [--registry <dir>]");
+            };
+            let Some((name, version)) = spec.split_once('@') else {
+                return usage_error("`registry yank` takes `name@version`");
+            };
+            let root = match root {
+                Some(root) => PathBuf::from(root),
+                None => match std::env::var_os("ZYL_REGISTRY") {
+                    Some(value) if !value.is_empty() => PathBuf::from(value),
+                    _ => std::env::current_dir()
+                        .unwrap_or_default()
+                        .join(".zyl")
+                        .join("registry"),
+                },
+            };
+            match zyl_driver::registry::yank(&root, name, version) {
+                Ok(()) => {
+                    println!("yanked {name}@{version} (bytes retained)");
+                    exit::OK
+                }
+                Err(error) => {
+                    eprintln!("zyl registry: {error}");
+                    exit::DIAGNOSTICS
+                }
+            }
+        }
+        "list" => {
+            let root = match args.get(1) {
+                Some(root) => PathBuf::from(root),
+                None => match std::env::var_os("ZYL_REGISTRY") {
+                    Some(value) if !value.is_empty() => PathBuf::from(value),
+                    _ => std::env::current_dir()
+                        .unwrap_or_default()
+                        .join(".zyl")
+                        .join("registry"),
+                },
+            };
+            match zyl_driver::registry::local_index(&root) {
+                Ok(packages) => {
+                    for (name, versions) in packages {
+                        println!("{name}: {}", versions.join(", "));
+                    }
+                    exit::OK
+                }
+                Err(error) => {
+                    eprintln!("zyl registry: {error}");
+                    exit::DIAGNOSTICS
+                }
+            }
+        }
+        other => usage_error(&format!(
+            "unknown registry subcommand `{other}` (serve, publish, yank, list)"
+        )),
+    }
+}
+
 fn cache_parts(dir: &Path, manifest: &zyl_manifest::Manifest) -> zyl_cache::CacheKeyParts {
     let src = dir.join("src");
     let source_hash = if src.is_dir() {
@@ -1421,6 +1755,13 @@ usage:
   zyl outdated
   zyl vendor
   zyl audit
+  zyl release keygen
+  zyl release sign <archive> --key <seed-hex> [--out <sig>]
+  zyl release verify <archive> [--sig <sig>] [--public-key <hex>]
+  zyl registry serve <dir> [--addr <host:port>]
+  zyl registry publish <dir> --key <seed-hex> [--registry <dir>]
+  zyl registry yank <name@version> [--registry <dir>]
+  zyl registry list [<dir>]
   zyl cache verify",
         doctor::ZYL_VERSION
     );

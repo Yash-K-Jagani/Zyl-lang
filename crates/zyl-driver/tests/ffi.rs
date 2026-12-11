@@ -57,7 +57,7 @@ fn layout_probe_matches_c_abi() {
     let program = ffi_dir().join("layout_probe.zyl");
     let expected = b"48matches C ABI";
 
-    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
         .unwrap_or_else(|_| panic!("layout probe must check in the interpreter"));
     assert_ne!(
         interp.exit_code, 0,
@@ -113,7 +113,7 @@ fn extern_c_calls_native() {
     let program = ffi_dir().join("c_abs.zyl");
     let expected = b"753";
 
-    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
         .unwrap_or_else(|_| panic!("c_abs must check in the interpreter"));
     assert_ne!(
         interp.exit_code, 0,
@@ -159,7 +159,7 @@ fn assert_agrees(name: &str) {
     let program = ffi_dir().join(format!("{name}.zyl"));
     let expected = read(&ffi_dir().join(format!("{name}.out")));
 
-    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
         .unwrap_or_else(|failure| match failure {
             zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
                 panic!("{name} failed to check: {diagnostics:?}")

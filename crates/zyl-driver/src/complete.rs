@@ -136,6 +136,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "zyl cache verify",
         summary: "Recompute the build cache key and compare with the recorded entry.",
     },
+    CommandSpec {
+        name: "release",
+        usage: "zyl release keygen | zyl release sign <file> --key <seed-hex> [--out <sig>] | zyl release verify <file> [--sig <path>] [--public-key <hex>]",
+        summary: "Generate a signing key, sign a release archive, or verify its signature.",
+    },
+    CommandSpec {
+        name: "registry",
+        usage: "zyl registry serve <dir> [--addr <host:port>] | zyl registry publish <dir> --key <seed-hex> [--registry <dir>] | zyl registry yank <name@version> [--registry <dir>] | zyl registry list [<dir>]",
+        summary: "Serve, publish, yank, or list signed package-registry versions.",
+    },
 ];
 
 const GLOBAL_FLAGS: &[&str] = &["--help", "--version", "-h", "-V"];

@@ -101,29 +101,140 @@ pub fn link(object: &Path, out: &Path) -> Result<(), String> {
     }
 }
 
-/// Whether a native link is possible on this host (Linux ld.lld path, or
-/// a gcc driver on Windows-gnu, or rust-lld COFF on Windows-msvc).
+/// Whether a native link is possible on this host: the Linux ld.lld
+/// path, a gcc driver, or rust-lld with the toolchain's own CRT.
 pub fn native_link_available() -> bool {
     if cfg!(not(windows)) {
         return find_rust_lld().is_some();
     }
     if TARGET.contains("gnu") {
-        return find_gcc_driver().is_some();
+        return find_gcc_driver().is_some() || gnu_crt_dir().is_some();
     }
-    // MSVC flavor needs the import libraries from LIB (vcvarsall); CI
-    // runners without a developer shell skip the native differential.
-    std::env::var("LIB").is_ok() && find_rust_lld().is_some()
+    // MSVC flavor can discover the import libraries through vswhere
+    // without a developer shell.
+    find_rust_lld().is_some() && (!find_msvc_lib_dirs().is_empty() || std::env::var("LIB").is_ok())
+}
+
+/// The `rust-mingw` component's `self-contained` directory: crt2.o plus
+/// the MinGW import libraries, enough to link without an external gcc.
+fn gnu_crt_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("ZYL_CRT_DIR") {
+        let path = PathBuf::from(dir);
+        if path.join("crt2.o").is_file() {
+            return Some(path);
+        }
+    }
+    let root = sysroot()?;
+    let candidates = [
+        root.join("lib")
+            .join("rustlib")
+            .join(TARGET)
+            .join("lib")
+            .join("self-contained"),
+        // Packaged layout: lib/zyl-crt next to the runtime archive.
+        find_runtime_archive()
+            .and_then(|archive| archive.parent().map(|dir| dir.join("zyl-crt")))
+            .unwrap_or_default(),
+    ];
+    candidates
+        .into_iter()
+        .find(|path| path.join("crt2.o").is_file())
+}
+
+/// MSVC library directories discovered through vswhere (VC tools + the
+/// Windows SDK), for toolchains without a developer prompt.
+fn find_msvc_lib_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(lib_env) = std::env::var("LIB") {
+        for dir in lib_env.split(';').filter(|dir| !dir.is_empty()) {
+            dirs.push(PathBuf::from(dir));
+        }
+    }
+    let vswhere = PathBuf::from(
+        std::env::var("ProgramFiles(x86)")
+            .unwrap_or_else(|_| "C:\\Program Files (x86)".to_string()),
+    )
+    .join("Microsoft Visual Studio")
+    .join("Installer")
+    .join("vswhere.exe");
+    if vswhere.is_file() {
+        let output = Command::new(&vswhere)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ])
+            .output();
+        if let Ok(output) = output
+            && output.status.success()
+        {
+            let install = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !install.is_empty() {
+                let tools = PathBuf::from(&install)
+                    .join("VC")
+                    .join("Tools")
+                    .join("MSVC");
+                if let Ok(entries) = std::fs::read_dir(&tools) {
+                    for entry in entries.flatten() {
+                        let lib = entry.path().join("lib").join("x64");
+                        if lib.is_dir() {
+                            dirs.push(lib);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for sdk in [
+        PathBuf::from(
+            std::env::var("ProgramFiles(x86)")
+                .unwrap_or_else(|_| "C:\\Program Files (x86)".to_string()),
+        )
+        .join("Windows Kits")
+        .join("10")
+        .join("Lib"),
+        PathBuf::from(r"C:\Program Files\Windows Kits\10\Lib"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&sdk) {
+            for entry in entries.flatten() {
+                for part in ["ucrt", "um"] {
+                    let dir = entry.path().join(part).join("x64");
+                    if dir.is_dir() {
+                        dirs.push(dir);
+                    }
+                }
+            }
+        }
+    }
+    dirs
 }
 
 fn find_gcc_driver() -> Option<PathBuf> {
-    if let Ok(cc) = std::env::var("CC") {
-        let path = PathBuf::from(&cc);
-        if path.is_file() {
-            return Some(path);
+    for variable in ["ZYL_CC", "CC"] {
+        if let Ok(cc) = std::env::var(variable) {
+            let path = PathBuf::from(&cc);
+            if path.is_file() {
+                return Some(path);
+            }
         }
     }
     crate::doctor::find_on_path("x86_64-w64-mingw32-gcc")
         .or_else(|| crate::doctor::find_on_path("gcc"))
+        .or_else(|| {
+            // Common install roots that scoop/msys users forget to put on
+            // a plain process's PATH.
+            [
+                "C:\\msys64\\mingw64\\bin\\gcc.exe",
+                "C:\\mingw64\\bin\\gcc.exe",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|candidate| candidate.is_file())
+        })
 }
 
 fn link_windows_gcc(gcc: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<(), String> {
@@ -160,107 +271,136 @@ fn link_windows_gcc(gcc: &Path, object: &Path, runtime: &Path, out: &Path) -> Re
 }
 
 fn link_windows(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<(), String> {
-    if TARGET.contains("gnu")
-        && let Some(gcc) = find_gcc_driver()
-    {
-        return link_windows_gcc(&gcc, object, runtime, out);
-    }
-    if TARGET.contains("msvc") {
-        // COFF flavor with the import libraries named by LIB (set up by
-        // vcvarsall in a developer shell) or the Windows SDK defaults.
-        let mut args: Vec<String> = vec![
-            "-flavor".to_string(),
-            "link".to_string(),
-            object.display().to_string(),
-            runtime.display().to_string(),
-            format!("/OUT:{}", out.display()),
-            "/ENTRY:mainCRTStartup".to_string(),
-        ];
-        if let Ok(lib_env) = std::env::var("LIB") {
-            for dir in lib_env.split(';').filter(|dir| !dir.is_empty()) {
-                args.push(format!("/LIBPATH:{dir}"));
-            }
+    let choice = std::env::var("ZYL_LINKER").unwrap_or_else(|_| "auto".to_string());
+    match choice.as_str() {
+        "gcc" | "cc" => {
+            let gcc = find_gcc_driver().ok_or_else(|| {
+                "ZYL_LINKER=gcc but no gcc driver was found (set ZYL_CC)".to_string()
+            })?;
+            return link_windows_gcc(&gcc, object, runtime, out);
         }
-        for lib in [
-            "ucrt.lib",
-            "msvcrt.lib",
-            "kernel32.lib",
-            "user32.lib",
-            "advapi32.lib",
-            "shell32.lib",
-            "ws2_32.lib",
-            "bcrypt.lib",
-            "dbghelp.lib",
-        ] {
-            args.push(lib.to_string());
-        }
-        return run_command(lld, &args);
+        "gnu-lld" | "lld" => return link_windows_gnu_lld(lld, object, runtime, out),
+        "msvc" | "lld-link" => return link_windows_msvc(lld, object, runtime, out),
+        _ => {}
     }
-    let root = sysroot().ok_or("cannot determine the Rust sysroot")?;
-    let self_contained = root
-        .join("lib")
-        .join("rustlib")
-        .join(TARGET)
-        .join("lib")
-        .join("self-contained");
+    if TARGET.contains("gnu") {
+        if let Some(gcc) = find_gcc_driver() {
+            return link_windows_gcc(&gcc, object, runtime, out);
+        }
+        // No gcc: rust-lld with the rust-mingw component's own CRT.
+        return link_windows_gnu_lld(lld, object, runtime, out);
+    }
+    link_windows_msvc(lld, object, runtime, out)
+}
+
+/// Link a console PE with rust-lld's GNU flavor and the toolchain's
+/// `self-contained` CRT (crt2.o + import libraries). This is the
+/// no-gcc fallback on windows-gnu: `rustup component add rust-mingw`
+/// supplies everything the linker needs.
+fn link_windows_gnu_lld(
+    lld: &Path,
+    object: &Path,
+    runtime: &Path,
+    out: &Path,
+) -> Result<(), String> {
+    let crt = gnu_crt_dir().ok_or_else(|| {
+        "cannot link natively: no gcc driver and no bundled CRT. Run \
+         `rustup component add rust-mingw`, or set ZYL_CRT_DIR to a directory \
+         containing crt2.o and the MinGW import libraries."
+            .to_string()
+    })?;
     let mut args: Vec<String> = vec![
         "-flavor".to_string(),
         "gnu".to_string(),
+        // The default emulation is 32-bit pe; name the target's so COFF
+        // objects are accepted.
+        "-m".to_string(),
+        pe_emulation(),
         object.display().to_string(),
         runtime.display().to_string(),
+        crt.join("crt2.o").display().to_string(),
         "-o".to_string(),
         out.display().to_string(),
         "-e".to_string(),
-        "main".to_string(),
+        "mainCRTStartup".to_string(),
+        format!("-L{}", crt.display()),
     ];
-    if self_contained.is_dir() {
-        // GNU-style link against the toolchain's MinGW runtime.
-        args.push(format!("-L{}", self_contained.display()));
-        for lib in [
-            "mingw32",
-            "mingwex",
-            "msvcrt",
-            "gcc_eh",
-            "gcc",
-            "kernel32",
-            "ntdll",
-            "user32",
-            "advapi32",
-            "shell32",
-            "userenv",
-            "ws2_32",
-            "bcrypt",
-            "secur32",
-            "dbghelp",
-            "synchronization",
-            "ole32",
-            "uuid",
-            "comctl32",
-        ] {
-            args.push(format!("-l{lib}"));
-        }
-    } else if let Ok(lib_env) = std::env::var("LIB") {
-        // MSVC-style link using the import libraries on LIB.
-        for dir in lib_env.split(';').filter(|dir| !dir.is_empty()) {
-            args.push(format!("-LIBPATH:{dir}"));
-        }
-        for lib in [
-            "ucrt.lib",
-            "msvcrt.lib",
-            "kernel32.lib",
-            "user32.lib",
-            "advapi32.lib",
-            "shell32.lib",
-            "ws2_32.lib",
-            "bcrypt.lib",
-            "dbghelp.lib",
-        ] {
-            args.push(lib.to_string());
-        }
-    } else {
+    for lib in [
+        "mingw32",
+        "mingwex",
+        "msvcrt",
+        "gcc_eh",
+        "kernel32",
+        "ntdll",
+        "user32",
+        "advapi32",
+        "shell32",
+        "userenv",
+        "ws2_32",
+        "bcrypt",
+        "secur32",
+        "dbghelp",
+        "synchronization",
+        "ole32",
+        "uuid",
+        "comctl32",
+        "pthread",
+        "m",
+    ] {
+        args.push(format!("-l{lib}"));
+    }
+    run_command(lld, &args)
+}
+
+/// The `ld` emulation for this target's PE object format.
+fn pe_emulation() -> String {
+    let arch = TARGET.split('-').next().unwrap_or("x86_64");
+    match arch {
+        "x86_64" => "i386pep".to_string(),
+        "aarch64" => "arm64pe".to_string(),
+        "i686" | "i586" => "i386pe".to_string(),
+        other => format!("{other}pe"),
+    }
+}
+
+/// Link COFF with rust-lld's link flavor, discovering MSVC and Windows
+/// SDK import libraries through vswhere when LIB is not set.
+fn link_windows_msvc(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<(), String> {
+    let dirs = find_msvc_lib_dirs();
+    if dirs.is_empty() {
         return Err(
-            "no Windows import libraries found (set LIB, or use a GNU Rust toolchain)".to_string(),
+            "cannot link natively: no MSVC/Windows SDK import libraries found. \
+             Install the Visual Studio C++ Build Tools, run from a developer \
+             prompt, or set LIB."
+                .to_string(),
         );
+    }
+    let mut args: Vec<String> = vec![
+        "-flavor".to_string(),
+        "link".to_string(),
+        object.display().to_string(),
+        runtime.display().to_string(),
+        format!("/OUT:{}", out.display()),
+        "/ENTRY:mainCRTStartup".to_string(),
+        "/SUBSYSTEM:CONSOLE".to_string(),
+        "/NOLOGO".to_string(),
+    ];
+    for dir in &dirs {
+        args.push(format!("/LIBPATH:{}", dir.display()));
+    }
+    for lib in [
+        "ucrt.lib",
+        "msvcrt.lib",
+        "kernel32.lib",
+        "user32.lib",
+        "advapi32.lib",
+        "shell32.lib",
+        "ws2_32.lib",
+        "bcrypt.lib",
+        "dbghelp.lib",
+        "synchronization.lib",
+    ] {
+        args.push(lib.to_string());
     }
     run_command(lld, &args)
 }

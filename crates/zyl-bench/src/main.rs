@@ -185,7 +185,8 @@ fn feedback_row() -> (f64, f64) {
     let (_, ok) = run_capture(&zyl, &["check", main_path.to_string_lossy().as_ref()])
         .unwrap_or((String::new(), false));
     let cold = started.elapsed().as_secs_f64() * 1000.0;
-    // "Incremental" without a cache is a full recheck; reported honestly.
+    // The second check reads the on-disk check cache and skips unchanged
+    // bodies; this is the warm path the editor sees after the first save.
     let started = Instant::now();
     let _ = run_capture(&zyl, &["check", main_path.to_string_lossy().as_ref()]);
     let incremental = started.elapsed().as_secs_f64() * 1000.0;
@@ -196,9 +197,10 @@ fn feedback_row() -> (f64, f64) {
 
 fn feedback_only() {
     // Edit->diag latency: apply a one-line edit to a ~56k-line
-    // synthetic workspace (8,000 small functions), re-check, repeat.
-    // The checker is whole-program today, so this measures full
-    // recheck latency after an edit — reported honestly.
+    // synthetic workspace (8,000 small functions) and re-check. The
+    // first check populates the on-disk check cache; later checks skip
+    // unchanged function bodies, so this measures the real incremental
+    // path rather than a full recheck.
     let dir = std::env::temp_dir().join(format!("zyl-bench-feedback-{}", std::process::id()));
     let src = dir.join("src");
     let _ = std::fs::remove_dir_all(&dir);
@@ -212,6 +214,11 @@ fn feedback_only() {
     let main_path = src.join("main.zyl");
     std::fs::write(&main_path, &text).expect("feedback source");
     let zyl = zyl_exe();
+    let started = Instant::now();
+    let (_, ok) = run_capture(&zyl, &["check", main_path.to_string_lossy().as_ref()])
+        .unwrap_or((String::new(), false));
+    let cold = started.elapsed().as_secs_f64() * 1000.0;
+    let _ = ok;
     let mut samples: Vec<f64> = Vec::new();
     for edit in 0..5 {
         let edited = text.replacen(
@@ -232,7 +239,9 @@ fn feedback_only() {
     let p95 = samples[((samples.len() as f64 * 0.95).ceil() as usize)
         .saturating_sub(1)
         .min(samples.len() - 1)];
-    println!("edit->diag p50 {p50:.0}ms  p95 {p95:.0}ms   (56k-line workspace, full recheck)");
+    println!(
+        "cold {cold:.0}ms  edit->diag p50 {p50:.0}ms  p95 {p95:.0}ms   (56k lines, incremental body recheck)"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -305,7 +314,7 @@ fn main() {
             rows.len()
         );
         println!(
-            "feed     cold {cold_ms:.0}ms  incremental {incr_ms:.0}ms   (synthetic ~100k lines; no cache yet)"
+            "feed     cold {cold_ms:.0}ms  warm {incr_ms:.0}ms   (synthetic ~56k lines; body-level check cache)"
         );
         if write_results {
             write_results_json(&rows, g_rust, g_c, cold_ms, incr_ms);

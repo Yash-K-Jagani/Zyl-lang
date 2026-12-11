@@ -44,7 +44,7 @@ fn r9_checked_overflow_faults_unchecked_wraps() {
         "fn main() -> () { let x = 9223372036854775807; print(x + 1); }\n",
     )
     .unwrap();
-    let outcome = zyl_driver::run::run_path(&checked, zyl_driver::run::Engine::Interp, None)
+    let outcome = zyl_driver::run::run_path(&checked, zyl_driver::run::Engine::Interp, Some(&[]))
         .unwrap_or_else(|_| panic!("checked program must produce an outcome"));
     assert_ne!(outcome.exit_code, 0, "overflow must fault");
 
@@ -54,7 +54,7 @@ fn r9_checked_overflow_faults_unchecked_wraps() {
         "fn main() -> () { let x = 9223372036854775807; unchecked { print(x + 1); } }\n",
     )
     .unwrap();
-    let outcome = zyl_driver::run::run_path(&unchecked, zyl_driver::run::Engine::Interp, None)
+    let outcome = zyl_driver::run::run_path(&unchecked, zyl_driver::run::Engine::Interp, Some(&[]))
         .unwrap_or_else(|_| panic!("unchecked program must run"));
     assert_eq!(outcome.exit_code, 0, "unchecked must not fault");
     assert_eq!(outcome.stdout.as_deref(), Some("-9223372036854775808"));
@@ -143,8 +143,9 @@ fn book_examples_agree_across_engines() {
     for name in ["hello", "collections", "concurrency"] {
         let program = book_dir().join(format!("{name}.zyl"));
         assert!(program.is_file(), "book example {name} exists");
-        let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, None)
-            .unwrap_or_else(|_| panic!("interp book example"));
+        let interp =
+            zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
+                .unwrap_or_else(|_| panic!("interp book example"));
         assert_eq!(interp.exit_code, 0, "{name}: {}", interp.stderr);
         // Native: build to a temp exe and capture its stdout.
         if zyl_driver::link::native_link_available()

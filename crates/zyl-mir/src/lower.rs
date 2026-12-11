@@ -60,7 +60,7 @@ fn lower_graph_inner(
     if checked.diagnostics.iter().any(|d| d.is_error()) {
         return Err(checked.diagnostics);
     }
-    lower_checked_inner(graph, checked.checker, max_instances)
+    lower_checked_inner(graph, checked.checker, max_instances, None)
 }
 
 /// Lower an already-checked graph, reusing the caller's checker
@@ -70,13 +70,25 @@ pub fn lower_checked(
     graph: &ModuleGraph,
     checker: Checker<'_>,
 ) -> Result<Program, Vec<Diagnostic>> {
-    lower_checked_inner(graph, checker, max_instances())
+    lower_checked_inner(graph, checker, max_instances(), None)
+}
+
+/// Lower an already-checked graph, giving signature-only stubs to
+/// bodies a previous clean check verified (`clean` pairs match the
+/// incremental check's body filter). Used by `zyl check`'s warm path.
+pub fn lower_checked_cached(
+    graph: &ModuleGraph,
+    checker: Checker<'_>,
+    clean: &std::collections::HashSet<(u64, u64)>,
+) -> Result<Program, Vec<Diagnostic>> {
+    lower_checked_inner(graph, checker, max_instances(), Some(clean.clone()))
 }
 
 fn lower_checked_inner(
     graph: &ModuleGraph,
     checker: Checker<'_>,
     max_instances: usize,
+    body_filter: Option<std::collections::HashSet<(u64, u64)>>,
 ) -> Result<Program, Vec<Diagnostic>> {
     let mut lowerer = Lowerer {
         checker,
@@ -95,6 +107,7 @@ fn lower_checked_inner(
         capture_refs: std::collections::HashSet::new(),
         last_closure_captures: Vec::new(),
         send_errors: Vec::new(),
+        body_filter,
     };
     let program = lowerer.lower_program();
     if !lowerer.send_errors.is_empty() {
@@ -173,6 +186,10 @@ struct Lowerer<'g> {
     /// `Send` violations found while lowering (E4011), returned as
     /// lowering errors.
     send_errors: Vec<Diagnostic>,
+    /// Bodies a previous clean check verified, as `(sig hash, body
+    /// hash)` pairs. Matching functions get a signature-only stub: the
+    /// check path never reads their bodies.
+    body_filter: Option<std::collections::HashSet<(u64, u64)>>,
 }
 
 struct LocalBinding {
@@ -574,6 +591,9 @@ impl<'g> Lowerer<'g> {
                 let instance = self.instances[cursor].clone();
                 let func = match &instance.closure {
                     Some(info) => self.lower_closure_instance(info),
+                    None if self.is_cached_body(instance.fn_id) => {
+                        self.lower_cached_stub(instance.fn_id, &instance.subst)
+                    }
                     None => self.lower_function_instance(instance.fn_id, &instance.subst),
                 };
                 self.functions[cursor] = Some(func);
@@ -1269,6 +1289,65 @@ impl<'g> Lowerer<'g> {
     fn lower_function_instance(&mut self, fn_id: usize, subst: &[MirTy]) -> Function {
         let saved = std::mem::replace(&mut self.subst, subst.to_vec());
         let function = self.lower_function_body(fn_id);
+        self.subst = saved;
+        function
+    }
+
+    /// Whether `fn_id`'s body is in the incremental clean set.
+    fn is_cached_body(&self, fn_id: usize) -> bool {
+        let Some(filter) = &self.body_filter else {
+            return false;
+        };
+        let def = &self.checker.fns[fn_id];
+        zyl_parser::fn_body_pair(
+            self.checker.tree_of(def.module),
+            self.checker.source_of(def.module),
+            def.node,
+        )
+        .is_some_and(|pair| filter.contains(&pair))
+    }
+
+    /// Signature-only MIR for a body the previous clean check verified.
+    /// The check path only borrow-checks mismatching bodies, so a stub
+    /// is never code-generated; it exists so call sites keep valid
+    /// function indices.
+    fn lower_cached_stub(&mut self, fn_id: usize, subst: &[MirTy]) -> Function {
+        let saved = std::mem::replace(&mut self.subst, subst.to_vec());
+        let (module, self_adt, name_span) = {
+            let def = &self.checker.fns[fn_id];
+            (def.module, def.self_adt, def.name_span)
+        };
+        let sig = self.checker.fns[fn_id].sig.clone();
+        let ret = self.mir_ty(sig.ret);
+        let mut params = Vec::new();
+        for param in &sig.params {
+            let ty = self.mir_ty(param.ty);
+            let kind = match param.kind {
+                zyl_sema::check::ParamKind::Normal => ParamKind::Normal,
+                zyl_sema::check::ParamKind::SelfValue => ParamKind::SelfValue,
+                zyl_sema::check::ParamKind::SelfRef => ParamKind::SelfRef,
+                zyl_sema::check::ParamKind::SelfMutRef => ParamKind::SelfMutRef,
+            };
+            params.push(Param {
+                local: LocalId(0),
+                name: param.name.clone(),
+                ty,
+                kind,
+            });
+        }
+        let _ = module;
+        let function = Function {
+            name: self.checker.fns[fn_id].name.clone(),
+            symbol: self.symbol_for(fn_id),
+            params,
+            ret,
+            locals: Vec::new(),
+            blocks: Vec::new(),
+            entry: BlockId(0),
+            self_adt,
+            span: name_span,
+            is_extern: false,
+        };
         self.subst = saved;
         function
     }

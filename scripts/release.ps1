@@ -1,6 +1,6 @@
-# Package a release archive for the current version.
-# Unsigned: signing requires a maintainer certificate (recorded
-# exception for 1.0 — SHA256SUMS integrity only).
+# Package a signed release archive for the current version.
+# Set ZYL_RELEASE_KEY to a 32-byte hex Ed25519 seed to produce
+# <archive>.sig; without it the archive is packaged but unsigned.
 $ErrorActionPreference = 'Stop'
 
 $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
@@ -34,3 +34,15 @@ $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
 "$hash  $archive" | Set-Content -NoNewline -Encoding ascii 'SHA256SUMS'
 Write-Output "wrote $archive"
 Write-Output "$hash  $archive"
+
+$key = $env:ZYL_RELEASE_KEY
+if ($key) {
+    & 'target\release\zyl.exe' release sign $archive --key $key
+    if ($LASTEXITCODE -ne 0) { throw "signing failed" }
+    $sig = "$archive.sig"
+    $sigHash = (Get-FileHash $sig -Algorithm SHA256).Hash.ToLowerInvariant()
+    Add-Content -Encoding ascii 'SHA256SUMS' "`n$sigHash  $sig"
+    Write-Output "signed $archive"
+} else {
+    Write-Output "warning: unsigned archive (set ZYL_RELEASE_KEY to sign)"
+}
