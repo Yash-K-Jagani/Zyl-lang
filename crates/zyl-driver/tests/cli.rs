@@ -242,6 +242,59 @@ fn check_multiple_files_and_warning_count() {
 }
 
 #[test]
+fn warm_cache_covers_every_file_in_a_crate() {
+    let dir = tempdir();
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        dir.join("zyl.toml"),
+        "name = \"multi\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("main.zyl"),
+        "mod math;\nfn main() -> () {\n    print(math::twice(21));\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("math.zyl"),
+        "pub fn twice(x: int) -> int {\n    x * 2\n}\n",
+    )
+    .unwrap();
+    let cache = dir.join("cache");
+
+    for pass in ["cold", "warm"] {
+        let output = zyl()
+            .current_dir(&dir)
+            .env("ZYL_CACHE_DIR", &cache)
+            .args(["check", "."])
+            .output()
+            .expect("run zyl check");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{pass}: {stdout}");
+    }
+
+    // A body-only edit in a non-root module must be caught by the warm
+    // path: the skeleton is unchanged, so only the body fingerprints
+    // decide what gets rechecked.
+    std::fs::write(
+        src.join("math.zyl"),
+        "pub fn twice(x: int) -> int {\n    x * true\n}\n",
+    )
+    .unwrap();
+    let output = zyl()
+        .current_dir(&dir)
+        .env("ZYL_CACHE_DIR", &cache)
+        .args(["check", "."])
+        .output()
+        .expect("run zyl check after edit");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("E2002"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn fmt_stdout_prints_the_canonical_form() {
     let dir = tempdir();
     std::fs::write(dir.join("a.zyl"), "fn f(x:int)->int{x}").unwrap();

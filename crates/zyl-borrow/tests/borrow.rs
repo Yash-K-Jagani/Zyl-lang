@@ -100,6 +100,24 @@ fn f() -> int {
 }
 
 #[test]
+fn shared_borrow_while_mutably_borrowed_is_e4004() {
+    let source = "\
+fn f() -> int {
+    let mut data: [int; 3] = [1, 2, 3];
+    let m = &mut data;
+    m[0] = 9;
+    let view = &data;
+    m[0] + view[0]
+}
+";
+    assert!(
+        codes(source).contains(&"E4004".to_string()),
+        "{:?}",
+        codes(source)
+    );
+}
+
+#[test]
 fn move_out_of_borrowed_is_e4005() {
     let source = "\
 fn take(s: string) -> int { 0 }

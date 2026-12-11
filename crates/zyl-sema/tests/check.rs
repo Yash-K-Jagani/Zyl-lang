@@ -379,6 +379,32 @@ impl Shape for Circle { fn area(&self) -> float { self.r } }
 }
 
 #[test]
+fn the_remaining_trait_codes_have_cases() {
+    // E3006: a method name provided by more than one implemented trait.
+    assert_codes(
+        "trait A { fn f(self) -> int; } trait B { fn f(self) -> int; } struct S { } impl A for S { fn f(self) -> int { 1 } } impl B for S { fn f(self) -> int { 2 } } fn g() -> int { let s = S { }; s.f() }",
+        &["E3006"],
+    );
+    // E3007: `impl` followed by something that is not a trait.
+    assert_codes("struct S { } impl S for S { }", &["E3007"]);
+    // E3009: a supertrait name that does not resolve to a trait.
+    assert_codes("struct S { } trait A: S { fn f(self) -> int; }", &["E3009"]);
+    // E3012: a trait declares the same method twice.
+    assert_codes(
+        "trait A { fn f(self) -> int; fn f(self) -> int; }",
+        &["E3012"],
+    );
+    // E3017: an associated type declared twice.
+    assert_codes("trait A { type Item; type Item; }", &["E3017"]);
+    // E3019: `dyn` followed by a non-trait, or by more than one trait.
+    assert_codes("struct S { } fn f(x: dyn S) -> int { 0 }", &["E3019"]);
+    assert_codes(
+        "trait A { fn a(&self) -> int; } trait B { fn b(&self) -> int; } fn f(x: &dyn A + B) -> int { 0 }",
+        &["E3019"],
+    );
+}
+
+#[test]
 fn operator_traits() {
     // Orphan rule with prelude traits: a prelude type cannot take one.
     assert_codes(

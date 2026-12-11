@@ -80,6 +80,15 @@ fn scripted_session_diagnostics_hover_actions_and_references() {
     input.push_str(&frame(&format!(
         r#"{{"jsonrpc":"2.0","id":8,"method":"textDocument/semanticTokens/full","params":{{"textDocument":{{"uri":"{URI}"}}}}}}"#
     )));
+    // Malformed text must not kill the session: the parse error becomes a
+    // diagnostic, and a later request still gets a response.
+    input.push_str(&frame(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{URI}"}},"contentChanges":[{{"text":{}}}]}}}}"#,
+        zyl_common::json::quote("fn main( -> () {")
+    )));
+    input.push_str(&frame(&format!(
+        r#"{{"jsonrpc":"2.0","id":9,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{URI}"}},"position":{{"line":0,"character":0}}}}}}"#
+    )));
     input.push_str(&frame(
         r#"{"jsonrpc":"2.0","id":6,"method":"shutdown","params":null}"#,
     ));
@@ -104,7 +113,11 @@ fn scripted_session_diagnostics_hover_actions_and_references() {
             message.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
         })
         .collect();
-    assert_eq!(publishes.len(), 2, "open + change publishes: {publishes:?}");
+    assert_eq!(
+        publishes.len(),
+        3,
+        "open + clean + broken publishes: {publishes:?}"
+    );
     let first = publishes[0]
         .get("params")
         .and_then(|p| p.get("diagnostics"));
@@ -119,6 +132,22 @@ fn scripted_session_diagnostics_hover_actions_and_references() {
         .get("params")
         .and_then(|p| p.get("diagnostics"));
     assert_eq!(second.and_then(Value::as_arr).map(<[Value]>::len), Some(0));
+    let third = publishes[2]
+        .get("params")
+        .and_then(|p| p.get("diagnostics"))
+        .and_then(Value::as_arr)
+        .expect("diagnostics array");
+    assert!(
+        third
+            .iter()
+            .any(|diagnostic| diagnostic.get("code").and_then(Value::as_str) == Some("E0001")),
+        "parse diagnostic after malformed change: {third:?}"
+    );
+    let after_break = by_id(&messages, 9.0);
+    assert!(
+        after_break.get("error").is_none(),
+        "server stays alive: {after_break:?}"
+    );
 
     let hover = by_id(&messages, 2.0);
     let hover_text = hover

@@ -7,7 +7,7 @@ compiler. This page is the contract; changing it is a schema revision.
 ## Human form
 
 ```text
-error[E0311]: cannot borrow `text` as mutable because it is already borrowed as shared
+error[E4003]: cannot borrow `text` as mutable because it is already borrowed as shared
   --> src/main.zyl:7:18
    |
  6 |     let view = text.chars();
@@ -175,7 +175,7 @@ in the token stream, so the tree remains lossless and `zyl fmt` can still run.
 | Code | Cause |
 |---|---|
 | `E4001` | Use of a moved value (move and use spans both shown). |
-| `E4002` | Use before initialization on some path. |
+| `E4002` | Use before initialization on some path. Reserved/defensive: `let` requires an initialiser (R7 is enforced as E0001), so source code cannot leave a user local uninitialized; the borrow checker still reports this for malformed/partial MIR paths. |
 | `E4003` | Mutable borrow (or mutation) while a shared/mutable borrow is still live. |
 | `E4004` | Shared borrow while a mutable borrow is live. |
 | `E4005` | Move out of borrowed content. |
@@ -189,7 +189,7 @@ restructuring (split the borrow, copy, pass a borrow, take ownership).
 | Code | Cause |
 |---|---|
 | `E4007` | An arena value escapes its block by reference (copy with `to_owned()`/`into_owned()`). |
-| `E4008` | An arena value is freed individually; the block owns it. |
+| `E4008` | An arena value is freed individually; the block owns it. Reserved: no per-value free operation exists in the language yet. |
 | `E4009` | A type with `Drop` cannot be arena-allocated. |
 | `E4010` | `new_in` names an arena that does not enclose the call. |
 | `E4011` | A non-`Send` value (e.g. `Rc<T>`, a raw pointer, a nursery) is captured by a spawned thread or sent through a channel. |
@@ -203,7 +203,7 @@ restructuring (split the borrow, copy, pass a borrow, take ownership).
 | `E5003` | Call to an `unsafe fn` outside `unsafe`. |
 | `E5004` | `unsafe fn` without a `requires` contract. |
 | `E5005` | Call to an `extern` function outside `unsafe`. |
-| `E5006` | `transmute` outside `unsafe`. |
+| `E5006` | `transmute` outside `unsafe`. Reserved: `transmute` has no surface syntax yet, so the safe subset cannot express it. |
 | `E5007` | An `extern` pointer parameter has no ownership annotation (`borrowed`, `owned`, `out`). |
 | `E5008` | An `extern` declaration uses a type that is not FFI-safe. |
 | `E5009` | Ownership annotation on a parameter that is not a pointer. |

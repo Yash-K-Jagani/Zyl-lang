@@ -11,7 +11,22 @@ use crate::doctor::{TARGET, find_rust_lld};
 /// `ZYL_RUNTIME_DIR`, in `deps/`, or in the workspace target directory
 /// during development.
 pub fn find_runtime_archive() -> Option<PathBuf> {
-    let names = ["libzyl_runtime.a", "zyl_runtime.lib"];
+    // The MSVC linker path needs the runtime built by the MSVC
+    // toolchain; the GNU archive cannot satisfy its unwinder/CRT.
+    let msvc = cfg!(windows)
+        && matches!(
+            std::env::var("ZYL_LINKER").as_deref(),
+            Ok("msvc" | "lld-link")
+        );
+    let names: &[&str] = if msvc {
+        &["zyl_runtime.lib", "libzyl_runtime.a"]
+    } else {
+        &["libzyl_runtime.a", "zyl_runtime.lib"]
+    };
+    find_runtime_archive_named(names)
+}
+
+fn find_runtime_archive_named(names: &[&str]) -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("ZYL_RUNTIME_DIR") {
         for name in names {
             let candidate = PathBuf::from(&dir).join(name);
@@ -366,6 +381,28 @@ fn pe_emulation() -> String {
 /// Link COFF with rust-lld's link flavor, discovering MSVC and Windows
 /// SDK import libraries through vswhere when LIB is not set.
 fn link_windows_msvc(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<(), String> {
+    // The MSVC linker cannot consume the GNU-built runtime (different
+    // unwinder/main symbols and import libraries). Prefer a `.lib` built
+    // by the MSVC toolchain and fail with instructions instead of a wall
+    // of undefined symbols.
+    let mut runtime_path = runtime.to_path_buf();
+    if runtime_path.extension().and_then(|ext| ext.to_str()) == Some("a") {
+        // Cargo names the MSVC archive `zyl_runtime.lib` (no `lib`
+        // prefix), unlike the GNU `libzyl_runtime.a`.
+        let lib = runtime_path.with_file_name("zyl_runtime.lib");
+        if lib.is_file() {
+            runtime_path = lib;
+        } else {
+            return Err(format!(
+                "ZYL_LINKER=msvc needs a runtime archive built by the MSVC \
+                 toolchain, but found the GNU-built `{}`. Build it with \
+                 `cargo +stable-x86_64-pc-windows-msvc build -p zyl-runtime`, \
+                 set ZYL_RUNTIME_DIR to a directory containing \
+                 `zyl_runtime.lib`, or use ZYL_LINKER=gnu-lld.",
+                runtime.display()
+            ));
+        }
+    }
     let dirs = find_msvc_lib_dirs();
     if dirs.is_empty() {
         return Err(
@@ -379,7 +416,7 @@ fn link_windows_msvc(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> R
         "-flavor".to_string(),
         "link".to_string(),
         object.display().to_string(),
-        runtime.display().to_string(),
+        runtime_path.display().to_string(),
         format!("/OUT:{}", out.display()),
         "/ENTRY:mainCRTStartup".to_string(),
         "/SUBSYSTEM:CONSOLE".to_string(),
@@ -399,6 +436,11 @@ fn link_windows_msvc(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> R
         "bcrypt.lib",
         "dbghelp.lib",
         "synchronization.lib",
+        "ntdll.lib",
+        "userenv.lib",
+        "secur32.lib",
+        "ole32.lib",
+        "uuid.lib",
     ] {
         args.push(lib.to_string());
     }
@@ -467,4 +509,26 @@ pub fn link_with_clang(
     ];
     args.extend(extra.iter().cloned());
     run_command(clang, &args)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msvc_rejects_a_gnu_runtime_with_instructions() {
+        let dir = std::env::temp_dir().join(format!("zyl-msvc-rt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("libzyl_runtime.a");
+        std::fs::write(&runtime, b"!<arch>\n").unwrap();
+        let error = link_windows_msvc(
+            Path::new("lld-link"),
+            Path::new("obj.o"),
+            &runtime,
+            &dir.join("out.exe"),
+        )
+        .expect_err("a GNU runtime must be refused");
+        assert!(error.contains("MSVC toolchain"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

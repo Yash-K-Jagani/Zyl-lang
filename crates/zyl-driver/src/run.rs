@@ -53,6 +53,18 @@ pub struct Outcome {
 }
 
 pub fn host_triple() -> String {
+    // A GNU-built driver normally emits windows-gnu objects (MinGW CRT
+    // symbol names). `ZYL_LINKER=msvc` pairs with the MSVC runtime, so
+    // target windows-msvc for that link even from a gnu build.
+    if cfg!(windows)
+        && TARGET.contains("gnu")
+        && matches!(
+            std::env::var("ZYL_LINKER").as_deref(),
+            Ok("msvc" | "lld-link")
+        )
+    {
+        return TARGET.replace("gnu", "msvc");
+    }
     TARGET.to_string()
 }
 

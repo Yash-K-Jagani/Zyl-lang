@@ -712,7 +712,8 @@ pub fn versions(root: &Path, name: &str) -> Result<Vec<String>, String> {
 /// (`<root>/<name>/<version>`) or a server root (`<root>/index/<name>/<version>`).
 pub fn local_index(root: &Path) -> Result<BTreeMap<String, Vec<String>>, String> {
     let mut map = BTreeMap::new();
-    let index_root = if root.join("index").is_dir() {
+    let server = root.join("index").is_dir();
+    let index_root = if server {
         root.join("index")
     } else {
         root.to_path_buf()
@@ -733,7 +734,15 @@ pub fn local_index(root: &Path) -> Result<BTreeMap<String, Vec<String>>, String>
         let mut versions: Vec<String> = std::fs::read_dir(entry.path())
             .map_err(|error| error.to_string())?
             .flatten()
-            .filter(|version| version.path().is_dir())
+            .filter(|version| {
+                // A server root stores `<name>/<version>` index files; a
+                // project store keeps `<name>/<version>/` directories.
+                if server {
+                    version.path().is_file()
+                } else {
+                    version.path().is_dir()
+                }
+            })
             .filter_map(|version| version.file_name().into_string().ok())
             .collect();
         versions.sort();
@@ -859,5 +868,21 @@ mod tests {
         yank(&registry, "demo", "1.0.0").expect("yank");
         let (status, _, _) = route(&registry, "/index/demo/1.0.0");
         assert_eq!(status, 410);
+    }
+
+    #[test]
+    fn local_index_reads_server_and_project_roots() {
+        let dir = scratch("list");
+        let project = project(&dir, "demo", "1.0.0");
+        let registry = dir.join("registry");
+        publish(&project, &registry, SEED).expect("publish");
+
+        let server = local_index(&registry).expect("server root");
+        assert_eq!(server.get("demo"), Some(&vec!["1.0.0".to_string()]));
+
+        let store = dir.join("store");
+        std::fs::create_dir_all(store.join("demo/1.0.0/src")).expect("store");
+        let project_index = local_index(&store).expect("project store");
+        assert_eq!(project_index.get("demo"), Some(&vec!["1.0.0".to_string()]));
     }
 }

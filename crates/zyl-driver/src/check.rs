@@ -42,47 +42,58 @@ pub fn check_path_level(path: &Path, level: Option<u8>) -> (SourceMap, Vec<Diagn
     let (graph, _) = zyl_sema::load_with_std(path, &zyl_stdlib::sources());
     stage("load+parse", &mut mark);
     let stamp = zyl_cache::compiler_stamp();
-    let single_user_file = single_user_file(&graph);
-    if single_user_file && let Some(cache) = zyl_cache::CheckCache::load(path, level) {
-        stage("cache-load", &mut mark);
-        let tree = graph.tree_of(graph.root);
-        let source = graph.source_of(graph.root);
-        let skeleton = zyl_parser::skeleton_hash(tree, source);
-        stage("cache-skeleton", &mut mark);
-        if cache.matches(stamp, level, skeleton) {
-            let clean: std::collections::HashSet<(u64, u64)> =
-                cache.pairs.iter().copied().collect();
-            let checked = zyl_sema::check_retain_cached(&graph, &clean);
-            stage("sema (warm)", &mut mark);
-            if checked.diagnostics.iter().any(|d| d.is_error()) {
-                zyl_cache::CheckCache::clear(path, level);
-                return (graph.source_map.clone(), checked.diagnostics);
+    // Warm the body cache for every non-std module. All files must have a
+    // matching cache: a signature change anywhere invalidates every body,
+    // because a caller in another file may now be ill-typed.
+    let mut clean: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    let mut warm = !graph.files.is_empty();
+    for (index, file) in graph.files.iter().enumerate() {
+        if is_std_file(index, &graph) {
+            continue;
+        }
+        let Some(cache) = zyl_cache::CheckCache::load(&file.path, level) else {
+            warm = false;
+            break;
+        };
+        let skeleton = zyl_parser::skeleton_hash(&file.tree, &file.source);
+        if !cache.matches(stamp, level, skeleton) {
+            warm = false;
+            break;
+        }
+        clean.extend(cache.pairs.iter().copied());
+    }
+    stage("cache-load", &mut mark);
+    if warm {
+        let checked = zyl_sema::check_retain_cached(&graph, &clean);
+        stage("sema (warm)", &mut mark);
+        if checked.diagnostics.iter().any(|d| d.is_error()) {
+            clear_caches(&graph, level);
+            return (graph.source_map.clone(), checked.diagnostics);
+        }
+        match zyl_mir::lower_checked_cached(&graph, checked.checker, &clean) {
+            Ok(program) => {
+                stage("mir (warm)", &mut mark);
+                let mut diagnostics = checked.diagnostics;
+                diagnostics.extend(zyl_borrow::check_program(&program));
+                stage("borrow (warm)", &mut mark);
+                if diagnostics.is_empty() {
+                    store_caches(&graph, level, stamp);
+                    stage("cache-store", &mut mark);
+                } else {
+                    clear_caches(&graph, level);
+                }
+                return (graph.source_map.clone(), diagnostics);
             }
-            match zyl_mir::lower_checked_cached(&graph, checked.checker, &clean) {
-                Ok(program) => {
-                    stage("mir (warm)", &mut mark);
-                    let mut diagnostics = checked.diagnostics;
-                    diagnostics.extend(zyl_borrow::check_program(&program));
-                    stage("borrow (warm)", &mut mark);
-                    if diagnostics.is_empty() {
-                        store_check_cache(path, level, tree, source, stamp);
-                        stage("cache-store", &mut mark);
-                    } else {
-                        zyl_cache::CheckCache::clear(path, level);
-                    }
-                    return (graph.source_map.clone(), diagnostics);
-                }
-                Err(diagnostics) => {
-                    zyl_cache::CheckCache::clear(path, level);
-                    return (graph.source_map.clone(), diagnostics);
-                }
+            Err(diagnostics) => {
+                clear_caches(&graph, level);
+                return (graph.source_map.clone(), diagnostics);
             }
         }
     }
     let checked = zyl_sema::check_retain_level(&graph, level);
     stage("sema", &mut mark);
     if checked.diagnostics.iter().any(|d| d.is_error()) {
-        zyl_cache::CheckCache::clear(path, level);
+        clear_caches(&graph, level);
         return (graph.source_map.clone(), checked.diagnostics);
     }
     match zyl_mir::lower_checked(&graph, checked.checker) {
@@ -92,50 +103,48 @@ pub fn check_path_level(path: &Path, level: Option<u8>) -> (SourceMap, Vec<Diagn
             diagnostics.extend(zyl_borrow::check_program(&program));
             stage("borrow", &mut mark);
             if diagnostics.is_empty() {
-                if single_user_file {
-                    let tree = graph.tree_of(graph.root);
-                    let source = graph.source_of(graph.root);
-                    store_check_cache(path, level, tree, source, stamp);
-                }
+                store_caches(&graph, level, stamp);
             } else {
-                zyl_cache::CheckCache::clear(path, level);
+                clear_caches(&graph, level);
             }
             (graph.source_map.clone(), diagnostics)
         }
         Err(diagnostics) => {
-            zyl_cache::CheckCache::clear(path, level);
+            clear_caches(&graph, level);
             (graph.source_map.clone(), diagnostics)
         }
     }
 }
 
-/// The root plus modules outside the embedded `std` tree: one means the
-/// check covers a single user file, which the incremental cache
-/// understands.
-fn single_user_file(graph: &zyl_sema::ModuleGraph) -> bool {
-    graph
-        .modules
-        .iter()
-        .filter(|module| module.path.first().map(String::as_str) != Some("std"))
-        .count()
-        == 1
+/// The embedded `std` tree is small and never cached: its files are not
+/// user inputs, and rechecking them keeps the crate's declarations fresh.
+fn is_std_file(index: usize, graph: &zyl_sema::ModuleGraph) -> bool {
+    graph.files[index].display.starts_with("std/")
 }
 
-/// Record a clean single-file check for the next warm run.
-fn store_check_cache(
-    path: &Path,
-    level: Option<u8>,
-    tree: &zyl_parser::Tree,
-    source: &str,
-    stamp: u128,
-) {
-    let cache = zyl_cache::CheckCache {
-        stamp,
-        level: level.unwrap_or(0),
-        skeleton: zyl_parser::skeleton_hash(tree, source),
-        pairs: zyl_parser::fn_pairs(tree, source),
-    };
-    let _ = cache.store(path, level);
+/// Record a clean check for every user file, so the next run can skip
+/// unchanged bodies across the whole crate.
+fn store_caches(graph: &zyl_sema::ModuleGraph, level: Option<u8>, stamp: u128) {
+    for (index, file) in graph.files.iter().enumerate() {
+        if is_std_file(index, graph) {
+            continue;
+        }
+        let cache = zyl_cache::CheckCache {
+            stamp,
+            level: level.unwrap_or(0),
+            skeleton: zyl_parser::skeleton_hash(&file.tree, &file.source),
+            pairs: zyl_parser::fn_pairs(&file.tree, &file.source),
+        };
+        let _ = cache.store(&file.path, level);
+    }
+}
+
+fn clear_caches(graph: &zyl_sema::ModuleGraph, level: Option<u8>) {
+    for (index, file) in graph.files.iter().enumerate() {
+        if !is_std_file(index, graph) {
+            zyl_cache::CheckCache::clear(&file.path, level);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -14,9 +14,14 @@
   - Deterministic mutation never-panics: 160 LCG-seeded mutations
     (replace/delete/insert) of corpus inputs through the full
     checker + diagnostic renderer, complementing the existing
-    every-prefix test. Fuzzing beyond this (cargo-fuzz targets)
-    is deferred; the in-process harness is time-bounded by the
-    gate itself.
+    every-prefix test. Coverage-guided fuzzing now lives in the
+    `fuzz/` workspace (`lex`, `parse`, `fmt`, `check`, `mir`); the
+    in-process harness stays in the stable gate.
+  - Diagnostic coverage: every one of the 92 documented codes except
+    `E0000` (unused), `E4002` (defensive: `let` requires an
+    initialiser), and `E4008`/`E5006` (reserved, no surface syntax)
+    is asserted by at least one test; the new cases cover
+    `E3006`/`E3007`/`E3009`/`E3012`/`E3017`/`E3019` and `E4004`.
   - Book examples (`tests/book/{hello,collections,concurrency}`)
     run on both engines and match recorded `.out` files;
     `docs/book.md` narrates the same programs.
@@ -36,7 +41,26 @@
   on the synthetic workspace (debug build, whole-program recheck;
   the incremental-index budget remains the recorded exception).
 
-## Done — release packaging smoke
+## Done — signed archives on both platforms (2026-12-11)
+
+- `scripts/release.ps1` produced `zyl-1.0.0-x86_64-pc-windows-gnu.zip`;
+  `scripts/release.sh` produced
+  `zyl-1.0.0-x86_64-unknown-linux-gnu.tar.gz` (built in WSL with
+  LLVM 23). Both were signed with the same Ed25519 release key
+  (`ZYL_RELEASE_KEY`); the public key is
+  `bf2c33839af44d29aad3177dc437a5fbb63a6a0b2d8a5e2f7e743061f74fba44`.
+- `zyl release verify --public-key <pub>` passed on both archives;
+  `scripts/install.ps1` / `install.sh` verified with
+  `ZYL_TRUSTED_KEY`, installed into a clean prefix, and the installed
+  `zyl doctor` exited 0 on Windows and Linux.
+- Hashes: Windows
+  `8d630a33324ff6f0a34eca73dbda8dce3c8132ff09422c85d4592e809d3b7c47`,
+  Linux
+  `66f8a010e092afc3eeb0b9db79d8b15a851b1e5a445e591576aab538fbf27e88`.
+  Archives and `SHA256SUMS` stay build artifacts (gitignored); the
+  secret seed is not in the repository.
+
+## Earlier smoke (unsigned)
 
 - `scripts/release.ps1`: release build → `zyl-<version>-<target>.zip`
   (bin/zyl.exe + LLVM-C.dll, lib/libzyl_runtime.a, docs) +
@@ -51,6 +75,7 @@
 
 ## Next
 
-- Re-run the twelve-program bench and publish the row.
-- Version bump to 1.0.0, release packaging script smoke test,
-  SHA256SUMS verification, tag.
+- Publish the signed Windows/Linux archives with `SHA256SUMS` and the
+  public key; rotate the key only through `ZYL_TRUSTED_KEYS`.
+- Re-run the twelve-program bench after the remaining work and publish
+  the Linux row.

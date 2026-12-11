@@ -2,3 +2,8 @@
 /bench/results
 *.profdata
 *.pdb
+/zyl-*.zip
+/zyl-*.zip.sig
+/zyl-*.tar.gz
+/zyl-*.tar.gz.sig
+/SHA256SUMS
