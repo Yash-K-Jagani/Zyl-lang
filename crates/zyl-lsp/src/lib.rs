@@ -173,7 +173,11 @@ impl Server {
     fn analysis(&self, text: &str) -> std::cell::RefMut<'_, Analysis> {
         let mut slot = self.cache.borrow_mut();
         if slot.as_ref().map(|(cached, _)| cached.as_str()) != Some(text) {
-            *slot = Some((text.to_string(), analyze(text)));
+            // Take the previous analysis out: the splice moves its tree
+            // instead of copying every node.
+            let previous = slot.take();
+            let next = analyze_after(text, previous);
+            *slot = Some((text.to_string(), next));
         }
         std::cell::RefMut::map(slot, |slot: &mut Option<(String, Analysis)>| {
             &mut slot.as_mut().expect("cache filled").1
@@ -578,6 +582,13 @@ impl Server {
 struct Analysis {
     graph: ModuleGraph,
     sema_diagnostics: Vec<Diagnostic>,
+    /// Content-hash pairs of bodies already verified clean: the std
+    /// pairs always, plus every user body from the last clean check
+    /// (valid only while the declaration skeleton is unchanged).
+    clean: std::collections::HashSet<(u64, u64)>,
+    /// Declaration skeleton hash of the analyzed text; user pairs are
+    /// reused only when it matches.
+    skeleton: u64,
 }
 
 /// Parsed stdlib template, built once: cloning its trees per
@@ -654,15 +665,77 @@ fn add_std_cached(graph: &mut ModuleGraph) {
     }
 }
 
-fn analyze(text: &str) -> Analysis {
-    let (mut graph, _load) = ModuleGraph::from_single("main.zyl", text);
+/// Analyze `text`, reusing bodies a previous analysis verified when its
+/// declaration skeleton matches. Mirrors the CLI's incremental check:
+/// a skeleton change (signature, type, attribute) falls back to std
+/// pairs only; a body-only edit rechecks just the edited bodies.
+///
+/// The parse itself is incremental too: `previous` is consumed so the
+/// old tree's unchanged nodes and tokens can be moved, and an edit
+/// inside one top-level item re-parses only that item.
+fn analyze_after(text: &str, previous: Option<(String, Analysis)>) -> Analysis {
+    let (carried, spliced) = match previous {
+        Some((_old_text, analysis)) => {
+            let Analysis {
+                graph,
+                clean,
+                skeleton,
+                ..
+            } = analysis;
+            // Only splice onto a tree that parsed cleanly: a previous
+            // error node may span its neighbours, and its recovery would
+            // not be reproduced by parsing the region alone.
+            let parsed_clean = !graph.load_diagnostics.iter().any(Diagnostic::is_error);
+            let spliced = if parsed_clean {
+                graph.into_root_source_tree().and_then(|(source, tree)| {
+                    zyl_parser::reparse_owned(tree, &source, text, zyl_common::FileId(0))
+                })
+            } else {
+                None
+            };
+            (Some((clean, skeleton)), spliced)
+        }
+        None => (None, None),
+    };
+    let (mut graph, body_only, item) = match spliced {
+        Some(spliced) => (
+            ModuleGraph::from_single_tree("main.zyl", text, spliced.tree, spliced.diagnostics),
+            spliced.body_only,
+            spliced.item,
+        ),
+        None => (ModuleGraph::from_single("main.zyl", text).0, false, None),
+    };
     add_std_cached(&mut graph);
-    let checked = zyl_sema::check_retain_cached(&graph, std_clean_pairs());
+    let root = &graph.files[0];
+    // A body-only splice cannot move the skeleton, so reuse the previous
+    // hash instead of walking every body again.
+    let skeleton = match (body_only, &carried) {
+        (true, Some((_, previous))) => *previous,
+        _ => zyl_parser::skeleton_hash(&root.tree, &root.source),
+    };
+    let mut clean = match carried {
+        Some((clean, previous)) if previous == skeleton => clean,
+        _ => std_clean_pairs().clone(),
+    };
+    let checked = zyl_sema::check_retain_cached(&graph, &clean);
     let diagnostics = checked.diagnostics.clone();
     drop(checked);
+    if !diagnostics.iter().any(|diagnostic| diagnostic.is_error()) {
+        // The warm path already holds every unchanged body pair; only
+        // the spliced item can be new.
+        if let (true, Some(item)) = (body_only, item) {
+            if let Some(pair) = zyl_parser::fn_body_pair(&root.tree, &root.source, item) {
+                clean.insert(pair);
+            }
+        } else {
+            clean.extend(zyl_parser::fn_pairs(&root.tree, &root.source));
+        }
+    }
     Analysis {
         graph,
         sema_diagnostics: diagnostics,
+        clean,
+        skeleton,
     }
 }
 
@@ -670,7 +743,7 @@ fn analyze(text: &str) -> Analysis {
 /// graph and the checked result locally, so no self-referential
 /// state is ever stored.
 fn recheck(analysis: &Analysis) -> zyl_sema::Checked<'_> {
-    zyl_sema::check_retain_cached(&analysis.graph, std_clean_pairs())
+    zyl_sema::check_retain_cached(&analysis.graph, &analysis.clean)
 }
 
 fn short_name(symbol: &str) -> &str {
@@ -904,4 +977,86 @@ fn write_message<W: Write>(writer: &mut W, value: &Value) -> std::io::Result<()>
     let body = value.to_string();
     write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod latency {
+    use super::*;
+
+    fn workspace(functions: usize) -> String {
+        let mut text = String::new();
+        for i in 0..functions {
+            text.push_str(&format!("fn f_{i}(x: int) -> int {{\n"));
+            text.push_str("    let mut y = x;\n");
+            text.push_str(&format!("    y = y + {};\n", i % 97));
+            text.push_str("    y = y * 2;\n");
+            text.push_str("    if y > 1000 { y = y - 7; }\n");
+            text.push_str("    y\n");
+            text.push_str("}\n");
+        }
+        text.push_str("fn main() -> () { print(f_0(1)); }\n");
+        text
+    }
+
+    /// Stage timing for the 56k-line / 8000-function synthetic
+    /// workspace behind the edit->diagnostic row. Ignored by default:
+    /// run with `cargo test -p zyl-lsp --lib -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "latency probe: 56k-line workspace"]
+    fn workspace_scale_latency() {
+        let text = workspace(8000);
+        eprintln!("input: {} bytes", text.len());
+
+        let start = std::time::Instant::now();
+        let (mut graph, _) = ModuleGraph::from_single("main.zyl", &text);
+        eprintln!("lex+parse: {:?}", start.elapsed());
+
+        let start = std::time::Instant::now();
+        add_std_cached(&mut graph);
+        eprintln!("std template: {:?}", start.elapsed());
+
+        let start = std::time::Instant::now();
+        let first = analyze_after(&text, None);
+        eprintln!(
+            "analyze cold: {:?} ({} diagnostics)",
+            start.elapsed(),
+            first.sema_diagnostics.len()
+        );
+
+        let edited = text.replacen("y = y + 0;", "y = y + 1;", 1);
+        let start = std::time::Instant::now();
+        let spliced = graph.into_root_source_tree().and_then(|(source, tree)| {
+            zyl_parser::reparse_owned(tree, &source, &edited, zyl_common::FileId(0))
+        });
+        eprintln!(
+            "reparse (owned): {:?} (spliced: {})",
+            start.elapsed(),
+            spliced.is_some()
+        );
+        if let Some(spliced) = &spliced {
+            eprintln!(
+                "fast: {} body-only: {} skeleton equal: {}",
+                spliced.fast,
+                spliced.body_only,
+                zyl_parser::skeleton_hash(&spliced.tree, &edited)
+                    == zyl_parser::skeleton_hash(&first.graph.files[0].tree, &text)
+            );
+        }
+        let start = std::time::Instant::now();
+        let second = analyze_after(&edited, Some((text.clone(), first)));
+        eprintln!(
+            "analyze after one-body edit: {:?} ({} diagnostics, {} clean pairs)",
+            start.elapsed(),
+            second.sema_diagnostics.len(),
+            second.clean.len()
+        );
+
+        let start = std::time::Instant::now();
+        let checked = zyl_sema::check_retain_cached(&second.graph, &second.clean);
+        eprintln!(
+            "recheck (hover path): {:?} ({} diagnostics)",
+            start.elapsed(),
+            checked.diagnostics.len()
+        );
+    }
 }

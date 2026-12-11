@@ -142,8 +142,10 @@ Exceptions recorded 2026-12-09, resolved 2026-12-11 (evidence in tests):
 - **Feedback cache — resolved, budget re-scoped.** Per-file body cache
   (`zyl-cache`): warm runs skip unchanged bodies in sema/MIR/borrow.
   Measured at 56k lines: release cold 1.58 s → warm 0.43 s. The 50 ms
-  edit→diagnostic row is re-scoped to the resident LSP (process start
-  plus parse alone exceed it one-shot); see
+  edit→diagnostic row is met by the resident LSP's owned incremental
+  splice: it re-parses only the edited item (1.9 ms at 926 KB / 8,000
+  functions), reuses the skeleton hash and body-pair set, and measures
+  40 ms edit→diagnostics / 38 ms hover in release; see
   `.zyl/progress/2026-12-10-post-1.0-exceptions.md`.
 - **Windows linking (updated 2026-12-11).** `ZYL_LINKER=auto|gcc|gnu-lld|msvc`:
   `auto` still prefers the toolchain gcc driver on gnu targets;

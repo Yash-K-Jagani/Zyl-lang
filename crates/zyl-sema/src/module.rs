@@ -111,12 +111,40 @@ impl ModuleGraph {
             .map(|module| module.id)
     }
 
+    /// Move the root file's source and tree out of the graph, for a
+    /// resident editor's incremental re-parse. Only in-memory graphs
+    /// have this shape; std modules appended by an editor are dropped
+    /// with the rest of the graph.
+    pub fn into_root_source_tree(mut self) -> Option<(String, zyl_parser::Tree)> {
+        if !self.single_file || self.files.is_empty() {
+            return None;
+        }
+        let file = self.files.remove(0);
+        Some((file.source, file.tree))
+    }
+
     /// One in-memory file as a whole crate. Used by the driver for
     /// text-based checking and by tests.
     pub fn from_single(name: &str, text: &str) -> (Self, Vec<Diagnostic>) {
         let mut source_map = SourceMap::new();
         let file_id = source_map.add(name.to_string(), text.to_string());
         let (tree, diagnostics) = zyl_parser::parse(text, file_id);
+        (
+            Self::from_single_tree(name, text, tree, diagnostics),
+            Vec::new(),
+        )
+    }
+
+    /// Like [`from_single`] but with an already-built tree, so resident
+    /// editors can hand in an incrementally spliced parse.
+    pub fn from_single_tree(
+        name: &str,
+        text: &str,
+        tree: zyl_parser::Tree,
+        diagnostics: Vec<Diagnostic>,
+    ) -> Self {
+        let mut source_map = SourceMap::new();
+        let file_id = source_map.add(name.to_string(), text.to_string());
         let file = ModuleFile {
             path: PathBuf::from(name),
             display: name.to_string(),
@@ -141,7 +169,7 @@ impl ModuleGraph {
             single_file: true,
         };
         discover_inline_modules(&mut graph, ModuleId(0));
-        (graph, Vec::new())
+        graph
     }
 }
 

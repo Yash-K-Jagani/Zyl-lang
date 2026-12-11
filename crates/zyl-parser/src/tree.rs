@@ -83,6 +83,40 @@ impl Tree {
         self.file
     }
 
+    /// Take the tree apart (file, tokens, nodes, parents, previous, root)
+    /// without copying.
+    pub(crate) fn into_parts(self) -> (FileId, Vec<Token>, Vec<Node>, Vec<u32>, Vec<u32>, NodeId) {
+        (
+            self.file,
+            self.tokens,
+            self.nodes,
+            self.parents,
+            self.previous,
+            self.root,
+        )
+    }
+
+    /// Rebuild a tree from parts, reusing already-computed relation
+    /// arrays; `root` must be a valid node id and the arrays must be
+    /// indexed by node id.
+    pub(crate) fn from_parts(
+        file: FileId,
+        tokens: Vec<Token>,
+        nodes: Vec<Node>,
+        parents: Vec<u32>,
+        previous: Vec<u32>,
+        root: NodeId,
+    ) -> Self {
+        Self {
+            file,
+            tokens,
+            nodes,
+            parents,
+            previous,
+            root,
+        }
+    }
+
     pub fn root(&self) -> NodeId {
         self.root
     }
@@ -101,6 +135,14 @@ impl Tree {
 
     pub fn span(&self, id: NodeId) -> Span {
         self.node(id).span
+    }
+
+    /// Span of a child element (node or token leaf).
+    pub fn span_of_element(&self, element: Element) -> Span {
+        match element {
+            Element::Node(id) => self.span(id),
+            Element::Token(id) => self.token(id).span,
+        }
     }
 
     pub fn children(&self, id: NodeId) -> &[Element] {
