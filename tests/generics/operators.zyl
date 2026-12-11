@@ -41,10 +41,13 @@ fn main() -> () {
     print(a > c);
     let n = -a;
     print(n.x);
+    // `-a` moved `a`; fresh bindings for the remaining by-value uses.
+    let a2 = Vec2 { x: 1, y: 2 };
     let mut v = Vec2 { x: 1, y: 1 };
-    v += a;
+    v += a2;
     print(v.y);
-    let d = a - c;
+    let a3 = Vec2 { x: 1, y: 2 };
+    let d = a3 - c;
     print(d.x);
     print(d.y);
     let bag = Bag { a: 7, b: 8 };

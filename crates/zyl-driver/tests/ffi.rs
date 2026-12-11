@@ -34,6 +34,8 @@ fn platform_wrappers_native() {
         false,
         false,
         None,
+        None,
+        None,
     );
     built.unwrap_or_else(|failure| match failure {
         zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
@@ -85,6 +87,8 @@ fn layout_probe_matches_c_abi() {
         Some(exe.clone()),
         false,
         false,
+        None,
+        None,
         None,
     );
     built.unwrap_or_else(|failure| match failure {
@@ -143,6 +147,8 @@ fn extern_c_calls_native() {
         false,
         false,
         None,
+        None,
+        None,
     );
     built.unwrap_or_else(|failure| match failure {
         zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
@@ -191,6 +197,8 @@ fn assert_agrees(name: &str) {
         Some(exe.clone()),
         false,
         false,
+        None,
+        None,
         None,
     );
     let built = built.unwrap_or_else(|failure| match failure {

@@ -27,7 +27,7 @@
 
 - [x] Diagnostics, hover with types, go-to-definition, find references, rename, completion, semantic tokens, code actions from structured fixes.
 - [x] Error recovery from Phase 2 keeps the server alive on malformed files. (The LSP conformance test sends a syntactically broken buffer, asserts the `E0001` publish, then gets a response to a later request; the `fuzz/` workspace covers lexer/parser/formatter/checker/MIR.)
-- [ ] Conformance tests against two editors. (Scripted protocol conformance in `crates/zyl-lsp/tests/conformance.rs`, plus a real Neovim headless session in `tests/lsp/nvim_conformance.lua` — diagnostics, hover, and malformed-input recovery through Neovim's LSP client. A VS Code extension harness is still outstanding.)
+- [x] Conformance tests against two editors. (Scripted protocol conformance in `crates/zyl-lsp/tests/conformance.rs`, plus a real Neovim headless session in `tests/lsp/nvim_conformance.lua` and a real VS Code session in `editors/vscode` — extension + `@vscode/test-electron` harness driving the installed VS Code against `zyl lsp`: diagnostics, hover, and malformed-input recovery through the extension's LSP client. Run: `cd editors/vscode && npm install && npm test`.)
 
 ### Docs and grammars
 

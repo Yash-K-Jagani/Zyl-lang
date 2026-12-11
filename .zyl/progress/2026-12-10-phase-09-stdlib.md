@@ -188,11 +188,13 @@ Gate commands all pass:
 
 Recorded exceptions (deferred, not silent):
 
-- `std::set` / `std::deque` modules, `Vec::windows`/`chunks`, and
-  `string::parse<T>` from the scope table are not implemented.
 - Collections are intrinsic (compiler-provided) rather than Zyl
-  bodies; the "every module in Zyl" deliverable is met only for
-  `std::io`, `std::json`, and `std::mem`.
+  bodies; the Zyl-authored modules are `std::io`, `std::json`,
+  `std::mem`, `std::sync`, `std::thread`, `std::rc`, `std::set`,
+  and `std::deque`. (Closed 2026-12-11: `std::set`/`std::deque`,
+  `Vec::windows`/`chunks`, and `string::parse::<int|float|bool>`
+  were implemented; `unsafe` is confined to `std::io`/`std::mem`
+  via the `std::mem` destroy/release wrappers.)
 
 Benchmark row (recorded 2026-12-11): the twelve-program suite
 (`bench/results/windows-3b17fa7.json`, Windows, HP-Victus —
@@ -200,7 +202,13 @@ Benchmark row (recorded 2026-12-11): the twelve-program suite
 (`map-heavy`, `sort`, `string-build`, `json-parse`, `tokenizer`,
 binary-trees, matrix-mul): **geomean 0.97× Rust, 1.11× C**, inside
 the ≤1.05×/≤1.15× master-plan budget, checksums equal across
-Zyl/Rust/C. A Linux row is still outstanding.
+Zyl/Rust/C. Linux row recorded 2026-12-11
+(`bench/results/linux-a7344ea.json`, WSL2 Ubuntu, same host):
+**geomean 1.14× Rust, 1.23× C** — over budget; outliers are
+json-parse (~2×), fannkuch (~1.35×), and string-build (~1.3×),
+while recursion/alloc-free programs are at parity after the
+cleanup-frame and VecPush fast-path work. Checksums equal across
+Zyl/Rust/C on both rows.
 
 ## Next
 

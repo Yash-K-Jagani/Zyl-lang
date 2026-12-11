@@ -923,6 +923,136 @@ pub extern "C" fn zyl_flush() {
     flush_stdout();
 }
 
+// Panic-cleanup stack (thread-local): `(drop glue, data ptr, frame tag)`
+// entries registered by generated code for live drop-type locals.
+// Normal scope exits remove their entry; a panic drains the stack
+// LIFO — innermost scope first, across frames — before reporting.
+thread_local! {
+    static CLEANUP_STACK: std::cell::RefCell<Vec<(usize, usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Register one live drop-type local. Re-registering the same data
+/// pointer replaces the previous entry (reassignment).
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_cleanup_push(glue: *const (), data: *const (), frame_tag: *const ()) {
+    CLEANUP_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if let Some(slot) = stack
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.1 == data as usize)
+        {
+            *slot = (glue as usize, data as usize, frame_tag as usize);
+        } else {
+            stack.push((glue as usize, data as usize, frame_tag as usize));
+        }
+    });
+}
+
+/// Remove the newest entry for `data` without dropping (normal scope exit
+/// already emitted the drop).
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_cleanup_remove(data: *const ()) {
+    CLEANUP_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if let Some(pos) = stack.iter().rposition(|entry| entry.1 == data as usize) {
+            stack.remove(pos);
+        }
+    });
+}
+
+/// Remove every entry owned by one frame activation (normal return;
+/// their drops already ran via scope-exit Drop statements).
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_cleanup_pop_frame(frame_tag: *const ()) {
+    CLEANUP_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        // Fast path: a returning frame's entries are the contiguous
+        // top segment (callees pop theirs before returning, and
+        // mid-frame removals preserve order). Fall back to a full
+        // retain scan only if a straggler with this tag sits below
+        // another frame's entries.
+        let tag = frame_tag as usize;
+        while matches!(stack.last(), Some(entry) if entry.2 == tag) {
+            stack.pop();
+        }
+        if stack.iter().any(|entry| entry.2 == tag) {
+            stack.retain(|entry| entry.2 != tag);
+        }
+    });
+}
+
+/// Run every registered drop, innermost first, and clear the stack.
+/// Called by generated panic blocks immediately before `zyl_panic`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_cleanup_unwind() {
+    loop {
+        let next = CLEANUP_STACK.with(|stack| stack.borrow_mut().pop());
+        match next {
+            Some((glue, data, _)) => {
+                let drop_fn: extern "C" fn(*const ()) =
+                    // SAFETY: glue pointers come from generated code.
+                    unsafe { std::mem::transmute(glue) };
+                drop_fn(data as *const ());
+            }
+            None => break,
+        }
+    }
+}
+
+/// PGO counter registry: `(name ptr, name len, counter ptr)` triples
+/// registered by the generated entry wrapper of an instrumented build.
+/// Stored as addresses to keep the static `Sync`.
+static PROFILE_REGISTRY: std::sync::OnceLock<std::sync::Mutex<Vec<(usize, usize, usize)>>> =
+    std::sync::OnceLock::new();
+
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_profile_register(
+    name: *const u8,
+    name_len: usize,
+    counter: *const std::sync::atomic::AtomicI64,
+) {
+    let registry = PROFILE_REGISTRY.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut entries) = registry.lock() {
+        entries.push((name as usize, name_len, counter as usize));
+    }
+}
+
+/// Write `<name> <count>` lines for every registered counter.
+/// Best-effort: returns 0 on success, -1 when the file cannot be written.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_profile_dump(path: *const u8, path_len: usize) -> c_int {
+    let Some(registry) = PROFILE_REGISTRY.get() else {
+        return -1;
+    };
+    let Ok(entries) = registry.lock() else {
+        return -1;
+    };
+    let mut text = String::new();
+    for &(name_addr, name_len, counter_addr) in entries.iter() {
+        if name_addr == 0 || counter_addr == 0 {
+            continue;
+        }
+        // SAFETY: generated code passes valid UTF-8 views / i64 globals.
+        let key = unsafe { std::slice::from_raw_parts(name_addr as *const u8, name_len) };
+        let key = String::from_utf8_lossy(key);
+        let counter = counter_addr as *const std::sync::atomic::AtomicI64;
+        let count = unsafe { (*counter).load(std::sync::atomic::Ordering::Relaxed) };
+        text.push_str(&format!("{key} {count}\n"));
+    }
+    let path =
+        // SAFETY: generated code passes a valid UTF-8 path view.
+        unsafe { std::slice::from_raw_parts(path, path_len) };
+    let path = String::from_utf8_lossy(path);
+    match std::fs::write(&*path, text) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
 fn read_all_stdin() -> Vec<u8> {
     let mut buf = Vec::new();
     let _ = std::io::stdin().lock().read_to_end(&mut buf);

@@ -57,7 +57,10 @@ impl Container for Wrap<int> {
 fn main() -> () {
     let r = Rect { w: 2.0, h: 3.0 };
     print(r.area());
-    print(r.is_empty());
+    // `area(self)` moved `r` (Rect is not Copy); rebind a fresh one
+    // for the by-value `is_empty` default-method call.
+    let r2 = Rect { w: 2.0, h: 3.0 };
+    print(r2.is_empty());
 
     let e = Empty { };
     print(e.is_empty());

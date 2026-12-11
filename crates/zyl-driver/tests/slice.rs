@@ -52,6 +52,8 @@ fn slice_programs_agree_across_engines() {
             false,
             false,
             None,
+            None,
+            None,
         );
         let built = built.unwrap_or_else(|failure| match failure {
             zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {

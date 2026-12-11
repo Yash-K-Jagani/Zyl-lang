@@ -86,6 +86,8 @@ fn overflow_panic_survives_o3() {
         triple: None,
         kind: EmitKind::Ir,
         debug_info: false,
+        pgo_generate: None,
+        pgo_profile: None,
     };
     let ir = compile_to_ir(&program, &graph.source_map, &options).expect("compile O3");
     assert!(ir.contains("zyl_panic"), "panic call optimized away:\n{ir}");
@@ -108,6 +110,8 @@ fn main() -> () { print(sum(&[1, 2, 3])); }
         triple: None,
         kind: EmitKind::Ir,
         debug_info: false,
+        pgo_generate: None,
+        pgo_profile: None,
     };
     let ir = compile_to_ir(&program, &graph.source_map, &options).expect("compile O3");
     assert!(

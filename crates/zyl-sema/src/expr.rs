@@ -1936,7 +1936,7 @@ impl<'g> Checker<'g> {
             }
             match self.resolve_path(module, &segments, true) {
                 Some(Resolved::Fn(id)) => {
-                    return self.call_fn(module, node, id, args, env, false, None);
+                    return self.call_fn(module, node, id, args, env, false, None, None);
                 }
                 Some(Resolved::Variant { adt, index }) => {
                     return self.call_variant(module, node, adt, index, args, env, expected);
@@ -2110,6 +2110,7 @@ impl<'g> Checker<'g> {
         env: &mut Env,
         skip_self: bool,
         recv_ty: Option<TyId>,
+        recv_name: Option<&str>,
     ) -> TyId {
         let tree = self.tree_of(module);
         let (is_unsafe, is_extern) = {
@@ -2212,6 +2213,35 @@ impl<'g> Checker<'g> {
                 // lowers the unsizing conversion).
             } else {
                 self.expect_ty(tree.span(*arg), *arg_ty, expected_ty);
+            }
+        }
+        // Propagate resolved inference variables back into the
+        // receiver local's binding (`let mut v = Vec::new()` then
+        // `v.push(41)` retypes `v` as `Vec<int>`), so later reads
+        // don't keep the unresolved placeholder. Only variables at
+        // or beyond the enclosing function's own parameter scope
+        // are inference variables; the function's declared type
+        // parameters are never substituted here.
+        if let Some(name) = recv_name
+            && let Some(current) = self.current_fn
+        {
+            let scope_params = self.fn_scope_names(current).len() as u32;
+            let filtered: std::collections::HashMap<u32, TyId> = subs
+                .iter()
+                .filter(|(index, _)| **index >= scope_params)
+                .map(|(index, ty)| (*index, *ty))
+                .collect();
+            if !filtered.is_empty() {
+                for scope in env.scopes.iter_mut().rev() {
+                    let Some(old_ty) = scope.get(name).map(|binding| binding.ty) else {
+                        continue;
+                    };
+                    let new_ty = self.substitute(old_ty, &filtered);
+                    if let Some(binding) = scope.get_mut(name) {
+                        binding.ty = new_ty;
+                    }
+                    break;
+                }
             }
         }
         self.check_call_bounds(fn_id, &subs, tree.span(node));
@@ -2333,6 +2363,18 @@ impl<'g> Checker<'g> {
         let (field_name, field_span) = field_token_of(self, module, callee)
             .unwrap_or_else(|| (String::new(), tree.span(callee)));
         let recv_ty = self.infer_expr(module, recv, env, None);
+        // A plain variable receiver: its binding can absorb the
+        // call's resolved inference variables (see `call_fn`).
+        let recv_name: Option<String> = if tree.kind(recv) == NodeKind::PathExpr {
+            let segments = syntax::path_segments(tree, source, recv);
+            if segments.len() == 1 {
+                Some(segments[0].0.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // Intrinsic `.len()` on arrays, slices and strings.
         if field_name == "len" {
             let derefed = match self.interner.get(recv_ty).clone() {
@@ -2386,6 +2428,48 @@ impl<'g> Checker<'g> {
             // Mutating ops need an owned `string`; readers accept `&str`.
             let string_ok =
                 is_string || (is_str && !matches!(field_name.as_str(), "push" | "push_str"));
+            // `parse::<T>()`: the turbofish type decides the result;
+            // only int/float/bool are parseable (std::string surface).
+            if string_ok && field_name == "parse" {
+                if !args.is_empty() {
+                    self.diag(
+                        "E2006",
+                        format!("expected 0 arguments, found {}", args.len()),
+                        field_span,
+                    );
+                    self.infer_args_discarded(module, args, env);
+                }
+                let turbo = syntax::first_child_of_kind(tree, callee, NodeKind::GenericArgs)
+                    .and_then(|ga| syntax::child_nodes(tree, ga).first().copied());
+                let Some(type_node) = turbo else {
+                    self.diag(
+                        "E2009",
+                        "parse requires a type argument, e.g. `parse::<int>()`".to_string(),
+                        field_span,
+                    );
+                    return self.error_ty();
+                };
+                self.current_module = module;
+                let elem_ty = self.resolve_ty(module, type_node, false);
+                self.current_module = self.graph.root;
+                let supported =
+                    matches!(self.interner.get(elem_ty), Ty::Int | Ty::Float | Ty::Bool);
+                if !supported {
+                    self.diag(
+                        "E2009",
+                        format!(
+                            "cannot parse `{}`: only int, float, and bool are supported",
+                            self.ty_name(elem_ty)
+                        ),
+                        field_span,
+                    );
+                    return self.error_ty();
+                }
+                return match self.prelude.get("Option").copied() {
+                    Some(id) => self.interner.intern(Ty::Adt(id, vec![elem_ty])),
+                    None => self.error_ty(),
+                };
+            }
             if string_ok && let Some((params, ret)) = self.string_method_sig(&field_name) {
                 if args.len() != params.len() {
                     self.diag(
@@ -2451,7 +2535,16 @@ impl<'g> Checker<'g> {
             && let Some(trait_id) = self.fns[current].trait_id
             && let Some(fn_id) = self.trait_method_in_chain(trait_id, &field_name)
         {
-            return self.call_fn(module, node, fn_id, args, env, true, Some(recv_ty));
+            return self.call_fn(
+                module,
+                node,
+                fn_id,
+                args,
+                env,
+                true,
+                Some(recv_ty),
+                recv_name.as_deref(),
+            );
         }
         // A type-parameter receiver whose bound provides the method
         // (`fn total<T: Area>(x: T) { x.area() }`): dispatch through the
@@ -2467,7 +2560,16 @@ impl<'g> Checker<'g> {
                 if bound.param == index
                     && let Some(fn_id) = self.trait_method_in_chain(bound.trait_id, &field_name)
                 {
-                    return self.call_fn(module, node, fn_id, args, env, true, Some(recv_ty));
+                    return self.call_fn(
+                        module,
+                        node,
+                        fn_id,
+                        args,
+                        env,
+                        true,
+                        Some(recv_ty),
+                        recv_name.as_deref(),
+                    );
                 }
             }
         }
@@ -2476,7 +2578,16 @@ impl<'g> Checker<'g> {
         if let Ty::Dyn(trait_id, trait_args) = self.interner.get(bare_recv).clone()
             && let Some(fn_id) = self.trait_method_in_chain(trait_id, &field_name)
         {
-            let result = self.call_fn(module, node, fn_id, args, env, true, Some(recv_ty));
+            let result = self.call_fn(
+                module,
+                node,
+                fn_id,
+                args,
+                env,
+                true,
+                Some(recv_ty),
+                recv_name.as_deref(),
+            );
             let mut seed: std::collections::HashMap<u32, TyId> = std::collections::HashMap::new();
             seed.insert(0, bare_recv);
             for (index, arg) in trait_args.iter().enumerate() {
@@ -2486,7 +2597,16 @@ impl<'g> Checker<'g> {
         }
         match self.lookup_method(recv_ty, &field_name) {
             MethodLookup::Found { fn_id, .. } => {
-                return self.call_fn(module, node, fn_id, args, env, true, Some(recv_ty));
+                return self.call_fn(
+                    module,
+                    node,
+                    fn_id,
+                    args,
+                    env,
+                    true,
+                    Some(recv_ty),
+                    recv_name.as_deref(),
+                );
             }
             MethodLookup::Ambiguous(traits) => {
                 self.diagnostics.push(

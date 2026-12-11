@@ -455,10 +455,18 @@ fn link_unix(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<()
         runtime.display().to_string(),
         "-o".to_string(),
         out.display().to_string(),
-        "-e".to_string(),
-        "main".to_string(),
+        // No `-e main`: crt1.o's `_start` must run first to set up
+        // argc/argv/envp and call `__libc_start_main` (init_array,
+        // TLS). Entering `main` directly segfaults before user code.
     ];
     // CRT startup objects live in the libc development directories.
+    // Take them from the first matching directory only: on
+    // usr-merged systems `/lib` is a symlink to `/usr/lib`, and
+    // adding the same objects twice is a duplicate-symbol error.
+    // `-L` entries are deduped by canonical path for the same reason.
+    let mut seen_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    let mut crt_added = false;
     for dir in [
         "/usr/lib/x86_64-linux-gnu",
         "/lib/x86_64-linux-gnu",
@@ -468,12 +476,21 @@ fn link_unix(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<()
         "/lib/aarch64-linux-gnu",
     ] {
         let path = Path::new(dir);
-        if path.is_dir() {
-            args.push(format!("-L{dir}"));
+        if !path.is_dir() {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !seen_dirs.insert(canonical) {
+            continue;
+        }
+        args.push(format!("-L{dir}"));
+        search_dirs.push(path.to_path_buf());
+        if !crt_added {
             for crt in ["crt1.o", "crti.o", "crtn.o"] {
                 let candidate = path.join(crt);
                 if candidate.is_file() {
                     args.push(candidate.display().to_string());
+                    crt_added = true;
                 }
             }
         }
@@ -486,6 +503,25 @@ fn link_unix(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<()
         args.push("/lib/ld-linux-aarch64.so.1".to_string());
     }
     args.push("-lc".to_string());
+    // The runtime archive is a Rust staticlib: its std/panic_unwind
+    // objects reference the `_Unwind_*` unwinder API from libgcc_s.
+    // Prefer the linker name; many systems ship only the versioned
+    // runtime (`libgcc_s.so.1`, no `.so` symlink in the search dirs),
+    // in which case link that file directly.
+    if search_dirs
+        .iter()
+        .any(|dir| dir.join("libgcc_s.so").is_file())
+    {
+        args.push("-lgcc_s".to_string());
+    } else if let Some(versioned) = search_dirs
+        .iter()
+        .map(|dir| dir.join("libgcc_s.so.1"))
+        .find(|candidate| candidate.is_file())
+    {
+        args.push(versioned.display().to_string());
+    } else {
+        args.push("-lgcc_s".to_string());
+    }
     args.push("-lm".to_string());
     args.push("-ldl".to_string());
     args.push("-lpthread".to_string());

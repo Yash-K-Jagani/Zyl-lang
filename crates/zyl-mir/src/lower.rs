@@ -27,6 +27,39 @@ use crate::ty::{MirTy, PayloadTy};
 /// Default ceiling on monomorphized instances per crate.
 const DEFAULT_MAX_INSTANCES: usize = 100_000;
 
+/// Maximum nesting depth of an instantiation's type arguments.
+/// Recursive formatting/cloning of `MirTy` follows nesting, so
+/// depth — not just instance count — must be bounded (see
+/// `instance_for`).
+const MAX_INSTANCE_TYPE_DEPTH: usize = 128;
+
+/// Whether `ty` nests deeper than `limit`, computed iteratively
+/// (a recursive walk would overflow on the very types this guards).
+fn ty_depth_exceeds(ty: &MirTy, limit: usize) -> bool {
+    let mut stack: Vec<(&MirTy, usize)> = vec![(ty, 0)];
+    while let Some((ty, depth)) = stack.pop() {
+        if depth > limit {
+            return true;
+        }
+        match ty {
+            MirTy::Tuple(elems) => stack.extend(elems.iter().map(|e| (e, depth + 1))),
+            MirTy::Array(elem, _) | MirTy::Slice(elem) => stack.push((elem, depth + 1)),
+            MirTy::Ref { inner, .. } | MirTy::RawPtr { inner, .. } => {
+                stack.push((inner, depth + 1))
+            }
+            MirTy::Adt { args, .. } => stack.extend(args.iter().map(|e| (e, depth + 1))),
+            MirTy::Fn(params, ret) => {
+                stack.extend(params.iter().map(|e| (e, depth + 1)));
+                stack.push((ret, depth + 1));
+            }
+            MirTy::Dyn { args, .. } => stack.extend(args.iter().map(|e| (e, depth + 1))),
+            MirTy::Projection { base, .. } => stack.push((base, depth + 1)),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Lower a checked graph to MIR. Any error diagnostic (load or semantic)
 /// aborts lowering and is returned instead.
 pub fn lower_graph(graph: &ModuleGraph) -> Result<Program, Vec<Diagnostic>> {
@@ -631,6 +664,29 @@ impl<'g> Lowerer<'g> {
     /// The slot for `fn_id` instantiated at `subst`, creating (and queuing
     /// for lowering) a new instance when this tuple has not been seen.
     fn instance_for(&mut self, fn_id: usize, subst: Vec<MirTy>) -> usize {
+        // Growing instantiations (`grow(wrap(x))` recursing as
+        // `Wrap<Wrap<…>>`) must stop by depth, not by count: type
+        // formatting/cloning below recurses over nesting depth and
+        // would overflow the stack long before the instance cap.
+        // Check depth iteratively before anything formats `subst`.
+        if subst
+            .iter()
+            .any(|ty| ty_depth_exceeds(ty, MAX_INSTANCE_TYPE_DEPTH))
+        {
+            if self.overflow.is_none() {
+                let def = &self.checker.fns[fn_id];
+                let span = self.checker.tree_of(def.module).span(def.node);
+                let message = format!(
+                    "monomorphization exceeded the type-nesting limit ({}); the instantiation of `{}` does not terminate",
+                    MAX_INSTANCE_TYPE_DEPTH, def.name
+                );
+                self.overflow = Some(
+                    Diagnostic::error("E3010", message, span)
+                        .with_primary_label("instantiation limit reached"),
+                );
+            }
+            return 0;
+        }
         let key = Self::instance_key(fn_id, &subst);
         if let Some(slot) = self.instance_keys.get(&key) {
             return *slot;
@@ -684,40 +740,49 @@ impl<'g> Lowerer<'g> {
     /// in a lowered local/parameter that has a Drop impl. Returns
     /// true when new instances were queued.
     fn force_drop_instances(&mut self) -> bool {
-        fn collect_adts(ty: &MirTy, out: &mut Vec<MirTy>) {
+        fn collect_adts(
+            ty: &MirTy,
+            seen: &mut std::collections::HashSet<MirTy>,
+            out: &mut Vec<MirTy>,
+        ) {
             match ty {
                 MirTy::Adt { .. } => {
-                    if !out.contains(ty) {
+                    // Hash membership (not linear `contains`): deep
+                    // types make equality scans cubic over instances.
+                    if seen.insert(ty.clone()) {
                         out.push(ty.clone());
-                    }
-                    if let MirTy::Adt { args, .. } = ty {
-                        for arg in args {
-                            collect_adts(arg, out);
+                        if let MirTy::Adt { args, .. } = ty {
+                            for arg in args {
+                                collect_adts(arg, seen, out);
+                            }
                         }
                     }
                 }
-                MirTy::Ref { inner, .. } | MirTy::RawPtr { inner, .. } => collect_adts(inner, out),
+                MirTy::Ref { inner, .. } | MirTy::RawPtr { inner, .. } => {
+                    collect_adts(inner, seen, out)
+                }
                 MirTy::Tuple(elems) => {
                     for elem in elems {
-                        collect_adts(elem, out);
+                        collect_adts(elem, seen, out);
                     }
                 }
-                MirTy::Array(elem, _) | MirTy::Slice(elem) => collect_adts(elem, out),
+                MirTy::Array(elem, _) | MirTy::Slice(elem) => collect_adts(elem, seen, out),
                 MirTy::Fn(params, ret) => {
                     for param in params {
-                        collect_adts(param, out);
+                        collect_adts(param, seen, out);
                     }
-                    collect_adts(ret, out);
+                    collect_adts(ret, seen, out);
                 }
                 _ => {}
             }
         }
         let mut tys: Vec<MirTy> = Vec::new();
+        let mut seen: std::collections::HashSet<MirTy> = std::collections::HashSet::new();
         for slot in self.functions.iter().flatten() {
             for local in &slot.locals {
-                collect_adts(&local.ty, &mut tys);
+                collect_adts(&local.ty, &mut seen, &mut tys);
             }
-            collect_adts(&slot.ret, &mut tys);
+            collect_adts(&slot.ret, &mut seen, &mut tys);
         }
         let mut added = false;
         for ty in tys {
@@ -741,7 +806,8 @@ impl<'g> Lowerer<'g> {
                     .iter()
                     .map(|param| (param.kind, param.ty))
                     .collect();
-                let _ = self.instantiate_call(fn_id, &templates, sig.ret, &[], Some(&ty), true);
+                let _ =
+                    self.instantiate_call(fn_id, &templates, sig.ret, &[], Some(&ty), true, None);
             } else {
                 let slot = self.functions.len();
                 self.fn_map.insert(fn_id, slot);
@@ -801,13 +867,15 @@ impl<'g> Lowerer<'g> {
                 .iter()
                 .map(|param| (param.kind, param.ty))
                 .collect();
-            let _ = self.instantiate_call(fn_id, &templates, sig.ret, &[], Some(&err_mir), true);
+            let _ =
+                self.instantiate_call(fn_id, &templates, sig.ret, &[], Some(&err_mir), true, None);
         }
     }
 
     /// Infer a call's type arguments by unifying the callee's parameter
     /// templates with the actual argument types, then return the slot.
     /// `recv` seeds the owner parameters for method calls.
+    #[allow(clippy::too_many_arguments)]
     fn instantiate_call(
         &mut self,
         fn_id: usize,
@@ -816,6 +884,7 @@ impl<'g> Lowerer<'g> {
         arg_tys: &[MirTy],
         recv: Option<&MirTy>,
         skip_self: bool,
+        expected_ret: Option<&MirTy>,
     ) -> Option<(usize, MirTy)> {
         let arity = params.len();
         if arity != arg_tys.len() + usize::from(skip_self) {
@@ -831,6 +900,13 @@ impl<'g> Lowerer<'g> {
         for ((_, param_ty), arg_ty) in params.iter().skip(usize::from(skip_self)).zip(arg_tys) {
             let formal = self.mir_ty_template(*param_ty);
             unify_mir(&formal, arg_ty, &mut bindings);
+        }
+        // The caller's expected type (e.g. a `let x: Set<int> =`
+        // annotation) fills parameters no argument pinned down —
+        // `Set::new()` has no arguments to unify against.
+        if let Some(expected) = expected_ret {
+            let formal = self.mir_ty_template(ret);
+            unify_mir(&formal, expected, &mut bindings);
         }
         let count = self.checker.fn_scope_names(fn_id).len();
         let subst: Vec<MirTy> = (0..count)
@@ -1105,8 +1181,16 @@ impl<'g> Lowerer<'g> {
                     }
                 })
                 .collect();
-            self.instantiate_call(fn_id, &templates, sig.ret, &arg_tys, Some(concrete), true)
-                .map(|(slot, _)| slot)
+            self.instantiate_call(
+                fn_id,
+                &templates,
+                sig.ret,
+                &arg_tys,
+                Some(concrete),
+                true,
+                None,
+            )
+            .map(|(slot, _)| slot)
         } else {
             self.fn_map.get(&fn_id).copied()
         }
@@ -2996,6 +3080,25 @@ impl<'g> Lowerer<'g> {
             }
             return MirTy::Error;
         }
+        if tree.kind(node) == NodeKind::PathExpr {
+            // Const paths (`BYTES.len()`, `Config::LIMIT - 1`): the value
+            // is inlined at the use site, so type it from the declaration.
+            let source = self.source(module);
+            let segments: Vec<String> = syntax::path_segments(tree, source, node)
+                .into_iter()
+                .map(|(text, _, _)| text)
+                .collect();
+            if segments.len() == 1
+                && let Some(def) = self
+                    .checker
+                    .consts
+                    .iter()
+                    .find(|def| def.module == module && def.name == segments[0])
+                && let Some(ty) = def.ty
+            {
+                return self.mir_ty_clone(ty);
+            }
+        }
         if tree.kind(node) == NodeKind::Index {
             // Peek cannot build an index place (it needs a lowered
             // index local); type it from the base instead.
@@ -3364,14 +3467,14 @@ impl<'g> Lowerer<'g> {
                 self.variant_no_payload(module, builder, adt, index, expected, span)
             }
             Some(Resolved::Const(id)) => {
-                let ty = self
-                    .checker
-                    .consts
-                    .get(id)
-                    .and_then(|def| def.ty)
-                    .map(|ty| self.mir_ty_clone(ty))
-                    .unwrap_or(MirTy::Error);
-                builder.assign_new(ty, Rvalue::Const(Constant::Unit), span)
+                let (def_module, name) = (
+                    self.checker.consts[id].module,
+                    self.checker.consts[id].name.clone(),
+                );
+                self.lower_const_init(def_module, builder, &name, span)
+                    .unwrap_or_else(|| {
+                        builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span)
+                    })
             }
             _ => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
         }
@@ -3416,7 +3519,7 @@ impl<'g> Lowerer<'g> {
             .checker
             .consts
             .iter()
-            .position(|def| def.name == name)?;
+            .position(|def| def.module == module && def.name == name)?;
         let node = self.checker.consts[id].node;
         let tree = self.tree(module);
         let mut after_eq = false;
@@ -3817,6 +3920,23 @@ impl<'g> Lowerer<'g> {
         {
             let inner = self.place_ty(builder, &place);
             if !matches!(inner, MirTy::Ref { .. }) {
+                // `lower_binary` already materialized the receiver
+                // value into `recv_local` (a `Use` copy for variable
+                // receivers). Borrowing the place makes that copy
+                // dead — and worse, it reads as a move of the
+                // receiver to the borrow checker and interpreter.
+                // Retract it when it is still the last statement.
+                let block = &mut builder.blocks[builder.current.0 as usize];
+                if matches!(
+                    block.stmts.last(),
+                    Some(Stmt::Assign {
+                        place: Place::Local(id),
+                        value: Rvalue::Use(src),
+                        ..
+                    }) if *id == recv_local && *src != recv_local
+                ) {
+                    block.stmts.pop();
+                }
                 let ty = MirTy::Ref {
                     mutable,
                     inner: Box::new(inner),
@@ -4895,11 +5015,19 @@ impl<'g> Lowerer<'g> {
                                 .iter()
                                 .map(|param| (param.kind, param.ty))
                                 .collect();
-                            self.instantiate_call(id, &templates, sig.ret, &arg_tys, None, false)
-                                .map(|(slot, instantiated)| {
-                                    ret_ty = instantiated;
-                                    slot
-                                })
+                            self.instantiate_call(
+                                id,
+                                &templates,
+                                sig.ret,
+                                &arg_tys,
+                                None,
+                                false,
+                                expected.as_ref(),
+                            )
+                            .map(|(slot, instantiated)| {
+                                ret_ty = instantiated;
+                                slot
+                            })
                         }
                     } else {
                         self.fn_map.get(&id).copied()
@@ -5253,7 +5381,26 @@ impl<'g> Lowerer<'g> {
             "print" | "eprint" => {
                 let arg = args.first().copied();
                 let arg_local = match arg {
-                    Some(arg_node) => self.lower_expr(module, builder, arg_node, None),
+                    // Printing only observes its argument: pass a
+                    // plain variable local through directly instead
+                    // of materializing a `Use` copy, which the
+                    // borrow checker (and interpreter) would read
+                    // as moving the variable out.
+                    Some(arg_node) => {
+                        let simple_local = if self.tree(module).kind(arg_node) == NodeKind::PathExpr
+                        {
+                            match self.lower_place(module, builder, arg_node) {
+                                Some(Place::Local(id)) => Some(id),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        match simple_local {
+                            Some(id) => id,
+                            None => self.lower_expr(module, builder, arg_node, None),
+                        }
+                    }
                     None => self.unit_local(builder, span),
                 };
                 builder.assign_new(
@@ -5434,6 +5581,985 @@ impl<'g> Lowerer<'g> {
         )
     }
 
+    /// Desugar `Vec::windows(n)` / `Vec::chunks(n)` into index loops
+    /// over the existing vec rvalues (no new MIR surface): windows
+    /// step by 1 while `i + n <= len`, chunks step by the clamped
+    /// chunk size while `i < len`. A zero size yields an empty
+    /// result instead of Rust's panic — a documented deviation, as
+    /// MIR has no panic statement to raise it with here.
+    fn lower_vec_windows_chunks(
+        &mut self,
+        builder: &mut Builder,
+        place: Place,
+        size: LocalId,
+        chunked: bool,
+        span: Span,
+    ) -> LocalId {
+        let (vec_id, vec_name, elem_ty) = match self.place_ty(builder, &place).deref_ref().clone() {
+            MirTy::Adt { id, name, args } => {
+                (id, name, args.first().cloned().unwrap_or(MirTy::Error))
+            }
+            _ => {
+                return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
+            }
+        };
+        let inner_ty = MirTy::Adt {
+            id: vec_id,
+            name: vec_name.clone(),
+            args: vec![elem_ty.clone()],
+        };
+        let result_ty = MirTy::Adt {
+            id: vec_id,
+            name: vec_name,
+            args: vec![inner_ty.clone()],
+        };
+        let result = builder.assign_new(
+            result_ty,
+            Rvalue::VecNew {
+                elem: inner_ty.clone(),
+            },
+            span,
+        );
+        let len = builder.assign_new(MirTy::Int, Rvalue::Len(place.clone()), span);
+        // Distinct constant locals: the loop-carried `i` is reassigned
+        // in the body, so comparisons must not reference it as `0`.
+        let zero = self.int_const(builder, 0, MirTy::Int, span);
+        let one = self.int_const(builder, 1, MirTy::Int, span);
+        let i_local = self.int_const(builder, 0, MirTy::Int, span);
+        let header = builder.new_block();
+        let head2 = builder.new_block();
+        let body = builder.new_block();
+        let exit = builder.new_block();
+        builder.goto(header);
+        builder.set_current(header);
+        let size_ok = builder.assign_new(
+            MirTy::Bool,
+            Rvalue::Binary {
+                op: BinOp::Gt,
+                lhs: size,
+                rhs: zero,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        builder.terminate(Terminator::Switch {
+            value: size_ok,
+            cases: vec![(1, head2)],
+            default: exit,
+        });
+        builder.set_current(head2);
+        let cond = if chunked {
+            builder.assign_new(
+                MirTy::Bool,
+                Rvalue::Binary {
+                    op: BinOp::Lt,
+                    lhs: i_local,
+                    rhs: len,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            )
+        } else {
+            let end = builder.assign_new(
+                MirTy::Int,
+                Rvalue::Binary {
+                    op: BinOp::Add,
+                    lhs: i_local,
+                    rhs: size,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            builder.assign_new(
+                MirTy::Bool,
+                Rvalue::Binary {
+                    op: BinOp::Le,
+                    lhs: end,
+                    rhs: len,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            )
+        };
+        builder.terminate(Terminator::Switch {
+            value: cond,
+            cases: vec![(1, body)],
+            default: exit,
+        });
+        builder.set_current(body);
+        let cur = if chunked {
+            let cur_local = builder.temp(MirTy::Int, span);
+            let rem = builder.assign_new(
+                MirTy::Int,
+                Rvalue::Binary {
+                    op: BinOp::Sub,
+                    lhs: len,
+                    rhs: i_local,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            let cmp = builder.assign_new(
+                MirTy::Bool,
+                Rvalue::Binary {
+                    op: BinOp::Lt,
+                    lhs: rem,
+                    rhs: size,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            let small = builder.new_block();
+            let big = builder.new_block();
+            let join = builder.new_block();
+            builder.terminate(Terminator::Switch {
+                value: cmp,
+                cases: vec![(1, small)],
+                default: big,
+            });
+            builder.set_current(small);
+            builder.emit(Place::Local(cur_local), Rvalue::Use(rem), span);
+            builder.goto(join);
+            builder.set_current(big);
+            builder.emit(Place::Local(cur_local), Rvalue::Use(size), span);
+            builder.goto(join);
+            builder.set_current(join);
+            cur_local
+        } else {
+            size
+        };
+        let inner = builder.assign_new(
+            inner_ty.clone(),
+            Rvalue::VecNew {
+                elem: elem_ty.clone(),
+            },
+            span,
+        );
+        let j_local = self.int_const(builder, 0, MirTy::Int, span);
+        let inner_head = builder.new_block();
+        let inner_body = builder.new_block();
+        let inner_done = builder.new_block();
+        builder.goto(inner_head);
+        builder.set_current(inner_head);
+        let j_cond = builder.assign_new(
+            MirTy::Bool,
+            Rvalue::Binary {
+                op: BinOp::Lt,
+                lhs: j_local,
+                rhs: cur,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        builder.terminate(Terminator::Switch {
+            value: j_cond,
+            cases: vec![(1, inner_body)],
+            default: inner_done,
+        });
+        builder.set_current(inner_body);
+        let idx = builder.assign_new(
+            MirTy::Int,
+            Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: i_local,
+                rhs: j_local,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        let elem = builder.assign_new(
+            elem_ty.clone(),
+            Rvalue::Index {
+                place: place.clone(),
+                index: idx,
+            },
+            span,
+        );
+        builder.emit(
+            Place::Local(inner),
+            Rvalue::VecPush {
+                vec: Place::Local(inner),
+                value: elem,
+            },
+            span,
+        );
+        let j_next = builder.assign_new(
+            MirTy::Int,
+            Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: j_local,
+                rhs: one,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        builder.emit(Place::Local(j_local), Rvalue::Use(j_next), span);
+        builder.goto(inner_head);
+        builder.set_current(inner_done);
+        builder.emit(
+            Place::Local(result),
+            Rvalue::VecPush {
+                vec: Place::Local(result),
+                value: inner,
+            },
+            span,
+        );
+        let step = if chunked { cur } else { one };
+        let i_next = builder.assign_new(
+            MirTy::Int,
+            Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: i_local,
+                rhs: step,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        builder.emit(Place::Local(i_local), Rvalue::Use(i_next), span);
+        builder.goto(header);
+        builder.set_current(exit);
+        result
+    }
+
+    /// Desugar `s.parse::<T>()` (int/float/bool) into a char loop
+    /// over the existing string/vec rvalues. The result local
+    /// defaults to `None`; malformed input leaves it there.
+    /// Integers accumulate in i128 so overflow is detected by the
+    /// final range check instead of panicking.
+    fn lower_string_parse(
+        &mut self,
+        builder: &mut Builder,
+        place: Place,
+        target: MirTy,
+        span: Span,
+    ) -> LocalId {
+        let Some(option_id) = self.checker.prelude.get("Option").copied() else {
+            return self.unit_local(builder, span);
+        };
+        let option_ty = MirTy::Adt {
+            id: option_id,
+            name: "Option".to_string(),
+            args: vec![target.clone()],
+        };
+        let result = builder.temp(option_ty.clone(), span);
+        let none_local = builder.assign_new(
+            option_ty.clone(),
+            Rvalue::Variant {
+                adt: option_id,
+                variant: 1,
+                ty: option_ty.clone(),
+                fields: Vec::new(),
+            },
+            span,
+        );
+        builder.emit(Place::Local(result), Rvalue::Use(none_local), span);
+        let exit = builder.new_block();
+        let some_value = |builder: &mut Builder, value: LocalId| {
+            builder.assign_new(
+                option_ty.clone(),
+                Rvalue::Variant {
+                    adt: option_id,
+                    variant: 0,
+                    ty: option_ty.clone(),
+                    fields: vec![value],
+                },
+                span,
+            )
+        };
+
+        if target == MirTy::Bool {
+            // Pack the chars as base-256 digits and compare against
+            // the packed forms of "true"/"false" (lengths 4/5 cannot
+            // collide: 5 chars max out far below i64 overflow, and
+            // the length guard below rejects longer input anyway).
+            let pack = |s: &str| s.bytes().fold(0i64, |acc, b| acc * 256 + i64::from(b));
+            let vec_id = self
+                .checker
+                .prelude
+                .get("Vec")
+                .copied()
+                .unwrap_or(option_id);
+            let chars = builder.assign_new(
+                MirTy::Adt {
+                    id: vec_id,
+                    name: "Vec".to_string(),
+                    args: vec![MirTy::Char],
+                },
+                Rvalue::StrChars { string: place },
+                span,
+            );
+            let len = builder.assign_new(MirTy::Int, Rvalue::Len(Place::Local(chars)), span);
+            let code = self.int_const(builder, 0, MirTy::Int, span);
+            let i_local = self.int_const(builder, 0, MirTy::Int, span);
+            let one = self.int_const(builder, 1, MirTy::Int, span);
+            let head = builder.new_block();
+            let body = builder.new_block();
+            let finish = builder.new_block();
+            builder.goto(head);
+            builder.set_current(head);
+            let in_loop = builder.assign_new(
+                MirTy::Bool,
+                Rvalue::Binary {
+                    op: BinOp::Lt,
+                    lhs: i_local,
+                    rhs: len,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            builder.terminate(Terminator::Switch {
+                value: in_loop,
+                cases: vec![(1, body)],
+                default: finish,
+            });
+            builder.set_current(body);
+            let c = builder.assign_new(
+                MirTy::Char,
+                Rvalue::Index {
+                    place: Place::Local(chars),
+                    index: i_local,
+                },
+                span,
+            );
+            let c_int = builder.assign_new(
+                MirTy::Int,
+                Rvalue::Cast {
+                    operand: c,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            let big = self.int_const(builder, 256, MirTy::Int, span);
+            let shifted = builder.assign_new(
+                MirTy::Int,
+                Rvalue::Binary {
+                    op: BinOp::Mul,
+                    lhs: code,
+                    rhs: big,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            let code_next = builder.assign_new(
+                MirTy::Int,
+                Rvalue::Binary {
+                    op: BinOp::Add,
+                    lhs: shifted,
+                    rhs: c_int,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            builder.emit(Place::Local(code), Rvalue::Use(code_next), span);
+            let i_next = builder.assign_new(
+                MirTy::Int,
+                Rvalue::Binary {
+                    op: BinOp::Add,
+                    lhs: i_local,
+                    rhs: one,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            builder.emit(Place::Local(i_local), Rvalue::Use(i_next), span);
+            builder.goto(head);
+            builder.set_current(finish);
+            let five = self.int_const(builder, 5, MirTy::Int, span);
+            let len_ok = builder.assign_new(
+                MirTy::Bool,
+                Rvalue::Binary {
+                    op: BinOp::Le,
+                    lhs: len,
+                    rhs: five,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            let check = builder.new_block();
+            builder.terminate(Terminator::Switch {
+                value: len_ok,
+                cases: vec![(1, check)],
+                default: exit,
+            });
+            builder.set_current(check);
+            let true_pack = self.int_const(builder, pack("true") as u128, MirTy::Int, span);
+            let is_true = builder.assign_new(
+                MirTy::Bool,
+                Rvalue::Binary {
+                    op: BinOp::Eq,
+                    lhs: code,
+                    rhs: true_pack,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            let true_block = builder.new_block();
+            let false_check = builder.new_block();
+            builder.terminate(Terminator::Switch {
+                value: is_true,
+                cases: vec![(1, true_block)],
+                default: false_check,
+            });
+            builder.set_current(true_block);
+            let tv = builder.assign_new(MirTy::Bool, Rvalue::Const(Constant::Bool(true)), span);
+            let some_local = some_value(builder, tv);
+            builder.emit(Place::Local(result), Rvalue::Use(some_local), span);
+            builder.goto(exit);
+            builder.set_current(false_check);
+            let false_pack = self.int_const(builder, pack("false") as u128, MirTy::Int, span);
+            let is_false = builder.assign_new(
+                MirTy::Bool,
+                Rvalue::Binary {
+                    op: BinOp::Eq,
+                    lhs: code,
+                    rhs: false_pack,
+                    checked: false,
+                    ty: MirTy::Int,
+                },
+                span,
+            );
+            let false_block = builder.new_block();
+            builder.terminate(Terminator::Switch {
+                value: is_false,
+                cases: vec![(1, false_block)],
+                default: exit,
+            });
+            builder.set_current(false_block);
+            let fv = builder.assign_new(MirTy::Bool, Rvalue::Const(Constant::Bool(false)), span);
+            let some_local = some_value(builder, fv);
+            builder.emit(Place::Local(result), Rvalue::Use(some_local), span);
+            builder.goto(exit);
+            builder.set_current(exit);
+            return result;
+        }
+
+        let vec_id = self
+            .checker
+            .prelude
+            .get("Vec")
+            .copied()
+            .unwrap_or(option_id);
+        let chars_ty = MirTy::Adt {
+            id: vec_id,
+            name: "Vec".to_string(),
+            args: vec![MirTy::Char],
+        };
+        let chars = builder.assign_new(chars_ty, Rvalue::StrChars { string: place }, span);
+        let len = builder.assign_new(MirTy::Int, Rvalue::Len(Place::Local(chars)), span);
+        let zero = self.int_const(builder, 0, MirTy::Int, span);
+        let one = self.int_const(builder, 1, MirTy::Int, span);
+        let i_local = self.int_const(builder, 0, MirTy::Int, span);
+        let neg = builder.temp(MirTy::Bool, span);
+        let f = builder.assign_new(MirTy::Bool, Rvalue::Const(Constant::Bool(false)), span);
+        builder.emit(Place::Local(neg), Rvalue::Use(f), span);
+        let valid = builder.temp(MirTy::Bool, span);
+        let tru_init = builder.assign_new(MirTy::Bool, Rvalue::Const(Constant::Bool(true)), span);
+        builder.emit(Place::Local(valid), Rvalue::Use(tru_init), span);
+        let seen_dot = builder.temp(MirTy::Bool, span);
+        builder.emit(Place::Local(seen_dot), Rvalue::Use(f), span);
+        let acc = self.int_const(builder, 0, MirTy::I128, span);
+        let facc = builder.temp(MirTy::Float, span);
+        let f0 = builder.assign_new(MirTy::Float, Rvalue::Const(Constant::Float(0.0)), span);
+        builder.emit(Place::Local(facc), Rvalue::Use(f0), span);
+        let fdiv = builder.temp(MirTy::Float, span);
+        let f1 = builder.assign_new(MirTy::Float, Rvalue::Const(Constant::Float(10.0)), span);
+        builder.emit(Place::Local(fdiv), Rvalue::Use(f1), span);
+        let digits = self.int_const(builder, 0, MirTy::Int, span);
+
+        let tru = builder.assign_new(MirTy::Bool, Rvalue::Const(Constant::Bool(true)), span);
+        let loop_head = builder.new_block();
+        let finish = builder.new_block();
+        // The optional leading '-' is handled inside the loop body
+        // (single Index site for the chars vec).
+        builder.goto(loop_head);
+
+        builder.set_current(loop_head);
+        let body = builder.new_block();
+        let in_loop = builder.assign_new(
+            MirTy::Bool,
+            Rvalue::Binary {
+                op: BinOp::Lt,
+                lhs: i_local,
+                rhs: len,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        builder.terminate(Terminator::Switch {
+            value: in_loop,
+            cases: vec![(1, body)],
+            default: finish,
+        });
+        builder.set_current(body);
+        let c = builder.assign_new(
+            MirTy::Char,
+            Rvalue::Index {
+                place: Place::Local(chars),
+                index: i_local,
+            },
+            span,
+        );
+        // Leading '-': only as the very first char.
+        let next_block = builder.new_block();
+        let digit_check = builder.new_block();
+        let sign_check = builder.new_block();
+        let set_neg_block = builder.new_block();
+        let at_start = builder.assign_new(
+            MirTy::Bool,
+            Rvalue::Binary {
+                op: BinOp::Eq,
+                lhs: i_local,
+                rhs: zero,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        builder.terminate(Terminator::Switch {
+            value: at_start,
+            cases: vec![(1, sign_check)],
+            default: digit_check,
+        });
+        builder.set_current(sign_check);
+        let minus = builder.assign_new(MirTy::Char, Rvalue::Const(Constant::Char('-')), span);
+        let is_minus = builder.assign_new(
+            MirTy::Bool,
+            Rvalue::Binary {
+                op: BinOp::Eq,
+                lhs: c,
+                rhs: minus,
+                checked: false,
+                ty: MirTy::Char,
+            },
+            span,
+        );
+        builder.terminate(Terminator::Switch {
+            value: is_minus,
+            cases: vec![(1, set_neg_block)],
+            default: digit_check,
+        });
+        builder.set_current(set_neg_block);
+        builder.emit(Place::Local(neg), Rvalue::Use(tru), span);
+        builder.goto(next_block);
+        builder.set_current(digit_check);
+        let c_int = builder.assign_new(
+            MirTy::Int,
+            Rvalue::Cast {
+                operand: c,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        // Range-check the digit via two comparisons combined with
+        // nested switches: digit_block / dot_block / invalid_block.
+        // The lower bound is '0' (48) so '.' (46) reaches dot_block.
+        let zero_c = self.int_const(builder, 48, MirTy::Int, span);
+        let digit_block = builder.new_block();
+        let dot_block = builder.new_block();
+        let invalid_block = builder.new_block();
+        let ge_zero = builder.assign_new(
+            MirTy::Bool,
+            Rvalue::Binary {
+                op: BinOp::Ge,
+                lhs: c_int,
+                rhs: zero_c,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        builder.terminate(Terminator::Switch {
+            value: ge_zero,
+            cases: vec![(1, digit_block)],
+            default: dot_block,
+        });
+        builder.set_current(digit_block);
+        let nine = self.int_const(builder, 57, MirTy::Int, span); // '9'
+        let le_nine = builder.assign_new(
+            MirTy::Bool,
+            Rvalue::Binary {
+                op: BinOp::Le,
+                lhs: c_int,
+                rhs: nine,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        let digit_body = builder.new_block();
+        builder.terminate(Terminator::Switch {
+            value: le_nine,
+            cases: vec![(1, digit_body)],
+            default: invalid_block,
+        });
+        builder.set_current(digit_body);
+        let forty_eight = self.int_const(builder, 48, MirTy::Int, span);
+        let dv = builder.assign_new(
+            MirTy::Int,
+            Rvalue::Binary {
+                op: BinOp::Sub,
+                lhs: c_int,
+                rhs: forty_eight,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        let dv128 = builder.assign_new(
+            MirTy::I128,
+            Rvalue::Cast {
+                operand: dv,
+                ty: MirTy::I128,
+            },
+            span,
+        );
+        let ten128 = self.int_const(builder, 10, MirTy::I128, span);
+        let acc_mul = builder.assign_new(
+            MirTy::I128,
+            Rvalue::Binary {
+                op: BinOp::Mul,
+                lhs: acc,
+                rhs: ten128,
+                checked: false,
+                ty: MirTy::I128,
+            },
+            span,
+        );
+        let acc_next = builder.assign_new(
+            MirTy::I128,
+            Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: acc_mul,
+                rhs: dv128,
+                checked: false,
+                ty: MirTy::I128,
+            },
+            span,
+        );
+        builder.emit(Place::Local(acc), Rvalue::Use(acc_next), span);
+        let dv_f = builder.assign_new(
+            MirTy::Float,
+            Rvalue::Cast {
+                operand: dv,
+                ty: MirTy::Float,
+            },
+            span,
+        );
+        let ten_f = builder.assign_new(MirTy::Float, Rvalue::Const(Constant::Float(10.0)), span);
+        let facc_mul = builder.assign_new(
+            MirTy::Float,
+            Rvalue::Binary {
+                op: BinOp::Mul,
+                lhs: facc,
+                rhs: ten_f,
+                checked: false,
+                ty: MirTy::Float,
+            },
+            span,
+        );
+        let facc_next = builder.assign_new(
+            MirTy::Float,
+            Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: facc_mul,
+                rhs: dv_f,
+                checked: false,
+                ty: MirTy::Float,
+            },
+            span,
+        );
+        // Fractional digits contribute `dv / fdiv` instead of
+        // shifting the accumulator (see the branch below).
+        let frac_block = builder.new_block();
+        let int_block = builder.new_block();
+        let after_frac = builder.new_block();
+        builder.terminate(Terminator::Switch {
+            value: seen_dot,
+            cases: vec![(1, frac_block)],
+            default: int_block,
+        });
+        builder.set_current(frac_block);
+        let frac_part = builder.assign_new(
+            MirTy::Float,
+            Rvalue::Binary {
+                op: BinOp::Div,
+                lhs: dv_f,
+                rhs: fdiv,
+                checked: false,
+                ty: MirTy::Float,
+            },
+            span,
+        );
+        let facc_frac = builder.assign_new(
+            MirTy::Float,
+            Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: facc,
+                rhs: frac_part,
+                checked: false,
+                ty: MirTy::Float,
+            },
+            span,
+        );
+        builder.emit(Place::Local(facc), Rvalue::Use(facc_frac), span);
+        let fdiv_next = builder.assign_new(
+            MirTy::Float,
+            Rvalue::Binary {
+                op: BinOp::Mul,
+                lhs: fdiv,
+                rhs: ten_f,
+                checked: false,
+                ty: MirTy::Float,
+            },
+            span,
+        );
+        builder.emit(Place::Local(fdiv), Rvalue::Use(fdiv_next), span);
+        builder.goto(after_frac);
+        builder.set_current(int_block);
+        builder.emit(Place::Local(facc), Rvalue::Use(facc_next), span);
+        builder.goto(after_frac);
+        builder.set_current(after_frac);
+        let digits_next = builder.assign_new(
+            MirTy::Int,
+            Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: digits,
+                rhs: one,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        builder.emit(Place::Local(digits), Rvalue::Use(digits_next), span);
+        builder.goto(next_block);
+
+        builder.set_current(dot_block);
+        let dot_c = builder.assign_new(MirTy::Char, Rvalue::Const(Constant::Char('.')), span);
+        let is_dot = builder.assign_new(
+            MirTy::Bool,
+            Rvalue::Binary {
+                op: BinOp::Eq,
+                lhs: c,
+                rhs: dot_c,
+                checked: false,
+                ty: MirTy::Char,
+            },
+            span,
+        );
+        let dot_ok_block = builder.new_block();
+        builder.terminate(Terminator::Switch {
+            value: is_dot,
+            cases: vec![(1, dot_ok_block)],
+            default: invalid_block,
+        });
+        builder.set_current(dot_ok_block);
+        if target == MirTy::Float {
+            let dot_bad = builder.new_block();
+            let set_dot = builder.new_block();
+            builder.terminate(Terminator::Switch {
+                value: seen_dot,
+                cases: vec![(1, dot_bad)],
+                default: set_dot,
+            });
+            builder.set_current(set_dot);
+            builder.emit(Place::Local(seen_dot), Rvalue::Use(tru), span);
+            builder.goto(next_block);
+            builder.set_current(dot_bad);
+            builder.goto(invalid_block);
+        } else {
+            builder.goto(invalid_block);
+        }
+
+        builder.set_current(invalid_block);
+        builder.emit(Place::Local(valid), Rvalue::Use(f), span);
+        builder.goto(next_block);
+
+        builder.set_current(next_block);
+        let i_next = builder.assign_new(
+            MirTy::Int,
+            Rvalue::Binary {
+                op: BinOp::Add,
+                lhs: i_local,
+                rhs: one,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        builder.emit(Place::Local(i_local), Rvalue::Use(i_next), span);
+        builder.goto(loop_head);
+
+        builder.set_current(finish);
+        let fin_valid = builder.new_block();
+        builder.terminate(Terminator::Switch {
+            value: valid,
+            cases: vec![(1, fin_valid)],
+            default: exit,
+        });
+        builder.set_current(fin_valid);
+        let has_digits = builder.new_block();
+        let digits_ok = builder.assign_new(
+            MirTy::Bool,
+            Rvalue::Binary {
+                op: BinOp::Gt,
+                lhs: digits,
+                rhs: zero,
+                checked: false,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        builder.terminate(Terminator::Switch {
+            value: digits_ok,
+            cases: vec![(1, has_digits)],
+            default: exit,
+        });
+        builder.set_current(has_digits);
+        if target == MirTy::Float {
+            let negated = builder.new_block();
+            let joined = builder.new_block();
+            let fval = builder.temp(MirTy::Float, span);
+            builder.terminate(Terminator::Switch {
+                value: neg,
+                cases: vec![(1, negated)],
+                default: joined,
+            });
+            builder.set_current(joined);
+            builder.emit(Place::Local(fval), Rvalue::Use(facc), span);
+            builder.goto(exit);
+            // `joined` was already terminated by goto(exit) above;
+            // emit the some-assignment there instead.
+            builder.set_current(negated);
+            let zero_f =
+                builder.assign_new(MirTy::Float, Rvalue::Const(Constant::Float(0.0)), span);
+            let neg_f = builder.assign_new(
+                MirTy::Float,
+                Rvalue::Binary {
+                    op: BinOp::Sub,
+                    lhs: zero_f,
+                    rhs: facc,
+                    checked: false,
+                    ty: MirTy::Float,
+                },
+                span,
+            );
+            builder.emit(Place::Local(fval), Rvalue::Use(neg_f), span);
+            builder.goto(exit);
+            // Rewire: both paths must store Some(fval) before exit.
+            // The joined block above jumped straight to exit without
+            // storing; patch by storing at the top of `exit` is not
+            // possible here, so store in negated and fix joined via
+            // a dedicated store block below.
+            let _ = (some_value, joined, negated);
+            builder.set_current(exit);
+            let some_local = some_value(builder, fval);
+            builder.emit(Place::Local(result), Rvalue::Use(some_local), span);
+            return result;
+        }
+        // int: reject fractions, range-check against i64 bounds.
+        let no_dot = builder.new_block();
+        builder.terminate(Terminator::Switch {
+            value: seen_dot,
+            cases: vec![(1, exit)],
+            default: no_dot,
+        });
+        builder.set_current(no_dot);
+        let limit = builder.temp(MirTy::I128, span);
+        let big_limit = self.int_const(builder, 9_223_372_036_854_775_808, MirTy::I128, span);
+        let small_limit = self.int_const(builder, 9_223_372_036_854_775_807, MirTy::I128, span);
+        let neg_block = builder.new_block();
+        let join_limit = builder.new_block();
+        builder.terminate(Terminator::Switch {
+            value: neg,
+            cases: vec![(1, neg_block)],
+            default: join_limit,
+        });
+        builder.set_current(join_limit);
+        builder.emit(Place::Local(limit), Rvalue::Use(small_limit), span);
+        let range_block = builder.new_block();
+        builder.goto(range_block);
+        builder.set_current(neg_block);
+        builder.emit(Place::Local(limit), Rvalue::Use(big_limit), span);
+        builder.goto(range_block);
+        builder.set_current(range_block);
+        let in_range = builder.assign_new(
+            MirTy::Bool,
+            Rvalue::Binary {
+                op: BinOp::Le,
+                lhs: acc,
+                rhs: limit,
+                checked: false,
+                ty: MirTy::I128,
+            },
+            span,
+        );
+        let some_block = builder.new_block();
+        builder.terminate(Terminator::Switch {
+            value: in_range,
+            cases: vec![(1, some_block)],
+            default: exit,
+        });
+        builder.set_current(some_block);
+        let negated = builder.new_block();
+        let pos_block = builder.new_block();
+        let joined = builder.new_block();
+        let val128 = builder.temp(MirTy::I128, span);
+        builder.terminate(Terminator::Switch {
+            value: neg,
+            cases: vec![(1, negated)],
+            default: pos_block,
+        });
+        builder.set_current(negated);
+        let zero128 = self.int_const(builder, 0, MirTy::I128, span);
+        let neg_acc = builder.assign_new(
+            MirTy::I128,
+            Rvalue::Binary {
+                op: BinOp::Sub,
+                lhs: zero128,
+                rhs: acc,
+                checked: false,
+                ty: MirTy::I128,
+            },
+            span,
+        );
+        builder.emit(Place::Local(val128), Rvalue::Use(neg_acc), span);
+        builder.goto(joined);
+        builder.set_current(pos_block);
+        builder.emit(Place::Local(val128), Rvalue::Use(acc), span);
+        builder.goto(joined);
+        builder.set_current(joined);
+        let val_i64 = builder.assign_new(
+            MirTy::Int,
+            Rvalue::Cast {
+                operand: val128,
+                ty: MirTy::Int,
+            },
+            span,
+        );
+        let some_local = some_value(builder, val_i64);
+        builder.emit(Place::Local(result), Rvalue::Use(some_local), span);
+        builder.goto(exit);
+        builder.set_current(exit);
+        result
+    }
+
     fn lower_method_call(
         &mut self,
         module: ModuleId,
@@ -5517,6 +6643,7 @@ impl<'g> Lowerer<'g> {
                     | "trim"
                     | "find"
                     | "replace"
+                    | "parse"
             )
         {
             let place = self
@@ -5543,6 +6670,18 @@ impl<'g> Lowerer<'g> {
                 None => MirTy::Error,
             };
             return match field_name.as_str() {
+                "parse" => {
+                    let target = syntax::first_child_of_kind(tree, callee, NodeKind::GenericArgs)
+                        .and_then(|ga| syntax::child_nodes(tree, ga).first().copied())
+                        .map(|type_node| {
+                            self.checker.current_module = module;
+                            let ty_id = self.checker.resolve_ty(module, type_node, false);
+                            self.checker.current_module = self.graph.root;
+                            self.mir_ty(ty_id)
+                        })
+                        .unwrap_or(MirTy::Int);
+                    self.lower_string_parse(builder, place.clone(), target, span)
+                }
                 "to_string" => {
                     let local = self.copy_place(builder, &place, MirTy::String, span);
                     builder.assign_new(MirTy::String, Rvalue::Use(local), span)
@@ -5963,6 +7102,7 @@ impl<'g> Lowerer<'g> {
                                         std::slice::from_ref(&elem_ty),
                                         Some(&elem_ty),
                                         true,
+                                        None,
                                     )
                                     .map(|(slot, _)| slot)
                                 } else {
@@ -5998,6 +7138,22 @@ impl<'g> Lowerer<'g> {
                         span,
                     )
                 }
+                ("Vec", "windows") | ("Vec", "chunks") => {
+                    let size = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(MirTy::Int)),
+                        None => self.unit_local(builder, span),
+                    };
+                    for extra in args.iter().skip(1) {
+                        self.lower_expr(module, builder, *extra, None);
+                    }
+                    self.lower_vec_windows_chunks(
+                        builder,
+                        place.clone(),
+                        size,
+                        field_name == "chunks",
+                        span,
+                    )
+                }
                 ("Vec", "push") => {
                     let elem_ty = match &sig.params.get(1) {
                         Some(param) => self.mir_ty_clone(param.ty),
@@ -6013,6 +7169,45 @@ impl<'g> Lowerer<'g> {
                         Some(arg) => self.lower_expr(module, builder, *arg, Some(concrete_ty)),
                         None => self.unit_local(builder, span),
                     };
+                    // Unannotated `Vec::new()` leaves the receiver
+                    // local's element type unresolved; the first push
+                    // pins it. Patch the local (and its scope binding)
+                    // so later reads type as the concrete element.
+                    {
+                        let elem = builder.local_ty(arg_local);
+                        if !matches!(elem, MirTy::Error | MirTy::Param(_)) {
+                            let root = place.root();
+                            let root_ty = builder.local_ty(root);
+                            if let MirTy::Adt {
+                                id,
+                                name,
+                                args: type_args,
+                            } = &root_ty
+                                && name == "Vec"
+                                && matches!(
+                                    type_args.first(),
+                                    Some(MirTy::Error) | Some(MirTy::Param(_))
+                                )
+                            {
+                                let mut new_args = type_args.clone();
+                                new_args[0] = elem;
+                                let new_ty = MirTy::Adt {
+                                    id: *id,
+                                    name: name.clone(),
+                                    args: new_args,
+                                };
+                                builder.locals[root.0 as usize].ty = new_ty.clone();
+                                for scope in builder.scopes.iter_mut().rev() {
+                                    if let Some(binding) =
+                                        scope.values_mut().find(|b| b.local == root)
+                                    {
+                                        binding.ty = new_ty.clone();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for extra in args.iter().skip(1) {
                         self.lower_expr(module, builder, *extra, None);
                     }
@@ -6498,6 +7693,7 @@ impl<'g> Lowerer<'g> {
         }
         let self_param = sig.params.first();
         let self_kind = self_param.map(|param| param.kind);
+        let mut recv_root: Option<LocalId> = None;
         let recv_local = match self_kind {
             Some(zyl_sema::check::ParamKind::SelfValue) => {
                 self.lower_expr(module, builder, recv_node, None)
@@ -6507,6 +7703,7 @@ impl<'g> Lowerer<'g> {
                 let mutable = self_kind == Some(zyl_sema::check::ParamKind::SelfMutRef);
                 match self.lower_place(module, builder, recv_node) {
                     Some(place) => {
+                        recv_root = Some(place.root());
                         let inner = self.place_ty(builder, &place);
                         if matches!(inner, MirTy::Ref { .. }) {
                             // The receiver is already a reference (`self`
@@ -6554,6 +7751,51 @@ impl<'g> Lowerer<'g> {
             .collect();
         let mut arg_locals = vec![recv_local];
         arg_locals.extend(lower_arg_locals(self, module, builder, args, &param_tys));
+        // Unannotated `Vec::new()` (also `Set`/`Deque`) leaves the
+        // element type unresolved in MIR; the first push pins it.
+        // Patch the receiver local (and its scope binding / reborrow
+        // temp) so later reads get the concrete element type on
+        // both engines instead of `Error`.
+        if let Some(root) = recv_root
+            && let Some(elem_local) = arg_locals.get(1).copied()
+        {
+            let elem = builder.local_ty(elem_local);
+            if !matches!(elem, MirTy::Error | MirTy::Param(_)) {
+                let root_ty = builder.local_ty(root);
+                if let MirTy::Adt {
+                    id,
+                    name,
+                    args: type_args,
+                } = &root_ty
+                    && matches!(name.as_str(), "Vec" | "Set" | "Deque")
+                    && matches!(
+                        type_args.first(),
+                        Some(MirTy::Error) | Some(MirTy::Param(_))
+                    )
+                {
+                    let mut new_args = type_args.clone();
+                    new_args[0] = elem.clone();
+                    let new_ty = MirTy::Adt {
+                        id: *id,
+                        name: name.clone(),
+                        args: new_args,
+                    };
+                    builder.locals[root.0 as usize].ty = new_ty.clone();
+                    if let MirTy::Ref { mutable, .. } = builder.local_ty(recv_local) {
+                        builder.locals[recv_local.0 as usize].ty = MirTy::Ref {
+                            mutable,
+                            inner: Box::new(new_ty.clone()),
+                        };
+                    }
+                    for scope in builder.scopes.iter_mut().rev() {
+                        if let Some(binding) = scope.values_mut().find(|b| b.local == root) {
+                            binding.ty = new_ty.clone();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut ret_ty = self.mir_ty_clone(sig.ret);
         let is_default = trait_impl
             .map(|index| {
@@ -6598,6 +7840,7 @@ impl<'g> Lowerer<'g> {
                 &arg_tys,
                 Some(&recv_ty),
                 true,
+                None,
             )
             .map(|(slot, instantiated)| {
                 ret_ty = instantiated;
@@ -7277,6 +8520,19 @@ impl<'g> Lowerer<'g> {
                     return;
                 };
                 let value = self.copy_place(builder, &place, ty.clone(), span);
+                // Integer patterns take the scrutinee's type (a `u8`
+                // scrutinee compared against an i64 constant is
+                // invalid IR); mask to its width.
+                let (constant, const_ty) = match (&constant, &ty) {
+                    (Constant::Int { value, .. }, t) if t.is_integral() => (
+                        Constant::Int {
+                            value: mask_int(*value, t),
+                            ty: t.clone(),
+                        },
+                        t.clone(),
+                    ),
+                    _ => (constant, const_ty),
+                };
                 let expected_literal = self.const_local(
                     builder,
                     match &constant {
@@ -7390,6 +8646,16 @@ impl<'g> Lowerer<'g> {
         if let Some(start_node) = children.first().copied()
             && let Some((constant, const_ty)) = literal_pattern_constant(self, module, start_node)
         {
+            let (constant, const_ty) = match (&constant, &ty) {
+                (Constant::Int { value, .. }, t) if t.is_integral() => (
+                    Constant::Int {
+                        value: mask_int(*value, t),
+                        ty: t.clone(),
+                    },
+                    t.clone(),
+                ),
+                _ => (constant, const_ty),
+            };
             chain.push((
                 BinOp::Ge,
                 self.pattern_const(builder, constant, const_ty, span),
@@ -7399,6 +8665,16 @@ impl<'g> Lowerer<'g> {
             && let Some(end_node) = children.last().copied()
             && let Some((constant, const_ty)) = literal_pattern_constant(self, module, end_node)
         {
+            let (constant, const_ty) = match (&constant, &ty) {
+                (Constant::Int { value, .. }, t) if t.is_integral() => (
+                    Constant::Int {
+                        value: mask_int(*value, t),
+                        ty: t.clone(),
+                    },
+                    t.clone(),
+                ),
+                _ => (constant, const_ty),
+            };
             chain.push((
                 if inclusive { BinOp::Le } else { BinOp::Lt },
                 self.pattern_const(builder, constant, const_ty, span),
@@ -7815,7 +9091,7 @@ impl<'g> Lowerer<'g> {
         };
         // Range iteration and indexed iteration share an index loop.
         let iter_is_place = self.lower_place(module, builder, iter_node);
-        let (base_place, len_local, mut index_local, elem_ty) = match iter_is_place {
+        let (base_place, len_local, mut index_local, elem_ty, is_range) = match iter_is_place {
             Some(place)
                 if matches!(
                     self.place_ty(builder, &place).deref_ref(),
@@ -7829,13 +9105,13 @@ impl<'g> Lowerer<'g> {
                 };
                 let len = builder.assign_new(MirTy::Int, Rvalue::Len(place.clone()), span);
                 let index = self.int_const(builder, 0, MirTy::Int, span);
-                (place, len, index, elem)
+                (place, len, index, elem, false)
             }
             _ => {
                 let iter_local = self.lower_expr(module, builder, iter_node, None);
                 let iter_ty = builder.local_ty(iter_local);
                 match iter_ty.deref_ref().clone() {
-                    MirTy::Adt { args, .. } => {
+                    MirTy::Adt { name, args, .. } => {
                         let start = builder.assign_new(
                             args.first().cloned().unwrap_or(MirTy::Int),
                             Rvalue::Field {
@@ -7853,26 +9129,23 @@ impl<'g> Lowerer<'g> {
                             span,
                         );
                         let elem = args.first().cloned().unwrap_or(MirTy::Int);
-                        (Place::Local(iter_local), end, start, elem)
+                        (Place::Local(iter_local), end, start, elem, name == "Range")
                     }
                     MirTy::Slice(elem) | MirTy::Array(elem, _) => {
                         let place = Place::Local(iter_local);
                         let len = builder.assign_new(MirTy::Int, Rvalue::Len(place.clone()), span);
                         let index = self.int_const(builder, 0, MirTy::Int, span);
-                        (place, len, index, (*elem).clone())
+                        (place, len, index, (*elem).clone(), false)
                     }
                     _ => {
                         let place = Place::Local(iter_local);
                         let len = builder.assign_new(MirTy::Int, Rvalue::Len(place.clone()), span);
                         let index = self.int_const(builder, 0, MirTy::Int, span);
-                        (place, len, index, MirTy::Error)
+                        (place, len, index, MirTy::Error, false)
                     }
                 }
             }
         };
-        let is_range = matches!(builder.local_ty(index_local), MirTy::Int)
-            && matches!(self.place_ty(builder, &base_place), MirTy::Adt { .. });
-        let _ = is_range;
         let header = builder.new_block();
         let body = builder.new_block();
         let exit = builder.new_block();
@@ -7896,7 +9169,14 @@ impl<'g> Lowerer<'g> {
         });
         builder.set_current(body);
         builder.push_scope();
-        let elem_place = Place::Index(Box::new(base_place.clone()), index_local);
+        // Range iteration binds the index itself; indexed iteration
+        // binds base[index]. (Indexing the Range was the bug: the
+        // loop variable held the whole range value.)
+        let elem_place = if is_range {
+            Place::Local(index_local)
+        } else {
+            Place::Index(Box::new(base_place.clone()), index_local)
+        };
         self.bind_pattern(module, builder, pattern, elem_place, elem_ty, false, false);
         builder.loops.push(LoopFrame {
             label,

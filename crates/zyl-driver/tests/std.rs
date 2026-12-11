@@ -23,6 +23,10 @@ fn std_agrees_across_engines() {
     assert_agrees("closures");
     assert_agrees("higher");
     assert_agrees("sync");
+    assert_agrees("set");
+    assert_agrees("deque");
+    assert_agrees("range");
+    assert_agrees("consts");
 }
 
 /// `std::io` file wrappers are native-only (extern C calls); the
@@ -62,6 +66,8 @@ fn io_native_roundtrip() {
         Some(exe.clone()),
         false,
         false,
+        None,
+        None,
         None,
     );
     built.unwrap_or_else(|failure| match failure {
@@ -115,6 +121,8 @@ fn main_error_prints_message() {
         Some(exe.clone()),
         false,
         false,
+        None,
+        None,
         None,
     );
     built.unwrap_or_else(|failure| match failure {
@@ -181,6 +189,8 @@ fn read_line_agrees_across_engines() {
         false,
         false,
         None,
+        None,
+        None,
     );
     built.unwrap_or_else(|failure| match failure {
         zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
@@ -241,6 +251,8 @@ fn assert_agrees(name: &str) {
         Some(exe.clone()),
         false,
         false,
+        None,
+        None,
         None,
     );
     let built = built.unwrap_or_else(|failure| match failure {

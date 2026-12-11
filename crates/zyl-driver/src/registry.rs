@@ -230,6 +230,50 @@ pub fn yank(registry_root: &Path, name: &str, version: &str) -> Result<(), Strin
     std::fs::write(&marker, b"yanked\n").map_err(|error| error.to_string())
 }
 
+/// Re-sign every published index for `name` under a new key
+/// (payloads unchanged, so file hashes still match the stored
+/// bytes). Clients rotate by adding the returned public key to
+/// `.zyl/trusted_keys` (or `ZYL_TRUSTED_KEYS`) and removing the old
+/// key once every client has moved. Returns the re-signed versions
+/// and the new public key.
+pub fn rotate_key(
+    registry_root: &Path,
+    name: &str,
+    seed_hex: &str,
+) -> Result<(Vec<String>, [u8; 32]), String> {
+    check_segment(name, "package name")?;
+    let seed = parse_seed(seed_hex)?;
+    let public_key = zyl_crypto::public_key(&seed);
+    let dir = registry_root.join("index").join(name);
+    let entries = std::fs::read_dir(&dir).map_err(|_| format!("`{name}` is not published"))?;
+    let mut versions: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read `{}`: {error}", path.display()))?;
+        let index = PackageIndex::parse_verified(&text)?;
+        let payload = PackageIndex::payload(&index.name, &index.version, &index.files);
+        let rotated = PackageIndex {
+            name: index.name.clone(),
+            version: index.version.clone(),
+            public_key,
+            signature: sign(&seed, &payload),
+            files: index.files,
+        };
+        std::fs::write(&path, rotated.render())
+            .map_err(|error| format!("cannot write `{}`: {error}", path.display()))?;
+        versions.push(index.version);
+    }
+    if versions.is_empty() {
+        return Err(format!("`{name}` is not published"));
+    }
+    versions.sort();
+    Ok((versions, public_key))
+}
+
 /// Trusted public keys for a project: `ZYL_TRUSTED_KEYS` (whitespace or
 /// comma separated), then `<project>/.zyl/trusted_keys`, then the
 /// first-use pin `<project>/.zyl/registry_keys/<name>`.
@@ -266,6 +310,13 @@ pub fn trusted_keys(project_dir: &Path, name: &str) -> Result<Vec<[u8; 32]>, Str
 /// Fetch and verify `name@version` from `base_url`, installing it into
 /// the project's local registry. First use pins the signing key in
 /// `.zyl/registry_keys/<name>` when no trusted keys are configured.
+///
+/// `base_url` may be a comma-separated list of mirrors: bases are
+/// tried in order for the index (first success wins, and its key is
+/// what gets pinned/trusted), and per-file fetches fall back to the
+/// next mirror on transport errors. Integrity failures (size/SHA-256
+/// mismatch, bad signature) are hard errors — never masked by
+/// falling through to another mirror.
 pub fn install(
     project_dir: &Path,
     name: &str,
@@ -274,12 +325,33 @@ pub fn install(
 ) -> Result<PackageIndex, String> {
     check_segment(name, "package name")?;
     check_segment(version, "package version")?;
-    let base = base_url.trim_end_matches('/');
-    let index_url = format!("{base}/index/{name}/{version}");
-    let body = fetch(&index_url)?;
-    let text =
-        String::from_utf8(body).map_err(|_| format!("index from `{index_url}` is not UTF-8"))?;
-    let index = PackageIndex::parse_verified(&text)?;
+    let bases: Vec<&str> = base_url
+        .split(',')
+        .map(|part| part.trim().trim_end_matches('/'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    if bases.is_empty() {
+        return Err("no registry URL configured (set ZYL_REGISTRY_URL)".to_string());
+    }
+    let mut fetched: Option<(PackageIndex, usize)> = None;
+    let mut last_error = String::new();
+    for (position, base) in bases.iter().enumerate() {
+        let index_url = format!("{base}/index/{name}/{version}");
+        let body = match fetch(&index_url) {
+            Ok(body) => body,
+            Err(error) => {
+                last_error = error;
+                continue;
+            }
+        };
+        let text = String::from_utf8(body)
+            .map_err(|_| format!("index from `{index_url}` is not UTF-8"))?;
+        fetched = Some((PackageIndex::parse_verified(&text)?, position));
+        break;
+    }
+    let Some((index, base_position)) = fetched else {
+        return Err(last_error);
+    };
     if index.name != name || index.version != version {
         return Err(format!(
             "registry returned `{}@{}` for `{name}@{version}`",
@@ -313,8 +385,24 @@ pub fn install(
     let result = (|| -> Result<(), String> {
         for file in &index.files {
             let encoded = encode_path(&file.path);
-            let url = format!("{base}/files/{name}/{version}/{encoded}");
-            let bytes = fetch(&url)?;
+            // Transport errors fall through to the next mirror;
+            // integrity failures below are hard errors.
+            let mut bytes = None;
+            let mut fetch_error = String::new();
+            for offset in 0..bases.len() {
+                let candidate = bases[(base_position + offset) % bases.len()];
+                let url = format!("{candidate}/files/{name}/{version}/{encoded}");
+                match fetch(&url) {
+                    Ok(got) => {
+                        bytes = Some(got);
+                        break;
+                    }
+                    Err(error) => fetch_error = error,
+                }
+            }
+            let Some(bytes) = bytes else {
+                return Err(fetch_error);
+            };
             if bytes.len() as u64 != file.size {
                 return Err(format!(
                     "`{}` has the wrong size (index {}, download {})",
@@ -405,6 +493,24 @@ fn accept_loop(listener: TcpListener, root: PathBuf, stop: Arc<AtomicBool>) {
     }
 }
 
+/// Bearer-token check: no token configured → open; otherwise the
+/// request must carry `Authorization: Bearer <token>`.
+fn authorized(request: &str, token: Option<&str>) -> bool {
+    let Some(token) = token else {
+        return true;
+    };
+    let presented = request
+        .lines()
+        .find_map(|header| {
+            let (name, value) = header.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("authorization")
+                .then(|| value.trim().to_string())
+        })
+        .unwrap_or_default();
+    presented == format!("Bearer {token}")
+}
+
 fn handle_connection(mut stream: TcpStream, root: &Path) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut buffer = [0u8; 4096];
@@ -417,6 +523,16 @@ fn handle_connection(mut stream: TcpStream, root: &Path) -> std::io::Result<()> 
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     let path = target.split('?').next().unwrap_or("");
+    // Optional bearer auth: when ZYL_REGISTRY_TOKEN is set on the
+    // server, every request (including /health) must present it.
+    // Publishing/yanking stay local filesystem operations; the
+    // token gates read access for private registries.
+    let token = std::env::var("ZYL_REGISTRY_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    if !authorized(&request, token.as_deref()) {
+        return respond(&mut stream, 401, "unauthorized", b"unauthorized\n");
+    }
     if method != "GET" && method != "HEAD" {
         return respond(
             &mut stream,
@@ -528,6 +644,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         410 => "Gone",
@@ -563,8 +680,12 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(|error| error.to_string())?;
+    let auth = match std::env::var("ZYL_REGISTRY_TOKEN") {
+        Ok(token) if !token.is_empty() => format!("Authorization: Bearer {token}\r\n"),
+        _ => String::new(),
+    };
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: */*\r\n{auth}\r\n"
     );
     stream
         .write_all(request.as_bytes())
@@ -779,6 +900,77 @@ mod tests {
         )
         .expect("source");
         root
+    }
+
+    #[test]
+    fn rotate_key_resigns_indexes() {
+        let dir = scratch("rotate");
+        let project = project(&dir, "demo", "1.0.0");
+        let registry = dir.join("registry");
+        let old_index = publish(&project, &registry, SEED).expect("publish");
+        let new_seed = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let (versions, new_key) = rotate_key(&registry, "demo", new_seed).expect("rotate");
+        assert_eq!(versions, vec!["1.0.0"]);
+        assert_eq!(
+            new_key,
+            zyl_crypto::public_key(&parse_seed(new_seed).unwrap())
+        );
+        assert_ne!(new_key, old_index.public_key);
+        let text = std::fs::read_to_string(registry.join("index/demo/1.0.0")).expect("index");
+        let rotated = PackageIndex::parse_verified(&text).expect("rotated index verifies");
+        assert_eq!(rotated.public_key, new_key);
+        assert_eq!(rotated.files, old_index.files);
+        // Rotating an unknown package is an error, not a silent no-op.
+        assert!(rotate_key(&registry, "ghost", new_seed).is_err());
+    }
+
+    #[test]
+    fn mirror_fallback_installs_when_primary_is_down() {
+        let dir = scratch("mirror");
+        let project = project(&dir, "demo", "1.0.0");
+        let registry = dir.join("registry");
+        publish(&project, &registry, SEED).expect("publish");
+        let (addr, stop) = start(&registry, "127.0.0.1:0").expect("start server");
+        let client = dir.join("client");
+        std::fs::create_dir_all(client.join(".zyl")).expect("client .zyl");
+        std::fs::write(
+            client.join(".zyl/trusted_keys"),
+            hex(&zyl_crypto::public_key(&parse_seed(SEED).unwrap())),
+        )
+        .expect("trusted keys");
+        // Port 1 refuses fast; the mirror behind it must serve.
+        let installed = install(
+            &client,
+            "demo",
+            "1.0.0",
+            &format!("http://127.0.0.1:1, http://{addr}"),
+        )
+        .expect("install via mirror");
+        assert_eq!(installed.name, "demo");
+        assert!(
+            client
+                .join(".zyl/registry/demo/1.0.0/src/lib.zyl")
+                .is_file()
+        );
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn bearer_token_gates_requests() {
+        assert!(authorized("GET / HTTP/1.1\r\n\r\n", None));
+        assert!(authorized(
+            "GET / HTTP/1.1\r\nAuthorization: Bearer s3cret\r\n\r\n",
+            Some("s3cret")
+        ));
+        assert!(!authorized("GET / HTTP/1.1\r\n\r\n", Some("s3cret")));
+        assert!(!authorized(
+            "GET / HTTP/1.1\r\nAuthorization: Bearer wrong\r\n\r\n",
+            Some("s3cret")
+        ));
+        assert!(!authorized(
+            "GET / HTTP/1.1\r\nAuthorization: s3cret\r\n\r\n",
+            Some("s3cret")
+        ));
     }
 
     #[test]

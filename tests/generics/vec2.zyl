@@ -18,7 +18,9 @@ fn main() -> () {
     let c = a + b;
     print(c.x);
     print(c.y);
-    let n = -a;
+    // `a + b` moved `a` (by-value `Add` operands); fresh binding here.
+    let a2 = Vec2 { x: 1.5, y: 2.0 };
+    let n = -a2;
     print(n.x);
     print(n.y);
 }

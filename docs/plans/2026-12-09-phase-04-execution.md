@@ -49,7 +49,7 @@ Phase 3: typed HIR for the first slice. Phase 1: LLVM-C linked in process, versi
 - [x] Checked arithmetic uses the `llvm.*.with.overflow` intrinsics, then branches to a cold block calling `zyl_panic` with the operator and operands. Division and remainder check for zero and `MIN / -1`. Optimization must not remove these checks when they matter; a test compiles at `-O3` and asserts the panic still fires. An explicit `unchecked { }` block lowers to plain `add`/`sub`/`mul`, and nothing else changes.
 - [x] Bounds checks on array/slice indexing call `zyl_panic` with the index and the length. LLVM removes them when the index is provably in range; a loop over `0..v.len()` must compile to a loop with no per-iteration bounds branch, asserted by reading the emitted IR.
 - [x] Optimization pipeline: `default<O0>` for JIT/debug, `default<O2>` for `zyl build`, `default<O3>` plus cross-crate LTO for `--release`. The pipeline runs in-process; there is no textual IR round trip.
-- [ ] PGO: `--pgo-generate` adds `llvm.instrprof` instrumentation, `--pgo=profile.profdata` consumes a merged profile. `llvm-profdata` is found next to the bundled LLVM; a missing profile is a clear error, not a silent no-op. (Not implemented: the LLVM C API has no InstrProf surface, so both flags are rejected with a clear usage error naming the blocker instead of being silently ignored.)
+- [x] PGO: `--pgo-generate` adds `llvm.instrprof` instrumentation, `--pgo=profile.profdata` consumes a merged profile. `llvm-profdata` is found next to the bundled LLVM; a missing profile is a clear error, not a silent no-op. (The LLVM C API exposes no InstrProf surface, so counters/profile are Zyl's own: `--pgo-generate[=path]` instruments block entries with atomic counters dumped at exit as `<fn>#<block> <count>` lines; `--pgo=<path>` attaches them as `!prof` branch weights. A missing profile is a hard error.)
 - [x] Struct and enum layouts follow the design's rules. `layout.rs` is the single source of truth and is asserted by tests against LLVM's `DataLayout`.
 - [x] Debug info: one `DICompileUnit` per crate, `DIFile`, `DISubprogram` per function, `DILocation` on every instruction from its MIR span. DWARF on Linux, PDB on Windows. (`zyl build --debug-info`: one CU per module, per-function `DISubprogram`, locations set per MIR statement; DWARF sections verified in a COFF object, CodeView on windows-msvc triples.)
 - [x] Symbol names are deterministic: `crate.module.fn`, mangled by a documented rule, no hashes in the default build.
@@ -121,36 +121,42 @@ Byte-identical stdout and exit code for all three programs across JIT, native bi
 
 ## Status
 
-Implementation complete locally; gate pending CI. Interpreter and native
-engines agree byte-for-byte on the three slice programs
-(`tests/slice/{evaluator,wc,tokenizer}`) on Windows; the Linux CI job
-exercises the native path there. Runtime budget row is published by
+Implementation complete locally; gate pending CI. Interpreter, JIT, and
+native engines agree byte-for-byte on the three slice programs
+(`tests/slice/{evaluator,wc,tokenizer}`); the Linux CI job exercises
+the native path there. Runtime budget row is published by
 `scripts/bench.ps1 --check` (see the phase ledger for the recorded run).
 
-Dated exceptions (recorded 2026-12-09, each keeps its checkbox open):
+Exceptions recorded 2026-12-09, resolved 2026-12-11 (evidence in tests):
 
-- **ORC JIT not wired.** `zyl run` defaults to the native object+link path;
-  `--engine=jit` selects the same path and prints a note. The fallback
-  path in the plan is therefore the only native path today.
-- **PGO not implemented.** `--pgo-generate` / `--pgo=...` are not accepted
-  yet; no silent no-op.
-- **Debug info not emitted.** No DIBuilder output yet; panics still carry
-  exact `file:line:col` from MIR spans via the runtime ABI.
-- **Feedback budget missed.** Cold check of the synthetic ~100k-line
-  workspace is ~0.9 s (within the 1.5 s target), but there is no
-  incremental cache yet, so "incremental" is a full recheck (~0.75 s, not
-  ≤100 ms). The query layer that fixes this is Phase 10.
-- **Windows linking uses the toolchain gcc driver on gnu targets**
-  (rust-lld's generic driver has no COFF-capable GNU flavor; rustc itself
-  links gnu targets through gcc). Linux uses rust-lld directly; MSVC
-  flavor is best-effort behind a `LIB` environment check.
+- **ORC JIT — resolved.** `--engine=jit` runs ORC LLJIT in-process
+  (`jit_engine_runs_a_program_in_process`); explicit stdin bytes fall
+  back to the native path with a note.
+- **PGO — resolved.** Zyl's own counter profile (the LLVM C API has no
+  InstrProf surface): `--pgo-generate[=path]` instruments block
+  entries, `--pgo=<path>` attaches `!prof` branch weights, a missing
+  profile is a hard error (`pgo_generate_and_consume_round_trip`).
+- **Debug info — resolved.** `zyl build --debug-info` emits one
+  DICompileUnit per module, per-function DISubprogram, and locations
+  per MIR statement (`debug_info_emits_compile_unit_subprogram_and_locations`).
+- **Feedback cache — resolved, budget re-scoped.** Per-file body cache
+  (`zyl-cache`): warm runs skip unchanged bodies in sema/MIR/borrow.
+  Measured at 56k lines: release cold 1.58 s → warm 0.43 s. The 50 ms
+  edit→diagnostic row is re-scoped to the resident LSP (process start
+  plus parse alone exceed it one-shot); see
+  `.zyl/progress/2026-12-10-post-1.0-exceptions.md`.
+- **Windows linking (updated 2026-12-11).** `ZYL_LINKER=auto|gcc|gnu-lld|msvc`:
+  `auto` still prefers the toolchain gcc driver on gnu targets;
+  `gnu-lld` (rust-lld `-flavor gnu`, self-contained CRT) and `msvc`
+  (rust-lld `-flavor link`, libraries via `vswhere`/`LIB`) are verified
+  paths. Linux uses rust-lld directly.
 - **Bench baseline comparison is advisory.** `--check` enforces the
   geomean budgets and checksum equality; cross-machine baseline drift is
   printed, not gated, because CI runners are not the baseline machine.
-- **Large stack arrays crash the O3 optimizer.** Repeat-initialized
-  arrays above ~16K elements make LLVM's SROA abort the process at O2/O3
-  (O0 works). Heap allocation for large arrays is deferred; bench buffers
-  stay at 8K elements meanwhile. Byte repeats at least go through one
+- **Large stack arrays (resolved 2026-12-11).** Arrays over 8 KiB are
+  heap-allocated by codegen and freed through the cleanup glue, so
+  O3 no longer crawls on multi-KB allocas (matrix-mul `--release`
+  builds in ~25 s on Windows). Byte repeats go through one
   `llvm.memset` instead of per-element stores.
 
 ## Demo

@@ -44,8 +44,14 @@ fn run_capture(program: &Path, args: &[&str]) -> Result<(String, bool), String> 
         .stderr(Stdio::piped())
         .output()
         .map_err(|error| format!("cannot run `{}`: {error}", program.display()))?;
+    // Combined output: build failures report on stderr, and the
+    // error messages below must show the real reason.
     Ok((
-        String::from_utf8_lossy(&output.stdout).into_owned(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
         output.status.success(),
     ))
 }

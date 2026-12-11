@@ -73,8 +73,153 @@ pub enum Failure {
     Internal(String),
 }
 
+/// Load the crate at `path` plus only the standard-library modules
+/// its sources actually reference (`std::<name>` paths, followed
+/// transitively through included std sources). Avoids parsing,
+/// checking, and lowering the whole embedded stdlib — e.g. the
+/// 438-line JSON parser — for programs that never mention it.
+/// Anything the scan cannot attribute to one module (`std::*`, a
+/// bare `std` in a `use`, ...) conservatively loads everything, and
+/// query/LSP paths keep using `load_with_std` for completions.
+///
+/// The checker's sync/thread/rc intrinsic registration is
+/// per-module, so loading e.g. only `std::thread` still registers
+/// nursery methods. Query/LSP paths keep the full stdlib via
+/// `load_with_std` for completions.
+pub(crate) fn load_graph(path: &Path) -> ModuleGraph {
+    let (mut graph, _load_diagnostics) = zyl_sema::load(path);
+    let std_sources = zyl_stdlib::sources();
+    let needed = referenced_std_modules(
+        graph.files.iter().map(|file| file.source.as_str()),
+        &std_sources,
+    );
+    let filtered: Vec<(Vec<String>, &'static str)> = std_sources
+        .into_iter()
+        .filter(|(segments, _)| needed.contains(segments))
+        .collect();
+    graph.add_std_modules(&filtered);
+    graph
+}
+
+/// The set of std module paths referenced by `texts` (transitively
+/// through the referenced std sources themselves).
+fn referenced_std_modules<'a>(
+    texts: impl Iterator<Item = &'a str>,
+    std_sources: &[(Vec<String>, &'static str)],
+) -> std::collections::HashSet<Vec<String>> {
+    use std::collections::HashSet;
+    let all: HashSet<Vec<String>> = std_sources
+        .iter()
+        .map(|(segments, _)| segments.clone())
+        .collect();
+    let mut needed: HashSet<Vec<String>> = HashSet::new();
+    let mut queue: Vec<&str> = texts.collect();
+    if queue.iter().any(|text| std_scan(text).all) {
+        return all;
+    }
+    while let Some(text) = queue.pop() {
+        let scan = std_scan(text);
+        if scan.all {
+            return all;
+        }
+        for chain in scan.chains {
+            for (segments, source) in std_sources {
+                // `std` is the shared first segment; the rest of the
+                // written chain must prefix the module path.
+                let tail = &segments[1..];
+                if chain.len() >= tail.len()
+                    && chain[..tail.len()] == *tail
+                    && !needed.contains(segments)
+                {
+                    needed.insert(segments.clone());
+                    queue.push(source);
+                }
+            }
+        }
+    }
+    needed
+}
+
+/// One text's `std::…` references: ident chains after `std::`
+/// (`std::set::Set` → `["set", "Set"]`), plus `all` for wildcards
+/// and unattributable uses. String/char literals and comments are
+/// not tokenized away — a mention there only over-loads std, which
+/// is the safe direction.
+struct StdScan {
+    chains: Vec<Vec<String>>,
+    all: bool,
+}
+
+fn std_scan(text: &str) -> StdScan {
+    let bytes = text.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut scan = StdScan {
+        chains: Vec::new(),
+        all: false,
+    };
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] != b"std"
+            || (i > 0 && is_ident(bytes[i - 1]))
+            || (i + 3 < bytes.len() && is_ident(bytes[i + 3]))
+        {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 3;
+        let mut chain: Vec<String> = Vec::new();
+        let mut saw_path = false;
+        loop {
+            let mut k = j;
+            while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                k += 1;
+            }
+            if !(k + 1 < bytes.len() && bytes[k] == b':' && bytes[k + 1] == b':') {
+                break;
+            }
+            saw_path = true;
+            let mut m = k + 2;
+            while m < bytes.len() && (bytes[m] == b' ' || bytes[m] == b'\t') {
+                m += 1;
+            }
+            if m < bytes.len() && bytes[m] == b'*' {
+                scan.all = true;
+                j = m + 1;
+                break;
+            }
+            let start = m;
+            while m < bytes.len() && is_ident(bytes[m]) {
+                m += 1;
+            }
+            if m == start {
+                scan.all = true;
+                break;
+            }
+            chain.push(text[start..m].to_string());
+            j = m;
+        }
+        if saw_path && chain.is_empty() && !scan.all {
+            scan.all = true;
+        }
+        if !saw_path {
+            // A bare `std` that is not a path head (a local binding,
+            // a field, ...) — unless it stands alone as a `use`
+            // target, which a following `;`/newline hints at only
+            // unreliably, so just record nothing: `std::x` uses are
+            // picked up at their own occurrence.
+            i = j.max(i + 3);
+            continue;
+        }
+        if !chain.is_empty() {
+            scan.chains.push(chain);
+        }
+        i = j.max(i + 3);
+    }
+    scan
+}
+
 fn load_and_lower(path: &Path) -> Result<(ModuleGraph, Program), Failure> {
-    let (graph, _load_diagnostics) = zyl_sema::load_with_std(path, &zyl_stdlib::sources());
+    let graph = load_graph(path);
     match lower_graph(&graph) {
         Ok(program) => Ok((graph, program)),
         Err(diagnostics) => Err(Failure::Diagnostics(graph.source_map.clone(), diagnostics)),
@@ -158,6 +303,8 @@ pub fn run_path_workers(
                     triple: Some(host_triple()),
                     kind: EmitKind::Object,
                     debug_info: false,
+                    pgo_generate: None,
+                    pgo_profile: None,
                 };
                 let compiled = compile_to_file(&program, &graph.source_map, &options, &object)
                     .map_err(internal_error);
@@ -197,6 +344,8 @@ pub fn run_path_workers(
                 triple: Some(host_triple()),
                 kind: EmitKind::Object,
                 debug_info: false,
+                pgo_generate: None,
+                pgo_profile: None,
             };
             compile_to_file(&program, &graph.source_map, &options, &object)
                 .map_err(internal_error)?;
@@ -227,12 +376,15 @@ pub fn run_path_workers(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_path(
     path: &Path,
     mode: EmitMode,
     out: Option<PathBuf>,
     release: bool,
     debug_info: bool,
+    pgo_generate: Option<String>,
+    pgo_profile: Option<String>,
     sanitize: Option<String>,
 ) -> Result<Outcome, Failure> {
     let (graph, program) = load_and_lower(path)?;
@@ -244,7 +396,13 @@ pub fn build_path(
     match mode {
         EmitMode::Mir => Ok(Outcome {
             exit_code: 0,
-            stdout: Some(program.to_text()),
+            // Only the entry-reachable slice: seeding lowers every
+            // std function, and dumping all of them made this the
+            // slowest, largest output for a 9-line program.
+            stdout: Some(match program.entry {
+                Some(entry) => program.to_text_reachable_from(&[entry]),
+                None => program.to_text(),
+            }),
             stderr: String::new(),
         }),
         EmitMode::LlvmIr => {
@@ -253,6 +411,8 @@ pub fn build_path(
                 triple: Some(host_triple()),
                 kind: EmitKind::Ir,
                 debug_info,
+                pgo_generate: pgo_generate.clone(),
+                pgo_profile: pgo_profile.clone(),
             };
             let ir =
                 compile_to_ir(&program, &graph.source_map, &options).map_err(internal_error)?;
@@ -269,6 +429,8 @@ pub fn build_path(
                 triple: Some(host_triple()),
                 kind: EmitKind::Object,
                 debug_info,
+                pgo_generate: pgo_generate.clone(),
+                pgo_profile: pgo_profile.clone(),
             };
             compile_to_file(&program, &graph.source_map, &options, &object)
                 .map_err(internal_error)?;
@@ -293,6 +455,8 @@ pub fn build_path(
                 triple: Some(host_triple()),
                 kind: EmitKind::Object,
                 debug_info,
+                pgo_generate: pgo_generate.clone(),
+                pgo_profile: pgo_profile.clone(),
             };
             compile_to_file(&program, &graph.source_map, &options, &object)
                 .map_err(internal_error)?;

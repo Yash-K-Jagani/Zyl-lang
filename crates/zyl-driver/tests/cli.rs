@@ -104,6 +104,112 @@ fn jit_engine_runs_a_program_in_process() {
 }
 
 #[test]
+fn pgo_generate_and_consume_round_trip() {
+    let dir = tempdir();
+    std::fs::write(
+        dir.join("a.zyl"),
+        // The loop bound comes from stdin at runtime (EOF in this
+        // harness, so 10) — a constant bound would be folded away
+        // by O2 before the branch_weights assertion below could
+        // see main's switches.
+        "fn main() -> () {\n    let mut n = 10;\n    match std::io::read_line() {\n        Option::Some(s) => { n = s.len(); }\n        Option::None => {}\n    }\n    let mut s = 0;\n    let mut i = 0;\n    while i < n {\n        s = s + i;\n        i = i + 1;\n    }\n    print(s);\n}\n",
+    )
+    .unwrap();
+    let exe = dir.join("loop.exe");
+    let prof = dir.join("prof.txt");
+
+    // Missing profile: a clear error, not a silent no-op.
+    let output = zyl()
+        .current_dir(&dir)
+        .args([
+            "build",
+            &format!("--pgo={}", prof.display()),
+            "a.zyl",
+            "-o",
+            "x.exe",
+        ])
+        .output()
+        .expect("run zyl build with missing profile");
+    assert_ne!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot read PGO profile"), "{stderr}");
+
+    // Instrumented build + run writes a profile with loop counts.
+    let output = zyl()
+        .current_dir(&dir)
+        .args([
+            "build",
+            &format!("--pgo-generate={}", prof.display()),
+            "a.zyl",
+            "-o",
+            &exe.display().to_string(),
+        ])
+        .output()
+        .expect("run zyl build --pgo-generate");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run = Command::new(&exe).output().expect("run instrumented");
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "45");
+    let text = std::fs::read_to_string(&prof).expect("profile written");
+    assert!(text.contains("crate.main#"), "{text}");
+
+    // Consuming the profile attaches branch weights to the IR.
+    let output = zyl()
+        .current_dir(&dir)
+        .args([
+            "build",
+            "--emit=llvm-ir",
+            &format!("--pgo={}", prof.display()),
+            "a.zyl",
+        ])
+        .output()
+        .expect("run zyl build --pgo");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ir = String::from_utf8_lossy(&output.stdout);
+    assert!(ir.contains("branch_weights"), "{ir}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn panic_runs_drop_innermost_first_on_all_engines() {
+    let dir = tempdir();
+    std::fs::write(
+        dir.join("a.zyl"),
+        "struct Guard { c: char }\nimpl Drop for Guard { fn drop(&mut self) -> () { print(self.c); } }\nfn boom(v: Vec<int>) -> int {\n    let inner = Guard { c: 'b' };\n    v[99]\n}\nfn main() -> () {\n    let outer = Guard { c: 'a' };\n    let v: Vec<int> = Vec::new();\n    print(boom(v));\n}\n",
+    )
+    .unwrap();
+    for engine in ["interp", "native", "jit"] {
+        let output = zyl()
+            .current_dir(&dir)
+            .args(["run", &format!("--engine={engine}"), "a.zyl"])
+            .output()
+            .expect("run panic-drop program");
+        assert_eq!(output.status.code(), Some(1), "{engine}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "ba",
+            "{engine}: drops must run innermost first"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("panic: index out of bounds"),
+            "{engine}: {stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn doc_check_requires_doc_comments() {
     let dir = tempdir();
     std::fs::create_dir_all(&dir).unwrap();
@@ -438,6 +544,54 @@ fn fmt_broken_file_is_a_diagnostic_not_a_rewrite() {
     assert_eq!(output.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains("error[E"), "{stdout}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+}
+
+#[test]
+fn fmt_directory_formats_every_file() {
+    let dir = tempdir();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("a.zyl"), "fn f(x:int)->int{x}").unwrap();
+    std::fs::write(dir.join("sub/b.zyl"), "fn g(y:int)->int{y}").unwrap();
+    std::fs::write(dir.join("notes.txt"), "not zyl").unwrap();
+
+    // --check over the directory reports the unformatted files.
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["fmt", "--check", "."])
+        .output()
+        .expect("run zyl fmt --check on directory");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("a.zyl: would reformat ("), "{stdout}");
+    assert!(stdout.contains("b.zyl: would reformat ("), "{stdout}");
+
+    // In-place formatting rewrites both, then --check passes.
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["fmt", "."])
+        .output()
+        .expect("run zyl fmt on directory");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("formatted 2 files"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.zyl")).unwrap(),
+        "fn f(x: int) -> int {\n    x\n}\n"
+    );
+    let check = zyl()
+        .current_dir(&dir)
+        .args(["fmt", "--check", "."])
+        .output()
+        .expect("run zyl fmt --check after directory fmt");
+    assert_eq!(check.status.code(), Some(0));
+
+    // --stdout with a directory is a usage error, not a concat.
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["fmt", "--stdout", "."])
+        .output()
+        .expect("run zyl fmt --stdout on directory");
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]

@@ -143,7 +143,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "registry",
-        usage: "zyl registry serve <dir> [--addr <host:port>] | zyl registry publish <dir> --key <seed-hex> [--registry <dir>] | zyl registry yank <name@version> [--registry <dir>] | zyl registry list [<dir>]",
+        usage: "zyl registry serve <dir> [--addr <host:port>] | zyl registry publish <dir> --key <seed-hex> [--registry <dir>] | zyl registry yank <name@version> [--registry <dir>] | zyl registry rotate <name> --key <new-seed-hex> [--registry <dir>] | zyl registry list [<dir>]",
         summary: "Serve, publish, yank, or list signed package-registry versions.",
     },
 ];

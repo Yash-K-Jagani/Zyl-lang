@@ -159,6 +159,8 @@ fn book_examples_agree_across_engines() {
                 false,
                 false,
                 None,
+                None,
+                None,
             );
             assert!(built.is_ok(), "{name} native build");
             let output = std::process::Command::new(&exe)

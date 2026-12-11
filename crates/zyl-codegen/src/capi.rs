@@ -170,6 +170,41 @@ pub fn builder_set_debug_location(builder: &Builder, loc: Raw) {
     unsafe { ffi::LLVMSetCurrentDebugLocation2(builder.0, loc) }
 }
 
+/// The terminator instruction of a basic block.
+pub fn basic_block_terminator(block: BasicBlock) -> Value {
+    Value(unsafe { ffi::LLVMGetBasicBlockTerminator(block.0) })
+}
+
+/// Attach `!prof` branch-weight metadata (`weights` in successor order)
+/// to a terminator instruction.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn set_branch_weights(ctx: &Context, instr: Value, weights: &[u32]) {
+    if weights.is_empty() || instr.0.is_null() {
+        return;
+    }
+    unsafe {
+        let kind = ffi::LLVMGetMDKindIDInContext(ctx.0, b"prof".as_ptr() as *const c_char, 4);
+        let weights_name = b"branch_weights";
+        let name_md = ffi::LLVMMDStringInContext2(
+            ctx.0,
+            weights_name.as_ptr() as *const c_char,
+            weights_name.len(),
+        );
+        let mut operands: Vec<Raw> = Vec::with_capacity(weights.len() + 1);
+        operands.push(name_md);
+        let i32t = ffi::LLVMInt32TypeInContext(ctx.0);
+        for weight in weights {
+            let value = ffi::LLVMConstInt(i32t, u64::from(*weight), 0);
+            operands.push(ffi::LLVMValueAsMetadata(value));
+        }
+        let node_md = ffi::LLVMMDNodeInContext2(ctx.0, operands.as_mut_ptr(), operands.len());
+        if !node_md.is_null() {
+            let node = ffi::LLVMMetadataAsValue(ctx.0, node_md);
+            ffi::LLVMSetMetadata(instr.0, kind, node);
+        }
+    }
+}
+
 /// `LLVMOrcCSymbolMapPair` / `LLVMJITEvaluatedSymbol` layout.
 #[repr(C)]
 pub struct OrcCSymbolMapPair {
@@ -1021,6 +1056,25 @@ mod ffi {
         ) -> *mut c_void;
         pub fn LLVMSetSubprogram(func: *mut c_void, subprogram: *mut c_void);
         pub fn LLVMSetCurrentDebugLocation2(b: *mut c_void, loc: *mut c_void);
+        pub fn LLVMGetMDKindIDInContext(
+            ctx: *mut c_void,
+            name: *const c_char,
+            name_len: usize,
+        ) -> c_uint;
+        pub fn LLVMMDStringInContext2(
+            ctx: *mut c_void,
+            text: *const c_char,
+            len: usize,
+        ) -> *mut c_void;
+        pub fn LLVMMDNodeInContext2(
+            ctx: *mut c_void,
+            operands: *mut *mut c_void,
+            count: usize,
+        ) -> *mut c_void;
+        pub fn LLVMMetadataAsValue(ctx: *mut c_void, metadata: *mut c_void) -> *mut c_void;
+        pub fn LLVMValueAsMetadata(val: *mut c_void) -> *mut c_void;
+        pub fn LLVMSetMetadata(instr: *mut c_void, kind: c_uint, node: *mut c_void);
+        pub fn LLVMGetBasicBlockTerminator(block: *mut c_void) -> *mut c_void;
         // ORC LLJIT.
         pub fn LLVMOrcCreateLLJITBuilder() -> *mut c_void;
         pub fn LLVMOrcLLJITBuilderSetJITTargetMachineBuilder(b: *mut c_void, jtmb: *mut c_void);

@@ -54,6 +54,10 @@ pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> i32 {
 struct Server {
     docs: HashMap<String, String>,
     shutdown: bool,
+    /// Last analysis, keyed by document text. Handlers re-run the
+    /// checker over the cached graph instead of re-parsing the
+    /// document and the whole stdlib per request.
+    cache: std::cell::RefCell<Option<(String, Analysis)>>,
 }
 
 impl Server {
@@ -166,8 +170,18 @@ impl Server {
         false
     }
 
+    fn analysis(&self, text: &str) -> std::cell::RefMut<'_, Analysis> {
+        let mut slot = self.cache.borrow_mut();
+        if slot.as_ref().map(|(cached, _)| cached.as_str()) != Some(text) {
+            *slot = Some((text.to_string(), analyze(text)));
+        }
+        std::cell::RefMut::map(slot, |slot: &mut Option<(String, Analysis)>| {
+            &mut slot.as_mut().expect("cache filled").1
+        })
+    }
+
     fn publish(&self, uri: &str, text: &str) -> Value {
-        let analysis = analyze(text);
+        let analysis = self.analysis(text);
         let diagnostics: Vec<Value> = analysis
             .sema_diagnostics
             .iter()
@@ -190,7 +204,7 @@ impl Server {
         let Some((_uri, text, offset)) = self.doc_at(params) else {
             return Value::Null;
         };
-        let analysis = analyze(text);
+        let analysis = self.analysis(text);
         let checked = recheck(&analysis);
         let checker = &checked.checker;
         // A declaration name with the cursor on it: show its signature.
@@ -248,7 +262,7 @@ impl Server {
         let Some((uri, text, offset)) = self.doc_at(params) else {
             return Value::Null;
         };
-        let analysis = analyze(text);
+        let analysis = self.analysis(text);
         let checked = recheck(&analysis);
         let checker = &checked.checker;
         let mut spans: Vec<Span> = checker
@@ -281,7 +295,7 @@ impl Server {
         let Some((uri, text, offset)) = self.doc_at(params) else {
             return Value::Null;
         };
-        let analysis = analyze(text);
+        let analysis = self.analysis(text);
         let checked = recheck(&analysis);
         let checker = &checked.checker;
         let Some(func) = checker
@@ -339,7 +353,7 @@ impl Server {
             .map(|index| index + 1)
             .unwrap_or(0);
         let prefix = &text[prefix_start..offset];
-        let analysis = analyze(text);
+        let analysis = self.analysis(text);
         let checked = recheck(&analysis);
         let checker = &checked.checker;
         let mut items: Vec<Value> = Vec::new();
@@ -384,7 +398,7 @@ impl Server {
         {
             return Value::Null;
         }
-        let analysis = analyze(text);
+        let analysis = self.analysis(text);
         let checked = recheck(&analysis);
         let checker = &checked.checker;
         let Some(func) = checker
@@ -528,7 +542,7 @@ impl Server {
         else {
             return Value::Null;
         };
-        let analysis = analyze(text);
+        let analysis = self.analysis(text);
         let map = &analysis.graph.source_map;
         for diagnostic in &analysis.sema_diagnostics {
             let Some(fix) = &diagnostic.fix else { continue };
@@ -566,10 +580,84 @@ struct Analysis {
     sema_diagnostics: Vec<Diagnostic>,
 }
 
+/// Parsed stdlib template, built once: cloning its trees per
+/// analysis is far cheaper than re-lexing/re-parsing every std
+/// module on each keystroke.
+fn std_template() -> &'static ModuleGraph {
+    static TEMPLATE: std::sync::OnceLock<ModuleGraph> = std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let (mut graph, _load) = ModuleGraph::from_single("main.zyl", "");
+        graph.add_std_modules(&zyl_stdlib::sources());
+        graph
+    })
+}
+
+/// Body pairs of every std function (content hashes, graph-independent):
+/// the shipped stdlib never changes at runtime, so its bodies are
+/// always verified — the per-keystroke check skips them via the
+/// same warm-cache mechanism the CLI uses for unchanged files.
+fn std_clean_pairs() -> &'static std::collections::HashSet<(u64, u64)> {
+    static PAIRS: std::sync::OnceLock<std::collections::HashSet<(u64, u64)>> =
+        std::sync::OnceLock::new();
+    PAIRS.get_or_init(|| {
+        let mut pairs = std::collections::HashSet::new();
+        for module in &std_template().modules {
+            if module.path.first().map(String::as_str) != Some("std") {
+                continue;
+            }
+            if let zyl_sema::module::ModuleKind::File { file, .. } = module.kind
+                && let Some(module_file) = std_template().files.get(file)
+            {
+                pairs.extend(zyl_parser::fn_pairs(&module_file.tree, &module_file.source));
+            }
+        }
+        pairs
+    })
+}
+
+fn add_std_cached(graph: &mut ModuleGraph) {
+    let template = std_template();
+    for module in &template.modules {
+        if module.path.first().map(String::as_str) != Some("std") {
+            continue;
+        }
+        if graph.find_by_path(&module.path).is_some() {
+            continue;
+        }
+        let zyl_sema::module::ModuleKind::File { file, .. } = module.kind else {
+            continue;
+        };
+        let Some(source_file) = template.files.get(file) else {
+            continue;
+        };
+        let file_id = graph
+            .source_map
+            .add(source_file.display.clone(), &source_file.source);
+        let file_index = graph.files.len();
+        graph.files.push(zyl_sema::module::ModuleFile {
+            path: source_file.path.clone(),
+            display: source_file.display.clone(),
+            file_id,
+            source: source_file.source.clone(),
+            tree: source_file.tree.clone(),
+        });
+        let id = zyl_sema::module::ModuleId(graph.modules.len() as u32);
+        graph.modules.push(zyl_sema::module::Module {
+            id,
+            path: module.path.clone(),
+            kind: zyl_sema::module::ModuleKind::File {
+                file: file_index,
+                dir: std::path::PathBuf::new(),
+            },
+            name_span: None,
+        });
+    }
+}
+
 fn analyze(text: &str) -> Analysis {
     let (mut graph, _load) = ModuleGraph::from_single("main.zyl", text);
-    graph.add_std_modules(&zyl_stdlib::sources());
-    let checked = zyl_sema::check_retain(&graph);
+    add_std_cached(&mut graph);
+    let checked = zyl_sema::check_retain_cached(&graph, std_clean_pairs());
     let diagnostics = checked.diagnostics.clone();
     drop(checked);
     Analysis {
@@ -582,7 +670,7 @@ fn analyze(text: &str) -> Analysis {
 /// graph and the checked result locally, so no self-referential
 /// state is ever stored.
 fn recheck(analysis: &Analysis) -> zyl_sema::Checked<'_> {
-    zyl_sema::check_retain(&analysis.graph)
+    zyl_sema::check_retain_cached(&analysis.graph, std_clean_pairs())
 }
 
 fn short_name(symbol: &str) -> &str {

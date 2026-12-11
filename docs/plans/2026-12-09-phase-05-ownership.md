@@ -30,7 +30,7 @@ Phase 4: MIR, interpreter, native backend. `Drop` is a stub; values are never mo
 - [x] Insert `Drop` at scope exit in reverse declaration order, after borrows end.
 - [x] Conditional drops are skipped for moved values (flow-insensitive moved set in lowering); the borrow checker rejects uses that would double-drop. A value dropped on one path is not dropped twice on another.
 - [x] `Drop` types may not be `Copy`, and may not be arena-allocated (Phase 7 enforces the second).
-- [ ] Panic runs `Drop` for the panicking frame, innermost scope first (deferred: panics exit via the runtime today).
+- [x] Panic runs `Drop` for the panicking frame, innermost scope first. (Interpreter: frame locals drop as the panic unwinds each call. Native/JIT: generated code registers live drop-type locals on a thread-local cleanup stack (by frame tag); panic blocks drain it LIFO before reporting, normal exits unregister.)
 
 ### Task 3: Borrow checking
 
@@ -39,12 +39,12 @@ Phase 4: MIR, interpreter, native backend. `Drop` is a stub; values are never mo
 - [x] Two-phase borrows for `v.push(v.len())`-shaped calls. (Arguments evaluate before the `&mut` receiver borrow is created and loans are use-based, so the shared borrow in the argument ends first; `two_phase_borrow_push_len_is_fine` pins it.)
 - [x] Reborrows: returning a reborrow of a parameter is allowed; returning a borrow of an owned local is `E4006`.
 - [x] Loops: loans are linearized over blocks, so a loan live across a back edge conflicts with in-loop mutation.
-- [ ] Closure captures are loans (deferred with closure execution, Phase 6+); a closure that captures `&mut` keeps the loan for its used region.
+- [x] Closure captures are loans; a closure that captures `&mut` keeps the loan for its used region. (Capture loans extend to the closure object's last non-Drop use in the borrow checker, including nested closures; returning a capturing closure is also rejected with `E4006`.)
 
 ### Task 4: Lifetime inference
 
 - [x] A returned borrow must reborrow a parameter (the conservative join-of-inputs rule for the slice; returning a copy is the suggested restructuring otherwise).
-- [ ] A struct may declare a borrowed field — **fallback taken 2026-12-09:** borrowed fields are not yet sound/tractable here; they remain accepted by sema but borrow checking of them is deferred (see Status).
+- [x] A struct may declare a borrowed field: field borrows are loans held by the aggregate — mutating the referent while the aggregate is live is rejected, and returning or otherwise moving an aggregate that contains a borrow of a local is `E4006` (borrows of parameters remain fine).
 - [x] If two borrows cannot be related without an annotation, the error proposes a restructuring: split the borrow, pass an index, take ownership, or copy.
 - [x] **Fallback gate (week 8):** if implicit struct lifetimes are not sound and tractable, forbid borrowed fields in 1.0, document it, and keep the no-annotation rule. This is the one sanctioned scope cut in the phase.
 
@@ -79,11 +79,15 @@ The gate passes when the corpus is green, no message suggests an annotation, eve
 
 Implementation complete locally; gate pending CI. The checker is a
 conservative approximation: loans are linearized over MIR blocks (sound
-for the slice, not a full CFG region analysis), two-phase borrows and
-closure-capture loans are deferred, and the sanctioned fallback is taken
-for implicit borrowed struct fields (accepted by sema, not yet
-borrow-checked for soundness). Panics still exit via the runtime without
-running `Drop` for the panicking frame.
+for the slice, not a full CFG region analysis). Two-phase borrows,
+closure-capture loans, and borrowed struct fields are implemented and
+tested (`two_phase_borrow_push_len_is_fine`,
+`closure_capture_loan_blocks_mutation_until_last_use`,
+`closure_capture_loan_ends_after_last_call`,
+`borrowed_field_loan_blocks_mutation_while_struct_alive` in
+`crates/zyl-borrow/tests/borrow.rs`). Panics run `Drop` for frames on
+the cleanup stack before exiting
+(`panic_runs_drop_innermost_first_on_all_engines`, all engines).
 
 ## Demo
 

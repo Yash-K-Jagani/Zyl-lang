@@ -585,10 +585,11 @@ impl<'p> FunctionChecker<'p> {
         for place in &moved {
             let ty = self.place_ty(place);
             if !is_copy(&ty) {
-                // Moves are tracked at the root so a partial move of a
-                // non-`Copy` field invalidates the whole value (the
-                // conservative rule this checker uses).
-                state.insert(Place::Local(place.root()), Status::Moved(*span));
+                // Moves are tracked at the exact place moved, so
+                // destructuring (`_2 = _1.0; _3 = _1.1`) can move
+                // each field once. Whole-local reads still detect a
+                // moved field (see `check_read`).
+                state.insert(place.clone(), Status::Moved(*span));
             }
         }
         // The destination becomes initialized.
@@ -611,7 +612,20 @@ impl<'p> FunctionChecker<'p> {
             return;
         }
         let root_status = state.get(&Place::Local(place.root())).copied();
-        let status = state.get(place).copied().or(root_status);
+        // A whole-local read after a partial move is a use-after-move
+        // of the moved field's span, not an uninitialized read.
+        let partial_moved = if matches!(place, Place::Local(_)) {
+            state
+                .iter()
+                .find_map(|(key, status)| match (key, status) {
+                    (key, Status::Moved(span)) if key.root() == place.root() => Some(*span),
+                    _ => None,
+                })
+                .map(Status::Moved)
+        } else {
+            None
+        };
+        let status = state.get(place).copied().or(root_status).or(partial_moved);
         match status {
             Some(Status::Moved(move_span)) => {
                 let name = self.local_name(place.root());
@@ -683,6 +697,108 @@ impl<'p> FunctionChecker<'p> {
                 for local in terminator_read_locals(term) {
                     last_use.insert(local, index);
                 }
+            }
+        }
+        // Closure captures are loans: a borrow created for a capture
+        // stays live until the closure object's last use, not merely
+        // until the `MakeClosure` statement. (Dropping the closure
+        // object itself does not dereference its captures, so Drop
+        // reads do not extend the region.)
+        let mut closure_use: HashMap<LocalId, usize> = HashMap::new();
+        for (index, entry) in flat.iter().enumerate() {
+            if matches!(entry.stmt, Stmt::Drop { .. }) {
+                continue;
+            }
+            for local in stmt_read_locals(entry.stmt) {
+                closure_use.insert(local, index);
+            }
+        }
+        for block in &self.func.blocks {
+            if let Some(term) = &block.terminator {
+                let index = flat.len();
+                for local in terminator_read_locals(term) {
+                    closure_use.insert(local, index);
+                }
+            }
+        }
+        // Aggregate containment edges: closure captures and the locals
+        // stored into a struct/tuple/variant. Borrows held by the
+        // contained locals stay live until the aggregate's last use,
+        // and aggregates containing a borrow of a non-parameter local
+        // may not escape (return, by-value call argument, or store
+        // into another place) — borrowed struct fields are sound only
+        // under that discipline.
+        let mut aggregate_edges: HashMap<LocalId, Vec<LocalId>> = HashMap::new();
+        for entry in &flat {
+            if let Stmt::Assign {
+                place: Place::Local(dest),
+                value,
+                ..
+            } = entry.stmt
+            {
+                let contained: Option<&Vec<LocalId>> = match value {
+                    Rvalue::MakeClosure { captures, .. } => Some(captures),
+                    Rvalue::Struct { fields, .. } | Rvalue::Variant { fields, .. } => Some(fields),
+                    Rvalue::Tuple(elems) => Some(elems),
+                    _ => None,
+                };
+                if let Some(contained) = contained {
+                    aggregate_edges.insert(*dest, contained.clone());
+                }
+            }
+        }
+        let param_locals: HashSet<LocalId> = self.func.params.iter().map(|p| p.local).collect();
+        // Locals whose value derives from a parameter (may-analysis over
+        // assignments): borrows rooted there are parameter borrows, not
+        // escapes of frame locals — e.g. `&pairs[i].1` where `pairs` was
+        // matched out of `&self`.
+        let mut param_derived: HashSet<LocalId> = param_locals.clone();
+        loop {
+            let mut changed = false;
+            for entry in &flat {
+                if let Stmt::Assign {
+                    place: Place::Local(dest),
+                    value,
+                    ..
+                } = entry.stmt
+                    && !param_derived.contains(dest)
+                    && read_places(value)
+                        .iter()
+                        .any(|place| param_derived.contains(&place.root()))
+                {
+                    param_derived.insert(*dest);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Effective last use per local for capture regions: start from
+        // non-Drop uses and propagate aggregate -> contained to a
+        // fixpoint (nested aggregates included), then merge.
+        let mut effective = closure_use;
+        for _ in 0..=aggregate_edges.len() {
+            let mut changed = false;
+            for (aggregate, contained) in &aggregate_edges {
+                if let Some(&aggregate_last) = effective.get(aggregate) {
+                    for capture in contained {
+                        let entry = effective.entry(*capture).or_insert(0);
+                        if aggregate_last > *entry {
+                            *entry = aggregate_last;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (local, index) in effective {
+            let entry = last_use.entry(local).or_insert(0);
+            if index > *entry {
+                *entry = index;
             }
         }
 
@@ -768,6 +884,53 @@ impl<'p> FunctionChecker<'p> {
                 });
                 continue;
             }
+            // Escape of an aggregate containing a borrow of a local:
+            // by-value call arguments and stores into other places move
+            // the borrow beyond this frame's loan region.
+            {
+                let mut escaped: Option<(LocalId, Span)> = None;
+                match value {
+                    Rvalue::Call { args, .. } | Rvalue::CallDyn { args, .. } => {
+                        for arg in args {
+                            if let Some(bad) = contained_bad_ref(
+                                *arg,
+                                &aggregate_edges,
+                                &ref_origin,
+                                &param_derived,
+                            ) && aggregate_edges.contains_key(arg)
+                            {
+                                escaped = Some(bad);
+                                break;
+                            }
+                        }
+                    }
+                    Rvalue::Use(src)
+                        if !matches!(place, Place::Local(_))
+                            && aggregate_edges.contains_key(src) =>
+                    {
+                        escaped =
+                            contained_bad_ref(*src, &aggregate_edges, &ref_origin, &param_derived);
+                    }
+                    _ => {}
+                }
+                if let Some((root, loan_span)) = escaped {
+                    let name = self.local_name(root);
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            E_RETURN_LOCAL_BORROW,
+                            format!(
+                                "cannot move a value containing a borrow of local value `{name}` out of this function"
+                            ),
+                            *span,
+                        )
+                        .with_primary_label("borrowed value")
+                        .with_secondary(loan_span, "borrow created here")
+                        .with_help(format!(
+                            "pass a borrow instead, or copy `{name}` into owned storage first"
+                        )),
+                    );
+                }
+            }
             // Mutation (assignment) while a loan of the root is live.
             let root = place.root();
             if !loans.is_empty() {
@@ -830,29 +993,74 @@ impl<'p> FunctionChecker<'p> {
             }
         }
 
-        // Returning a borrow of an owned local.
-        let param_locals: HashSet<LocalId> = self.func.params.iter().map(|p| p.local).collect();
+        // Returning a borrow of an owned local, directly or contained
+        // in a returned aggregate (struct/tuple/variant/closure).
         for block in &self.func.blocks {
-            if let Some(Terminator::Return(Some(local))) = &block.terminator
-                && let Some((root, loan_span)) = ref_origin.get(local)
-                && !param_locals.contains(root)
-            {
-                let name = self.local_name(*root);
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        E_RETURN_LOCAL_BORROW,
-                        format!("cannot return a borrow of local value `{name}`"),
-                        self.func.span,
-                    )
-                    .with_primary_label("borrowed value")
-                    .with_secondary(*loan_span, "borrow created here")
-                    .with_help(format!(
-                        "return a copy of `{name}` instead, or take ownership of it at the call site"
-                    )),
-                );
+            if let Some(Terminator::Return(Some(local))) = &block.terminator {
+                if let Some((root, loan_span)) = ref_origin.get(local)
+                    && !param_derived.contains(root)
+                {
+                    let name = self.local_name(*root);
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            E_RETURN_LOCAL_BORROW,
+                            format!("cannot return a borrow of local value `{name}`"),
+                            self.func.span,
+                        )
+                        .with_primary_label("borrowed value")
+                        .with_secondary(*loan_span, "borrow created here")
+                        .with_help(format!(
+                            "return a copy of `{name}` instead, or take ownership of it at the call site"
+                        )),
+                    );
+                } else if let Some((root, loan_span)) =
+                    contained_bad_ref(*local, &aggregate_edges, &ref_origin, &param_derived)
+                {
+                    let name = self.local_name(root);
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            E_RETURN_LOCAL_BORROW,
+                            format!(
+                                "cannot return a value containing a borrow of local value `{name}`"
+                            ),
+                            self.func.span,
+                        )
+                        .with_primary_label("borrowed value")
+                        .with_secondary(loan_span, "borrow created here")
+                        .with_help(format!(
+                            "return a copy of `{name}` instead, or move ownership into the returned value"
+                        )),
+                    );
+                }
             }
         }
     }
+}
+
+/// First borrow-of-non-parameter-local transitively contained in
+/// `local` (through aggregate containment edges), if any.
+fn contained_bad_ref(
+    local: LocalId,
+    edges: &HashMap<LocalId, Vec<LocalId>>,
+    ref_origin: &HashMap<LocalId, (LocalId, Span)>,
+    param_locals: &HashSet<LocalId>,
+) -> Option<(LocalId, Span)> {
+    let mut seen: HashSet<LocalId> = HashSet::new();
+    let mut stack = vec![local];
+    while let Some(current) = stack.pop() {
+        if !seen.insert(current) {
+            continue;
+        }
+        if let Some(&(root, span)) = ref_origin.get(&current)
+            && !param_locals.contains(&root)
+        {
+            return Some((root, span));
+        }
+        if let Some(contained) = edges.get(&current) {
+            stack.extend(contained.iter().copied());
+        }
+    }
+    None
 }
 
 fn join_states(a: State, b: State) -> State {
@@ -919,7 +1127,11 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
         Rvalue::MakeSlice { place, .. } => out.push(place.clone()),
         Rvalue::EnumTag(local) => out.push(Place::Local(*local)),
         Rvalue::EnumPayload { value, .. } => out.push(Place::Local(*value)),
-        Rvalue::Call { args, .. } => {
+        Rvalue::Call { callee, args, .. } => {
+            // A closure callee local is read by the call.
+            if let Callee::Local(local) = callee {
+                out.push(Place::Local(*local));
+            }
             for arg in args {
                 out.push(Place::Local(*arg));
             }

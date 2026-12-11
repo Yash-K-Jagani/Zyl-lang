@@ -1,0 +1,24 @@
+// Range iteration binds the index value (not the Range): both engines.
+fn main() -> () {
+    let a: [int; 4] = [10, 20, 30, 40];
+    let mut s = 0;
+    for i in 0..4 {
+        s = s + a[i];
+    }
+    print(s);
+    let mut sq = 0;
+    for i in 0..5 {
+        sq = sq + i * i;
+    }
+    print(sq);
+    let mut n = 0;
+    for i in 5..5 {
+        n = n + 1;
+    }
+    print(n);
+    let mut m = 0;
+    for i in 3..1 {
+        m = m + 1;
+    }
+    print(m);
+}

@@ -270,6 +270,12 @@ fn cmd_fmt(args: &[String]) -> i32 {
     if check_only && stdout {
         return usage_error("`fmt` cannot take both `--check` and `--stdout`");
     }
+    if path.is_dir() {
+        if stdout {
+            return usage_error("`fmt --stdout` takes a single file, not a directory");
+        }
+        return fmt_directory(&path, check_only);
+    }
 
     let display = path.display().to_string();
     let (map, outcome) = format::fmt_file(&path, check_only);
@@ -304,13 +310,72 @@ fn cmd_fmt(args: &[String]) -> i32 {
     }
 }
 
+/// `fmt <dir>`: format every `.zyl` file under a directory
+/// (recursively), mirroring how `check`/`test` accept directories.
+fn fmt_directory(dir: &Path, check_only: bool) -> i32 {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "zyl") {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(dir, &mut files);
+    files.sort();
+    if files.is_empty() {
+        eprintln!("zyl: no .zyl files in `{}`", dir.display());
+        return exit::DIAGNOSTICS;
+    }
+    let mut worst = exit::OK;
+    let mut formatted = 0;
+    for file in &files {
+        let display = file.display().to_string();
+        let (map, outcome) = format::fmt_file(file, check_only);
+        match outcome {
+            format::Outcome::Failed(diagnostics) => {
+                emit(&map, &diagnostics, false);
+                worst = exit::DIAGNOSTICS;
+            }
+            format::Outcome::WouldReformat { hunks } => {
+                println!("{display}: would reformat ({hunks} hunks)");
+                worst = exit::DIAGNOSTICS;
+            }
+            format::Outcome::Formatted(text) => {
+                if !check_only {
+                    match std::fs::write(file, &text) {
+                        Ok(()) => formatted += 1,
+                        Err(error) => {
+                            eprintln!("zyl: cannot write `{display}`: {error}");
+                            worst = exit::INTERNAL;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !check_only && worst == exit::OK {
+        println!(
+            "formatted {formatted} file{}",
+            if formatted == 1 { "" } else { "s" }
+        );
+    }
+    worst
+}
+
 /// JSON surface for `run`: program output passes through as-is, then
 /// one schema-1 envelope line reports the exit code and stderr.
 fn finish_outcome_json(result: Result<run::Outcome, run::Failure>) -> i32 {
     match result {
         Ok(outcome) => {
             if let Some(stdout) = &outcome.stdout {
-                print!("{stdout}");
+                write_stdout(stdout);
             }
             eprint!("{}", outcome.stderr);
             println!(
@@ -335,7 +400,7 @@ fn finish_outcome(result: Result<run::Outcome, run::Failure>) -> i32 {
     match result {
         Ok(outcome) => {
             if let Some(stdout) = &outcome.stdout {
-                print!("{stdout}");
+                write_stdout(stdout);
             }
             eprint!("{}", outcome.stderr);
             outcome.exit_code
@@ -349,6 +414,17 @@ fn finish_outcome(result: Result<run::Outcome, run::Failure>) -> i32 {
             exit::INTERNAL
         }
     }
+}
+
+/// Write program output without panicking when the reader goes away
+/// early (e.g. `--emit=mir … | Select-Object -First 60` closes the
+/// pipe): `print!` would panic on the broken pipe and report a
+/// spurious failure for a successful build.
+fn write_stdout(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
 }
 
 /// `--workers` value: a positive logical worker bound (interp only).
@@ -644,6 +720,8 @@ fn cmd_build(args: &[String]) -> i32 {
     let mut mode = run::EmitMode::Binary;
     let mut release = false;
     let mut debug_info = false;
+    let mut pgo_generate: Option<String> = None;
+    let mut pgo_profile: Option<String> = None;
     let mut sanitize: Option<String> = None;
     let mut path: Option<PathBuf> = None;
     let mut index = 0;
@@ -659,17 +737,19 @@ fn cmd_build(args: &[String]) -> i32 {
             }
             "--release" => release = true,
             "--debug-info" => debug_info = true,
-            "--pgo-generate" => {
-                return usage_error(
-                    "`--pgo-generate` is not implemented yet: the LLVM C API exposes no \
-                     InstrProf instrumentation surface to build it on",
-                );
+            "--pgo-generate" => pgo_generate = Some("default.profdata".to_string()),
+            _ if arg.starts_with("--pgo-generate=") => {
+                pgo_generate = Some(arg["--pgo-generate=".len()..].to_string());
             }
-            _ if arg.starts_with("--pgo=") || arg == "--pgo" => {
-                return usage_error(
-                    "`--pgo` is not implemented yet: the LLVM C API exposes no \
-                     InstrProf profile surface to consume a profile with",
-                );
+            _ if arg.starts_with("--pgo=") => {
+                pgo_profile = Some(arg["--pgo=".len()..].to_string());
+            }
+            "--pgo" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return usage_error("`--pgo` needs a profile path");
+                };
+                pgo_profile = Some(value.clone());
             }
             "--json" => json = true,
             "--locked" => locked = true,
@@ -736,7 +816,16 @@ fn cmd_build(args: &[String]) -> i32 {
         eprintln!("zyl build: --locked/--offline need a zyl.toml project");
         return exit::USAGE;
     }
-    let result = run::build_path(&path, mode, out, release, debug_info, sanitize);
+    let result = run::build_path(
+        &path,
+        mode,
+        out,
+        release,
+        debug_info,
+        pgo_generate,
+        pgo_profile,
+        sanitize,
+    );
     // SBOM per build (best-effort alongside a project).
     if result.is_ok()
         && let Some((dir, manifest)) = &project
@@ -1556,6 +1645,65 @@ fn cmd_registry(args: &[String]) -> i32 {
                 }
             }
         }
+        "rotate" => {
+            let mut name: Option<&str> = None;
+            let mut key: Option<&str> = None;
+            let mut root: Option<&str> = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--key" => {
+                        key = args.get(index + 1).map(String::as_str);
+                        index += 2;
+                    }
+                    "--registry" => {
+                        root = args.get(index + 1).map(String::as_str);
+                        index += 2;
+                    }
+                    other if other.starts_with("--") => {
+                        return usage_error(&format!("unknown rotate flag `{other}`"));
+                    }
+                    other => {
+                        if name.is_some() {
+                            return usage_error("`registry rotate` takes one package name");
+                        }
+                        name = Some(other);
+                        index += 1;
+                    }
+                }
+            }
+            let (Some(name), Some(key)) = (name, key) else {
+                return usage_error(
+                    "usage: zyl registry rotate <name> --key <new-seed-hex> [--registry <dir>]",
+                );
+            };
+            let root = match root {
+                Some(root) => PathBuf::from(root),
+                None => match std::env::var_os("ZYL_REGISTRY") {
+                    Some(value) if !value.is_empty() => PathBuf::from(value),
+                    _ => std::env::current_dir()
+                        .unwrap_or_default()
+                        .join(".zyl")
+                        .join("registry"),
+                },
+            };
+            match zyl_driver::registry::rotate_key(&root, name, key) {
+                Ok((versions, public_key)) => {
+                    println!(
+                        "rotated {name} ({} version{}, key {}); add the new key to \
+                         .zyl/trusted_keys on clients and remove the old one once migrated",
+                        versions.len(),
+                        if versions.len() == 1 { "" } else { "s" },
+                        hex_bytes(&public_key)
+                    );
+                    exit::OK
+                }
+                Err(error) => {
+                    eprintln!("zyl registry: {error}");
+                    exit::DIAGNOSTICS
+                }
+            }
+        }
         "list" => {
             let root = match args.get(1) {
                 Some(root) => PathBuf::from(root),
@@ -1581,7 +1729,7 @@ fn cmd_registry(args: &[String]) -> i32 {
             }
         }
         other => usage_error(&format!(
-            "unknown registry subcommand `{other}` (serve, publish, yank, list)"
+            "unknown registry subcommand `{other}` (serve, publish, yank, rotate, list)"
         )),
     }
 }
@@ -1819,6 +1967,7 @@ usage:
   zyl registry serve <dir> [--addr <host:port>]
   zyl registry publish <dir> --key <seed-hex> [--registry <dir>]
   zyl registry yank <name@version> [--registry <dir>]
+  zyl registry rotate <name> --key <new-seed-hex> [--registry <dir>]
   zyl registry list [<dir>]
   zyl cache verify",
         doctor::ZYL_VERSION

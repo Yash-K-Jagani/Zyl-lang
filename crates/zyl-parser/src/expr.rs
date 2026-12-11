@@ -158,6 +158,11 @@ impl<'a> Parser<'a> {
                         self.describe_peek()
                     ));
                 }
+                // Method turbofish: `x.parse::<int>()`.
+                if self.at(TokenKind::ColonColon) && self.peek_nth(1).kind == TokenKind::Lt {
+                    self.bump();
+                    self.parse_generic_args();
+                }
                 self.builder.finish_node();
                 true
             }

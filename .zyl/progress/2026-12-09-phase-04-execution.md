@@ -70,10 +70,10 @@
 
 ## Exceptions (dated 2026-12-09, in the phase file)
 
-ORC JIT, PGO, and DIBuilder debug info are not implemented (native path is
-the fallback; `--engine=jit` says so). No incremental cache yet, so the
-feedback budget's incremental row is a full recheck. Closures lower to a
-placeholder value (execution arrives with Phase 6+ semantics).
+ORC JIT, PGO, and DIBuilder debug info were not implemented as of
+2026-12-09; all three landed later (see the phase file's resolved
+exceptions, 2026-12-11), as did the incremental per-file body cache.
+Closures execute with Phase 6+ semantics.
 
 ## Next
 

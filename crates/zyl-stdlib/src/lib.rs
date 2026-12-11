@@ -32,5 +32,13 @@ pub fn sources() -> Vec<(Vec<String>, &'static str)> {
             vec!["std".to_string(), "rc".to_string()],
             include_str!("rc.zyl"),
         ),
+        (
+            vec!["std".to_string(), "set".to_string()],
+            include_str!("set.zyl"),
+        ),
+        (
+            vec!["std".to_string(), "deque".to_string()],
+            include_str!("deque.zyl"),
+        ),
     ]
 }

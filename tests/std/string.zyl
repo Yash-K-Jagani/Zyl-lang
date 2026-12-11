@@ -45,4 +45,12 @@ fn main() -> () {
     let padded = "  padded  ";
     print(padded.trim().len());
     print(padded.trim());
+    // parse::<T>(): int / float / bool, invalid input is None.
+    match "42".parse::<int>() { Option::Some(v) => print(v), Option::None => print(0), }
+    match "-7".parse::<int>() { Option::Some(v) => print(v), Option::None => print(0), }
+    match "4x".parse::<int>() { Option::Some(v) => print(v), Option::None => print(9), }
+    match "9999999999999999999".parse::<int>() { Option::Some(v) => print(v), Option::None => print(8), }
+    match "1.5".parse::<float>() { Option::Some(v) => print(v), Option::None => print(0.0), }
+    match "true".parse::<bool>() { Option::Some(v) => print(v), Option::None => print(0), }
+    match "yes".parse::<bool>() { Option::Some(v) => print(v), Option::None => print(0), }
 }

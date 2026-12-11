@@ -133,6 +133,88 @@ fn f() -> int {
 }
 
 #[test]
+fn closure_capture_loan_blocks_mutation_until_last_use() {
+    // The closure captures `x` by shared borrow; mutating `x` while the
+    // closure is still callable must be E4003.
+    let source = "\
+fn f() -> int {
+    let mut x = 1;
+    let c = || x;
+    x = 2;
+    c()
+}
+";
+    assert!(
+        codes(source).contains(&"E4003".to_string()),
+        "{:?}",
+        codes(source)
+    );
+}
+
+#[test]
+fn closure_capture_loan_ends_after_last_call() {
+    let source = "\
+fn f() -> int {
+    let mut x = 1;
+    let c = || x;
+    let first = c();
+    x = 2;
+    first + x
+}
+";
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+}
+
+#[test]
+fn borrowed_field_loan_blocks_mutation_while_struct_alive() {
+    let source = "\
+struct S { r: &int }
+fn f() -> int {
+    let mut x = 1;
+    let s = S { r: &x };
+    x = 2;
+    *s.r
+}
+";
+    assert!(
+        codes(source).contains(&"E4003".to_string()),
+        "{:?}",
+        codes(source)
+    );
+}
+
+#[test]
+fn returning_struct_with_borrowed_local_field_is_e4006() {
+    let source = "\
+struct S { r: &int }
+fn make() -> S {
+    let x = 1;
+    S { r: &x }
+}
+";
+    assert!(
+        codes(source).contains(&"E4006".to_string()),
+        "{:?}",
+        codes(source)
+    );
+}
+
+#[test]
+fn borrowed_field_from_parameter_is_fine() {
+    let source = "\
+struct S { r: &int }
+fn get(s: &S) -> int {
+    *s.r
+}
+fn f(x: &int) -> int {
+    let s = S { r: x };
+    get(&s)
+}
+";
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+}
+
+#[test]
 fn move_out_of_borrowed_is_e4005() {
     let source = "\
 fn take(s: string) -> int { 0 }

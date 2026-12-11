@@ -1,7 +1,34 @@
 // std::mem — memory primitives. `size_of::<T>()` and
 // `align_of::<T>()` are compiler intrinsics (layout is a property of
 // the target, not of this source); `swap` and `replace` are ordinary
-// generic functions over mutable references.
+// generic functions over mutable references. The `destroy_*` /
+// `release_*` wrappers are the only door to the runtime's
+// raw-handle teardown entry points, so `unsafe` in the standard
+// library stays inside `std::io` and this module.
+
+extern "C" {
+    fn zyl_mutex_destroy(handle: owned *mut u8) -> ();
+    fn zyl_rwlock_destroy(handle: owned *mut u8) -> ();
+    fn zyl_channel_release(handle: owned *mut u8) -> ();
+}
+
+/// Destroy a mutex handle created by the runtime. Takes ownership of
+/// the raw handle; the handle must not be used afterwards.
+pub fn destroy_mutex(handle: *mut u8) -> () {
+    unsafe { zyl_mutex_destroy(handle); }
+}
+
+/// Destroy a rwlock handle created by the runtime. Takes ownership
+/// of the raw handle; the handle must not be used afterwards.
+pub fn destroy_rwlock(handle: *mut u8) -> () {
+    unsafe { zyl_rwlock_destroy(handle); }
+}
+
+/// Release one reference to a channel handle created by the runtime.
+/// The handle is freed when its last reference is released.
+pub fn release_channel(handle: *mut u8) -> () {
+    unsafe { zyl_channel_release(handle); }
+}
 
 /// Exchange the values behind two mutable references.
 pub fn swap<T>(a: &mut T, b: &mut T) -> () {

@@ -1,0 +1,48 @@
+{
+  "name": "zyl",
+  "displayName": "Zyl",
+  "description": "Zyl language support: diagnostics, hover, and definitions from the zyl language server.",
+  "version": "1.0.0",
+  "publisher": "zyl-lang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:zyl"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "zyl",
+        "aliases": [
+          "Zyl",
+          "zyl"
+        ],
+        "extensions": [
+          ".zyl"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "configuration": {
+      "title": "Zyl",
+      "properties": {
+        "zyl.lsp.path": {
+          "type": "string",
+          "default": "zyl",
+          "description": "Path to the zyl binary (its `lsp` subcommand is run). Override with the ZYL_BIN environment variable."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node ./test/runTest.js"
+  },
+  "devDependencies": {
+    "@vscode/test-electron": "^2.4.1"
+  }
+}

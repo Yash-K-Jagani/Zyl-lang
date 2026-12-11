@@ -39,7 +39,7 @@ pub fn check_path_level(path: &Path, level: Option<u8>) -> (SourceMap, Vec<Diagn
             *mark = std::time::Instant::now();
         }
     };
-    let (graph, _) = zyl_sema::load_with_std(path, &zyl_stdlib::sources());
+    let graph = crate::run::load_graph(path);
     stage("load+parse", &mut mark);
     let stamp = zyl_cache::compiler_stamp();
     // Warm the body cache for every non-std module. All files must have a

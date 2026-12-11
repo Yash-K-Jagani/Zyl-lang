@@ -1,0 +1,20 @@
+// std::set basics: dedup insert, contains, order-preserving remove.
+fn main() -> () {
+    let mut s: std::set::Set<int> = std::set::Set::new();
+    print(s.is_empty());
+    print(s.insert(3));
+    print(s.insert(1));
+    print(s.insert(3));
+    print(s.len());
+    print(s.contains(&1));
+    print(s.contains(&9));
+    let first = s.items()[0];
+    let second = s.items()[1];
+    print(first + second);
+    print(s.remove(&3));
+    print(s.remove(&3));
+    print(s.len());
+    print(s.items()[0]);
+    s.clear();
+    print(s.is_empty());
+}

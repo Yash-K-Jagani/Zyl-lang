@@ -24,7 +24,7 @@
 
 ## Deliverables
 
-- [ ] Every module written in Zyl, no unsafe outside `std::io` and `std::mem`. (Collections are intrinsics; see progress exceptions.)
+- [x] Every module written in Zyl, no unsafe outside `std::io` and `std::mem`. (Collections are intrinsics; see progress exceptions. The runtime destroy/release entry points live behind `std::mem` wrappers, so `unsafe` appears only in `std::io` and `std::mem` sources — verified by grep over `crates/zyl-stdlib/src`.)
 - [x] Iteration order is insertion order everywhere; the determinism test runs a program twice and compares bytes.
 - [x] A doc-table entry per public item: signature, summary, example, error behaviour.
 - [x] `zyl doc` generates the catalogue; the gate fails if a public item is undocumented.

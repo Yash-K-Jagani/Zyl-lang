@@ -110,6 +110,7 @@ dependencies = [
  "zyl-common",
  "zyl-lexer",
  "zyl-mir",
+ "zyl-parser",
  "zyl-sema",
  "zyl-stdlib",
 ]

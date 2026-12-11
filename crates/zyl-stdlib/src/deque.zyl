@@ -1,0 +1,109 @@
+// std::deque — a double-ended queue over two Vec stacks, written in Zyl.
+// The front stack's top is the deque's front; the back stack's top is
+// its back. Ends are transferred (reversed) only when one side runs dry.
+
+/// A double-ended queue preserving insertion order front-to-back.
+pub struct Deque<T> {
+    front: Vec<T>,
+    back: Vec<T>,
+}
+
+impl<T> Deque<T> {
+    /// An empty deque.
+    pub fn new() -> Deque<T> {
+        Deque {
+            front: Vec::new(),
+            back: Vec::new(),
+        }
+    }
+
+    /// The number of elements in the deque.
+    pub fn len(&self) -> int {
+        self.front.len() + self.back.len()
+    }
+
+    /// Whether the deque has no elements.
+    pub fn is_empty(&self) -> bool {
+        self.front.is_empty() && self.back.is_empty()
+    }
+
+    /// Remove all elements.
+    pub fn clear(&mut self) -> () {
+        self.front.clear();
+        self.back.clear();
+    }
+
+    /// Add `value` at the back.
+    pub fn push_back(&mut self, value: T) -> () {
+        self.back.push(value);
+    }
+
+    /// Add `value` at the front.
+    pub fn push_front(&mut self, value: T) -> () {
+        self.front.push(value);
+    }
+
+    /// Remove and return the back element, or `None` when empty.
+    pub fn pop_back(&mut self) -> Option<T> {
+        if self.back.is_empty() {
+            self.fill_back();
+        }
+        self.back.pop()
+    }
+
+    /// Remove and return the front element, or `None` when empty.
+    pub fn pop_front(&mut self) -> Option<T> {
+        if self.front.is_empty() {
+            self.fill_front();
+        }
+        self.front.pop()
+    }
+
+    /// The front element, if any.
+    pub fn peek_front(&self) -> Option<&T> {
+        if self.front.is_empty() {
+            self.back.get(0)
+        } else {
+            self.front.get(self.front.len() - 1)
+        }
+    }
+
+    /// The back element, if any.
+    pub fn peek_back(&self) -> Option<&T> {
+        if self.back.is_empty() {
+            self.front.get(0)
+        } else {
+            self.back.get(self.back.len() - 1)
+        }
+    }
+
+    /// The element at logical `index` (0 is the front), if in range.
+    pub fn get(&self, index: int) -> Option<&T> {
+        if index < 0 {
+            return Option::None;
+        }
+        if index < self.front.len() {
+            self.front.get(self.front.len() - 1 - index)
+        } else {
+            self.back.get(index - self.front.len())
+        }
+    }
+
+    fn fill_back(&mut self) -> () {
+        loop {
+            match self.front.pop() {
+                Option::Some(value) => self.back.push(value),
+                Option::None => break,
+            }
+        }
+    }
+
+    fn fill_front(&mut self) -> () {
+        loop {
+            match self.back.pop() {
+                Option::Some(value) => self.front.push(value),
+                Option::None => break,
+            }
+        }
+    }
+}

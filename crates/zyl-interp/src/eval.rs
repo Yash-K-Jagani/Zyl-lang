@@ -50,6 +50,9 @@ pub struct Interpreter<'p> {
     rcs: HashMap<i64, RcState>,
     next_id: i64,
     task_depth: usize,
+    /// Per-activation initialized-local sets (top = current frame), for
+    /// running `Drop` on panic unwind.
+    frame_inits: Vec<std::collections::HashSet<zyl_mir::LocalId>>,
     /// Logical worker bound for spawned tasks. The interpreter is
     /// cooperative, so execution always follows spawn order; the bound
     /// only groups pending tasks into deterministic batches, which is
@@ -103,6 +106,7 @@ impl<'p> Interpreter<'p> {
             rcs: HashMap::new(),
             next_id: 1,
             task_depth: 0,
+            frame_inits: Vec::new(),
             workers: 1,
         }
     }
@@ -209,17 +213,67 @@ impl<'p> Interpreter<'p> {
             .iter()
             .map(|local| default_value(self.program, &local.ty, 0))
             .collect();
+        let mut inits: std::collections::HashSet<zyl_mir::LocalId> =
+            std::collections::HashSet::new();
         for (param, arg) in func.params.iter().zip(args.iter()) {
             if let Some(slot) = locals.get_mut(param.local.0 as usize) {
                 *slot = arg.clone();
+                inits.insert(param.local);
             }
         }
+        self.frame_inits.push(inits);
+        let result = self.call_function_inner(index, func, &mut locals, span);
+        if result.is_err() {
+            // Panic unwind: run `Drop` for this frame's live owned
+            // locals, innermost scope last-declared first, then keep
+            // unwinding through the caller frames.
+            self.drop_frame_locals(func, &mut locals, span);
+        }
+        self.frame_inits.pop();
+        result
+    }
+
+    fn drop_frame_locals(&mut self, func: &zyl_mir::Function, locals: &mut [Value], span: Span) {
+        let Some(inits) = self.frame_inits.last().cloned() else {
+            return;
+        };
+        for local in func.locals.iter().rev() {
+            if !inits.contains(&local.id) {
+                continue;
+            }
+            let value = locals[local.id.0 as usize].clone();
+            let adt = match &value {
+                Value::Struct { adt, .. } | Value::Enum { adt, .. } => Some(*adt),
+                _ => None,
+            };
+            if let Some(adt) = adt
+                && let Some(drop_fn) = self
+                    .program
+                    .functions
+                    .iter()
+                    .position(|f| f.self_adt == Some(adt) && f.name == "drop")
+            {
+                locals[local.id.0 as usize] = Value::Unit;
+                // Secondary panics during unwinding are ignored: the
+                // original panic wins.
+                let _ = self.call_function(drop_fn, vec![value], span);
+            }
+        }
+    }
+
+    fn call_function_inner(
+        &mut self,
+        _index: usize,
+        func: &zyl_mir::Function,
+        locals: &mut [Value],
+        span: Span,
+    ) -> Result<Value, Panic> {
         let mut block_id = func.entry;
         loop {
             let block = func.block(block_id).clone();
             for stmt in &block.stmts {
                 self.tick(stmt_span(stmt))?;
-                self.exec_stmt(func, &mut locals, stmt)?;
+                self.exec_stmt(func, &mut *locals, stmt)?;
             }
             block_id = match block.terminator.clone() {
                 Some(Terminator::Goto(target)) => target,
@@ -228,7 +282,7 @@ impl<'p> Interpreter<'p> {
                     cases,
                     default,
                 }) => {
-                    let key = switch_key(func, &locals, &value);
+                    let key = switch_key(func, locals, &value);
                     cases
                         .iter()
                         .find(|(case, _)| *case == key)
@@ -302,6 +356,23 @@ impl<'p> Interpreter<'p> {
             Stmt::Assign { place, value, span } => {
                 let computed = self.eval_rvalue(func, locals, value, *span)?;
                 self.set_place(func, locals, place, computed, *span)?;
+                if let Place::Local(dest) = place {
+                    if let Some(inits) = self.frame_inits.last_mut() {
+                        inits.insert(*dest);
+                    }
+                    // A non-copy `Use` source is moved into the dest.
+                    // (Only ADT locals are tracked: they are the ones
+                    // panic-unwind drops act on.)
+                    if let Rvalue::Use(src) = value
+                        && *src != *dest
+                        && matches!(func.local_ty(*src), MirTy::Adt { .. })
+                    {
+                        locals[src.0 as usize] = Value::Unit;
+                        if let Some(inits) = self.frame_inits.last_mut() {
+                            inits.remove(src);
+                        }
+                    }
+                }
                 Ok(Flow::Continue)
             }
         }
@@ -544,7 +615,20 @@ impl<'p> Interpreter<'p> {
                     .iter()
                     .map(|arg| locals[arg.0 as usize].clone())
                     .collect();
-                self.eval_call(func, locals, callee, &arg_values, args, ty, span)?
+                let result = self.eval_call(func, locals, callee, &arg_values, args, ty, span);
+                // By-value ADT arguments are moved into the callee (whose
+                // frame owns their drops), on success and on panic alike.
+                // (Other types are left alone: intrinsic receivers such as
+                // strings are passed as place values, not moves.)
+                for arg in args {
+                    if matches!(func.local_ty(*arg), MirTy::Adt { .. }) {
+                        locals[arg.0 as usize] = Value::Unit;
+                        if let Some(inits) = self.frame_inits.last_mut() {
+                            inits.remove(arg);
+                        }
+                    }
+                }
+                result?
             }
             Rvalue::ArenaNew => Value::Arena(Rc::new(RefCell::new(Vec::new()))),
             Rvalue::ClosureCap { obj, index, .. } => match &locals[obj.0 as usize] {
@@ -2243,6 +2327,18 @@ fn field_value(value: &Value, index: usize, span: Span) -> Result<Value, Panic> 
                 Value::Unit
             } else {
                 captures.get(index - 1).cloned().unwrap_or(Value::Unit)
+            });
+        }
+        Value::Range { start, end, .. } => {
+            return Ok(match index {
+                0 => Value::Int(*start),
+                1 => Value::Int(*end),
+                _ => {
+                    return Err(Panic {
+                        message: "field index out of range".to_string(),
+                        span,
+                    });
+                }
             });
         }
         Value::Ref(cell) => {

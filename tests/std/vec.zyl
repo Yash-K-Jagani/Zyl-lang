@@ -63,4 +63,35 @@ fn main() -> () {
     w.clear();
     print(w.len());
     print(w.is_empty());
+    // windows / chunks: overlapping and disjoint groupings.
+    let mut g: Vec<int> = Vec::new();
+    g.push(1);
+    g.push(2);
+    g.push(3);
+    g.push(4);
+    let win = g.windows(2);
+    print(win.len());
+    print(win[0][0] + win[0][1]);
+    print(win[2][0] + win[2][1]);
+    let parts = g.chunks(3);
+    print(parts.len());
+    print(parts[0].len());
+    print(parts[1].len());
+    print(parts[1][0]);
+    print(g.windows(9).len());
+    print(g.chunks(0).len());
+    // Large stack arrays (>8KB) take the heap path in codegen.
+    let mut bigarr: [int; 2048] = [0; 2048];
+    let mut bi = 0;
+    while bi < 2048 {
+        bigarr[bi] = bi % 7;
+        bi += 1;
+    }
+    let mut sum = 0;
+    let mut bj = 0;
+    while bj < 2048 {
+        sum = sum + bigarr[bj];
+        bj += 1;
+    }
+    print(sum);
 }

@@ -18,10 +18,16 @@ use zyl_sema::ty::AdtId;
 use crate::capi::{
     BasicBlock, Builder, Context, DiBuilder, Function, ICMP_EQ, ICMP_NE, ICMP_SGE, ICMP_SGT,
     ICMP_SLE, ICMP_SLT, ICMP_UGE, ICMP_UGT, ICMP_ULE, ICMP_ULT, Module, OEQ, OGE, OGT, OLE, OLT,
-    ONE, OptLevel, Raw, TargetMachine, Type, Value, align_of_type, builder_set_debug_location,
-    const_bitcast, create_target_machine, data_layout_string, default_triple, set_subprogram,
-    size_of_type, struct_set_body,
+    ONE, OptLevel, Raw, TargetMachine, Type, Value, align_of_type, basic_block_terminator,
+    builder_set_debug_location, const_bitcast, create_target_machine, data_layout_string,
+    default_triple, set_branch_weights, set_subprogram, size_of_type, struct_set_body,
 };
+
+/// Arrays larger than this are heap-allocated instead of taking
+/// stack slots: huge stack arrays make LLVM's optimizer crawl
+/// (SROA on multi-KB allocas), and deep recursion could overflow
+/// the stack. Cleanup registration frees them on drop/unwind.
+const LARGE_ARRAY_BYTES: u64 = 8192;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EmitKind {
@@ -36,6 +42,12 @@ pub struct CompileOptions {
     pub kind: EmitKind,
     /// Emit DWARF/CodeView debug info (`zyl build --debug-info`).
     pub debug_info: bool,
+    /// Instrument block counters and dump them to this path at exit
+    /// (`zyl build --pgo-generate[=path]`).
+    pub pgo_generate: Option<String>,
+    /// Attach `!prof` branch weights from this profile file
+    /// (`zyl build --pgo=<path>`).
+    pub pgo_profile: Option<String>,
 }
 
 impl Default for CompileOptions {
@@ -45,6 +57,8 @@ impl Default for CompileOptions {
             triple: None,
             kind: EmitKind::Object,
             debug_info: false,
+            pgo_generate: None,
+            pgo_profile: None,
         }
     }
 }
@@ -110,6 +124,12 @@ struct RuntimeFns {
     atomic_store: (Function, Type),
     atomic_fetch_add: (Function, Type),
     atomic_cas: (Function, Type),
+    prof_register: (Function, Type),
+    prof_dump: (Function, Type),
+    cleanup_push: (Function, Type),
+    cleanup_remove: (Function, Type),
+    cleanup_pop_frame: (Function, Type),
+    cleanup_unwind: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -129,10 +149,31 @@ pub struct Codegen<'p> {
     di_compile_unit: Option<Raw>,
     di_files: HashMap<FileId, Raw>,
     di_scope: Option<Raw>,
+    prof_counters: Vec<(String, Value)>,
+    prof_weights: Option<HashMap<String, u64>>,
+    prof_generate: Option<String>,
+    drop_glues: Vec<(String, Function, Value, usize, LocalId, Span)>,
+    glue_map: HashMap<String, Value>,
     module: Module,
     tm: TargetMachine,
     #[allow(dead_code)]
     ctx: Context,
+}
+
+/// Load a Zyl PGO profile (`<counter key> <count>` lines, as written by
+/// an instrumented build). A missing or unreadable profile is an error.
+fn load_profile(path: &str) -> Result<HashMap<String, u64>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read PGO profile `{path}`: {error}"))?;
+    let mut weights = HashMap::new();
+    for line in text.lines() {
+        if let Some((key, count)) = line.rsplit_once(' ')
+            && let Ok(count) = count.trim().parse::<u64>()
+        {
+            weights.insert(key.trim().to_string(), count);
+        }
+    }
+    Ok(weights)
 }
 
 pub fn compile_to_file(
@@ -149,6 +190,10 @@ pub fn compile_to_file(
     let mut cg = Codegen::new(program, map, &triple)?;
     if options.debug_info {
         cg.enable_debug_info();
+    }
+    cg.prof_generate = options.pgo_generate.clone();
+    if let Some(profile) = &options.pgo_profile {
+        cg.prof_weights = Some(load_profile(profile)?);
     }
     cg.generate_all()?;
     cg.finish_debug_info();
@@ -177,6 +222,10 @@ pub fn compile_to_ir(
     let mut cg = Codegen::new(program, map, &triple)?;
     if options.debug_info {
         cg.enable_debug_info();
+    }
+    cg.prof_generate = options.pgo_generate.clone();
+    if let Some(profile) = &options.pgo_profile {
+        cg.prof_weights = Some(load_profile(profile)?);
     }
     cg.generate_all()?;
     cg.finish_debug_info();
@@ -305,6 +354,12 @@ impl<'p> Codegen<'p> {
                 atomic_store: declare("zyl_atomic_store_i64", void, &[ptr, i64t, i8t])?,
                 atomic_fetch_add: declare("zyl_atomic_fetch_add_i64", i64t, &[ptr, i64t, i8t])?,
                 atomic_cas: declare("zyl_atomic_cas_i64", i64t, &[ptr, i64t, i64t, i8t])?,
+                prof_register: declare("zyl_profile_register", void, &[ptr, i64t, ptr])?,
+                prof_dump: declare("zyl_profile_dump", i32t, &[ptr, i64t])?,
+                cleanup_push: declare("zyl_cleanup_push", void, &[ptr, ptr, ptr])?,
+                cleanup_remove: declare("zyl_cleanup_remove", void, &[ptr])?,
+                cleanup_pop_frame: declare("zyl_cleanup_pop_frame", void, &[ptr])?,
+                cleanup_unwind: declare("zyl_cleanup_unwind", void, &[])?,
             }
         };
         Ok(Self {
@@ -323,6 +378,11 @@ impl<'p> Codegen<'p> {
             di_compile_unit: None,
             di_files: HashMap::new(),
             di_scope: None,
+            prof_counters: Vec::new(),
+            prof_weights: None,
+            prof_generate: None,
+            drop_glues: Vec::new(),
+            glue_map: HashMap::new(),
             module,
             tm,
             ctx,
@@ -494,6 +554,128 @@ impl<'p> Codegen<'p> {
         }
     }
 
+    /// The block-entry counter global for `key`, created on first use.
+    fn prof_counter(&mut self, key: &str) -> Value {
+        if let Some((_, global)) = self.prof_counters.iter().find(|(k, _)| k == key) {
+            return *global;
+        }
+        let i64t = self.ctx.int64();
+        let global = self.module.declare_global(i64t, &format!("zylprof_{key}"));
+        let zero = self.ctx.const_int(i64t, 0, false);
+        self.module.set_initializer(global, zero);
+        self.prof_counters.push((key.to_string(), global));
+        global
+    }
+
+    fn prof_increment(&mut self, counter: Value) {
+        let (func, ty) = self.runtime.atomic_fetch_add;
+        let one = self.ctx.const_int(self.ctx.int64(), 1, false);
+        let relaxed = self.ctx.const_int(self.ctx.int8(), 0, false);
+        self.builder
+            .call(ty, func, &[counter, one, relaxed], "profinc");
+    }
+
+    fn prof_weight(&self, symbol: &str, target: BlockId, func: &zyl_mir::Function) -> u32 {
+        let Some(weights) = &self.prof_weights else {
+            return 1;
+        };
+        let Some(pos) = func.blocks.iter().position(|block| block.id == target) else {
+            return 1;
+        };
+        let key = format!("{symbol}#{pos}");
+        let count = weights.get(&key).copied().unwrap_or(0);
+        count.min(u64::from(u32::MAX)) as u32
+    }
+
+    /// Whether generated drops (and therefore panic-unwind cleanup)
+    /// apply to values of this type: `Vec` buffers and ADTs with a
+    /// `drop` method — exactly what `gen_drop` acts on.
+    fn is_drop_local_ty(&mut self, ty: &MirTy) -> bool {
+        match ty.deref_ref() {
+            MirTy::Adt { id, name, .. } => {
+                name == "Vec"
+                    || self
+                        .program
+                        .functions
+                        .iter()
+                        .any(|func| func.self_adt == Some(*id) && func.name == "drop")
+            }
+            // Large arrays live on the heap (see generate_function):
+            // their cleanup entry frees the buffer.
+            MirTy::Array(elem, count) => {
+                let elem_llvm = self.ty(elem);
+                size_of_type(self.tm.data, elem_llvm) * *count > LARGE_ARRAY_BYTES
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop-glue function pointer (as a `ptr` value) for `ty`, declared
+    /// on first use and bodied in `generate_drop_glues`.
+    fn glue_for(
+        &mut self,
+        ty: &MirTy,
+        func_index: usize,
+        template_local: LocalId,
+        span: Span,
+    ) -> Result<Value, String> {
+        let key = ty.to_string();
+        if let Some(existing) = self.glue_map.get(&key) {
+            return Ok(*existing);
+        }
+        let name = format!("zyl_drop_glue{}", self.drop_glues.len());
+        let fn_ty = self.ctx.fn_ty(self.ctx.void_ty(), &[self.ctx.ptr_ty()]);
+        let (func, params) = self.module.add_function(&name, fn_ty)?;
+        let param = params.first().copied().unwrap_or_else(|| func.as_value());
+        let ptr = const_bitcast(func.as_value(), self.ctx.ptr_ty());
+        self.glue_map.insert(key.clone(), ptr);
+        self.drop_glues
+            .push((key, func, param, func_index, template_local, span));
+        Ok(ptr)
+    }
+
+    fn generate_drop_glues(&mut self) -> Result<(), String> {
+        let requests: Vec<_> = std::mem::take(&mut self.drop_glues);
+        for (_key, glue_fn, param, func_index, template_local, span) in requests {
+            let func = self.program.functions[func_index].clone();
+            let bb = self.ctx.append_block(glue_fn, "entry");
+            let mut allocas: HashMap<LocalId, Value> = HashMap::new();
+            allocas.insert(template_local, param);
+            let mut state = FnState {
+                func: &func,
+                llvm_fn: glue_fn,
+                allocas: &allocas,
+                current: bb,
+            };
+            self.builder.position_at_end(bb);
+            self.gen_drop(&mut state, &Place::Local(template_local), span)?;
+            self.builder.ret_void();
+        }
+        Ok(())
+    }
+
+    fn emit_cleanup_unwind(&mut self) {
+        let (func, ty) = self.runtime.cleanup_unwind;
+        self.builder.call(ty, func, &[], "cleanup.unwind");
+    }
+
+    fn emit_cleanup_push(&mut self, glue: Value, data: Value, frame_tag: Value) {
+        let (func, ty) = self.runtime.cleanup_push;
+        self.builder
+            .call(ty, func, &[glue, data, frame_tag], "cleanup.push");
+    }
+
+    fn emit_cleanup_remove(&mut self, data: Value) {
+        let (func, ty) = self.runtime.cleanup_remove;
+        self.builder.call(ty, func, &[data], "cleanup.remove");
+    }
+
+    fn emit_cleanup_pop_frame(&mut self, frame_tag: Value) {
+        let (func, ty) = self.runtime.cleanup_pop_frame;
+        self.builder
+            .call(ty, func, &[frame_tag], "cleanup.popframe");
+    }
+
     fn generate_all(&mut self) -> Result<(), String> {
         // Extern declarations dedupe by symbol + signature: the same C
         // function declared twice (user code + std::io) is one symbol.
@@ -530,10 +712,38 @@ impl<'p> Codegen<'p> {
                 self.generate_function(index)?;
             }
         }
+        self.generate_drop_glues()?;
         if let Some(entry) = self.program.entry {
             self.generate_entry_wrapper(entry)?;
         }
         Ok(())
+    }
+
+    /// Register every PGO counter with the runtime (entry wrapper).
+    fn prof_register_all(&mut self) {
+        if self.prof_generate.is_none() {
+            return;
+        }
+        let counters = self.prof_counters.clone();
+        for (key, global) in counters {
+            let (name_ptr, name_len) = self.global_str_ptr(&key);
+            let len = self
+                .ctx
+                .const_int(self.ctx.int64(), name_len as u128, false);
+            let (func, ty) = self.runtime.prof_register;
+            self.builder
+                .call(ty, func, &[name_ptr, len, global], "profreg");
+        }
+    }
+
+    fn prof_dump_now(&mut self) {
+        let Some(path) = self.prof_generate.clone() else {
+            return;
+        };
+        let (ptr, len) = self.global_str_ptr(&path);
+        let len = self.ctx.const_int(self.ctx.int64(), len as u128, false);
+        let (func, ty) = self.runtime.prof_dump;
+        self.builder.call(ty, func, &[ptr, len], "profdump");
     }
 
     fn generate_entry_wrapper(&mut self, entry: usize) -> Result<(), String> {
@@ -544,13 +754,16 @@ impl<'p> Codegen<'p> {
         let (wrapper, _) = self.module.add_function("zyl_main", wrapper_ty)?;
         let bb = self.ctx.append_block(wrapper, "entry");
         self.builder.position_at_end(bb);
+        self.prof_register_all();
         let zero = self.ctx.const_int(i32t, 0, false);
         if matches!(user_ret, MirTy::Never) {
             self.builder.call(user_ty, user_func, &[], "callmain");
+            self.prof_dump_now();
             self.builder.unreachable();
             return Ok(());
         }
         let result = self.builder.call(user_ty, user_func, &[], "callmain");
+        self.prof_dump_now();
         let is_result = matches!(&user_ret, MirTy::Adt { name, .. } if name == "Result");
         if !is_result {
             self.builder.ret(zero);
@@ -663,15 +876,60 @@ impl<'p> Codegen<'p> {
             blocks.insert(block.id, bb);
         }
         self.builder.position_at_end(blocks[&func.entry]);
+        let frame_tag = self.builder.alloca(self.ctx.int8(), "frametag");
+        // A frame with no drop-type locals never pushes cleanup
+        // entries, so popping its (nonexistent) frame on return is
+        // pure per-call overhead — a TLS access plus an external
+        // call on every return. Skip the pop entirely then.
+        let needs_cleanup_pop = func
+            .params
+            .iter()
+            .any(|param| self.is_drop_local_ty(&param.ty))
+            || func
+                .locals
+                .iter()
+                .any(|local| self.is_drop_local_ty(&local.ty));
         for local in &func.locals {
             let ty = self.ty(&local.ty);
-            let ptr = self.builder.alloca(ty, "slot");
+            let ptr = if self.is_drop_local_ty(&local.ty)
+                && matches!(local.ty.deref_ref(), MirTy::Array(..))
+            {
+                // Large array: heap-allocate (cleanup glue frees it).
+                let size = size_of_type(self.tm.data, ty) as u128;
+                let align = align_of_type(self.tm.data, ty) as u128;
+                let i64t = self.ctx.int64();
+                let (callee, alloc_ty) = self.runtime.alloc;
+                self.builder.call(
+                    alloc_ty,
+                    callee,
+                    &[
+                        self.ctx.const_int(i64t, size, false),
+                        self.ctx.const_int(i64t, align, false),
+                    ],
+                    "largearray",
+                )
+            } else {
+                self.builder.alloca(ty, "slot")
+            };
             allocas.insert(local.id, ptr);
         }
+        // Push a cleanup entry only on a local's first assignment:
+        // reassignments reuse the same slot (and glue), and the
+        // runtime replaces the existing entry by data pointer.
+        // Pushing per assignment makes Vec-heavy code pay a TLS
+        // access plus a linear stack scan for every temporary.
+        let mut cleanup_pushed: std::collections::HashSet<LocalId> =
+            std::collections::HashSet::new();
         for (param, value) in func.params.iter().zip(params.iter()) {
             self.builder.store(*value, allocas[&param.local]);
+            if self.is_drop_local_ty(&param.ty) {
+                let glue = self.glue_for(&param.ty, index, param.local, func.span)?;
+                let data = allocas[&param.local];
+                self.emit_cleanup_push(glue, data, frame_tag);
+                cleanup_pushed.insert(param.local);
+            }
         }
-        for block in &func.blocks {
+        for (block_pos, block) in func.blocks.iter().enumerate() {
             let mut state = FnState {
                 func: &func,
                 llvm_fn: self.functions[index].0,
@@ -679,6 +937,11 @@ impl<'p> Codegen<'p> {
                 current: blocks[&block.id],
             };
             self.builder.position_at_end(blocks[&block.id]);
+            if self.prof_generate.is_some() {
+                let key = format!("{}#{block_pos}", func.symbol);
+                let counter = self.prof_counter(&key);
+                self.prof_increment(counter);
+            }
             for stmt in &block.stmts {
                 let stmt_span = match stmt {
                     Stmt::Assign { span, .. }
@@ -696,9 +959,23 @@ impl<'p> Codegen<'p> {
                         };
                         let addr = self.gen_place_addr(&mut state, place, *span)?;
                         self.builder.store(computed, addr);
+                        if let Place::Local(dest) = place
+                            && self.is_drop_local_ty(&func.local_ty(*dest))
+                            && cleanup_pushed.insert(*dest)
+                        {
+                            let ty = func.local_ty(*dest);
+                            let glue = self.glue_for(&ty, index, *dest, *span)?;
+                            self.emit_cleanup_push(glue, addr, frame_tag);
+                        }
                     }
                     Stmt::Drop { place, span } => {
                         self.gen_drop(&mut state, place, *span)?;
+                        if let Place::Local(local) = place
+                            && let Some(data) = allocas.get(local)
+                        {
+                            let data = *data;
+                            self.emit_cleanup_remove(data);
+                        }
                     }
                     Stmt::FreeArena { local, .. } => {
                         let handle = self.gen_use(&state, *local, func.span)?;
@@ -737,6 +1014,9 @@ impl<'p> Codegen<'p> {
                     }
                 }
                 Some(Terminator::Return(Some(local))) => {
+                    if needs_cleanup_pop {
+                        self.emit_cleanup_pop_frame(frame_tag);
+                    }
                     if matches!(func.ret, MirTy::Never) {
                         self.builder.unreachable();
                     } else {
@@ -745,6 +1025,9 @@ impl<'p> Codegen<'p> {
                     }
                 }
                 Some(Terminator::Return(None)) => {
+                    if needs_cleanup_pop {
+                        self.emit_cleanup_pop_frame(frame_tag);
+                    }
                     if matches!(func.ret, MirTy::Never) {
                         self.builder.unreachable();
                     } else if matches!(func.ret, MirTy::Unit) {
@@ -756,6 +1039,20 @@ impl<'p> Codegen<'p> {
                 }
                 Some(Terminator::Unreachable) | None => self.builder.unreachable(),
             }
+            if self.prof_weights.is_some()
+                && let Some(Terminator::Switch { cases, default, .. }) = &block.terminator
+            {
+                let term = basic_block_terminator(blocks[&block.id]);
+                let mut weights: Vec<u32> = cases
+                    .iter()
+                    .map(|(_, target)| self.prof_weight(&func.symbol, *target, &func))
+                    .collect();
+                weights.push(self.prof_weight(&func.symbol, *default, &func));
+                if weights.iter().all(|weight| *weight == 0) {
+                    weights.iter_mut().for_each(|weight| *weight = 1);
+                }
+                set_branch_weights(&self.ctx, term, &weights);
+            }
         }
         self.di_scope = None;
         Ok(())
@@ -763,6 +1060,30 @@ impl<'p> Codegen<'p> {
 
     fn gen_drop(&mut self, state: &mut FnState, place: &Place, span: Span) -> Result<(), String> {
         let ty = self.place_ty_of(state, place);
+        // Large arrays are heap-allocated (see generate_function);
+        // freeing them is the whole drop. Small arrays are stack
+        // slots: nothing to do.
+        if let MirTy::Array(elem, count) = ty.deref_ref() {
+            let elem_llvm = self.ty(elem);
+            let size = size_of_type(self.tm.data, elem_llvm) * *count;
+            if size > LARGE_ARRAY_BYTES {
+                let addr = self.gen_place_addr(state, place, span)?;
+                let align = align_of_type(self.tm.data, elem_llvm) as u64;
+                let i64t = self.ctx.int64();
+                let (callee, fn_ty) = self.runtime.free;
+                self.builder.call(
+                    fn_ty,
+                    callee,
+                    &[
+                        addr,
+                        self.ctx.const_int(i64t, size as u128, false),
+                        self.ctx.const_int(i64t, align as u128, false),
+                    ],
+                    "arrayfree",
+                );
+            }
+            return Ok(());
+        }
         // Prelude `Vec<T>` drop: free the buffer (no MIR drop fn exists).
         if let MirTy::Adt { name, args, .. } = ty.deref_ref()
             && name == "Vec"
@@ -881,6 +1202,7 @@ impl<'p> Codegen<'p> {
         self.panic_blocks.insert(key, block);
         let saved = state.current;
         self.builder.position_at_end(block);
+        self.emit_cleanup_unwind();
         let (file_ptr, file_len) = self.global_str_ptr(&file);
         let (msg_ptr, msg_len) = self.global_str_ptr(message);
         let i64t = self.ctx.int64();
@@ -909,6 +1231,7 @@ impl<'p> Codegen<'p> {
             self.panic_blocks.insert(key.clone(), block);
             let saved = state.current;
             self.builder.position_at_end(block);
+            self.emit_cleanup_unwind();
             let (file_ptr, file_len) = self.global_str_ptr(&file);
             let i64t = self.ctx.int64();
             let args = [
@@ -2042,15 +2365,24 @@ impl<'p> Codegen<'p> {
             }
             Rvalue::VecPush { vec, value } => {
                 let vec_ty = self.place_ty_of(state, vec);
-                let (elem_ty, vec_addr, ptr, len, _cap) = self.vec_parts(state, vec, span)?;
+                let (elem_ty, vec_addr, ptr, len, cap) = self.vec_parts(state, vec, span)?;
                 let i64t = self.ctx.int64();
                 let elem_llvm = self.ty(&elem_ty);
                 let size = size_of_type(self.tm.data, elem_llvm).max(1);
                 let align = align_of_type(self.tm.data, elem_llvm) as u64;
-                let out_cap = self.builder.alloca(i64t, "veccap");
                 let needed = self
                     .builder
                     .add(len, self.ctx.const_int(i64t, 1, false), "needed");
+                let concrete = self.gen_use(state, *value, span)?;
+                // Fast path: capacity already suffices — store
+                // inline instead of calling zyl_vec_ensure per push.
+                let full = self.builder.icmp(ICMP_ULT, cap, needed, "push.full");
+                let grow_block = self.ctx.append_block(state.llvm_fn, "push.grow");
+                let fast_block = self.ctx.append_block(state.llvm_fn, "push.fast");
+                let join_block = self.ctx.append_block(state.llvm_fn, "push.join");
+                self.builder.cond_br(full, grow_block, fast_block);
+                self.set_builder(state, grow_block);
+                let out_cap = self.builder.alloca(i64t, "veccap");
                 let (callee, ty) = self.runtime.vec_ensure;
                 let new_ptr = self.builder.call(
                     ty,
@@ -2058,7 +2390,7 @@ impl<'p> Codegen<'p> {
                     &[
                         ptr,
                         len,
-                        _cap,
+                        cap,
                         self.ctx.const_int(i64t, size as u128, false),
                         self.ctx.const_int(i64t, align as u128, false),
                         needed,
@@ -2068,12 +2400,20 @@ impl<'p> Codegen<'p> {
                 );
                 let new_cap = self.builder.load(i64t, out_cap, "newcap");
                 let elem_addr = self.builder.gep(elem_llvm, new_ptr, &[len], "pushslot");
-                let concrete = self.gen_use(state, *value, span)?;
                 self.builder.store(concrete, elem_addr);
-                let built =
+                let grown =
                     self.build_aggregate(state, &vec_ty, &[new_ptr, needed, new_cap], span)?;
-                self.builder.store(built, vec_addr);
-                built
+                self.builder.store(grown, vec_addr);
+                self.builder.br(join_block);
+                self.set_builder(state, fast_block);
+                let elem_addr = self.builder.gep(elem_llvm, ptr, &[len], "pushslot.fast");
+                self.builder.store(concrete, elem_addr);
+                let fast = self.build_aggregate(state, &vec_ty, &[ptr, needed, cap], span)?;
+                self.builder.store(fast, vec_addr);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                let vec_llvm = self.ty(&vec_ty);
+                self.builder.load(vec_llvm, vec_addr, "pushed")
             }
             Rvalue::VecPop { vec } => {
                 let vec_ty = self.place_ty_of(state, vec);
@@ -2504,9 +2844,35 @@ impl<'p> Codegen<'p> {
             Rvalue::StrPushChar { string, ch } => {
                 let (str_addr, ptr, len, cap) = self.str_parts(state, string, span)?;
                 let i64t = self.ctx.int64();
+                let ch_val = self.gen_use(state, *ch, span)?;
+                let cp = self.builder.zext(ch_val, i64t, "cp");
+                let c128 = self.ctx.const_int(i64t, 128, false);
+                let c2048 = self.ctx.const_int(i64t, 2048, false);
+                let c65536 = self.ctx.const_int(i64t, 65536, false);
+                let g1 =
+                    self.builder
+                        .zext(self.builder.icmp(ICMP_UGE, cp, c128, "g1"), i64t, "g1x");
+                let g2 =
+                    self.builder
+                        .zext(self.builder.icmp(ICMP_UGE, cp, c2048, "g2"), i64t, "g2x");
+                let g3 =
+                    self.builder
+                        .zext(self.builder.icmp(ICMP_UGE, cp, c65536, "g3"), i64t, "g3x");
+                let enc = self
+                    .builder
+                    .add(self.builder.add(g1, g2, "enc.a"), g3, "enc.b");
+                let enc = self
+                    .builder
+                    .add(enc, self.ctx.const_int(i64t, 1, false), "enc");
+                let needed = self.builder.add(len, enc, "needed");
+                let full = self.builder.icmp(ICMP_ULT, cap, needed, "pushchar.full");
+                let grow_block = self.ctx.append_block(state.llvm_fn, "pushchar.grow");
+                let fast_block = self.ctx.append_block(state.llvm_fn, "pushchar.fast");
+                let join_block = self.ctx.append_block(state.llvm_fn, "pushchar.join");
+                self.builder.cond_br(full, grow_block, fast_block);
+                self.set_builder(state, grow_block);
                 let out_cap = self.builder.alloca(i64t, "strcap");
                 let out_len = self.builder.alloca(i64t, "strlen");
-                let ch_val = self.gen_use(state, *ch, span)?;
                 let (callee, ty) = self.runtime.str_push_char;
                 let new_ptr = self.builder.call(
                     ty,
@@ -2523,12 +2889,122 @@ impl<'p> Codegen<'p> {
                     span,
                 )?;
                 self.builder.store(built, str_addr);
-                built
+                self.builder.br(join_block);
+                self.set_builder(state, fast_block);
+                let c6 = self.ctx.const_int(i64t, 6, false);
+                let c12 = self.ctx.const_int(i64t, 12, false);
+                let c18 = self.ctx.const_int(i64t, 18, false);
+                let p6 = self.builder.lshr(cp, c6, "p6");
+                let p12 = self.builder.lshr(cp, c12, "p12");
+                let p18 = self.builder.lshr(cp, c18, "p18");
+                let m63 = self.ctx.const_int(i64t, 63, false);
+                let e1 = self.ctx.const_int(i64t, 1, false);
+                let e2 = self.ctx.const_int(i64t, 2, false);
+                let e3 = self.ctx.const_int(i64t, 3, false);
+                let c80 = self.ctx.const_int(i64t, 0x80, false);
+                let b0 = {
+                    let v4 = self
+                        .builder
+                        .or(self.ctx.const_int(i64t, 0xF0, false), p18, "b0.4");
+                    let v3 = self
+                        .builder
+                        .or(self.ctx.const_int(i64t, 0xE0, false), p12, "b0.3");
+                    let v2 = self
+                        .builder
+                        .or(self.ctx.const_int(i64t, 0xC0, false), p6, "b0.2");
+                    let s3 = self.builder.select(
+                        self.builder.icmp(ICMP_EQ, enc, e3, "e3"),
+                        v3,
+                        v4,
+                        "b0.s3",
+                    );
+                    let s2 = self.builder.select(
+                        self.builder.icmp(ICMP_EQ, enc, e2, "e2"),
+                        v2,
+                        s3,
+                        "b0.s2",
+                    );
+                    self.builder
+                        .select(self.builder.icmp(ICMP_EQ, enc, e1, "e1"), cp, s2, "b0.s1")
+                };
+                let tail = self.builder.and(cp, m63, "tail");
+                let b1 = {
+                    let v2 = self.builder.or(c80, tail, "b1.2");
+                    let v3 = self
+                        .builder
+                        .or(c80, self.builder.and(p6, m63, "b1.3a"), "b1.3");
+                    let v4 = self
+                        .builder
+                        .or(c80, self.builder.and(p12, m63, "b1.4a"), "b1.4");
+                    let s3 = self.builder.select(
+                        self.builder.icmp(ICMP_EQ, enc, e3, "e3b"),
+                        v3,
+                        v4,
+                        "b1.s3",
+                    );
+                    self.builder
+                        .select(self.builder.icmp(ICMP_EQ, enc, e2, "e2b"), v2, s3, "b1.s2")
+                };
+                let b2 = {
+                    let v3 = self.builder.or(c80, tail, "b2.3");
+                    let v4 = self
+                        .builder
+                        .or(c80, self.builder.and(p6, m63, "b2.4a"), "b2.4");
+                    self.builder
+                        .select(self.builder.icmp(ICMP_EQ, enc, e3, "e3c"), v3, v4, "b2.s")
+                };
+                let b3 = self.builder.or(c80, tail, "b3");
+                let i8t = self.ctx.int8();
+                let put = |this: &mut Self, byte: Value, at: Value| {
+                    let addr = this.builder.gep(i8t, ptr, &[at], "utf8");
+                    let truncated = this.builder.trunc(byte, i8t, "utf8b");
+                    this.builder.store(truncated, addr);
+                };
+                put(self, b0, len);
+                let done_block = self.ctx.append_block(state.llvm_fn, "pushchar.done");
+                let mut tail_block = fast_block;
+                for (k, byte) in [(1u128, b1), (2, b2), (3, b3)] {
+                    let _ = tail_block;
+                    let store_block = self.ctx.append_block(state.llvm_fn, "pushchar.byte");
+                    let check_block = self.ctx.append_block(state.llvm_fn, "pushchar.check");
+                    let at = self
+                        .builder
+                        .add(len, self.ctx.const_int(i64t, k, false), "utf8at");
+                    let cond = self.builder.icmp(
+                        ICMP_UGT,
+                        enc,
+                        self.ctx.const_int(i64t, k, false),
+                        "utf8more",
+                    );
+                    self.builder.cond_br(cond, store_block, done_block);
+                    self.set_builder(state, store_block);
+                    put(self, byte, at);
+                    self.builder.br(check_block);
+                    self.set_builder(state, check_block);
+                    tail_block = check_block;
+                }
+                let _ = tail_block;
+                self.builder.br(done_block);
+                self.set_builder(state, done_block);
+                let built =
+                    self.build_aggregate(state, &MirTy::String, &[ptr, needed, cap], span)?;
+                self.builder.store(built, str_addr);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                let str_llvm = self.ty(&MirTy::String);
+                self.builder.load(str_llvm, str_addr, "pushedchar")
             }
             Rvalue::StrPushStr { string, src } => {
                 let (str_addr, ptr, len, cap) = self.str_parts(state, string, span)?;
                 let (src_ptr, src_len) = self.str_arg_parts(state, *src, span)?;
                 let i64t = self.ctx.int64();
+                let needed = self.builder.add(len, src_len, "needed");
+                let full = self.builder.icmp(ICMP_ULT, cap, needed, "pushstr.full");
+                let grow_block = self.ctx.append_block(state.llvm_fn, "pushstr.grow");
+                let fast_block = self.ctx.append_block(state.llvm_fn, "pushstr.fast");
+                let join_block = self.ctx.append_block(state.llvm_fn, "pushstr.join");
+                self.builder.cond_br(full, grow_block, fast_block);
+                self.set_builder(state, grow_block);
                 let out_cap = self.builder.alloca(i64t, "strcap");
                 let (callee, ty) = self.runtime.str_push_str;
                 let new_ptr = self.builder.call(
@@ -2538,15 +3014,28 @@ impl<'p> Codegen<'p> {
                     "strpushstr",
                 );
                 let new_cap = self.builder.load(i64t, out_cap, "newcap");
-                let new_len = self.builder.add(len, src_len, "newlen");
-                let built = self.build_aggregate(
-                    state,
-                    &MirTy::String,
-                    &[new_ptr, new_len, new_cap],
-                    span,
-                )?;
+                let built =
+                    self.build_aggregate(state, &MirTy::String, &[new_ptr, needed, new_cap], span)?;
                 self.builder.store(built, str_addr);
-                built
+                self.builder.br(join_block);
+                self.set_builder(state, fast_block);
+                let dst = self
+                    .builder
+                    .gep(self.ctx.int8(), ptr, &[len], "pushstr.dst");
+                let (memcpy_fn, memcpy_ty) = self.runtime.memcpy;
+                self.builder.call(
+                    memcpy_ty,
+                    memcpy_fn,
+                    &[dst, src_ptr, src_len],
+                    "pushstr.copy",
+                );
+                let built =
+                    self.build_aggregate(state, &MirTy::String, &[ptr, needed, cap], span)?;
+                self.builder.store(built, str_addr);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                let str_llvm = self.ty(&MirTy::String);
+                self.builder.load(str_llvm, str_addr, "pushedstr")
             }
             Rvalue::StrChars { string } => {
                 let (_addr, ptr, len, _cap) = self.str_parts(state, string, span)?;
@@ -3687,6 +4176,70 @@ impl<'p> Codegen<'p> {
         let lhs = self.gen_use(state, lhs_local, span)?;
         let rhs = self.gen_use(state, rhs_local, span)?;
         let lhs_ty = state.func.local_ty(lhs_local);
+        // String equality: aggregates cannot icmp. Compare lengths,
+        // then bytes via the runtime helper (guarded so a shorter
+        // operand is never over-read).
+        if matches!(lhs_ty.deref_ref(), MirTy::String | MirTy::Str)
+            && matches!(op, BinOp::Eq | BinOp::Ne)
+        {
+            // `&str` operands arrive as a pointer to the fat struct;
+            // load through it before extracting ptr/len.
+            let rhs_ty = state.func.local_ty(rhs_local);
+            let load_str = |this: &mut Self, value: Value, ty: &MirTy| {
+                if matches!(ty, MirTy::Ref { .. }) {
+                    let inner = ty.deref_ref().clone();
+                    let agg_ty = this.ty(&inner);
+                    this.builder.load(agg_ty, value, "strref")
+                } else {
+                    value
+                }
+            };
+            let lhs = load_str(self, lhs, &lhs_ty);
+            let rhs = load_str(self, rhs, &rhs_ty);
+            let l_ptr = self.builder.extract_value(lhs, 0, "strlptr");
+            let l_len = self.builder.extract_value(lhs, 1, "strllen");
+            let r_ptr = self.builder.extract_value(rhs, 0, "strrptr");
+            let r_len = self.builder.extract_value(rhs, 1, "strrlen");
+            let len_eq = self.builder.icmp(ICMP_EQ, l_len, r_len, "strlen.eq");
+            let result_slot = self.builder.alloca(self.ctx.int1(), "streq");
+            let call_block = self.ctx.append_block(state.llvm_fn, "streq.bytes");
+            let false_block = self.ctx.append_block(state.llvm_fn, "streq.len");
+            let join_block = self.ctx.append_block(state.llvm_fn, "streq.join");
+            self.builder.cond_br(len_eq, call_block, false_block);
+            self.set_builder(state, call_block);
+            let (callee, ty) = self.runtime.bytes_eq;
+            let bytes = self
+                .builder
+                .call(ty, callee, &[l_ptr, r_ptr, l_len], "streq.call");
+            let is_eq = self.builder.icmp(
+                ICMP_NE,
+                bytes,
+                self.ctx.const_int(self.ctx.int32(), 0, false),
+                "streq.ne0",
+            );
+            let value = if op == BinOp::Eq {
+                is_eq
+            } else {
+                self.builder.icmp(
+                    ICMP_EQ,
+                    is_eq,
+                    self.ctx.const_int(self.ctx.int1(), 0, false),
+                    "streq.not",
+                )
+            };
+            self.builder.store(value, result_slot);
+            self.builder.br(join_block);
+            self.set_builder(state, false_block);
+            let ne_const = self
+                .ctx
+                .const_int(self.ctx.int1(), u128::from(op == BinOp::Ne), false);
+            self.builder.store(ne_const, result_slot);
+            self.builder.br(join_block);
+            self.set_builder(state, join_block);
+            return Ok(self
+                .builder
+                .load(self.ctx.int1(), result_slot, "streq.result"));
+        }
         if lhs_ty.is_float() {
             return Ok(match op {
                 BinOp::Add => self.builder.fadd(lhs, rhs, "fadd"),

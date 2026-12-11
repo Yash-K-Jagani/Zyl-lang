@@ -1,6 +1,7 @@
 //! Textual MIR: a debug format (not user syntax) with a parser, so tests
 //! can assert `parse(print(p))` has the same block graph as `p`.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use zyl_common::Span;
@@ -16,6 +17,22 @@ use crate::ty::MirTy;
 
 impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_program(f, None)
+    }
+}
+
+impl Program {
+    /// Like `Display`, but prints only the functions reachable from
+    /// `roots` (plus every vtable slot target, which the printed
+    /// vtables reference). Function indices keep their original
+    /// numbers, so calls in kept bodies still resolve when the text
+    /// is parsed back. Used by `--emit=mir` so a program that uses one
+    /// std module does not dump the whole seeded standard library.
+    fn write_program(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        keep: Option<&HashSet<usize>>,
+    ) -> fmt::Result {
         for adt in &self.adts {
             write!(f, "adt {} {} ", adt.id.0, adt.name)?;
             if adt.prelude {
@@ -72,6 +89,9 @@ impl fmt::Display for Program {
             }
         }
         for (index, func) in self.functions.iter().enumerate() {
+            if keep.is_some_and(|keep| !keep.contains(&index)) {
+                continue;
+            }
             write!(f, "fn {index} {}(", func.symbol)?;
             for (param_index, param) in func.params.iter().enumerate() {
                 if param_index > 0 {
@@ -131,6 +151,63 @@ impl fmt::Display for Program {
 impl Program {
     pub fn to_text(&self) -> String {
         format!("{self}")
+    }
+
+    /// Text of this program restricted to the functions reachable
+    /// from `roots` (see [`Program::write_program`]). Roots that are
+    /// out of range are ignored; with no valid root this is the full
+    /// text, so library-shaped programs (no entry) keep every body.
+    pub fn to_text_reachable_from(&self, roots: &[usize]) -> String {
+        let mut keep: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<usize> = roots
+            .iter()
+            .copied()
+            .filter(|index| *index < self.functions.len())
+            .collect();
+        if stack.is_empty() {
+            return self.to_text();
+        }
+        // Vtable slots are printed for every vtable, so their targets
+        // must survive pruning too.
+        for vtable in &self.vtables {
+            stack.extend(vtable.slots.iter().copied());
+        }
+        while let Some(index) = stack.pop() {
+            if !keep.insert(index) {
+                continue;
+            }
+            let Some(func) = self.functions.get(index) else {
+                continue;
+            };
+            for block in &func.blocks {
+                for stmt in &block.stmts {
+                    let Stmt::Assign { value, .. } = stmt else {
+                        continue;
+                    };
+                    match value {
+                        Rvalue::Call {
+                            callee: Callee::Fn(target),
+                            ..
+                        } => stack.push(*target),
+                        Rvalue::MakeClosure { func: target, .. } => stack.push(*target),
+                        Rvalue::VecSort {
+                            cmp_fn: Some(target),
+                            ..
+                        } => stack.push(*target),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // `format!` drives `Display`, which always prints everything;
+        // go through a small adapter so the filter applies.
+        struct Filtered<'a>(&'a Program, HashSet<usize>);
+        impl fmt::Display for Filtered<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.write_program(f, Some(&self.1))
+            }
+        }
+        format!("{}", Filtered(self, keep))
     }
 
     pub fn parse(text: &str) -> Result<Program, String> {

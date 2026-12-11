@@ -1,0 +1,84 @@
+// std::set — an insertion-ordered set over Vec, written in Zyl.
+// Iteration (via `items`) follows first-insertion order.
+
+/// An insertion-ordered set of unique values.
+pub struct Set<T> {
+    items: Vec<T>,
+}
+
+impl<T> Set<T> {
+    /// An empty set.
+    pub fn new() -> Set<T> {
+        Set { items: Vec::new() }
+    }
+
+    /// The number of elements in the set.
+    pub fn len(&self) -> int {
+        self.items.len()
+    }
+
+    /// Whether the set has no elements.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Remove all elements.
+    pub fn clear(&mut self) -> () {
+        self.items.clear();
+    }
+
+    /// The elements in first-insertion order.
+    pub fn items(&self) -> &Vec<T> {
+        &self.items
+    }
+}
+
+impl<T: Eq> Set<T> {
+    /// Whether `value` is in the set.
+    pub fn contains(&self, value: &T) -> bool {
+        let mut i = 0;
+        while i < self.items.len() {
+            if self.items[i] == *value {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Insert `value`; returns false (and changes nothing) when the
+    /// value is already present.
+    pub fn insert(&mut self, value: T) -> bool {
+        if self.contains(&value) {
+            return false;
+        }
+        self.items.push(value);
+        true
+    }
+
+    /// Remove `value` if present; returns whether anything was removed.
+    /// Remaining elements keep their relative order.
+    pub fn remove(&mut self, value: &T) -> bool {
+        let mut kept: Vec<T> = Vec::new();
+        let mut removed = false;
+        loop {
+            match self.items.pop() {
+                Option::Some(item) => {
+                    if item == *value {
+                        removed = true;
+                    } else {
+                        kept.push(item);
+                    }
+                }
+                Option::None => break,
+            }
+        }
+        loop {
+            match kept.pop() {
+                Option::Some(item) => self.items.push(item),
+                Option::None => break,
+            }
+        }
+        removed
+    }
+}

@@ -818,6 +818,7 @@ impl<'g> Checker<'g> {
         let t = self.interner.intern(Ty::Param(0));
         let u = self.interner.intern(Ty::Param(1));
         let vec_t = self.interner.intern(Ty::Adt(vec_id, vec![t]));
+        let vec_vec_t = self.interner.intern(Ty::Adt(vec_id, vec![vec_t]));
         let ref_vec = self.interner.intern(Ty::Ref {
             mutable: false,
             inner: vec_t,
@@ -909,6 +910,24 @@ impl<'g> Checker<'g> {
                     mutable: false,
                     inner: slice_t,
                 }),
+                true,
+            ),
+            (
+                "windows",
+                vec![
+                    param("self", ref_vec, ParamKind::SelfRef),
+                    param("size", int_ty, ParamKind::Normal),
+                ],
+                vec_vec_t,
+                true,
+            ),
+            (
+                "chunks",
+                vec![
+                    param("self", ref_vec, ParamKind::SelfRef),
+                    param("size", int_ty, ParamKind::Normal),
+                ],
+                vec_vec_t,
                 true,
             ),
             (
@@ -1041,85 +1060,37 @@ impl<'g> Checker<'g> {
         let sync = ["std", "sync"];
         let thread = ["std", "thread"];
         let rc_path = ["std", "rc"];
-        let (
-            Some(mutex_id),
-            Some(guard_id),
-            Some(rwlock_id),
-            Some(rw_read_id),
-            Some(rw_write_id),
-            Some(ordering_id),
-            Some(atomic_int_id),
-            Some(atomic_bool_id),
-            Some(sender_id),
-            Some(receiver_id),
-            Some(handle_id),
-            Some(nursery_id),
-            Some(rc_id),
-        ) = (
-            find_adt(self, &sync, "Mutex"),
-            find_adt(self, &sync, "MutexGuard"),
-            find_adt(self, &sync, "RwLock"),
-            find_adt(self, &sync, "RwReadGuard"),
-            find_adt(self, &sync, "RwWriteGuard"),
-            find_adt(self, &sync, "Ordering"),
-            find_adt(self, &sync, "AtomicInt"),
-            find_adt(self, &sync, "AtomicBool"),
-            find_adt(self, &sync, "Sender"),
-            find_adt(self, &sync, "Receiver"),
-            find_adt(self, &thread, "JoinHandle"),
-            find_adt(self, &thread, "Nursery"),
-            find_adt(self, &rc_path, "Rc"),
-        )
-        else {
-            return;
-        };
-        let thread_module = self
-            .graph
-            .find_by_path(&["std".to_string(), "thread".to_string()])
-            .expect("std::thread module");
+        // Each module registers independently: a crate using only
+        // `std::thread` (no sync/rc) still gets nursery intrinsics.
+        let mutex_id = find_adt(self, &sync, "Mutex");
+        let guard_id = find_adt(self, &sync, "MutexGuard");
+        let rwlock_id = find_adt(self, &sync, "RwLock");
+        let rw_read_id = find_adt(self, &sync, "RwReadGuard");
+        let rw_write_id = find_adt(self, &sync, "RwWriteGuard");
+        let ordering_id = find_adt(self, &sync, "Ordering");
+        let atomic_int_id = find_adt(self, &sync, "AtomicInt");
+        let atomic_bool_id = find_adt(self, &sync, "AtomicBool");
+        let sender_id = find_adt(self, &sync, "Sender");
+        let receiver_id = find_adt(self, &sync, "Receiver");
+        let handle_id = find_adt(self, &thread, "JoinHandle");
+        let nursery_id = find_adt(self, &thread, "Nursery");
+        let rc_id = find_adt(self, &rc_path, "Rc");
         let dummy = Span::empty(FileId(0), 0);
         let t = self.interner.intern(Ty::Param(0));
         let int_ty = self.interner.intern(Ty::Int);
         let bool_ty = self.interner.intern(Ty::Bool);
         let unit = self.unit_ty();
-        let ordering_ty = self.interner.intern(Ty::Adt(ordering_id, Vec::new()));
         let option_id = self.prelude.get("Option").copied();
         let result_id = self.prelude.get("Result").copied();
         let vec_id = self.prelude.get("Vec").copied();
         let adt_ty = |interner: &mut Interner, id: AdtId, args: Vec<TyId>| {
             interner.intern(Ty::Adt(id, args))
         };
-        let mutex_ty = adt_ty(&mut self.interner, mutex_id, vec![t]);
-        let guard_ty = adt_ty(&mut self.interner, guard_id, vec![t]);
-        let rwlock_ty = adt_ty(&mut self.interner, rwlock_id, vec![t]);
-        let rw_read_ty = adt_ty(&mut self.interner, rw_read_id, vec![t]);
-        let rw_write_ty = adt_ty(&mut self.interner, rw_write_id, vec![t]);
-        let sender_ty = adt_ty(&mut self.interner, sender_id, vec![t]);
-        let receiver_ty = adt_ty(&mut self.interner, receiver_id, vec![t]);
-        let handle_ty = adt_ty(&mut self.interner, handle_id, vec![t]);
-        let nursery_ty = adt_ty(&mut self.interner, nursery_id, vec![t]);
-        let rc_ty = adt_ty(&mut self.interner, rc_id, vec![t]);
-        let atomic_int_ty = adt_ty(&mut self.interner, atomic_int_id, Vec::new());
-        let atomic_bool_ty = adt_ty(&mut self.interner, atomic_bool_id, Vec::new());
         let ref_of = |interner: &mut Interner, inner: TyId, mutable: bool| {
             interner.intern(Ty::Ref { mutable, inner })
         };
         let ref_t = ref_of(&mut self.interner, t, false);
         let ref_mut_t = ref_of(&mut self.interner, t, true);
-        let ref_mutex = ref_of(&mut self.interner, mutex_ty, false);
-        let ref_guard = ref_of(&mut self.interner, guard_ty, false);
-        let ref_mut_guard = ref_of(&mut self.interner, guard_ty, true);
-        let ref_rwlock = ref_of(&mut self.interner, rwlock_ty, false);
-        let ref_atomic_int = ref_of(&mut self.interner, atomic_int_ty, false);
-        let ref_mut_atomic_int = ref_of(&mut self.interner, atomic_int_ty, true);
-        let ref_atomic_bool = ref_of(&mut self.interner, atomic_bool_ty, false);
-        let ref_mut_atomic_bool = ref_of(&mut self.interner, atomic_bool_ty, true);
-        let ref_sender = ref_of(&mut self.interner, sender_ty, false);
-        let ref_receiver = ref_of(&mut self.interner, receiver_ty, false);
-        let ref_nursery = ref_of(&mut self.interner, nursery_ty, false);
-        let ref_mut_nursery = ref_of(&mut self.interner, nursery_ty, true);
-        let ref_rc = ref_of(&mut self.interner, rc_ty, false);
-        let ref_mut_rc = ref_of(&mut self.interner, rc_ty, true);
         let method = |checker: &mut Checker,
                       adt: AdtId,
                       name: &str,
@@ -1167,118 +1138,90 @@ impl<'g> Checker<'g> {
             ownership: None,
         };
         let unowned = vec!["T".to_string()];
-        method(
-            self,
+        if let (
+            Some(mutex_id),
+            Some(guard_id),
+            Some(rwlock_id),
+            Some(rw_read_id),
+            Some(rw_write_id),
+            Some(ordering_id),
+            Some(atomic_int_id),
+            Some(atomic_bool_id),
+            Some(sender_id),
+            Some(receiver_id),
+        ) = (
             mutex_id,
-            "new",
-            vec![param("value", t, ParamKind::Normal)],
-            mutex_ty,
-            false,
-            unowned.clone(),
-        );
-        method(
-            self,
-            mutex_id,
-            "lock",
-            vec![param("self", ref_mutex, ParamKind::SelfRef)],
-            guard_ty,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
             guard_id,
-            "get",
-            vec![param("self", ref_guard, ParamKind::SelfRef)],
-            ref_t,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
-            guard_id,
-            "get_mut",
-            vec![param("self", ref_mut_guard, ParamKind::SelfMutRef)],
-            ref_mut_t,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
-            guard_id,
-            "unlock",
-            vec![param("self", guard_ty, ParamKind::SelfValue)],
-            unit,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
-            guard_id,
-            "release",
-            vec![param("self", ref_mut_guard, ParamKind::SelfMutRef)],
-            unit,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
             rwlock_id,
-            "new",
-            vec![param("value", t, ParamKind::Normal)],
-            rwlock_ty,
-            false,
-            unowned.clone(),
-        );
-        method(
-            self,
-            rwlock_id,
-            "read",
-            vec![param("self", ref_rwlock, ParamKind::SelfRef)],
-            rw_read_ty,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
-            rwlock_id,
-            "write",
-            vec![param("self", ref_rwlock, ParamKind::SelfRef)],
-            rw_write_ty,
-            true,
-            unowned.clone(),
-        );
-        for (guard_id, guard, is_write) in [
-            (rw_read_id, rw_read_ty, false),
-            (rw_write_id, rw_write_ty, true),
-        ] {
-            let ref_guard_loop = ref_of(&mut self.interner, guard, false);
-            let ref_mut_guard_loop = ref_of(&mut self.interner, guard, true);
+            rw_read_id,
+            rw_write_id,
+            ordering_id,
+            atomic_int_id,
+            atomic_bool_id,
+            sender_id,
+            receiver_id,
+        ) {
+            let ordering_ty = self.interner.intern(Ty::Adt(ordering_id, Vec::new()));
+            let mutex_ty = adt_ty(&mut self.interner, mutex_id, vec![t]);
+            let guard_ty = adt_ty(&mut self.interner, guard_id, vec![t]);
+            let rwlock_ty = adt_ty(&mut self.interner, rwlock_id, vec![t]);
+            let rw_read_ty = adt_ty(&mut self.interner, rw_read_id, vec![t]);
+            let rw_write_ty = adt_ty(&mut self.interner, rw_write_id, vec![t]);
+            let sender_ty = adt_ty(&mut self.interner, sender_id, vec![t]);
+            let receiver_ty = adt_ty(&mut self.interner, receiver_id, vec![t]);
+            let atomic_int_ty = adt_ty(&mut self.interner, atomic_int_id, Vec::new());
+            let atomic_bool_ty = adt_ty(&mut self.interner, atomic_bool_id, Vec::new());
+            let ref_mutex = ref_of(&mut self.interner, mutex_ty, false);
+            let ref_guard = ref_of(&mut self.interner, guard_ty, false);
+            let ref_mut_guard = ref_of(&mut self.interner, guard_ty, true);
+            let ref_rwlock = ref_of(&mut self.interner, rwlock_ty, false);
+            let ref_atomic_int = ref_of(&mut self.interner, atomic_int_ty, false);
+            let ref_mut_atomic_int = ref_of(&mut self.interner, atomic_int_ty, true);
+            let ref_atomic_bool = ref_of(&mut self.interner, atomic_bool_ty, false);
+            let ref_mut_atomic_bool = ref_of(&mut self.interner, atomic_bool_ty, true);
+            let ref_sender = ref_of(&mut self.interner, sender_ty, false);
+            let ref_receiver = ref_of(&mut self.interner, receiver_ty, false);
+            method(
+                self,
+                mutex_id,
+                "new",
+                vec![param("value", t, ParamKind::Normal)],
+                mutex_ty,
+                false,
+                unowned.clone(),
+            );
+            method(
+                self,
+                mutex_id,
+                "lock",
+                vec![param("self", ref_mutex, ParamKind::SelfRef)],
+                guard_ty,
+                true,
+                unowned.clone(),
+            );
             method(
                 self,
                 guard_id,
                 "get",
-                vec![param("self", ref_guard_loop, ParamKind::SelfRef)],
+                vec![param("self", ref_guard, ParamKind::SelfRef)],
                 ref_t,
                 true,
                 unowned.clone(),
             );
-            if is_write {
-                method(
-                    self,
-                    guard_id,
-                    "get_mut",
-                    vec![param("self", ref_mut_guard_loop, ParamKind::SelfMutRef)],
-                    ref_mut_t,
-                    true,
-                    unowned.clone(),
-                );
-            }
+            method(
+                self,
+                guard_id,
+                "get_mut",
+                vec![param("self", ref_mut_guard, ParamKind::SelfMutRef)],
+                ref_mut_t,
+                true,
+                unowned.clone(),
+            );
             method(
                 self,
                 guard_id,
                 "unlock",
-                vec![param("self", guard, ParamKind::SelfValue)],
+                vec![param("self", guard_ty, ParamKind::SelfValue)],
                 unit,
                 true,
                 unowned.clone(),
@@ -1287,340 +1230,428 @@ impl<'g> Checker<'g> {
                 self,
                 guard_id,
                 "release",
-                vec![param("self", ref_mut_guard_loop, ParamKind::SelfMutRef)],
+                vec![param("self", ref_mut_guard, ParamKind::SelfMutRef)],
+                unit,
+                true,
+                unowned.clone(),
+            );
+            method(
+                self,
+                rwlock_id,
+                "new",
+                vec![param("value", t, ParamKind::Normal)],
+                rwlock_ty,
+                false,
+                unowned.clone(),
+            );
+            method(
+                self,
+                rwlock_id,
+                "read",
+                vec![param("self", ref_rwlock, ParamKind::SelfRef)],
+                rw_read_ty,
+                true,
+                unowned.clone(),
+            );
+            method(
+                self,
+                rwlock_id,
+                "write",
+                vec![param("self", ref_rwlock, ParamKind::SelfRef)],
+                rw_write_ty,
+                true,
+                unowned.clone(),
+            );
+            for (guard_id, guard, is_write) in [
+                (rw_read_id, rw_read_ty, false),
+                (rw_write_id, rw_write_ty, true),
+            ] {
+                let ref_guard_loop = ref_of(&mut self.interner, guard, false);
+                let ref_mut_guard_loop = ref_of(&mut self.interner, guard, true);
+                method(
+                    self,
+                    guard_id,
+                    "get",
+                    vec![param("self", ref_guard_loop, ParamKind::SelfRef)],
+                    ref_t,
+                    true,
+                    unowned.clone(),
+                );
+                if is_write {
+                    method(
+                        self,
+                        guard_id,
+                        "get_mut",
+                        vec![param("self", ref_mut_guard_loop, ParamKind::SelfMutRef)],
+                        ref_mut_t,
+                        true,
+                        unowned.clone(),
+                    );
+                }
+                method(
+                    self,
+                    guard_id,
+                    "unlock",
+                    vec![param("self", guard, ParamKind::SelfValue)],
+                    unit,
+                    true,
+                    unowned.clone(),
+                );
+                method(
+                    self,
+                    guard_id,
+                    "release",
+                    vec![param("self", ref_mut_guard_loop, ParamKind::SelfMutRef)],
+                    unit,
+                    true,
+                    unowned.clone(),
+                );
+            }
+            // Atomics (no type parameters on the ADTs).
+            let none: Vec<String> = Vec::new();
+            method(
+                self,
+                atomic_int_id,
+                "new",
+                vec![param("value", int_ty, ParamKind::Normal)],
+                atomic_int_ty,
+                false,
+                none.clone(),
+            );
+            method(
+                self,
+                atomic_int_id,
+                "load",
+                vec![
+                    param("self", ref_atomic_int, ParamKind::SelfRef),
+                    param("ordering", ordering_ty, ParamKind::Normal),
+                ],
+                int_ty,
+                true,
+                none.clone(),
+            );
+            method(
+                self,
+                atomic_int_id,
+                "store",
+                vec![
+                    param("self", ref_mut_atomic_int, ParamKind::SelfMutRef),
+                    param("value", int_ty, ParamKind::Normal),
+                    param("ordering", ordering_ty, ParamKind::Normal),
+                ],
+                unit,
+                true,
+                none.clone(),
+            );
+            method(
+                self,
+                atomic_int_id,
+                "fetch_add",
+                vec![
+                    param("self", ref_mut_atomic_int, ParamKind::SelfMutRef),
+                    param("value", int_ty, ParamKind::Normal),
+                    param("ordering", ordering_ty, ParamKind::Normal),
+                ],
+                int_ty,
+                true,
+                none.clone(),
+            );
+            let int_bool_pair = self.interner.intern(Ty::Tuple(vec![int_ty, bool_ty]));
+            method(
+                self,
+                atomic_int_id,
+                "compare_exchange",
+                vec![
+                    param("self", ref_mut_atomic_int, ParamKind::SelfMutRef),
+                    param("expected", int_ty, ParamKind::Normal),
+                    param("new", int_ty, ParamKind::Normal),
+                    param("ordering", ordering_ty, ParamKind::Normal),
+                ],
+                int_bool_pair,
+                true,
+                none.clone(),
+            );
+            method(
+                self,
+                atomic_bool_id,
+                "new",
+                vec![param("value", bool_ty, ParamKind::Normal)],
+                atomic_bool_ty,
+                false,
+                none.clone(),
+            );
+            method(
+                self,
+                atomic_bool_id,
+                "load",
+                vec![
+                    param("self", ref_atomic_bool, ParamKind::SelfRef),
+                    param("ordering", ordering_ty, ParamKind::Normal),
+                ],
+                bool_ty,
+                true,
+                none.clone(),
+            );
+            method(
+                self,
+                atomic_bool_id,
+                "store",
+                vec![
+                    param("self", ref_mut_atomic_bool, ParamKind::SelfMutRef),
+                    param("value", bool_ty, ParamKind::Normal),
+                    param("ordering", ordering_ty, ParamKind::Normal),
+                ],
+                unit,
+                true,
+                none.clone(),
+            );
+            let bool_bool_pair = self.interner.intern(Ty::Tuple(vec![bool_ty, bool_ty]));
+            method(
+                self,
+                atomic_bool_id,
+                "compare_exchange",
+                vec![
+                    param("self", ref_mut_atomic_bool, ParamKind::SelfMutRef),
+                    param("expected", bool_ty, ParamKind::Normal),
+                    param("new", bool_ty, ParamKind::Normal),
+                    param("ordering", ordering_ty, ParamKind::Normal),
+                ],
+                bool_bool_pair,
+                true,
+                none.clone(),
+            );
+            // Channels.
+            let send_ret = match result_id {
+                Some(result) => adt_ty(&mut self.interner, result, vec![unit, t]),
+                None => t,
+            };
+            let recv_ret = match option_id {
+                Some(option) => adt_ty(&mut self.interner, option, vec![t]),
+                None => t,
+            };
+            let channel_pair = {
+                let pair = vec![sender_ty, receiver_ty];
+                self.interner.intern(Ty::Tuple(pair))
+            };
+            method(
+                self,
+                sender_id,
+                "send",
+                vec![
+                    param("self", ref_sender, ParamKind::SelfRef),
+                    param("value", t, ParamKind::Normal),
+                ],
+                send_ret,
+                true,
+                unowned.clone(),
+            );
+            method(
+                self,
+                sender_id,
+                "close",
+                vec![param("self", ref_sender, ParamKind::SelfRef)],
+                unit,
+                true,
+                unowned.clone(),
+            );
+            method(
+                self,
+                sender_id,
+                "channel",
+                vec![param("capacity", int_ty, ParamKind::Normal)],
+                channel_pair,
+                false,
+                unowned.clone(),
+            );
+            method(
+                self,
+                receiver_id,
+                "recv",
+                vec![param("self", ref_receiver, ParamKind::SelfRef)],
+                recv_ret,
+                true,
+                unowned.clone(),
+            );
+            method(
+                self,
+                receiver_id,
+                "close",
+                vec![param("self", ref_receiver, ParamKind::SelfRef)],
+                unit,
+                true,
+                unowned.clone(),
+            );
+            // The free `channel` fn in sync.zyl delegates to the
+            // intrinsic above; mark it intrinsic so calls lower directly.
+            if let Some(sync_module) = self
+                .graph
+                .find_by_path(&["std".to_string(), "sync".to_string()])
+            {
+                for func in &mut self.fns {
+                    if func.module == sync_module && func.name == "channel" && !func.is_method {
+                        func.intrinsic = true;
+                    }
+                }
+            }
+        }
+        // Threads.
+        if let (Some(handle_id), Some(nursery_id)) = (handle_id, nursery_id) {
+            let thread_module = self
+                .graph
+                .find_by_path(&["std".to_string(), "thread".to_string()])
+                .expect("std::thread module");
+            let handle_ty = adt_ty(&mut self.interner, handle_id, vec![t]);
+            let nursery_ty = adt_ty(&mut self.interner, nursery_id, vec![t]);
+            let ref_nursery = ref_of(&mut self.interner, nursery_ty, false);
+            let ref_mut_nursery = ref_of(&mut self.interner, nursery_ty, true);
+            let fn_ret_t = self.interner.intern(Ty::Fn(Vec::new(), t));
+            method(
+                self,
+                handle_id,
+                "join",
+                vec![param("self", handle_ty, ParamKind::SelfValue)],
+                t,
+                true,
+                vec!["R".to_string()],
+            );
+            method(
+                self,
+                nursery_id,
+                "new",
+                Vec::new(),
+                nursery_ty,
+                false,
+                vec!["R".to_string()],
+            );
+            method(
+                self,
+                nursery_id,
+                "spawn",
+                vec![
+                    param("self", ref_mut_nursery, ParamKind::SelfMutRef),
+                    param("f", fn_ret_t, ParamKind::Normal),
+                ],
+                unit,
+                true,
+                vec!["R".to_string()],
+            );
+            let vec_ret = match vec_id {
+                Some(vec) => adt_ty(&mut self.interner, vec, vec![t]),
+                None => t,
+            };
+            method(
+                self,
+                nursery_id,
+                "join_all",
+                vec![param("self", ref_mut_nursery, ParamKind::SelfMutRef)],
+                vec_ret,
+                true,
+                vec!["R".to_string()],
+            );
+            method(
+                self,
+                nursery_id,
+                "cancel",
+                vec![param("self", ref_mut_nursery, ParamKind::SelfMutRef)],
+                unit,
+                true,
+                vec!["R".to_string()],
+            );
+            method(
+                self,
+                nursery_id,
+                "is_cancelled",
+                vec![param("self", ref_nursery, ParamKind::SelfRef)],
+                bool_ty,
+                true,
+                vec!["R".to_string()],
+            );
+            // Free `std::thread::spawn(f) -> JoinHandle<R>` (synthetic).
+            let spawn_id = self.fns.len();
+            self.fns.push(FnDef {
+                name: "spawn".to_string(),
+                module: thread_module,
+                node: NodeId(0),
+                sig: FnSig {
+                    params: vec![param("f", fn_ret_t, ParamKind::Normal)],
+                    ret: handle_ty,
+                },
+                name_span: dummy,
+                is_method: false,
+                is_unsafe: false,
+                is_extern: false,
+                has_requires: false,
+                self_adt: None,
+                has_arrow: true,
+                sig_resolved: true,
+                generic_params: vec!["R".to_string()],
+                owner_generic_params: Vec::new(),
+                impl_self_ty: None,
+                trait_id: None,
+                bounds: Vec::new(),
+                level: 0,
+                pure: false,
+                intrinsic: true,
+            });
+            self.register_item(
+                thread_module,
+                "spawn".to_string(),
+                ItemDef::Fn(spawn_id),
+                dummy,
+                true,
+            );
+        }
+        // Rc<T> (single-threaded; !Send enforced in MIR lowering).
+        if let Some(rc_id) = rc_id {
+            let rc_ty = adt_ty(&mut self.interner, rc_id, vec![t]);
+            let ref_rc = ref_of(&mut self.interner, rc_ty, false);
+            let ref_mut_rc = ref_of(&mut self.interner, rc_ty, true);
+            method(
+                self,
+                rc_id,
+                "new",
+                vec![param("value", t, ParamKind::Normal)],
+                rc_ty,
+                false,
+                unowned.clone(),
+            );
+            method(
+                self,
+                rc_id,
+                "clone",
+                vec![param("self", ref_rc, ParamKind::SelfRef)],
+                rc_ty,
+                true,
+                unowned.clone(),
+            );
+            method(
+                self,
+                rc_id,
+                "get",
+                vec![param("self", ref_rc, ParamKind::SelfRef)],
+                ref_t,
+                true,
+                unowned.clone(),
+            );
+            method(
+                self,
+                rc_id,
+                "release",
+                vec![param("self", rc_ty, ParamKind::SelfValue)],
+                unit,
+                true,
+                unowned.clone(),
+            );
+            method(
+                self,
+                rc_id,
+                "release_ref",
+                vec![param("self", ref_mut_rc, ParamKind::SelfMutRef)],
                 unit,
                 true,
                 unowned.clone(),
             );
         }
-        // Atomics (no type parameters on the ADTs).
-        let none: Vec<String> = Vec::new();
-        method(
-            self,
-            atomic_int_id,
-            "new",
-            vec![param("value", int_ty, ParamKind::Normal)],
-            atomic_int_ty,
-            false,
-            none.clone(),
-        );
-        method(
-            self,
-            atomic_int_id,
-            "load",
-            vec![
-                param("self", ref_atomic_int, ParamKind::SelfRef),
-                param("ordering", ordering_ty, ParamKind::Normal),
-            ],
-            int_ty,
-            true,
-            none.clone(),
-        );
-        method(
-            self,
-            atomic_int_id,
-            "store",
-            vec![
-                param("self", ref_mut_atomic_int, ParamKind::SelfMutRef),
-                param("value", int_ty, ParamKind::Normal),
-                param("ordering", ordering_ty, ParamKind::Normal),
-            ],
-            unit,
-            true,
-            none.clone(),
-        );
-        method(
-            self,
-            atomic_int_id,
-            "fetch_add",
-            vec![
-                param("self", ref_mut_atomic_int, ParamKind::SelfMutRef),
-                param("value", int_ty, ParamKind::Normal),
-                param("ordering", ordering_ty, ParamKind::Normal),
-            ],
-            int_ty,
-            true,
-            none.clone(),
-        );
-        let int_bool_pair = self.interner.intern(Ty::Tuple(vec![int_ty, bool_ty]));
-        method(
-            self,
-            atomic_int_id,
-            "compare_exchange",
-            vec![
-                param("self", ref_mut_atomic_int, ParamKind::SelfMutRef),
-                param("expected", int_ty, ParamKind::Normal),
-                param("new", int_ty, ParamKind::Normal),
-                param("ordering", ordering_ty, ParamKind::Normal),
-            ],
-            int_bool_pair,
-            true,
-            none.clone(),
-        );
-        method(
-            self,
-            atomic_bool_id,
-            "new",
-            vec![param("value", bool_ty, ParamKind::Normal)],
-            atomic_bool_ty,
-            false,
-            none.clone(),
-        );
-        method(
-            self,
-            atomic_bool_id,
-            "load",
-            vec![
-                param("self", ref_atomic_bool, ParamKind::SelfRef),
-                param("ordering", ordering_ty, ParamKind::Normal),
-            ],
-            bool_ty,
-            true,
-            none.clone(),
-        );
-        method(
-            self,
-            atomic_bool_id,
-            "store",
-            vec![
-                param("self", ref_mut_atomic_bool, ParamKind::SelfMutRef),
-                param("value", bool_ty, ParamKind::Normal),
-                param("ordering", ordering_ty, ParamKind::Normal),
-            ],
-            unit,
-            true,
-            none.clone(),
-        );
-        let bool_bool_pair = self.interner.intern(Ty::Tuple(vec![bool_ty, bool_ty]));
-        method(
-            self,
-            atomic_bool_id,
-            "compare_exchange",
-            vec![
-                param("self", ref_mut_atomic_bool, ParamKind::SelfMutRef),
-                param("expected", bool_ty, ParamKind::Normal),
-                param("new", bool_ty, ParamKind::Normal),
-                param("ordering", ordering_ty, ParamKind::Normal),
-            ],
-            bool_bool_pair,
-            true,
-            none.clone(),
-        );
-        // Channels.
-        let send_ret = match result_id {
-            Some(result) => adt_ty(&mut self.interner, result, vec![unit, t]),
-            None => t,
-        };
-        let recv_ret = match option_id {
-            Some(option) => adt_ty(&mut self.interner, option, vec![t]),
-            None => t,
-        };
-        let channel_pair = {
-            let pair = vec![sender_ty, receiver_ty];
-            self.interner.intern(Ty::Tuple(pair))
-        };
-        method(
-            self,
-            sender_id,
-            "send",
-            vec![
-                param("self", ref_sender, ParamKind::SelfRef),
-                param("value", t, ParamKind::Normal),
-            ],
-            send_ret,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
-            sender_id,
-            "close",
-            vec![param("self", ref_sender, ParamKind::SelfRef)],
-            unit,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
-            sender_id,
-            "channel",
-            vec![param("capacity", int_ty, ParamKind::Normal)],
-            channel_pair,
-            false,
-            unowned.clone(),
-        );
-        method(
-            self,
-            receiver_id,
-            "recv",
-            vec![param("self", ref_receiver, ParamKind::SelfRef)],
-            recv_ret,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
-            receiver_id,
-            "close",
-            vec![param("self", ref_receiver, ParamKind::SelfRef)],
-            unit,
-            true,
-            unowned.clone(),
-        );
-        // The free `channel` fn in sync.zyl delegates to the
-        // intrinsic above; mark it intrinsic so calls lower directly.
-        let sync_module = self
-            .graph
-            .find_by_path(&["std".to_string(), "sync".to_string()])
-            .expect("std::sync module");
-        for func in &mut self.fns {
-            if func.module == sync_module && func.name == "channel" && !func.is_method {
-                func.intrinsic = true;
-            }
-        }
-        // Threads.
-        let fn_ret_t = self.interner.intern(Ty::Fn(Vec::new(), t));
-        method(
-            self,
-            handle_id,
-            "join",
-            vec![param("self", handle_ty, ParamKind::SelfValue)],
-            t,
-            true,
-            vec!["R".to_string()],
-        );
-        method(
-            self,
-            nursery_id,
-            "new",
-            Vec::new(),
-            nursery_ty,
-            false,
-            vec!["R".to_string()],
-        );
-        method(
-            self,
-            nursery_id,
-            "spawn",
-            vec![
-                param("self", ref_mut_nursery, ParamKind::SelfMutRef),
-                param("f", fn_ret_t, ParamKind::Normal),
-            ],
-            unit,
-            true,
-            vec!["R".to_string()],
-        );
-        let vec_ret = match vec_id {
-            Some(vec) => adt_ty(&mut self.interner, vec, vec![t]),
-            None => t,
-        };
-        method(
-            self,
-            nursery_id,
-            "join_all",
-            vec![param("self", ref_mut_nursery, ParamKind::SelfMutRef)],
-            vec_ret,
-            true,
-            vec!["R".to_string()],
-        );
-        method(
-            self,
-            nursery_id,
-            "cancel",
-            vec![param("self", ref_mut_nursery, ParamKind::SelfMutRef)],
-            unit,
-            true,
-            vec!["R".to_string()],
-        );
-        method(
-            self,
-            nursery_id,
-            "is_cancelled",
-            vec![param("self", ref_nursery, ParamKind::SelfRef)],
-            bool_ty,
-            true,
-            vec!["R".to_string()],
-        );
-        // Free `std::thread::spawn(f) -> JoinHandle<R>` (synthetic).
-        let spawn_id = self.fns.len();
-        self.fns.push(FnDef {
-            name: "spawn".to_string(),
-            module: thread_module,
-            node: NodeId(0),
-            sig: FnSig {
-                params: vec![param("f", fn_ret_t, ParamKind::Normal)],
-                ret: handle_ty,
-            },
-            name_span: dummy,
-            is_method: false,
-            is_unsafe: false,
-            is_extern: false,
-            has_requires: false,
-            self_adt: None,
-            has_arrow: true,
-            sig_resolved: true,
-            generic_params: vec!["R".to_string()],
-            owner_generic_params: Vec::new(),
-            impl_self_ty: None,
-            trait_id: None,
-            bounds: Vec::new(),
-            level: 0,
-            pure: false,
-            intrinsic: true,
-        });
-        self.register_item(
-            thread_module,
-            "spawn".to_string(),
-            ItemDef::Fn(spawn_id),
-            dummy,
-            true,
-        );
-        // Rc<T> (single-threaded; !Send enforced in MIR lowering).
-        method(
-            self,
-            rc_id,
-            "new",
-            vec![param("value", t, ParamKind::Normal)],
-            rc_ty,
-            false,
-            unowned.clone(),
-        );
-        method(
-            self,
-            rc_id,
-            "clone",
-            vec![param("self", ref_rc, ParamKind::SelfRef)],
-            rc_ty,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
-            rc_id,
-            "get",
-            vec![param("self", ref_rc, ParamKind::SelfRef)],
-            ref_t,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
-            rc_id,
-            "release",
-            vec![param("self", rc_ty, ParamKind::SelfValue)],
-            unit,
-            true,
-            unowned.clone(),
-        );
-        method(
-            self,
-            rc_id,
-            "release_ref",
-            vec![param("self", ref_mut_rc, ParamKind::SelfMutRef)],
-            unit,
-            true,
-            unowned.clone(),
-        );
     }
     /// synthetic (source-less, pre-resolved) method signatures.
     fn register_prelude_traits(&mut self) {
@@ -4089,7 +4120,27 @@ impl<'g> Checker<'g> {
             self.interner.get(arg).clone(),
         ) {
             (Ty::Param(index), _) => {
-                subs.entry(index).or_insert(arg);
+                match subs.get(&index).copied() {
+                    // Chain refinement: this parameter already aliases
+                    // another parameter variable (e.g. an owner
+                    // parameter unified with a receiver local's
+                    // inference variable). A concrete argument binds
+                    // that variable too, so later reads see `Vec<int>`
+                    // instead of the unresolved placeholder.
+                    Some(existing) => {
+                        if let Ty::Param(other) = self.interner.get(existing).clone()
+                            && !matches!(self.interner.get(arg), Ty::Param(_))
+                        {
+                            let slot = subs.entry(other).or_insert(arg);
+                            if matches!(self.interner.get(*slot), Ty::Param(p) if *p == other) {
+                                *slot = arg;
+                            }
+                        }
+                    }
+                    None => {
+                        subs.insert(index, arg);
+                    }
+                }
             }
             (Ty::Adt(fid, fargs), Ty::Adt(aid, aargs)) if fid == aid => {
                 for (f, a) in fargs.iter().zip(aargs.iter()) {

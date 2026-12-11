@@ -8,12 +8,6 @@
 // a guard at scope exit releases it (via the intrinsic `release`,
 // guarded by the `active` flag so an explicit unlock is safe).
 
-extern "C" {
-    fn zyl_mutex_destroy(handle: owned *mut u8) -> ();
-    fn zyl_rwlock_destroy(handle: owned *mut u8) -> ();
-    fn zyl_channel_release(handle: owned *mut u8) -> ();
-}
-
 /// A mutual-exclusion lock guarding a `T`.
 pub struct Mutex<T> {
     raw: *mut u8,
@@ -22,7 +16,7 @@ pub struct Mutex<T> {
 
 impl<T> Drop for Mutex<T> {
     fn drop(&mut self) -> () {
-        unsafe { zyl_mutex_destroy(self.raw); }
+        crate::std::mem::destroy_mutex(self.raw);
     }
 }
 
@@ -48,7 +42,7 @@ pub struct RwLock<T> {
 
 impl<T> Drop for RwLock<T> {
     fn drop(&mut self) -> () {
-        unsafe { zyl_rwlock_destroy(self.raw); }
+        crate::std::mem::destroy_rwlock(self.raw);
     }
 }
 
@@ -108,7 +102,7 @@ pub struct Sender<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) -> () {
-        unsafe { zyl_channel_release(self.raw); }
+        crate::std::mem::release_channel(self.raw);
     }
 }
 
@@ -120,7 +114,7 @@ pub struct Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) -> () {
-        unsafe { zyl_channel_release(self.raw); }
+        crate::std::mem::release_channel(self.raw);
     }
 }
 
