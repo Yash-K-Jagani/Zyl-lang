@@ -27,6 +27,34 @@ fn check_errors(source: &str) -> Vec<String> {
         .collect()
 }
 
+/// The four codes with no surface syntax are pinned by name: they stay
+/// documented as reserved and no new code can quietly join the set.
+/// Every other documented code is asserted by a test elsewhere.
+#[test]
+fn reserved_diagnostic_codes_are_exactly_four() {
+    const DOC: &str = include_str!("../../../docs/DIAGNOSTICS.md");
+    let mut documented = 0usize;
+    let mut reserved: Vec<&str> = Vec::new();
+    for line in DOC.lines() {
+        if !line.starts_with("| `E") {
+            continue;
+        }
+        documented += 1;
+        let code = line.split('`').nth(1).unwrap_or_default();
+        if line.contains("Reserved") || line.contains("currently unused") {
+            reserved.push(code);
+        }
+    }
+    assert!(documented >= 90, "documented codes: {documented}");
+    assert_eq!(reserved, ["E0000", "E4002", "E4008", "E5006"]);
+
+    // `let` requires an initialiser, so source cannot reach the
+    // defensive use-before-init rule (it is E0001, not E4002).
+    let errors = check_errors("fn f() -> int { let x: int; x }");
+    assert!(errors.iter().any(|code| code == "E0001"), "{errors:?}");
+    assert!(!errors.iter().any(|code| code == "E4002"), "{errors:?}");
+}
+
 #[test]
 fn r8_user_types_move_by_default() {
     let errors = check_errors(
