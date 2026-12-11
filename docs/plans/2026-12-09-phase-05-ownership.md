@@ -36,7 +36,7 @@ Phase 4: MIR, interpreter, native backend. `Drop` is a stub; values are never mo
 
 - [x] Model loans: shared and mutable, with the place they borrow. At most one mutable loan; shared and mutable exclude each other; many shared loans coexist.
 - [x] Non-lexical: a loan ends at its last use, not at the end of the block.
-- [ ] Two-phase borrows for `v.push(v.len())`-shaped calls (deferred: no such calls in the slice yet).
+- [x] Two-phase borrows for `v.push(v.len())`-shaped calls. (Arguments evaluate before the `&mut` receiver borrow is created and loans are use-based, so the shared borrow in the argument ends first; `two_phase_borrow_push_len_is_fine` pins it.)
 - [x] Reborrows: returning a reborrow of a parameter is allowed; returning a borrow of an owned local is `E4006`.
 - [x] Loops: loans are linearized over blocks, so a loan live across a back edge conflicts with in-loop mutation.
 - [ ] Closure captures are loans (deferred with closure execution, Phase 6+); a closure that captures `&mut` keeps the loan for its used region.

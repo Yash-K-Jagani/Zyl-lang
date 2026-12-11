@@ -405,6 +405,45 @@ fn the_remaining_trait_codes_have_cases() {
 }
 
 #[test]
+fn associated_type_projections_resolve() {
+    // Concrete base: `Self::Item` in the impl and in callers.
+    let concrete = "\
+trait Container { type Item; fn get(&self) -> Self::Item; }
+struct Box1 { }
+impl Container for Box1 { type Item = int; fn get(&self) -> Self::Item { 42 } }
+fn use_it() -> int { let b = Box1 { }; b.get() }
+";
+    assert!(
+        error_codes(concrete).is_empty(),
+        "{:?}",
+        diagnostics(concrete)
+    );
+    // Generic base: `T::Item` under a trait bound, monomorphized away.
+    let generic = "\
+trait Container { type Item; fn get(&self) -> Self::Item; }
+struct V { }
+impl Container for V { type Item = int; fn get(&self) -> Self::Item { 7 } }
+fn first<T: Container>(c: T) -> T::Item { c.get() }
+fn use_it() -> int { first(V { }) }
+";
+    assert!(
+        error_codes(generic).is_empty(),
+        "{:?}",
+        diagnostics(generic)
+    );
+    // Unbounded parameter: E3020.
+    assert_codes(
+        "trait Container { type Item; }\nfn f<T>(x: T) -> T::Item { loop {} }",
+        &["E3020"],
+    );
+    // Concrete base with no implementation: E3020.
+    assert_codes(
+        "trait Container { type Item; }\nstruct S { }\nfn f() -> S::Item { loop {} }",
+        &["E3020"],
+    );
+}
+
+#[test]
 fn operator_traits() {
     // Orphan rule with prelude traits: a prelude type cannot take one.
     assert_codes(
@@ -552,9 +591,24 @@ fn prove_discharge() {
         error_codes("@level(prove)\nfn f(x: int) -> int requires x >= 0 ensures result >= 0 { x }")
             .is_empty()
     );
-    // Not entailed: E6004 names the clause.
+    // Not entailed and not refuted: outside the fragment's reach, so
+    // the clause stays runtime-checked (E6005 warning, not E6004).
+    let undecided = "@level(prove)\nfn f(x: int) -> int ensures result >= 0 { x }";
+    assert!(
+        error_codes(undecided).is_empty(),
+        "{:?}",
+        diagnostics(undecided)
+    );
+    assert!(
+        diagnostics(undecided)
+            .iter()
+            .any(|d| d.code.0 == "E6005" && !d.is_error()),
+        "{:?}",
+        diagnostics(undecided)
+    );
+    // Refuted by the hypotheses: E6004 names the clause.
     assert_codes(
-        "@level(prove)\nfn f(x: int) -> int ensures result >= 0 { x }",
+        "@level(prove)\nfn f(x: int) -> int requires x < 0 ensures result >= 0 { x }",
         &["E6004"],
     );
     // Call-site obligations discharge from constants and hypotheses.
@@ -574,6 +628,45 @@ fn prove_discharge() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn pure_functions_are_checked() {
+    let has_e6006 = |source: &str| {
+        diagnostics(source)
+            .iter()
+            .any(|d| d.code.0 == "E6006" && d.is_error())
+    };
+    // Pure-acceptable bodies: comparisons, calls to @pure fns, division
+    // by a nonzero constant, wrapping arithmetic inside `unchecked`.
+    assert!(
+        error_codes("@pure\nfn clamp(x: int) -> int { if x < 0 { 0 } else { x } }").is_empty(),
+        "{:?}",
+        diagnostics("@pure\nfn clamp(x: int) -> int { if x < 0 { 0 } else { x } }")
+    );
+    assert!(
+        error_codes("@pure\nfn g(x: int) -> int { x }\n@pure\nfn f(x: int) -> int { g(x) }")
+            .is_empty()
+    );
+    assert!(error_codes("@pure\nfn f(x: int) -> int { x / 2 }").is_empty());
+    assert!(error_codes("@pure\nfn f(x: int) -> int { unchecked { x + 1 } }").is_empty());
+
+    // Faults: checked arithmetic, division by a parameter, indexing.
+    assert!(has_e6006("@pure\nfn f(x: int) -> int { x + 1 }"));
+    assert!(has_e6006("@pure\nfn f(x: int, y: int) -> int { x / y }"));
+    assert!(has_e6006("@pure\nfn f(v: Vec<int>) -> int { v[0] }"));
+    // Printing, allocation, mutation, unbounded loops, non-pure calls.
+    assert!(has_e6006("@pure\nfn f() -> () { print(1); }"));
+    assert!(has_e6006(
+        "@pure\nfn f() -> int { let mut v = Vec::new(); v.push(1); v.len() }"
+    ));
+    assert!(has_e6006("@pure\nfn f(p: &mut int) -> int { *p = 1; *p }"));
+    assert!(has_e6006(
+        "@pure\nfn f(x: int) -> int { let mut i = 0; while i < x { i = i + 1; } i }"
+    ));
+    assert!(has_e6006(
+        "fn g(x: int) -> int { x }\n@pure\nfn f(x: int) -> int { g(x) }"
+    ));
 }
 
 #[test]
@@ -609,8 +702,17 @@ fn refinements_are_checked() {
         ))
         .is_empty()
     );
+    // No hypotheses: the bound is undecided (runtime-checked warning),
+    // while a refuting hypothesis is E6004.
+    let undecided = format!("{decl}@level(prove)\nfn f(x: int) -> Percent {{ Percent(x) }}");
+    assert!(
+        error_codes(&undecided).is_empty()
+            && diagnostics(&undecided).iter().any(|d| d.code.0 == "E6005"),
+        "{:?}",
+        diagnostics(&undecided)
+    );
     assert_codes(
-        &format!("{decl}@level(prove)\nfn f(x: int) -> Percent {{ Percent(x) }}"),
+        &format!("{decl}@level(prove)\nfn f(x: int) -> Percent requires x < 0 {{ Percent(x) }}"),
         &["E6004"],
     );
 }

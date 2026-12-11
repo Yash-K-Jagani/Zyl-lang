@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use zyl_common::{SourceMap, Span};
+use zyl_common::{FileId, SourceMap, Span};
 use zyl_mir::{
     BinOp, BlockId, Callee, Constant, LocalId, MirTy, Place, Program, Rvalue, Stmt, Terminator,
     UnOp,
@@ -16,10 +16,11 @@ use zyl_mir::{
 use zyl_sema::ty::AdtId;
 
 use crate::capi::{
-    BasicBlock, Builder, Context, Function, ICMP_EQ, ICMP_NE, ICMP_SGE, ICMP_SGT, ICMP_SLE,
-    ICMP_SLT, ICMP_UGE, ICMP_UGT, ICMP_ULE, ICMP_ULT, Module, OEQ, OGE, OGT, OLE, OLT, ONE,
-    OptLevel, TargetMachine, Type, Value, align_of_type, const_bitcast, create_target_machine,
-    data_layout_string, default_triple, size_of_type, struct_set_body,
+    BasicBlock, Builder, Context, DiBuilder, Function, ICMP_EQ, ICMP_NE, ICMP_SGE, ICMP_SGT,
+    ICMP_SLE, ICMP_SLT, ICMP_UGE, ICMP_UGT, ICMP_ULE, ICMP_ULT, Module, OEQ, OGE, OGT, OLE, OLT,
+    ONE, OptLevel, Raw, TargetMachine, Type, Value, align_of_type, builder_set_debug_location,
+    const_bitcast, create_target_machine, data_layout_string, default_triple, set_subprogram,
+    size_of_type, struct_set_body,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,6 +34,8 @@ pub struct CompileOptions {
     pub opt: OptLevel,
     pub triple: Option<String>,
     pub kind: EmitKind,
+    /// Emit DWARF/CodeView debug info (`zyl build --debug-info`).
+    pub debug_info: bool,
 }
 
 impl Default for CompileOptions {
@@ -41,6 +44,7 @@ impl Default for CompileOptions {
             opt: OptLevel::O2,
             triple: None,
             kind: EmitKind::Object,
+            debug_info: false,
         }
     }
 }
@@ -119,8 +123,12 @@ pub struct Codegen<'p> {
     panic_blocks: HashMap<String, BasicBlock>,
     map_cmps: HashMap<String, (Function, Type)>,
     intrinsics: HashMap<String, (Function, Type)>,
-    // Drop order (declaration order): builder, module, machine, ctx.
+    // Drop order (declaration order): builder, di, module, machine, ctx.
     builder: Builder,
+    di: Option<DiBuilder>,
+    di_compile_unit: Option<Raw>,
+    di_files: HashMap<FileId, Raw>,
+    di_scope: Option<Raw>,
     module: Module,
     tm: TargetMachine,
     #[allow(dead_code)]
@@ -139,7 +147,11 @@ pub fn compile_to_file(
         .unwrap_or_else(|| default_triple().unwrap_or_default());
     let tm = create_target_machine(&triple, options.opt)?;
     let mut cg = Codegen::new(program, map, &triple)?;
+    if options.debug_info {
+        cg.enable_debug_info();
+    }
     cg.generate_all()?;
+    cg.finish_debug_info();
     cg.module.verify()?;
     if options.opt != OptLevel::O0 {
         cg.module.run_pipeline(&tm, options.opt)?;
@@ -163,7 +175,11 @@ pub fn compile_to_ir(
         .unwrap_or_else(|| default_triple().unwrap_or_default());
     let tm = create_target_machine(&triple, options.opt)?;
     let mut cg = Codegen::new(program, map, &triple)?;
+    if options.debug_info {
+        cg.enable_debug_info();
+    }
     cg.generate_all()?;
+    cg.finish_debug_info();
     cg.module.verify()?;
     if options.opt != OptLevel::O0 {
         cg.module.run_pipeline(&tm, options.opt)?;
@@ -303,6 +319,10 @@ impl<'p> Codegen<'p> {
             map_cmps: HashMap::new(),
             intrinsics: HashMap::new(),
             builder,
+            di: None,
+            di_compile_unit: None,
+            di_files: HashMap::new(),
+            di_scope: None,
             module,
             tm,
             ctx,
@@ -360,7 +380,7 @@ impl<'p> Codegen<'p> {
             MirTy::Fn(..) => self.ctx.ptr_ty(),
             MirTy::Adt { id, args, .. } => self.adt_ty(*id, ty, args),
             // Never present in instantiated MIR; treat like `_`.
-            MirTy::Param(_) => self.ctx.int64(),
+            MirTy::Param(_) | MirTy::Projection { .. } => self.ctx.int64(),
         };
         self.ty_cache.insert(key, result);
         result
@@ -424,6 +444,54 @@ impl<'p> Codegen<'p> {
         };
         struct_set_body(named, &elems);
         named
+    }
+
+    /// Create the DIBuilder and the single compile unit for this crate.
+    fn enable_debug_info(&mut self) {
+        let di = DiBuilder::new(&self.module);
+        let file_name = self
+            .program
+            .functions
+            .first()
+            .map(|func| self.map.name(func.span).to_string())
+            .unwrap_or_else(|| "main.zyl".to_string());
+        let file = di.create_file(&file_name, "");
+        let compile_unit = di.create_compile_unit(file, "zyl", false);
+        self.di_compile_unit = Some(compile_unit);
+        self.di = Some(di);
+    }
+
+    fn finish_debug_info(&mut self) {
+        if let Some(di) = self.di.take() {
+            di.finalize();
+        }
+        self.di_compile_unit = None;
+        self.di_scope = None;
+    }
+
+    fn di_file(&mut self, span: Span) -> Raw {
+        if let Some(file) = self.di_files.get(&span.file) {
+            return *file;
+        }
+        let name = self.map.name(span);
+        let file = self
+            .di
+            .as_ref()
+            .expect("debug info enabled")
+            .create_file(name, "");
+        self.di_files.insert(span.file, file);
+        file
+    }
+
+    fn di_set_location(&mut self, span: Span) {
+        let (Some(di), Some(scope)) = (&self.di, self.di_scope) else {
+            return;
+        };
+        let (line, col) = self.map.line_col(span);
+        let loc = di.create_debug_location(self.ctx.0, line as u32, col as u32, scope);
+        if !loc.is_null() {
+            builder_set_debug_location(&self.builder, loc);
+        }
     }
 
     fn generate_all(&mut self) -> Result<(), String> {
@@ -563,6 +631,28 @@ impl<'p> Codegen<'p> {
 
     fn generate_function(&mut self, index: usize) -> Result<(), String> {
         let func = self.program.functions[index].clone();
+        self.di_scope = None;
+        if self.di.is_some() {
+            let (line, _) = self.map.line_col(func.span);
+            let file = self.di_file(func.span);
+            let compile_unit = self.di_compile_unit.expect("compile unit");
+            let subprogram = {
+                let di = self.di.as_ref().expect("debug info enabled");
+                let ty = di.create_subroutine_type(file);
+                di.create_function(
+                    compile_unit,
+                    &func.name,
+                    &func.symbol,
+                    file,
+                    line as u32,
+                    ty,
+                    false,
+                )
+            };
+            set_subprogram(self.functions[index].0, subprogram);
+            self.di_scope = Some(subprogram);
+            self.di_set_location(func.span);
+        }
         let params: Vec<Value> = self.functions[index].2.clone();
         let mut allocas: HashMap<LocalId, Value> = HashMap::new();
         let mut blocks: HashMap<BlockId, BasicBlock> = HashMap::new();
@@ -590,6 +680,14 @@ impl<'p> Codegen<'p> {
             };
             self.builder.position_at_end(blocks[&block.id]);
             for stmt in &block.stmts {
+                let stmt_span = match stmt {
+                    Stmt::Assign { span, .. }
+                    | Stmt::Drop { span, .. }
+                    | Stmt::FreeArena { span, .. }
+                    | Stmt::ContractCheck { span, .. } => *span,
+                    Stmt::Nop { .. } => func.span,
+                };
+                self.di_set_location(stmt_span);
                 match stmt {
                     Stmt::Assign { place, value, span } => {
                         let computed = {
@@ -659,6 +757,7 @@ impl<'p> Codegen<'p> {
                 Some(Terminator::Unreachable) | None => self.builder.unreachable(),
             }
         }
+        self.di_scope = None;
         Ok(())
     }
 

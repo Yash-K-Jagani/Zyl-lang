@@ -124,6 +124,7 @@ impl<'g> Checker<'g> {
             trait_id: None,
             bounds: Vec::new(),
             level: syntax::fn_level(tree, self.source_of(module), item, self.default_level),
+            pure: syntax::fn_is_pure(tree, self.source_of(module), item),
             intrinsic: false,
         });
         self.register_item(module, name, ItemDef::Fn(id), name_span, false);
@@ -286,6 +287,7 @@ impl<'g> Checker<'g> {
                 trait_id: None,
                 bounds: Vec::new(),
                 level: syntax::fn_level(tree, self.source_of(module), member, self.default_level),
+                pure: syntax::fn_is_pure(tree, self.source_of(module), member),
                 intrinsic: false,
             });
             methods.push(id);
@@ -390,6 +392,7 @@ impl<'g> Checker<'g> {
                 trait_id: Some(id),
                 bounds: Vec::new(),
                 level: syntax::fn_level(tree, self.source_of(module), member, self.default_level),
+                pure: syntax::fn_is_pure(tree, self.source_of(module), member),
                 intrinsic: false,
             });
             methods.push(fn_id);

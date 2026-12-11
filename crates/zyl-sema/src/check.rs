@@ -228,6 +228,8 @@ pub struct FnDef {
     pub bounds: Vec<GenericBound>,
     /// Contract strictness: 0 = check (default), 1 = strict, 2 = prove.
     pub level: u8,
+    /// Declared `@pure`: total and side-effect-free (checked in bodies, E6006).
+    pub pure: bool,
     /// Compiler-provided method (prelude Vec/Map/String surface): no
     /// body exists; MIR/codegen/interp lower calls by intrinsic name.
     pub intrinsic: bool,
@@ -301,6 +303,12 @@ pub struct Checker<'g> {
     pub reported_unknown: HashSet<(ModuleId, String)>,
     /// Generic parameter names in scope while resolving one item's types.
     pub type_param_scope: Vec<String>,
+    /// Bounds in scope while resolving one item's types (for
+    /// associated-type projections `T::Item`).
+    pub current_bounds: Vec<GenericBound>,
+    /// Trait whose method signature is being resolved, if any (for
+    /// `Self::Item` projections).
+    pub current_trait: Option<TraitId>,
     /// Spans already given the development-only feature diagnostic.
     pub feature_spans: HashSet<(u32, u32)>,
     /// File of the module currently being checked (for token text lookups
@@ -323,6 +331,10 @@ pub struct Checker<'g> {
     /// `(signature hash, body hash)` pairs. Only the incremental check
     /// path sets this; `None` checks every body.
     pub body_filter: Option<HashSet<(u64, u64)>>,
+    /// Explicit `let` annotation spans retained during checking, keyed
+    /// by binding span `(file id, start)` — the provenance
+    /// `query why-type` reports instead of re-deriving it from syntax.
+    pub let_annotations: HashMap<(u32, u32), Span>,
 }
 
 impl<'g> Checker<'g> {
@@ -352,6 +364,8 @@ impl<'g> Checker<'g> {
             diagnostics: Vec::new(),
             reported_unknown: HashSet::new(),
             type_param_scope: Vec::new(),
+            current_bounds: Vec::new(),
+            current_trait: None,
             feature_spans: HashSet::new(),
             current_module: graph.root,
             default_level: 0,
@@ -360,6 +374,7 @@ impl<'g> Checker<'g> {
             closure_tys: HashMap::new(),
             refinements: HashMap::new(),
             body_filter: None,
+            let_annotations: HashMap::new(),
         }
     }
 
@@ -782,6 +797,7 @@ impl<'g> Checker<'g> {
                 trait_id: None,
                 bounds: Vec::new(),
                 level: 0,
+                pure: false,
                 intrinsic: true,
             });
             ids.push(id);
@@ -977,6 +993,7 @@ impl<'g> Checker<'g> {
                 trait_id: None,
                 bounds: Vec::new(),
                 level: 0,
+                pure: false,
                 intrinsic: true,
             });
             ids.push(id);
@@ -1136,6 +1153,7 @@ impl<'g> Checker<'g> {
                 trait_id: None,
                 bounds: Vec::new(),
                 level: 0,
+                pure: false,
                 intrinsic: true,
             });
             checker.inherent_methods.entry(adt).or_default().push(id);
@@ -1547,6 +1565,7 @@ impl<'g> Checker<'g> {
             trait_id: None,
             bounds: Vec::new(),
             level: 0,
+            pure: false,
             intrinsic: true,
         });
         self.register_item(
@@ -1750,6 +1769,7 @@ impl<'g> Checker<'g> {
                     trait_id: Some(trait_id),
                     bounds: Vec::new(),
                     level: 0,
+                    pure: false,
                     intrinsic: false,
                 });
                 method_ids.push(fn_id);
@@ -1810,6 +1830,9 @@ impl<'g> Checker<'g> {
                         .collect();
                     format!("dyn {name}<{}>", parts.join(", "))
                 }
+            }
+            Ty::Projection { base, assoc, .. } => {
+                format!("{}::{assoc}", self.ty_name_depth(*base, depth + 1))
             }
             Ty::Tuple(elems) => {
                 let parts: Vec<String> = elems
@@ -2839,7 +2862,8 @@ impl<'g> Checker<'g> {
         let scope_for_bounds = param_names.clone();
         let saved_params = std::mem::replace(&mut self.type_param_scope, param_names);
         let bounds = self.extract_bounds(module, node, &scope_for_bounds);
-        self.adts[adt.0 as usize].bounds = bounds;
+        self.adts[adt.0 as usize].bounds = bounds.clone();
+        let saved_bounds = std::mem::replace(&mut self.current_bounds, bounds);
         let tree = self.tree_of(module);
         let kind = self.adts[adt.0 as usize].kind.clone();
         match kind {
@@ -2872,6 +2896,7 @@ impl<'g> Checker<'g> {
             }
             AdtKind::Opaque => {}
         }
+        self.current_bounds = saved_bounds;
         self.type_param_scope = saved_params;
     }
 
@@ -2947,6 +2972,8 @@ impl<'g> Checker<'g> {
         let scope_for_bounds = param_names.clone();
         let saved_params = std::mem::replace(&mut self.type_param_scope, param_names);
         let bounds = self.extract_bounds(module, node, &scope_for_bounds);
+        let saved_bounds = std::mem::replace(&mut self.current_bounds, bounds.clone());
+        let saved_trait = std::mem::replace(&mut self.current_trait, self.fns[index].trait_id);
 
         // Self type for methods (resolved once in resolve_impl_self_types,
         // with the impl's own type arguments, e.g. `Box<int>`).
@@ -2981,6 +3008,8 @@ impl<'g> Checker<'g> {
         };
 
         self.type_param_scope = saved_params;
+        self.current_bounds = saved_bounds;
+        self.current_trait = saved_trait;
         self.current_self_ty = saved_self_ty;
         self.fns[index].sig = FnSig { params, ret };
         // Extend: inherent-impl bounds were copied onto the method earlier.
@@ -3260,6 +3289,155 @@ impl<'g> Checker<'g> {
 
     // -- type syntax ---------------------------------------------------------
 
+    fn trait_declares_assoc(&self, trait_id: TraitId, assoc: &str) -> bool {
+        self.traits[trait_id.0 as usize]
+            .assoc_types
+            .iter()
+            .any(|def| def.name == assoc)
+    }
+
+    /// Resolve a concrete-base projection through every trait that
+    /// declares `assoc` and has an impl for `base`. `None` means "not a
+    /// projection" (fall through to ordinary path resolution).
+    fn projection_for_base(&mut self, base: TyId, assoc: &str, span: Span) -> Option<TyId> {
+        let mut found: Option<TyId> = None;
+        let mut ambiguous = false;
+        let mut any_declaring = false;
+        for trait_index in 0..self.traits.len() {
+            let trait_id = TraitId(trait_index as u32);
+            if !self.trait_declares_assoc(trait_id, assoc) {
+                continue;
+            }
+            any_declaring = true;
+            if let Some(resolved) = self.resolve_projection(base, trait_id, assoc) {
+                if found.is_some_and(|previous| previous != resolved) {
+                    ambiguous = true;
+                }
+                found = Some(resolved);
+            }
+        }
+        if ambiguous {
+            self.diag(
+                "E3020",
+                format!(
+                    "associated type `{assoc}` is ambiguous for `{}`",
+                    self.ty_name(base)
+                ),
+                span,
+            );
+            return Some(self.error_ty());
+        }
+        if let Some(resolved) = found {
+            return Some(resolved);
+        }
+        if any_declaring {
+            self.diag(
+                "E3020",
+                format!(
+                    "no implementation of a trait declaring `{assoc}` for `{}`",
+                    self.ty_name(base)
+                ),
+                span,
+            );
+            return Some(self.error_ty());
+        }
+        None
+    }
+
+    /// Try `Base::Assoc` type syntax: `Self::Item` in a trait/impl,
+    /// `T::Item` for a bounded type parameter, or `Concrete::Item`.
+    /// Returns `None` when the path is an ordinary type path.
+    fn try_resolve_projection(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        segments: &[(String, Span)],
+    ) -> Option<TyId> {
+        let (assoc, assoc_span) = segments.last()?;
+        let base_segments = &segments[..segments.len() - 1];
+        if base_segments.len() == 1 && base_segments[0].0 == "Self" {
+            let base = self.current_self_ty?;
+            if let Some(trait_id) = self.current_trait
+                && self.trait_declares_assoc(trait_id, assoc)
+            {
+                if let Some(resolved) = self.resolve_projection(base, trait_id, assoc) {
+                    return Some(resolved);
+                }
+                return Some(self.interner.intern(Ty::Projection {
+                    base,
+                    trait_id,
+                    assoc: assoc.clone(),
+                }));
+            }
+            return self.projection_for_base(base, assoc, *assoc_span);
+        }
+        if base_segments.len() == 1
+            && let Some(index) = self
+                .type_param_scope
+                .iter()
+                .position(|name| name == &base_segments[0].0)
+        {
+            let base = self.interner.intern(Ty::Param(index as u32));
+            let candidates: Vec<TraitId> = self
+                .current_bounds
+                .iter()
+                .filter(|bound| bound.param == index as u32)
+                .map(|bound| bound.trait_id)
+                .filter(|trait_id| self.trait_declares_assoc(*trait_id, assoc))
+                .collect();
+            return match candidates.as_slice() {
+                [trait_id] => Some(self.interner.intern(Ty::Projection {
+                    base,
+                    trait_id: *trait_id,
+                    assoc: assoc.clone(),
+                })),
+                [] => {
+                    self.diag(
+                        "E3020",
+                        format!(
+                            "`{}` has no associated type `{assoc}` (bound a trait that declares it)",
+                            base_segments[0].0
+                        ),
+                        *assoc_span,
+                    );
+                    Some(self.error_ty())
+                }
+                _ => {
+                    self.diag(
+                        "E3020",
+                        format!(
+                            "associated type `{assoc}` of `{}` is ambiguous across its bounds",
+                            base_segments[0].0
+                        ),
+                        *assoc_span,
+                    );
+                    Some(self.error_ty())
+                }
+            };
+        }
+        // Concrete ADT base, possibly with generic arguments (`Box<T>::Item`).
+        if let Some(crate::resolve::Resolved::Adt(id)) =
+            self.resolve_path(module, base_segments, true)
+        {
+            let tree = self.tree_of(module);
+            let mut args: Vec<TyId> = Vec::new();
+            let mut has_args = false;
+            if let Some(args_node) = syntax::first_child_of_kind(tree, node, NodeKind::GenericArgs)
+            {
+                has_args = true;
+                for child in syntax::child_nodes(tree, args_node) {
+                    args.push(self.resolve_ty(module, child, false));
+                }
+            }
+            let base = self.instantiate_adt(module, id, args, has_args, base_segments[0].1);
+            if self.interner.get(base).is_error() {
+                return Some(base);
+            }
+            return self.projection_for_base(base, assoc, *assoc_span);
+        }
+        None
+    }
+
     /// Resolve a type-syntax node to a `TyId`. `behind_ref` is true when
     /// this type is the direct inner type of a reference (the only place an
     /// unsized `[T]` may appear).
@@ -3291,6 +3469,11 @@ impl<'g> Checker<'g> {
                     {
                         return self_ty;
                     }
+                }
+                if segments.len() >= 2
+                    && let Some(ty) = self.try_resolve_projection(module, node, &segments)
+                {
+                    return ty;
                 }
                 let args_node = syntax::first_child_of_kind(tree, node, NodeKind::GenericArgs);
                 // `dyn` arguments are at home inside `Box<...>` (the owning
@@ -3708,6 +3891,101 @@ impl<'g> Checker<'g> {
         self.interner.intern(Ty::Adt(adt_id, Vec::new()))
     }
 
+    /// Resolve `base::Assoc` for `trait_id` through the registered
+    /// impls: match the impl's self-type template against `base`,
+    /// then substitute the associated type (or the trait default).
+    pub fn resolve_projection(
+        &mut self,
+        base: TyId,
+        trait_id: TraitId,
+        assoc: &str,
+    ) -> Option<TyId> {
+        for index in 0..self.trait_impls.len() {
+            if self.trait_impls[index].trait_id != trait_id {
+                continue;
+            }
+            let (self_ty, found, default_ty) = {
+                let imp = &self.trait_impls[index];
+                let trait_def = &self.traits[trait_id.0 as usize];
+                let default_ty = trait_def
+                    .assoc_types
+                    .iter()
+                    .find(|def| def.name == assoc)
+                    .and_then(|def| def.default_ty);
+                (imp.self_ty, imp.assoc_types.get(assoc).copied(), default_ty)
+            };
+            let mut seed: HashMap<u32, TyId> = HashMap::new();
+            if !self.match_type_params(self_ty, base, &mut seed) {
+                continue;
+            }
+            if let Some(target) = found {
+                return Some(self.substitute(target, &seed));
+            }
+            if let Some(default_ty) = default_ty {
+                // Trait defaults may mention the trait's own parameters;
+                // seed them from the impl's trait arguments.
+                let trait_args = self.trait_impls[index].trait_args.clone();
+                for (position, arg) in trait_args.into_iter().enumerate() {
+                    // Trait scope: `Self` is 0, trait parameters follow.
+                    seed.entry(position as u32 + 1).or_insert(arg);
+                }
+                return Some(self.substitute(default_ty, &seed));
+            }
+        }
+        None
+    }
+
+    /// Match a type template against a concrete type, recording
+    /// parameter bindings (template `Param(i)` → concrete subterm).
+    fn match_type_params(
+        &mut self,
+        template: TyId,
+        concrete: TyId,
+        seed: &mut HashMap<u32, TyId>,
+    ) -> bool {
+        match self.interner.get(template).clone() {
+            Ty::Param(index) => {
+                seed.insert(index, concrete);
+                true
+            }
+            Ty::Ref { mutable, inner } => match self.interner.get(concrete).clone() {
+                Ty::Ref {
+                    mutable: other,
+                    inner: other_inner,
+                } => mutable == other && self.match_type_params(inner, other_inner, seed),
+                _ => false,
+            },
+            Ty::Adt(id, args) => match self.interner.get(concrete).clone() {
+                Ty::Adt(other_id, other_args) => {
+                    id == other_id
+                        && args.len() == other_args.len()
+                        && args
+                            .iter()
+                            .zip(&other_args)
+                            .all(|(a, b)| self.match_type_params(*a, *b, seed))
+                }
+                _ => false,
+            },
+            Ty::Tuple(elems) => match self.interner.get(concrete).clone() {
+                Ty::Tuple(other) => {
+                    elems.len() == other.len()
+                        && elems
+                            .iter()
+                            .zip(&other)
+                            .all(|(a, b)| self.match_type_params(*a, *b, seed))
+                }
+                _ => false,
+            },
+            Ty::Array(elem, count) => match self.interner.get(concrete).clone() {
+                Ty::Array(other_elem, other_count) => {
+                    count == other_count && self.match_type_params(elem, other_elem, seed)
+                }
+                _ => false,
+            },
+            _ => template == concrete,
+        }
+    }
+
     /// Substitute type parameters (by index) throughout a type.
     pub fn substitute(&mut self, ty: TyId, subs: &std::collections::HashMap<u32, TyId>) -> TyId {
         match self.interner.get(ty).clone() {
@@ -3743,6 +4021,29 @@ impl<'g> Checker<'g> {
                 let args: Vec<TyId> = args.iter().map(|arg| self.substitute(*arg, subs)).collect();
                 self.interner.intern(Ty::Dyn(trait_id, args))
             }
+            Ty::Projection {
+                base,
+                trait_id,
+                assoc,
+            } => {
+                let base = self.substitute(base, subs);
+                if self.contains_param(base) {
+                    self.interner.intern(Ty::Projection {
+                        base,
+                        trait_id,
+                        assoc,
+                    })
+                } else {
+                    self.resolve_projection(base, trait_id, &assoc)
+                        .unwrap_or_else(|| {
+                            self.interner.intern(Ty::Projection {
+                                base,
+                                trait_id,
+                                assoc,
+                            })
+                        })
+                }
+            }
             Ty::Fn(params, ret) => {
                 let params: Vec<TyId> = params
                     .iter()
@@ -3764,6 +4065,7 @@ impl<'g> Checker<'g> {
             Ty::Ref { inner, .. } | Ty::RawPtr { inner, .. } => self.contains_param(*inner),
             Ty::Adt(_, args) => args.iter().any(|arg| self.contains_param(*arg)),
             Ty::Dyn(_, args) => args.iter().any(|arg| self.contains_param(*arg)),
+            Ty::Projection { base, .. } => self.contains_param(*base),
             Ty::Fn(params, ret) => {
                 params.iter().any(|param| self.contains_param(*param)) || self.contains_param(*ret)
             }

@@ -52,6 +52,14 @@ pub enum Ty {
     Dyn(TraitId, Vec<TyId>),
     /// The i-th type parameter of the enclosing generic item.
     Param(u32),
+    /// Associated-type projection `Base::Assoc` (trait fully applied):
+    /// unresolved while `Base` is itself a parameter; substitution
+    /// with a concrete base resolves it through the trait impl.
+    Projection {
+        base: TyId,
+        trait_id: TraitId,
+        assoc: String,
+    },
     Fn(Vec<TyId>, TyId),
     Unit,
     /// The type of diverging expressions (`loop {}`, `break`, `return`).

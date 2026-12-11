@@ -50,6 +50,7 @@ fn slice_programs_agree_across_engines() {
             zyl_driver::run::EmitMode::Binary,
             Some(exe.clone()),
             false,
+            false,
             None,
         );
         let built = built.unwrap_or_else(|failure| match failure {

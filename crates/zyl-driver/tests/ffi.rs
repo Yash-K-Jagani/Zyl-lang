@@ -32,6 +32,7 @@ fn platform_wrappers_native() {
         zyl_driver::run::EmitMode::Binary,
         Some(exe.clone()),
         false,
+        false,
         None,
     );
     built.unwrap_or_else(|failure| match failure {
@@ -82,6 +83,7 @@ fn layout_probe_matches_c_abi() {
         &program,
         zyl_driver::run::EmitMode::Binary,
         Some(exe.clone()),
+        false,
         false,
         None,
     );
@@ -139,6 +141,7 @@ fn extern_c_calls_native() {
         zyl_driver::run::EmitMode::Binary,
         Some(exe.clone()),
         false,
+        false,
         None,
     );
     built.unwrap_or_else(|failure| match failure {
@@ -186,6 +189,7 @@ fn assert_agrees(name: &str) {
         &program,
         zyl_driver::run::EmitMode::Binary,
         Some(exe.clone()),
+        false,
         false,
         None,
     );

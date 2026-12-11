@@ -224,73 +224,21 @@ pub fn why_type(path: &Path, file: &str, offset: u32) -> Result<(SourceMap, Vec<
         detail = format!("{} (parameter of `{}`)", param.1, param.0);
         explained = true;
     }
-    if !explained {
-        // Annotation provenance: smallest LetStmt/const containing the
-        // local whose span carries a `: T` annotation.
-        if let Some(module) = graph.modules.iter().enumerate().find_map(|(index, _)| {
-            let id = zyl_sema::module::ModuleId(index as u32);
-            (graph.file_of(id).file_id == span.file).then_some(id)
-        }) {
-            let tree = checker.tree_of(module);
-            let source = checker.source_of(module);
-            let mut stack = vec![tree.root()];
-            let mut annotation: Option<(String, Span)> = None;
-            while let Some(node) = stack.pop() {
-                let node_span = tree.span(node);
-                // LetStmt spans cover the signature (pattern +
-                // annotation), not the initializer: also match a let
-                // whose signature immediately precedes the local
-                // (the `= init` gap).
-                let gap = (node_span.end as usize).min(source.len())
-                    ..(span.start as usize).min(source.len());
-                let touches = node_span_is_ancestor(node_span, span)
-                    || (matches!(
-                        tree.kind(node),
-                        zyl_parser::NodeKind::LetStmt | zyl_parser::NodeKind::ConstItem
-                    ) && node_span.end <= span.start
-                        && source.get(gap).is_some_and(|text| {
-                            let trimmed = text.trim();
-                            trimmed.is_empty() || trimmed == "="
-                        }));
-                if touches {
-                    match tree.kind(node) {
-                        zyl_parser::NodeKind::LetStmt | zyl_parser::NodeKind::ConstItem => {
-                            let mut after_colon = false;
-                            for element in zyl_sema::syntax::sig_children(tree, node) {
-                                match element {
-                                    zyl_parser::Element::Token(tok)
-                                        if tree.token(tok).kind == zyl_lexer::TokenKind::Colon =>
-                                    {
-                                        after_colon = true;
-                                    }
-                                    zyl_parser::Element::Node(child)
-                                        if after_colon
-                                            && zyl_sema::check::is_type_kind(tree.kind(child)) =>
-                                    {
-                                        let text = source[tree.span(child).start as usize
-                                            ..tree.span(child).end as usize]
-                                            .trim()
-                                            .to_string();
-                                        annotation = Some((text, tree.span(child)));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                stack.extend(tree.child_nodes(node));
-            }
-            if let Some((text, annotation_span)) = annotation {
-                let (line, col) = map.line_col(annotation_span);
-                detail = format!(
-                    "{ty} (declared as `{text}` at {}:{line}:{col})",
-                    map.name(annotation_span)
-                );
-                explained = true;
-            }
-        }
+    if !explained
+        && let Some(annotation_span) = checker
+            .let_annotations
+            .get(&(span.file.0, span.start))
+            .copied()
+    {
+        // Annotation provenance retained by the checker during the
+        // same check pass — never re-derived from syntax here.
+        let (line, col) = map.line_col(annotation_span);
+        let text = map.text_of(annotation_span).trim();
+        detail = format!(
+            "{ty} (declared as `{text}` at {}:{line}:{col})",
+            map.name(annotation_span)
+        );
+        explained = true;
     }
     if !explained {
         let short = func_symbol.rsplit('.').next().unwrap_or(&func_symbol);
@@ -308,10 +256,6 @@ pub fn why_type(path: &Path, file: &str, offset: u32) -> Result<(SourceMap, Vec<
 
 fn span_contains(span: Span, offset: u32) -> bool {
     span.start <= offset && offset < span.end
-}
-
-fn node_span_is_ancestor(outer: Span, inner: Span) -> bool {
-    outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end
 }
 
 /// One hit as a schema-v1 JSON object.

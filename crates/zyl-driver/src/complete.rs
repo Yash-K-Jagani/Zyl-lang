@@ -33,12 +33,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "run",
-        usage: "zyl run [--engine=native|jit|interp] <file> [--json]",
+        usage: "zyl run [--engine=native|jit|interp] [--workers=N] <file> [--json]",
         summary: "Run a program. --json appends a schema-v1 exit envelope.",
     },
     CommandSpec {
         name: "test",
-        usage: "zyl test [--engine=native|jit|interp] <dir-or-file> [--json]",
+        usage: "zyl test [--engine=native|jit|interp] [--workers=N] <dir-or-file> [--json]",
         summary: "Run every .zyl program in a directory/file; exit 0 is a pass.",
     },
     CommandSpec {
@@ -63,7 +63,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "build",
-        usage: "zyl build <file> [-o <path>] [--release] [--json] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
+        usage: "zyl build <file> [-o <path>] [--release] [--debug-info] [--json] [--emit=obj|llvm-ir|mir] [--sanitize=address]",
         summary: "Compile to a native binary, object file, LLVM IR, or MIR text.",
     },
     CommandSpec {

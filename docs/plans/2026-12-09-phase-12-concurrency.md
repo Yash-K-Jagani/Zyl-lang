@@ -17,7 +17,7 @@
 - [x] `Send` and `Share` are auto traits, inferred structurally. `Rc`-like types are `!Send`; `Mutex<T>` is `Share` when `T: Send`. (Checked at spawn captures and channel sends, E4011.)
 - [x] No detached threads. Leaving a nursery without joining is an error unless the nursery cancels. (Nursery `Drop` joins every child, so leaving the scope is the join; handles are never detached by the API.)
 - [x] Cancellation: a nursery can cancel its children; a cancelled thread unwinds and runs `Drop`. (Cooperative flag + join.)
-- [ ] A deterministic scheduler mode for tests (`--workers=1` and `--workers=4` must produce the same trace). (Interpreter is cooperative/deterministic and nursery results are spawn-ordered; no `--workers` flag.)
+- [x] A deterministic scheduler mode for tests (`--workers=1` and `--workers=4` must produce the same trace). (`zyl run|test --engine=interp --workers=N`: the interpreter runs spawned tasks in spawn-order batches of at most N, so the trace is worker-count-invariant; native scheduling is the OS's and the flag rejects non-interp engines. Covered by `workers_1_and_4_produce_the_same_trace_under_interp`.)
 
 ## Gate
 

@@ -69,6 +69,7 @@ dependencies = [
  "zyl-manifest",
  "zyl-mir",
  "zyl-parser",
+ "zyl-runtime",
  "zyl-sema",
  "zyl-stdlib",
 ]

@@ -19,6 +19,25 @@ fn emits_ir_for_a_hello_program() {
 }
 
 #[test]
+fn debug_info_emits_compile_unit_subprogram_and_locations() {
+    let (graph, program) = lower("fn main() -> () { print(\"hello\"); }");
+    let options = CompileOptions {
+        debug_info: true,
+        ..Default::default()
+    };
+    let ir = compile_to_ir(&program, &graph.source_map, &options).expect("compile with debug info");
+    assert!(ir.contains("!DICompileUnit"), "{ir}");
+    assert!(ir.contains("!DISubprogram"), "{ir}");
+    assert!(ir.contains("!DILocation"), "{ir}");
+    assert!(ir.contains("!DIFile"), "{ir}");
+
+    // And without the flag the module carries no debug metadata.
+    let plain = compile_to_ir(&program, &graph.source_map, &CompileOptions::default())
+        .expect("compile plain");
+    assert!(!plain.contains("!DICompileUnit"), "{plain}");
+}
+
+#[test]
 fn emits_an_object_file() {
     let (graph, program) =
         lower("fn add(a: int, b: int) -> int { a + b }\nfn main() -> () { print(add(1, 2)); }");
@@ -66,6 +85,7 @@ fn overflow_panic_survives_o3() {
         opt: zyl_codegen::capi::OptLevel::O3,
         triple: None,
         kind: EmitKind::Ir,
+        debug_info: false,
     };
     let ir = compile_to_ir(&program, &graph.source_map, &options).expect("compile O3");
     assert!(ir.contains("zyl_panic"), "panic call optimized away:\n{ir}");
@@ -87,6 +107,7 @@ fn main() -> () { print(sum(&[1, 2, 3])); }
         opt: zyl_codegen::capi::OptLevel::O3,
         triple: None,
         kind: EmitKind::Ir,
+        debug_info: false,
     };
     let ir = compile_to_ir(&program, &graph.source_map, &options).expect("compile O3");
     assert!(

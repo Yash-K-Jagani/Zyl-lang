@@ -41,6 +41,9 @@ pub fn layout_of(program: &Program, ty: &MirTy) -> (u64, u64) {
             MirTy::Str | MirTy::Slice(_) => (16, 8),
             MirTy::String => (24, 8),
             MirTy::Dyn { .. } => (16, 8),
+            // Projections are resolved during lowering; an unresolved
+            // one only reaches layout in error recovery.
+            MirTy::Projection { .. } => (8, 8),
             MirTy::Tuple(elems) => seq_layout(program, elems, depth),
             MirTy::Array(elem, count) => {
                 let (size, align) = layout_inner(program, elem, depth + 1);
@@ -134,6 +137,14 @@ pub enum MirTy {
     /// in templates used for inference at call sites; instantiated MIR
     /// never contains one.
     Param(u32),
+    /// Associated-type projection template `Base::Assoc`; the lowerer
+    /// resolves it once `Base` is concrete. Instantiated MIR never
+    /// contains one.
+    Projection {
+        base: Box<MirTy>,
+        trait_id: TraitId,
+        assoc: String,
+    },
 }
 
 impl MirTy {
@@ -268,6 +279,15 @@ impl MirTy {
                 name: name.clone(),
                 args: args.iter().map(|arg| arg.substitute(subst)).collect(),
             },
+            MirTy::Projection {
+                base,
+                trait_id,
+                assoc,
+            } => MirTy::Projection {
+                base: Box::new(base.substitute(subst)),
+                trait_id: *trait_id,
+                assoc: assoc.clone(),
+            },
             other => other.clone(),
         }
     }
@@ -282,6 +302,7 @@ impl MirTy {
             MirTy::Adt { args, .. } => args.iter().any(MirTy::has_param),
             MirTy::Fn(params, ret) => params.iter().any(MirTy::has_param) || ret.has_param(),
             MirTy::Dyn { args, .. } => args.iter().any(MirTy::has_param),
+            MirTy::Projection { base, .. } => base.has_param(),
             _ => false,
         }
     }
@@ -375,6 +396,7 @@ impl fmt::Display for MirTy {
                 Ok(())
             }
             MirTy::Param(index) => write!(f, "${index}"),
+            MirTy::Projection { base, assoc, .. } => write!(f, "{base}::{assoc}"),
         }
     }
 }

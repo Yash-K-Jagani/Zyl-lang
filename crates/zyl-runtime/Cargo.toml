@@ -7,4 +7,11 @@ license.workspace = true
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+# The CRT-style `main` entry for user programs. Host binaries that link
+# the runtime as an rlib (the zyl driver, for JIT symbols) build without
+# it: their own entry point owns `main`. Archive builds for linking
+# user programs pass `--features crt-main` explicitly.
+crt-main = []
+
 [dependencies]

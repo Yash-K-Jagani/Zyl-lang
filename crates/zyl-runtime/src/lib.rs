@@ -1,6 +1,7 @@
 //! zyl-runtime: the small C-ABI support library linked into every Zyl
-//! binary. Pure Rust; `cargo build -p zyl-runtime` produces the static
-//! archive the driver hands to rust-lld. The ABI is frozen in `ABI.md`.
+//! binary. Pure Rust; `cargo build -p zyl-runtime --features crt-main`
+//! produces the static archive (with the CRT `main` entry) the driver
+//! hands to rust-lld. The ABI is frozen in `ABI.md`.
 //!
 //! Everything here is deterministic and dependency-free on purpose: the
 //! runtime must work on a bare toolchain, with no `clang`, no system LLVM
@@ -59,8 +60,10 @@ pub fn flush_stdout() {
 
 /// Entry point the linker starts from. Calls the generated `zyl_main`,
 /// flushes, and propagates its exit code. Excluded under `cfg(test)`:
-/// the test harness owns `main` there.
-#[cfg(not(test))]
+/// the test harness owns `main` there. Also excluded when the
+/// `crt-main` feature is off (host binaries linking the runtime as an
+/// rlib for JIT symbols).
+#[cfg(all(not(test), feature = "crt-main"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
     let code = unsafe { zyl_main() };

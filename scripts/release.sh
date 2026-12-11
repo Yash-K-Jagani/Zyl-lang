@@ -11,7 +11,8 @@ dist="target/release-dist-$target"
 rm -rf "$dist"
 mkdir -p "$dist/bin" "$dist/lib" "$dist/share/doc/zyl"
 
-cargo build -q --release -p zyl-driver -p zyl-runtime
+cargo build -q --release -p zyl-runtime --features crt-main
+cargo build -q --release -p zyl-driver
 install -m755 target/release/zyl "$dist/bin/zyl"
 install -m644 target/release/libzyl_runtime.a "$dist/lib/"
 # The zyl binary links LLVM-C dynamically; bundle the shared library

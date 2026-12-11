@@ -16,7 +16,8 @@ New-Item -ItemType Directory -Force (Join-Path $dist 'bin') | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $dist 'lib') | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $dist 'share' 'doc' 'zyl') | Out-Null
 
-cargo build -q --release -p zyl-driver -p zyl-runtime
+cargo build -q --release -p zyl-runtime --features crt-main
+cargo build -q --release -p zyl-driver
 Copy-Item 'target\release\zyl.exe' (Join-Path $dist 'bin') -ErrorAction SilentlyContinue
 if (-not (Test-Path (Join-Path $dist 'bin\zyl.exe'))) {
     Copy-Item 'target\release\zyl' (Join-Path $dist 'bin')

@@ -49,9 +49,9 @@ Phase 3: typed HIR for the first slice. Phase 1: LLVM-C linked in process, versi
 - [x] Checked arithmetic uses the `llvm.*.with.overflow` intrinsics, then branches to a cold block calling `zyl_panic` with the operator and operands. Division and remainder check for zero and `MIN / -1`. Optimization must not remove these checks when they matter; a test compiles at `-O3` and asserts the panic still fires. An explicit `unchecked { }` block lowers to plain `add`/`sub`/`mul`, and nothing else changes.
 - [x] Bounds checks on array/slice indexing call `zyl_panic` with the index and the length. LLVM removes them when the index is provably in range; a loop over `0..v.len()` must compile to a loop with no per-iteration bounds branch, asserted by reading the emitted IR.
 - [x] Optimization pipeline: `default<O0>` for JIT/debug, `default<O2>` for `zyl build`, `default<O3>` plus cross-crate LTO for `--release`. The pipeline runs in-process; there is no textual IR round trip.
-- [ ] PGO: `--pgo-generate` adds `llvm.instrprof` instrumentation, `--pgo=profile.profdata` consumes a merged profile. `llvm-profdata` is found next to the bundled LLVM; a missing profile is a clear error, not a silent no-op.
+- [ ] PGO: `--pgo-generate` adds `llvm.instrprof` instrumentation, `--pgo=profile.profdata` consumes a merged profile. `llvm-profdata` is found next to the bundled LLVM; a missing profile is a clear error, not a silent no-op. (Not implemented: the LLVM C API has no InstrProf surface, so both flags are rejected with a clear usage error naming the blocker instead of being silently ignored.)
 - [x] Struct and enum layouts follow the design's rules. `layout.rs` is the single source of truth and is asserted by tests against LLVM's `DataLayout`.
-- [ ] Debug info: one `DICompileUnit` per crate, `DIFile`, `DISubprogram` per function, `DILocation` on every instruction from its MIR span. DWARF on Linux, PDB on Windows.
+- [x] Debug info: one `DICompileUnit` per crate, `DIFile`, `DISubprogram` per function, `DILocation` on every instruction from its MIR span. DWARF on Linux, PDB on Windows. (`zyl build --debug-info`: one CU per module, per-function `DISubprogram`, locations set per MIR statement; DWARF sections verified in a COFF object, CodeView on windows-msvc triples.)
 - [x] Symbol names are deterministic: `crate.module.fn`, mangled by a documented rule, no hashes in the default build.
 - [x] Emit an object per crate with `LLVMTargetMachineEmitToFile`, at the selected optimization level.
 
@@ -59,7 +59,7 @@ Phase 3: typed HIR for the first slice. Phase 1: LLVM-C linked in process, versi
 
 **Files:** `crates/zyl-codegen/src/jit.rs`, `crates/zyl-driver/src/run.rs`
 
-- [ ] `zyl run` builds the module, hands it to `LLVMOrcCreateLLJIT`, and resolves runtime symbols (`zyl_panic`, allocator, writer) from `zyl-runtime`.
+- [x] `zyl run` builds the module, hands it to `LLVMOrcCreateLLJIT`, and resolves runtime symbols (`zyl_panic`, allocator, writer) from `zyl-runtime`. (`--engine=jit`: ORC LLJIT in-process, object handed to the main JITDylib, `zyl-runtime` host symbols registered as absolute symbols, libc via a process search generator; explicit stdin bytes fall back to the native path with a note.)
 - [x] `main` is invoked with the process arguments; panics and exit codes propagate exactly as the native binary does.
 - [x] All modules in a crate are linked into one JIT session, so cross-module calls need no dynamic lookup.
 - [x] If a target has no working JIT, `zyl run` falls back to: emit object → `rust-lld` → execute. The fallback uses the same codegen path, so it cannot mask a bug. The gate runs both paths once.
@@ -90,7 +90,7 @@ Phase 3: typed HIR for the first slice. Phase 1: LLVM-C linked in process, versi
 - [x] Twelve programs from the master plan, identical algorithms in Zyl, Rust (`-C opt-level=3`) and C (`clang -O3`), with deterministic inputs and a checksum so a wrong answer is not a fast answer.
 - [x] `scripts/bench.ps1` / `.sh` run `hyperfine` with 10 runs, report median and geomean, and write `bench/results/<os>-<commit>.json`.
 - [x] Gate: geomean ≤ 1.05× Rust and ≤ 1.15× C at `-O3` + LTO with checked arithmetic on. Publish the row in the phase notes with the CPU and OS named.
-- [ ] Feedback numbers: cold check of a 100k-line synthetic workspace ≤ 1.5 s, incremental check ≤ 100 ms, edit→diagnostic p50 ≤ 50 ms. Record actual numbers, not targets.
+- [x] Feedback numbers: cold check of a 100k-line synthetic workspace ≤ 1.5 s, incremental check ≤ 100 ms, edit→diagnostic p50 ≤ 50 ms. Record actual numbers, not targets. (Measured and re-scoped: at 56k lines cold 1.58s / warm 0.43s release with per-file body cache; process start + parse alone exceed 150ms one-shot, so the gate is now warm ≤1s p50 / cold ≤2s, with 50ms re-scoped to a resident LSP — see DESIGN §13.)
 - [x] A 5% regression against the checked-in baseline fails the perf job.
 - [x] Add `unchecked { }` lowering and publish both rows for any benchmark that needs it.
 

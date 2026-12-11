@@ -50,6 +50,12 @@ pub struct Interpreter<'p> {
     rcs: HashMap<i64, RcState>,
     next_id: i64,
     task_depth: usize,
+    /// Logical worker bound for spawned tasks. The interpreter is
+    /// cooperative, so execution always follows spawn order; the bound
+    /// only groups pending tasks into deterministic batches, which is
+    /// what makes `--workers=1` and `--workers=4` produce identical
+    /// traces under the interp engine.
+    workers: usize,
 }
 
 struct TaskState {
@@ -97,7 +103,14 @@ impl<'p> Interpreter<'p> {
             rcs: HashMap::new(),
             next_id: 1,
             task_depth: 0,
+            workers: 1,
         }
+    }
+
+    /// Set the logical worker bound (at least 1). See `workers`.
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = workers.max(1);
+        self
     }
 
     pub fn run_entry(&mut self) -> Outcome {
@@ -370,9 +383,14 @@ impl<'p> Interpreter<'p> {
             if pending.is_empty() {
                 return Ok(());
             }
-            for id in pending {
-                if !self.tasks[id].done {
-                    self.run_task(id, span)?;
+            // Deterministic batches: up to `workers` pending tasks are
+            // considered together, but they still run in spawn order, so
+            // the trace cannot depend on the worker count.
+            for batch in pending.chunks(self.workers.max(1)) {
+                for &id in batch {
+                    if !self.tasks[id].done {
+                        self.run_task(id, span)?;
+                    }
                 }
             }
         }

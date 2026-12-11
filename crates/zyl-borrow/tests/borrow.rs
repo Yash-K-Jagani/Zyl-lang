@@ -118,6 +118,21 @@ fn f() -> int {
 }
 
 #[test]
+fn two_phase_borrow_push_len_is_fine() {
+    // The shared borrow for `v.len()` ends before the `&mut v` receiver
+    // borrow for `push` begins (arguments evaluate first), so this is
+    // the classic two-phase pattern and must not be E4003.
+    let source = "\
+fn f() -> int {
+    let mut v = Vec::new();
+    v.push(v.len());
+    v.len()
+}
+";
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+}
+
+#[test]
 fn move_out_of_borrowed_is_e4005() {
     let source = "\
 fn take(s: string) -> int { 0 }

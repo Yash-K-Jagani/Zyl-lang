@@ -39,6 +39,71 @@ fn test_command_runs_directory_programs() {
 }
 
 #[test]
+fn workers_1_and_4_produce_the_same_trace_under_interp() {
+    let dir = tempdir();
+    std::fs::write(
+        dir.join("a.zyl"),
+        "fn main() -> () {\n    let mut n: std::thread::Nursery<int> = std::thread::Nursery::new();\n    n.spawn(|| 1);\n    n.spawn(|| 2);\n    n.spawn(|| 3);\n    n.spawn(|| 4);\n    let results = n.join_all();\n    let mut total = 0;\n    let mut i = 0;\n    while i < results.len() {\n        total = total + results[i];\n        print(results[i]);\n        i = i + 1;\n    }\n    print(total);\n}\n",
+    )
+    .unwrap();
+
+    let mut traces = Vec::new();
+    for workers in ["1", "4"] {
+        let output = zyl()
+            .current_dir(&dir)
+            .args([
+                "run",
+                "--engine=interp",
+                &format!("--workers={workers}"),
+                "a.zyl",
+            ])
+            .output()
+            .expect("run zyl with workers");
+        assert_eq!(output.status.code(), Some(0), "workers={workers}");
+        traces.push(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    assert_eq!(traces[0], traces[1], "traces differ: {traces:?}");
+    assert_eq!(traces[0], "123410");
+
+    // The flag is interp-only: native scheduling is the OS's.
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["run", "--workers=2", "a.zyl"])
+        .output()
+        .expect("run zyl native with workers");
+    assert_eq!(output.status.code(), Some(2));
+    // And the value is validated.
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["run", "--engine=interp", "--workers=0", "a.zyl"])
+        .output()
+        .expect("run zyl with workers=0");
+    assert_eq!(output.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jit_engine_runs_a_program_in_process() {
+    let dir = tempdir();
+    std::fs::write(
+        dir.join("a.zyl"),
+        "fn main() -> () {\n    let mut v: Vec<int> = Vec::new();\n    let mut i = 0;\n    while i < 5 {\n        v.push(i);\n        i = i + 1;\n    }\n    print(v.len());\n    print(v[4]);\n}\n",
+    )
+    .unwrap();
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["run", "--engine=jit", "a.zyl"])
+        .output()
+        .expect("run zyl jit");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stdout} {stderr}");
+    assert_eq!(stdout, "54");
+    assert!(!stderr.contains("note:"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn doc_check_requires_doc_comments() {
     let dir = tempdir();
     std::fs::create_dir_all(&dir).unwrap();

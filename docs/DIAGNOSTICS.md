@@ -169,6 +169,7 @@ in the token stream, so the tree remains lossless and `zyl fmt` can still run.
 | `E3017` | An associated type is declared or defined twice. |
 | `E3018` | A trait used as `dyn` is not object-safe (the offending method is named). |
 | `E3019` | `dyn` was followed by a non-trait, or by more than one trait. |
+| `E3020` | An associated-type projection `T::Item` does not resolve: no bound/impl trait declares it, it is ambiguous, or no implementation exists for a concrete base. |
 
 ### Ownership codes (E4xxx)
 
@@ -218,6 +219,8 @@ restructuring (split the borrow, copy, pass a borrow, take ownership).
 | `E6002` | Unknown `@level(...)` value (expected `check`, `strict` or `prove`). |
 | `E6003` | A refinement literal is outside its range, or the refinement declaration is malformed. |
 | `E6004` | A contract obligation cannot be discharged at `@level(prove)`; the diagnostic names the clause and the missing fact. |
+| `E6005` | Warning: a contract clause is outside the decidable fragment (or the solver ran out of fuel) at `@level(prove)`; it stays runtime-checked rather than unproven. Severity is `warning`, so `--json` distinguishes it from `E6004`. |
+| `E6006` | A `@pure` function allocates, prints/performs IO, mutates through a parameter, or can fault (indexing, division by a non-constant, checked arithmetic outside `unchecked`, `?`, unbounded loops, or a call to a non-`pure` function). |
 
 ### Module codes (E7xxx)
 

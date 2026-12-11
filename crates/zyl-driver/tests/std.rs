@@ -61,6 +61,7 @@ fn io_native_roundtrip() {
         zyl_driver::run::EmitMode::Binary,
         Some(exe.clone()),
         false,
+        false,
         None,
     );
     built.unwrap_or_else(|failure| match failure {
@@ -112,6 +113,7 @@ fn main_error_prints_message() {
         &program,
         zyl_driver::run::EmitMode::Binary,
         Some(exe.clone()),
+        false,
         false,
         None,
     );
@@ -177,6 +179,7 @@ fn read_line_agrees_across_engines() {
         zyl_driver::run::EmitMode::Binary,
         Some(exe.clone()),
         false,
+        false,
         None,
     );
     built.unwrap_or_else(|failure| match failure {
@@ -236,6 +239,7 @@ fn assert_agrees(name: &str) {
         &program,
         zyl_driver::run::EmitMode::Binary,
         Some(exe.clone()),
+        false,
         false,
         None,
     );

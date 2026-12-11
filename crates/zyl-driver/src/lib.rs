@@ -8,6 +8,7 @@ pub mod exit;
 pub mod explain;
 pub mod fix;
 pub mod format;
+pub mod jit_symbols;
 pub mod link;
 pub mod project;
 pub mod query;

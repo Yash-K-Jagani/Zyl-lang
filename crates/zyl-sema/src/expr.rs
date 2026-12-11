@@ -14,6 +14,62 @@ use crate::syntax;
 use crate::ty::{AdtId, Ty};
 use zyl_parser::prec;
 
+/// Verdict for one `@level(prove)` obligation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContractVerdict {
+    Proved,
+    /// The solver proved the negation: a genuinely false obligation.
+    Disproved,
+    /// Outside the decidable fragment, or out of fuel: runtime-checked.
+    Outside,
+}
+
+fn contract_verdict(hyps: &[zyl_verify::Prop], goal: Option<&zyl_verify::Prop>) -> ContractVerdict {
+    match goal {
+        None => ContractVerdict::Outside,
+        Some(goal) => match zyl_verify::prove(hyps, goal) {
+            zyl_verify::Outcome::Proved => ContractVerdict::Proved,
+            zyl_verify::Outcome::Disproved => ContractVerdict::Disproved,
+            zyl_verify::Outcome::Unknown => ContractVerdict::Outside,
+        },
+    }
+}
+
+/// Root name of a place expression (`*p`, `p[i]`, `p.field` → `p`).
+fn pure_root_name(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> Option<String> {
+    let mut current = node;
+    loop {
+        match tree.kind(current) {
+            NodeKind::Unary | NodeKind::Paren | NodeKind::Index | NodeKind::FieldExpr => {
+                current = syntax::child_nodes(tree, current).first().copied()?;
+            }
+            NodeKind::PathExpr => {
+                return syntax::path_segments(tree, source, current)
+                    .first()
+                    .map(|(text, _, _)| text.clone());
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn int_literal_value(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> Option<i128> {
+    if tree.kind(node) != NodeKind::Literal {
+        return None;
+    }
+    let text = syntax::node_text_owned(tree, source, node);
+    let value = zyl_lexer::literal::parse_int(text.trim())?;
+    i128::try_from(value).ok()
+}
+
+fn is_nonzero_int_literal(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> bool {
+    int_literal_value(tree, source, node).is_some_and(|value| value != 0)
+}
+
+fn is_small_int_literal(tree: &zyl_parser::Tree, source: &str, node: NodeId, bound: i128) -> bool {
+    int_literal_value(tree, source, node).is_some_and(|value| (0..bound).contains(&value))
+}
+
 impl<'g> Checker<'g> {
     pub fn check_bodies(&mut self) {
         // Constants.
@@ -71,11 +127,17 @@ impl<'g> Checker<'g> {
             }
             let scope_names = self.fn_scope_names(index);
             let saved_scope = std::mem::replace(&mut self.type_param_scope, scope_names);
+            let saved_bounds =
+                std::mem::replace(&mut self.current_bounds, self.fns[index].bounds.clone());
+            let saved_trait = std::mem::replace(&mut self.current_trait, self.fns[index].trait_id);
             self.check_contracts(module, node, ret, &mut env);
             self.discharge_ensures(index, module, node);
             self.check_block(module, block, &mut env, Some(ret));
+            self.check_pure(index, module, block);
             self.discharge_call_sites(index, module, block);
             self.type_param_scope = saved_scope;
+            self.current_bounds = saved_bounds;
+            self.current_trait = saved_trait;
         }
         self.current_fn = None;
         self.current_self_ty = None;
@@ -188,13 +250,19 @@ impl<'g> Checker<'g> {
             if word != "ensures" {
                 continue;
             }
-            let proved = crate::prove::translate_bool(self, clause_module, expr, &subst)
-                .is_some_and(|goal| zyl_verify::prove(&hyps, &goal) == zyl_verify::Outcome::Proved);
-            if proved {
-                self.proved_clauses.insert((fn_id, index));
-            } else {
-                let text = syntax::node_text_owned(tree, source, expr);
-                self.undischarged(tree.span(expr), &format!("`ensures {text}` of `{name}`"));
+            let goal = crate::prove::translate_bool(self, clause_module, expr, &subst);
+            match contract_verdict(&hyps, goal.as_ref()) {
+                ContractVerdict::Proved => {
+                    self.proved_clauses.insert((fn_id, index));
+                }
+                verdict => {
+                    let text = syntax::node_text_owned(tree, source, expr);
+                    self.undischarged(
+                        tree.span(expr),
+                        &format!("`ensures {text}` of `{name}`"),
+                        verdict,
+                    );
+                }
             }
         }
     }
@@ -210,16 +278,301 @@ impl<'g> Checker<'g> {
             .collect()
     }
 
-    fn undischarged(&mut self, span: Span, what: &str) {
+    fn undischarged(&mut self, span: Span, what: &str, verdict: ContractVerdict) {
+        match verdict {
+            ContractVerdict::Proved => {}
+            ContractVerdict::Disproved => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E6004",
+                        format!("cannot discharge {what} at `@level(prove)`"),
+                        span,
+                    )
+                    .with_primary_label("no proof in the decidable fragment")
+                    .with_help(
+                        "strengthen `requires`, add an `invariant`, or drop to `@level(strict)`",
+                    ),
+                );
+            }
+            // Outside the fragment (or the solver ran out of fuel): the
+            // clause is not unproven, it stays a runtime check. The
+            // warning severity makes the distinction visible in `--json`.
+            ContractVerdict::Outside => {
+                self.diagnostics.push(
+                    Diagnostic::warning(
+                        "E6005",
+                        format!(
+                            "{what} is outside the decidable fragment at `@level(prove)`; \
+                             the clause stays runtime-checked"
+                        ),
+                        span,
+                    )
+                    .with_primary_label("runtime-checked, not proven")
+                    .with_help(
+                        "runtime-checked: simplify the clause into the decidable fragment \
+                         (linear integer comparisons) to discharge it at `@level(prove)`",
+                    ),
+                );
+            }
+        }
+    }
+
+    /// `@pure`: a pure function is total and side-effect-free. Reject
+    /// allocation, printing/IO, mutation through parameters, potential
+    /// faults (indexing, division by a non-constant, overflowing
+    /// arithmetic outside `unchecked`, `?`), unbounded loops, and calls
+    /// to functions not themselves `@pure`. Findings are `E6006`.
+    fn check_pure(&mut self, fn_id: usize, module: ModuleId, block: NodeId) {
+        if !self.fns[fn_id].pure {
+            return;
+        }
+        let name = self.fns[fn_id].name.clone();
+        let params: Vec<String> = self.fns[fn_id]
+            .sig
+            .params
+            .iter()
+            .map(|param| param.name.clone())
+            .collect();
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let mut stack: Vec<(NodeId, bool)> = vec![(block, false)];
+        while let Some((node, unchecked)) = stack.pop() {
+            let kind = tree.kind(node);
+            let span = tree.span(node);
+            let children = syntax::child_nodes(tree, node);
+            match kind {
+                NodeKind::UncheckedBlock => {
+                    for child in children {
+                        stack.push((child, true));
+                    }
+                    continue;
+                }
+                NodeKind::UnsafeBlock => {
+                    self.pure_diag(
+                        span,
+                        &name,
+                        "use `unsafe` (pure functions cannot perform unchecked operations)",
+                    );
+                }
+                NodeKind::ArenaBlock => {
+                    self.pure_diag(span, &name, "allocate in an `arena` block");
+                }
+                NodeKind::While | NodeKind::Loop => {
+                    self.pure_diag(
+                        span,
+                        &name,
+                        "use an unbounded loop (pure functions must terminate; `for` over a range or slice is fine)",
+                    );
+                }
+                NodeKind::Index => {
+                    self.pure_diag(span, &name, "index (bounds-checked indexing can fault)");
+                }
+                NodeKind::InterpolatedString => {
+                    self.pure_diag(span, &name, "allocate an interpolated string");
+                }
+                NodeKind::Call => {
+                    self.check_pure_call(fn_id, module, node, &name);
+                }
+                NodeKind::Binary => {
+                    self.check_pure_binary(module, node, unchecked, &name, &params);
+                }
+                NodeKind::Unary => {
+                    let negates = syntax::sig_children(tree, node).into_iter().any(|element| {
+                        matches!(element, Element::Token(t) if tree.token(t).kind == TokenKind::Minus)
+                    });
+                    if negates && !unchecked {
+                        self.pure_diag(
+                            span,
+                            &name,
+                            "negate outside `unchecked` (negation can overflow)",
+                        );
+                    }
+                }
+                _ => {}
+            }
+            for child in children {
+                stack.push((child, unchecked));
+            }
+        }
+        let _ = source;
+    }
+
+    fn pure_diag(&mut self, span: Span, fn_name: &str, what: &str) {
         self.diagnostics.push(
             Diagnostic::error(
-                "E6004",
-                format!("cannot discharge {what} at `@level(prove)`"),
+                "E6006",
+                format!("`pure` function `{fn_name}` may not {what}"),
                 span,
             )
-            .with_primary_label("no proof in the decidable fragment")
-            .with_help("strengthen `requires`, add an `invariant`, or drop to `@level(strict)`"),
+            .with_primary_label("not pure")
+            .with_help(
+                "remove `@pure`, or rewrite without side effects, allocation, and possible faults",
+            ),
         );
+    }
+
+    fn check_pure_call(&mut self, fn_id: usize, module: ModuleId, call: NodeId, fn_name: &str) {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let children = syntax::child_nodes(tree, call);
+        let Some(callee) = children.first().copied() else {
+            return;
+        };
+        let span = tree.span(call);
+        // Method call: classify by method name.
+        if tree.kind(callee) == NodeKind::FieldExpr {
+            let field = syntax::sig_children(tree, callee)
+                .into_iter()
+                .rev()
+                .find_map(|element| match element {
+                    Element::Token(t) => Some(tree.token(t).text(source).to_string()),
+                    Element::Node(_) => None,
+                })
+                .unwrap_or_default();
+            let what = match field.as_str() {
+                "print" | "println" | "eprint" | "eprintln" | "read_line" | "read_to_string"
+                | "write" | "write_all" | "writeln" | "flush" | "open" | "create" => {
+                    Some(format!("print or perform IO (call to `{field}`)"))
+                }
+                "new" | "push" | "insert" | "extend" | "append" | "push_str" | "reserve"
+                | "grow" | "clear" | "collect" | "clone" | "to_owned" | "into_owned" => {
+                    Some(format!("allocate (call to `{field}`)"))
+                }
+                "pop" | "remove" | "sort" | "dedup" | "retain" | "swap_remove" => {
+                    Some(format!("mutate its receiver (call to `{field}`)"))
+                }
+                "spawn" | "join" | "send" | "recv" | "lock" | "unlock" => {
+                    Some(format!("perform concurrent IO (call to `{field}`)"))
+                }
+                "unwrap" | "expect" | "panic" => Some(format!("fault (call to `{field}`)")),
+                _ => None,
+            };
+            if let Some(what) = what {
+                self.pure_diag(span, fn_name, &what);
+            }
+            return;
+        }
+        if tree.kind(callee) != NodeKind::PathExpr {
+            return;
+        }
+        let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, callee)
+            .into_iter()
+            .map(|(text, span, _)| (text, span))
+            .collect();
+        if let Some(Resolved::Fn(id)) = self.resolve_path(module, &segments, false) {
+            if id != fn_id && !self.fns[id].pure {
+                let callee_name = self.fns[id].name.clone();
+                self.pure_diag(
+                    span,
+                    fn_name,
+                    &format!("call non-`pure` function `{callee_name}`"),
+                );
+            }
+            return;
+        }
+        // Unresolved here (already diagnosed) or an alias/intrinsic:
+        // fall back to the name classes.
+        let last = segments.last().map(|(text, _)| text.as_str()).unwrap_or("");
+        let what = match last {
+            "print" | "println" | "eprint" | "eprintln" | "read_line" => {
+                Some(format!("print or perform IO (call to `{last}`)"))
+            }
+            "panic" | "unwrap" | "expect" => Some(format!("fault (call to `{last}`)")),
+            "spawn" => Some(format!("spawn threads (call to `{last}`)")),
+            _ => None,
+        };
+        if let Some(what) = what {
+            self.pure_diag(span, fn_name, &what);
+        }
+    }
+
+    fn check_pure_binary(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        unchecked: bool,
+        fn_name: &str,
+        params: &[String],
+    ) {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let children = syntax::child_nodes(tree, node);
+        let span = tree.span(node);
+        let ops: Vec<TokenKind> = syntax::sig_children(tree, node)
+            .into_iter()
+            .filter_map(|element| match element {
+                Element::Token(t) => Some(tree.token(t).kind),
+                Element::Node(_) => None,
+            })
+            .collect();
+        if ops.contains(&TokenKind::Question) {
+            self.pure_diag(span, fn_name, "use `?` (error propagation can fault)");
+            return;
+        }
+        // Assignment through a parameter place mutates the caller.
+        if ops.contains(&TokenKind::Eq)
+            && let Some(lhs) = children.first().copied()
+            && !matches!(tree.kind(lhs), NodeKind::PathExpr)
+            && let Some(root) = pure_root_name(tree, source, lhs)
+            && params.iter().any(|param| param == &root)
+        {
+            self.pure_diag(span, fn_name, &format!("mutate through parameter `{root}`"));
+            return;
+        }
+        let is_arith = ops.iter().any(|op| {
+            matches!(
+                op,
+                TokenKind::Plus
+                    | TokenKind::Minus
+                    | TokenKind::Star
+                    | TokenKind::PlusEq
+                    | TokenKind::MinusEq
+                    | TokenKind::StarEq
+            )
+        });
+        if is_arith && !unchecked {
+            self.pure_diag(
+                span,
+                fn_name,
+                "use overflowing arithmetic outside `unchecked` (checked arithmetic can fault)",
+            );
+            return;
+        }
+        if ops.iter().any(|op| {
+            matches!(
+                op,
+                TokenKind::Slash | TokenKind::Percent | TokenKind::SlashEq | TokenKind::PercentEq
+            )
+        }) {
+            let rhs_ok = children
+                .get(1)
+                .is_some_and(|rhs| is_nonzero_int_literal(tree, source, *rhs));
+            if !rhs_ok {
+                self.pure_diag(
+                    span,
+                    fn_name,
+                    "divide or take a remainder by a non-constant (division can fault)",
+                );
+            }
+            return;
+        }
+        if ops.iter().any(|op| {
+            matches!(
+                op,
+                TokenKind::Shl | TokenKind::Shr | TokenKind::ShlEq | TokenKind::ShrEq
+            )
+        }) {
+            let rhs_ok = children
+                .get(1)
+                .is_some_and(|rhs| is_small_int_literal(tree, source, *rhs, 128));
+            if !rhs_ok {
+                self.pure_diag(
+                    span,
+                    fn_name,
+                    "shift by a non-constant (overshift can fault)",
+                );
+            }
+        }
     }
 
     /// `@level(prove)`: walk the body and discharge every free-function
@@ -292,15 +645,19 @@ impl<'g> Checker<'g> {
                         zyl_verify::Lin::constant(hi),
                     )),
                 );
-                if zyl_verify::prove(hyps, &goal) == zyl_verify::Outcome::Proved {
-                    self.proved_sites
-                        .insert(crate::prove::span_key(tree.span(call)));
-                } else {
-                    let name = self.adt_name(adt).to_string();
-                    self.undischarged(
-                        tree.span(call),
-                        &format!("`{name}` refinement `{lo}..={hi}`"),
-                    );
+                match contract_verdict(hyps, Some(&goal)) {
+                    ContractVerdict::Proved => {
+                        self.proved_sites
+                            .insert(crate::prove::span_key(tree.span(call)));
+                    }
+                    verdict => {
+                        let name = self.adt_name(adt).to_string();
+                        self.undischarged(
+                            tree.span(call),
+                            &format!("`{name}` refinement `{lo}..={hi}`"),
+                            verdict,
+                        );
+                    }
                 }
             }
             return;
@@ -308,15 +665,31 @@ impl<'g> Checker<'g> {
         let Some(Resolved::Fn(callee_id)) = resolved else {
             return;
         };
-        if self.fn_is_generic(callee_id) {
-            // Generic callees keep entry checks (documented slice limit).
-            return;
-        }
         let clauses = crate::prove::fn_clauses(self, callee_id);
         let requires: Vec<_> = clauses
             .into_iter()
             .filter(|(_, word, _, _)| word == "requires")
             .collect();
+        if self.fn_is_generic(callee_id) {
+            // Generic callees keep entry checks (documented slice limit);
+            // say so as runtime-checked rather than silently assuming.
+            for (_, _, expr, clause_module) in &requires {
+                let text = syntax::node_text_owned(
+                    self.tree_of(*clause_module),
+                    self.source_of(*clause_module),
+                    *expr,
+                );
+                self.undischarged(
+                    tree.span(call),
+                    &format!(
+                        "`requires {text}` of `{}` (generic callee)",
+                        self.fns[callee_id].name
+                    ),
+                    ContractVerdict::Outside,
+                );
+            }
+            return;
+        }
         if requires.is_empty() {
             return;
         }
@@ -335,19 +708,21 @@ impl<'g> Checker<'g> {
         let mut all_proved = translatable;
         for (_, _, expr, clause_module) in &requires {
             let goal = crate::prove::translate_bool(self, *clause_module, *expr, &subst);
-            let proved =
-                goal.is_some_and(|g| zyl_verify::prove(hyps, &g) == zyl_verify::Outcome::Proved);
-            if !proved {
-                all_proved = false;
-                let text = syntax::node_text_owned(
-                    self.tree_of(*clause_module),
-                    self.source_of(*clause_module),
-                    *expr,
-                );
-                self.undischarged(
-                    tree.span(call),
-                    &format!("`requires {text}` of `{callee_name}`"),
-                );
+            match contract_verdict(hyps, goal.as_ref()) {
+                ContractVerdict::Proved => {}
+                verdict => {
+                    all_proved = false;
+                    let text = syntax::node_text_owned(
+                        self.tree_of(*clause_module),
+                        self.source_of(*clause_module),
+                        *expr,
+                    );
+                    self.undischarged(
+                        tree.span(call),
+                        &format!("`requires {text}` of `{callee_name}`"),
+                        verdict,
+                    );
+                }
             }
         }
         if all_proved {
@@ -446,22 +821,26 @@ impl<'g> Checker<'g> {
                             && self.fns[fn_id].level >= 2
                         {
                             let hyps = self.requires_hypotheses(fn_id);
-                            let proved = crate::prove::translate_bool(
+                            let goal = crate::prove::translate_bool(
                                 self,
                                 module,
                                 expr,
                                 &Default::default(),
-                            )
-                            .is_some_and(|goal| {
-                                zyl_verify::prove(&hyps, &goal) == zyl_verify::Outcome::Proved
-                            });
-                            if proved {
-                                self.proved_sites
-                                    .insert(crate::prove::span_key(tree.span(expr)));
-                            } else {
-                                let text =
-                                    syntax::node_text_owned(tree, self.source_of(module), expr);
-                                self.undischarged(tree.span(expr), &format!("`invariant {text}`"));
+                            );
+                            match contract_verdict(&hyps, goal.as_ref()) {
+                                ContractVerdict::Proved => {
+                                    self.proved_sites
+                                        .insert(crate::prove::span_key(tree.span(expr)));
+                                }
+                                verdict => {
+                                    let text =
+                                        syntax::node_text_owned(tree, self.source_of(module), expr);
+                                    self.undischarged(
+                                        tree.span(expr),
+                                        &format!("`invariant {text}`"),
+                                        verdict,
+                                    );
+                                }
                             }
                         }
                     }
@@ -537,6 +916,7 @@ impl<'g> Checker<'g> {
         let elements = syntax::sig_children(tree, node);
         let mut pattern: Option<NodeId> = None;
         let mut annotation: Option<TyId> = None;
+        let mut annotation_span: Option<Span> = None;
         let mut init: Option<NodeId> = None;
         let mut after_colon = false;
         let mut after_eq = false;
@@ -552,6 +932,7 @@ impl<'g> Checker<'g> {
                         && annotation.is_none()
                         && crate::check::is_type_kind(tree.kind(child))
                     {
+                        annotation_span = Some(tree.span(child));
                         annotation = Some(self.resolve_ty(module, child, false));
                     } else if after_eq && init.is_none() {
                         init = Some(child);
@@ -575,9 +956,34 @@ impl<'g> Checker<'g> {
             && let Some((name, span)) = first_ident(self, module, pattern_node)
         {
             self.bind_name(env, &name, span, value_ty, mutable);
+            if let Some(annotation_span) = annotation_span {
+                self.let_annotations
+                    .insert((span.file.0, span.start), annotation_span);
+                // MIR let locals carry the initializer's span.
+                let init_span = tree.span(init_node);
+                self.let_annotations
+                    .insert((init_span.file.0, init_span.start), annotation_span);
+            }
             return;
         }
         self.check_pattern(module, pattern_node, value_ty, env);
+        if let Some(annotation_span) = annotation_span {
+            let init_span = tree.span(init_node);
+            self.let_annotations
+                .insert((init_span.file.0, init_span.start), annotation_span);
+            // Record the annotation for every binding in the pattern.
+            let mut stack = vec![pattern_node];
+            while let Some(node) = stack.pop() {
+                let t = self.tree_of(module);
+                if t.kind(node) == NodeKind::BindingPattern
+                    && let Some((_, span)) = first_ident(self, module, node)
+                {
+                    self.let_annotations
+                        .insert((span.file.0, span.start), annotation_span);
+                }
+                stack.extend(syntax::child_nodes(t, node));
+            }
+        }
     }
 
     // -- dispatch ------------------------------------------------------------
@@ -1078,7 +1484,20 @@ impl<'g> Checker<'g> {
         if segments.len() == 1 {
             let (name, span) = &segments[0];
             if let Some(binding) = env.lookup(name) {
-                return binding.ty;
+                let binding_ty = binding.ty;
+                let binding_span = binding.span;
+                // Retain annotation provenance at the use site too, so
+                // queries landing on a use (or a receiver temp there)
+                // resolve to the declaration's annotation.
+                if let Some(annotation_span) = self
+                    .let_annotations
+                    .get(&(binding_span.file.0, binding_span.start))
+                    .copied()
+                {
+                    self.let_annotations
+                        .insert((span.file.0, span.start), annotation_span);
+                }
+                return binding_ty;
             }
             if let Some((adt, index)) = self.resolve_bare_variant(module, name) {
                 return self.variant_value_ty(adt, index, expected);

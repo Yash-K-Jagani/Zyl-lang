@@ -294,6 +294,7 @@ impl<'g> Lowerer<'g> {
             | MirTy::Never
             | MirTy::Error
             | MirTy::Param(_)
+            | MirTy::Projection { .. }
             | MirTy::Str
             | MirTy::String
             | MirTy::Fn(..) => true,
@@ -840,7 +841,7 @@ impl<'g> Lowerer<'g> {
                     .unwrap_or(MirTy::Error)
             })
             .collect();
-        let ret_ty = self.mir_ty_template(ret).substitute(&subst);
+        let ret_ty = self.resolve_mir_projection(&self.mir_ty_template(ret).substitute(&subst));
         let slot = self.instance_for(fn_id, subst);
         Some((slot, ret_ty))
     }
@@ -1010,7 +1011,7 @@ impl<'g> Lowerer<'g> {
                     .unwrap_or(MirTy::Error)
             })
             .collect();
-        let ret_ty = self.mir_ty_template(sig.ret).substitute(&subst);
+        let ret_ty = self.resolve_mir_projection(&self.mir_ty_template(sig.ret).substitute(&subst));
         let slot = self.instance_for(fn_id, subst);
         Some((slot, ret_ty))
     }
@@ -1073,7 +1074,10 @@ impl<'g> Lowerer<'g> {
                 .params
                 .iter()
                 .filter(|param| param.kind == zyl_sema::check::ParamKind::Normal)
-                .map(|param| self.mir_ty_template(param.ty).substitute(&seed))
+                .map(|param| {
+                    let converted = self.mir_ty_template(param.ty).substitute(&seed);
+                    self.resolve_mir_projection(&converted)
+                })
                 .collect();
             self.instantiate_default_method(fn_id, imp_index, concrete, &sig, &arg_tys)
                 .map(|(slot, _)| slot)
@@ -1093,7 +1097,10 @@ impl<'g> Lowerer<'g> {
                 .map(|param| {
                     let converted = self.mir_ty_template(param.ty);
                     match &imp_subst {
-                        Some(subst) => converted.substitute(subst),
+                        Some(subst) => {
+                            let substituted = converted.substitute(subst);
+                            self.resolve_mir_projection(&substituted)
+                        }
                         None => converted,
                     }
                 })
@@ -1212,6 +1219,18 @@ impl<'g> Lowerer<'g> {
             SemaTy::Unit => MirTy::Unit,
             SemaTy::Never => MirTy::Never,
             SemaTy::Error => MirTy::Error,
+            SemaTy::Projection {
+                base,
+                trait_id,
+                assoc,
+            } => {
+                let base = self.mir_ty(base);
+                self.resolve_mir_projection(&MirTy::Projection {
+                    base: Box::new(base),
+                    trait_id,
+                    assoc,
+                })
+            }
             SemaTy::Tuple(elems) => {
                 MirTy::Tuple(elems.iter().map(|elem| self.mir_ty(*elem)).collect())
             }
@@ -1722,6 +1741,155 @@ impl<'g> Lowerer<'g> {
         Some((adt, args, rendered))
     }
 
+    /// Match a MIR type template against a concrete type, recording
+    /// parameter bindings by index.
+    fn match_mir_params(template: &MirTy, concrete: &MirTy, seed: &mut Vec<MirTy>) -> bool {
+        match template {
+            MirTy::Param(index) => {
+                if seed.len() <= *index as usize {
+                    seed.resize(*index as usize + 1, MirTy::Error);
+                }
+                seed[*index as usize] = concrete.clone();
+                true
+            }
+            MirTy::Ref { mutable, inner } => match concrete {
+                MirTy::Ref {
+                    mutable: other,
+                    inner: other_inner,
+                } => mutable == other && Self::match_mir_params(inner, other_inner, seed),
+                _ => false,
+            },
+            MirTy::Adt { id, args, .. } => match concrete {
+                MirTy::Adt {
+                    id: other_id,
+                    args: other_args,
+                    ..
+                } => {
+                    id == other_id
+                        && args.len() == other_args.len()
+                        && args
+                            .iter()
+                            .zip(other_args)
+                            .all(|(a, b)| Self::match_mir_params(a, b, seed))
+                }
+                _ => false,
+            },
+            MirTy::Tuple(elems) => match concrete {
+                MirTy::Tuple(other) => {
+                    elems.len() == other.len()
+                        && elems
+                            .iter()
+                            .zip(other)
+                            .all(|(a, b)| Self::match_mir_params(a, b, seed))
+                }
+                _ => false,
+            },
+            MirTy::Array(elem, count) => match concrete {
+                MirTy::Array(other_elem, other_count) => {
+                    count == other_count && Self::match_mir_params(elem, other_elem, seed)
+                }
+                _ => false,
+            },
+            _ => template == concrete,
+        }
+    }
+
+    /// Resolve `MirTy::Projection`s whose base is concrete, through
+    /// the registered trait impls (matching at the MIR level).
+    fn resolve_mir_projection(&self, ty: &MirTy) -> MirTy {
+        match ty {
+            MirTy::Projection {
+                base,
+                trait_id,
+                assoc,
+            } => {
+                let base = self.resolve_mir_projection(base);
+                if base.has_param() {
+                    return MirTy::Projection {
+                        base: Box::new(base),
+                        trait_id: *trait_id,
+                        assoc: assoc.clone(),
+                    };
+                }
+                for imp in &self.checker.trait_impls {
+                    if imp.trait_id != *trait_id {
+                        continue;
+                    }
+                    let template = self.mir_ty_template(imp.self_ty);
+                    let mut seed: Vec<MirTy> = Vec::new();
+                    if !Self::match_mir_params(&template, &base, &mut seed) {
+                        continue;
+                    }
+                    if let Some(target) = imp.assoc_types.get(assoc) {
+                        let resolved = self.mir_ty_template(*target).substitute(&seed);
+                        return self.resolve_mir_projection(&resolved);
+                    }
+                    if let Some(default_ty) = self.checker.traits[trait_id.0 as usize]
+                        .assoc_types
+                        .iter()
+                        .find(|def| &def.name == assoc)
+                        .and_then(|def| def.default_ty)
+                    {
+                        // Trait scope: Self is 0, trait parameters follow.
+                        let mut trait_seed: Vec<MirTy> = vec![base.clone()];
+                        for arg in &imp.trait_args {
+                            trait_seed.push(self.mir_ty_template(*arg).substitute(&seed));
+                        }
+                        let resolved = self.mir_ty_template(default_ty).substitute(&trait_seed);
+                        return self.resolve_mir_projection(&resolved);
+                    }
+                }
+                MirTy::Error
+            }
+            MirTy::Tuple(elems) => MirTy::Tuple(
+                elems
+                    .iter()
+                    .map(|elem| self.resolve_mir_projection(elem))
+                    .collect(),
+            ),
+            MirTy::Array(elem, count) => {
+                MirTy::Array(Box::new(self.resolve_mir_projection(elem)), *count)
+            }
+            MirTy::Slice(elem) => MirTy::Slice(Box::new(self.resolve_mir_projection(elem))),
+            MirTy::Ref { mutable, inner } => MirTy::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_mir_projection(inner)),
+            },
+            MirTy::RawPtr { mutable, inner } => MirTy::RawPtr {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_mir_projection(inner)),
+            },
+            MirTy::Adt { id, name, args } => MirTy::Adt {
+                id: *id,
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| self.resolve_mir_projection(arg))
+                    .collect(),
+            },
+            MirTy::Fn(params, ret) => MirTy::Fn(
+                params
+                    .iter()
+                    .map(|param| self.resolve_mir_projection(param))
+                    .collect(),
+                Box::new(self.resolve_mir_projection(ret)),
+            ),
+            MirTy::Dyn {
+                trait_id,
+                name,
+                args,
+            } => MirTy::Dyn {
+                trait_id: *trait_id,
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| self.resolve_mir_projection(arg))
+                    .collect(),
+            },
+            other => other.clone(),
+        }
+    }
+
     /// Convert a sema type into a MIR type, leaving type parameters as
     /// `MirTy::Param` (used to infer a call's instantiation).
     fn mir_ty_template(&self, id: TyId) -> MirTy {
@@ -1746,6 +1914,18 @@ impl<'g> Lowerer<'g> {
             SemaTy::Unit => MirTy::Unit,
             SemaTy::Never => MirTy::Never,
             SemaTy::Error => MirTy::Error,
+            SemaTy::Projection {
+                base,
+                trait_id,
+                assoc,
+            } => {
+                let projection = MirTy::Projection {
+                    base: Box::new(self.mir_ty_template(*base)),
+                    trait_id: *trait_id,
+                    assoc: assoc.clone(),
+                };
+                self.resolve_mir_projection(&projection)
+            }
             SemaTy::Tuple(elems) => MirTy::Tuple(
                 elems
                     .iter()
@@ -1820,6 +2000,18 @@ impl<'g> Lowerer<'g> {
             SemaTy::Unit => MirTy::Unit,
             SemaTy::Never => MirTy::Never,
             SemaTy::Error => MirTy::Error,
+            SemaTy::Projection {
+                base,
+                trait_id,
+                assoc,
+            } => {
+                let projection = MirTy::Projection {
+                    base: Box::new(self.mir_ty_clone(*base)),
+                    trait_id: *trait_id,
+                    assoc: assoc.clone(),
+                };
+                self.resolve_mir_projection(&projection)
+            }
             SemaTy::Tuple(elems) => {
                 MirTy::Tuple(elems.iter().map(|elem| self.mir_ty_clone(*elem)).collect())
             }
@@ -6472,9 +6664,12 @@ impl<'g> Lowerer<'g> {
             .params
             .iter()
             .filter(|param| param.kind == zyl_sema::check::ParamKind::Normal)
-            .map(|param| self.mir_ty_template(param.ty).substitute(&seed))
+            .map(|param| {
+                let converted = self.mir_ty_template(param.ty).substitute(&seed);
+                self.resolve_mir_projection(&converted)
+            })
             .collect();
-        let ret_ty = self.mir_ty_template(sig.ret).substitute(&seed);
+        let ret_ty = self.resolve_mir_projection(&self.mir_ty_template(sig.ret).substitute(&seed));
         let recv_local = self.lower_expr(module, builder, recv_node, None);
         let arg_locals = lower_arg_locals(self, module, builder, args, &param_tys);
         builder.assign_new(

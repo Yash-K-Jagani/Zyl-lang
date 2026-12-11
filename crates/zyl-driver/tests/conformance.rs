@@ -157,6 +157,7 @@ fn book_examples_agree_across_engines() {
                 zyl_driver::run::EmitMode::Binary,
                 Some(exe.clone()),
                 false,
+                false,
                 None,
             );
             assert!(built.is_ok(), "{name} native build");

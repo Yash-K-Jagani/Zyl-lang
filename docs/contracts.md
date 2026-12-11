@@ -2,8 +2,12 @@
 
 Contracts are runtime-checked at `check` (function boundary) and
 `strict` (plus every internal call). At `prove`, the compiler tries to
-discharge each obligation statically; what it cannot prove is `E6004`,
-naming the clause and the missing fact.
+discharge each obligation statically. An obligation the hypotheses
+actually refute is `E6004`, naming the clause and the missing fact.
+An obligation outside the decidable fragment (or beyond the solver's
+fuel) is **not** unproven: it stays runtime-checked and is reported
+as `E6005` with `warning` severity, which is how the distinction
+appears in `--json`.
 
 ## What `prove` can discharge today
 
@@ -42,7 +46,7 @@ different atoms are unrelated. `result == a / b` therefore discharges
 when the tail is `a / b`, and `result >= 0` does not — sign facts about
 division are outside the fragment.
 
-## Rejected forms (runtime-checked below `prove`, `E6004` at `prove`)
+## Rejected forms (runtime-checked below `prove`; `E6005` warning at `prove`, `E6004` only when refuted)
 
 - Float comparisons (not yet in the fragment).
 - Nonlinear terms (`x * y` with both sides variable) — atom.
@@ -58,5 +62,18 @@ division are outside the fragment.
 `zyl-verify` decides by bounded boolean case-split, then
 Fourier–Motzkin elimination over the rationals (integer strictness via
 the exact `+1` form). A fuel counter bounds every decision; exhaustion
-is `Unknown`, reported as undischarged at `prove` — never a hang,
-never a guessed proof. No external solver dependency.
+is `Unknown`, reported as runtime-checked (`E6005`) at `prove` — never
+a hang, never a guessed proof. No external solver dependency.
+
+## `@pure` functions
+
+`@pure` declares a total, side-effect-free function; violations are
+`E6006`. A `@pure` body may not allocate (`Vec::new`/`push`/`clone`,
+arena blocks, interpolated strings), print or perform IO, mutate
+through a parameter, call a function that is not itself `@pure`,
+index, divide by a non-constant, shift by a non-constant, use checked
+arithmetic outside `unchecked { }` (overflow can fault), use `?`,
+or loop unboundedly (`while`/`loop`; a `for` over a range or slice is
+finite). Calls to other `@pure` functions — including recursion —
+are allowed, and identical pure calls translate to the same atom in
+contract clauses.

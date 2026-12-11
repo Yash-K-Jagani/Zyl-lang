@@ -46,28 +46,8 @@ pub fn has_direct_kw(tree: &Tree, id: NodeId, keyword: Keyword) -> bool {
     has_direct_token(tree, id, TokenKind::Keyword(keyword))
 }
 
-/// The `@level(...)` value on an item, if present (`check`/`strict`/
-/// `prove`); semantics validates the word. Attributes are siblings
-/// preceding the item, so this finds the nearest preceding attribute
-/// with only trivia between it and the item.
-pub fn fn_level_raw(tree: &Tree, source: &str, id: NodeId) -> Option<String> {
-    // Walk preceding siblings backwards: the nearest attribute wins;
-    // any sibling carrying a significant token (another item) blocks.
-    // Previous-sibling links are precomputed, so this stays O(1) per
-    // item instead of rescanning every preceding item.
-    let mut attr: Option<NodeId> = None;
-    let mut sibling = tree.previous_sibling(id);
-    while let Some(current) = sibling {
-        if tree.kind(current) == NodeKind::Attribute {
-            attr = Some(current);
-            break;
-        }
-        if first_significant_token(tree, current).is_some() {
-            break;
-        }
-        sibling = tree.previous_sibling(current);
-    }
-    let attr = attr?;
+/// Identifiers inside one attribute node, in order (name first).
+fn attr_idents(tree: &Tree, source: &str, node: NodeId) -> Vec<String> {
     fn collect_idents(tree: &Tree, source: &str, node: NodeId, out: &mut Vec<String>) {
         for element in sig_children(tree, node) {
             match element {
@@ -82,11 +62,43 @@ pub fn fn_level_raw(tree: &Tree, source: &str, id: NodeId) -> Option<String> {
         }
     }
     let mut idents = Vec::new();
-    collect_idents(tree, source, attr, &mut idents);
-    if idents.first().map(String::as_str) == Some("level") {
-        return idents.get(1).cloned();
+    collect_idents(tree, source, node, &mut idents);
+    idents
+}
+
+/// All attribute idents lists on the run of attributes directly
+/// preceding an item (nearest first). Stops at the first preceding
+/// sibling that carries a significant token.
+fn preceding_attrs(tree: &Tree, source: &str, id: NodeId) -> Vec<Vec<String>> {
+    let mut attrs = Vec::new();
+    let mut sibling = tree.previous_sibling(id);
+    while let Some(current) = sibling {
+        if tree.kind(current) == NodeKind::Attribute {
+            attrs.push(attr_idents(tree, source, current));
+        } else if first_significant_token(tree, current).is_some() {
+            break;
+        }
+        sibling = tree.previous_sibling(current);
+    }
+    attrs
+}
+
+/// The `@level(...)` value on an item, if present (`check`/`strict`/
+/// `prove`); semantics validates the word.
+pub fn fn_level_raw(tree: &Tree, source: &str, id: NodeId) -> Option<String> {
+    for idents in preceding_attrs(tree, source, id) {
+        if idents.first().map(String::as_str) == Some("level") {
+            return idents.get(1).cloned();
+        }
     }
     None
+}
+
+/// Whether an item carries `@pure`.
+pub fn fn_is_pure(tree: &Tree, source: &str, id: NodeId) -> bool {
+    preceding_attrs(tree, source, id)
+        .iter()
+        .any(|idents| idents.first().map(String::as_str) == Some("pure"))
 }
 
 /// Contract strictness for an item: 0 = check (default), 1 = strict,

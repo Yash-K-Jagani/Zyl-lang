@@ -103,7 +103,7 @@ fn run_command(program: &Path, args: &[String]) -> Result<(), String> {
 pub fn link(object: &Path, out: &Path) -> Result<(), String> {
     let runtime = find_runtime_archive().ok_or_else(|| {
         "cannot find the zyl runtime archive (`libzyl_runtime.a`); \
-         build it with `cargo build -p zyl-runtime` or set ZYL_RUNTIME_DIR"
+         build it with `cargo build -p zyl-runtime --features crt-main` or set ZYL_RUNTIME_DIR"
             .to_string()
     })?;
     let lld = find_rust_lld()
@@ -396,7 +396,7 @@ fn link_windows_msvc(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> R
             return Err(format!(
                 "ZYL_LINKER=msvc needs a runtime archive built by the MSVC \
                  toolchain, but found the GNU-built `{}`. Build it with \
-                 `cargo +stable-x86_64-pc-windows-msvc build -p zyl-runtime`, \
+                 `cargo +stable-x86_64-pc-windows-msvc build -p zyl-runtime --features crt-main`, \
                  set ZYL_RUNTIME_DIR to a directory containing \
                  `zyl_runtime.lib`, or use ZYL_LINKER=gnu-lld.",
                 runtime.display()

@@ -21,13 +21,13 @@
 
 - [x] `zyl query type <pos>`, `query effects <fn>`, `query callers <fn>`, `query impls <trait>`, `query why-type <expr>` (returns the annotation span when declared with one, else "inferred in `fn`").
 - [x] A JSON response per query with spans and stable identifiers.
-- [ ] The index is built from the same HIR as the checker; a query never re-implements a rule.
+- [x] The index is built from the same HIR as the checker; a query never re-implements a rule. (Every query consumes the retained `Checker` and the lowered MIR from the same pass; `why-type` annotation provenance is retained by the checker in `let_annotations` during checking.)
 
 ### LSP
 
 - [x] Diagnostics, hover with types, go-to-definition, find references, rename, completion, semantic tokens, code actions from structured fixes.
 - [x] Error recovery from Phase 2 keeps the server alive on malformed files. (The LSP conformance test sends a syntactically broken buffer, asserts the `E0001` publish, then gets a response to a later request; the `fuzz/` workspace covers lexer/parser/formatter/checker/MIR.)
-- [ ] Conformance tests against two editors. (Scripted protocol conformance in `crates/zyl-lsp/tests/conformance.rs`; no editor harness in this environment.)
+- [ ] Conformance tests against two editors. (Scripted protocol conformance in `crates/zyl-lsp/tests/conformance.rs`, plus a real Neovim headless session in `tests/lsp/nvim_conformance.lua` — diagnostics, hover, and malformed-input recovery through Neovim's LSP client. A VS Code extension harness is still outstanding.)
 
 ### Docs and grammars
 

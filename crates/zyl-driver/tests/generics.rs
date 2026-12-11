@@ -54,6 +54,7 @@ fn assert_agrees(name: &str) {
         zyl_driver::run::EmitMode::Binary,
         Some(exe.clone()),
         false,
+        false,
         None,
     );
     let built = built.unwrap_or_else(|failure| match failure {

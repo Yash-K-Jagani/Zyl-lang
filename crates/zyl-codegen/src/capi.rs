@@ -8,7 +8,7 @@
 
 #![allow(non_snake_case)]
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::OnceLock;
 
 pub type Raw = *mut c_void;
@@ -52,6 +52,236 @@ pub struct Builder(pub Raw);
 impl Drop for Builder {
     fn drop(&mut self) {
         unsafe { ffi::LLVMDisposeBuilder(self.0) }
+    }
+}
+
+/// DWARF source language for Zyl compile units. `LLVMDWARFSourceLanguageC99`
+/// is a stable enumerator value across LLVM versions (new languages append).
+const DW_LANG_C99: c_uint = 11;
+/// `LLVMDWARFEmissionFull`.
+const DW_ENCODE_FULL: c_uint = 1;
+
+pub struct DiBuilder(pub Raw);
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+impl DiBuilder {
+    pub fn new(module: &Module) -> Self {
+        DiBuilder(unsafe { ffi::LLVMCreateDIBuilder(module.raw) })
+    }
+
+    pub fn create_file(&self, filename: &str, directory: &str) -> Raw {
+        unsafe {
+            ffi::LLVMDIBuilderCreateFile(
+                self.0,
+                filename.as_ptr() as *const c_char,
+                filename.len(),
+                directory.as_ptr() as *const c_char,
+                directory.len(),
+            )
+        }
+    }
+
+    pub fn create_compile_unit(&self, file: Raw, producer: &str, optimized: bool) -> Raw {
+        unsafe {
+            ffi::LLVMDIBuilderCreateCompileUnit(
+                self.0,
+                DW_LANG_C99,
+                file,
+                producer.as_ptr() as *const c_char,
+                producer.len(),
+                c_int::from(optimized),
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+                0,
+                DW_ENCODE_FULL,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+            )
+        }
+    }
+
+    pub fn create_subroutine_type(&self, file: Raw) -> Raw {
+        unsafe { ffi::LLVMDIBuilderCreateSubroutineType(self.0, file, std::ptr::null_mut(), 0, 0) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_function(
+        &self,
+        scope: Raw,
+        name: &str,
+        linkage_name: &str,
+        file: Raw,
+        line: u32,
+        ty: Raw,
+        optimized: bool,
+    ) -> Raw {
+        unsafe {
+            ffi::LLVMDIBuilderCreateFunction(
+                self.0,
+                scope,
+                name.as_ptr() as *const c_char,
+                name.len(),
+                linkage_name.as_ptr() as *const c_char,
+                linkage_name.len(),
+                file,
+                line,
+                ty,
+                0,
+                1,
+                line,
+                0,
+                c_int::from(optimized),
+            )
+        }
+    }
+
+    pub fn create_debug_location(&self, ctx: Raw, line: u32, column: u32, scope: Raw) -> Raw {
+        unsafe {
+            ffi::LLVMDIBuilderCreateDebugLocation(ctx, line, column, scope, std::ptr::null_mut())
+        }
+    }
+
+    pub fn finalize(&self) {
+        unsafe { ffi::LLVMDIBuilderFinalize(self.0) }
+    }
+}
+impl Drop for DiBuilder {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ffi::LLVMDisposeDIBuilder(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn set_subprogram(func: Function, subprogram: Raw) {
+    unsafe { ffi::LLVMSetSubprogram(func.0, subprogram) }
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn builder_set_debug_location(builder: &Builder, loc: Raw) {
+    unsafe { ffi::LLVMSetCurrentDebugLocation2(builder.0, loc) }
+}
+
+/// `LLVMOrcCSymbolMapPair` / `LLVMJITEvaluatedSymbol` layout.
+#[repr(C)]
+pub struct OrcCSymbolMapPair {
+    pub name: Raw,
+    pub address: u64,
+    pub flags: OrcSymbolFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OrcSymbolFlags {
+    pub generic: u8,
+    pub target: u8,
+}
+
+fn orc_check(error: Raw) -> Result<(), String> {
+    if error.is_null() {
+        return Ok(());
+    }
+    unsafe {
+        let msg = ffi::LLVMGetErrorMessage(error);
+        let text = if msg.is_null() {
+            "ORC JIT error".to_string()
+        } else {
+            let out = CStr::from_ptr(msg).to_string_lossy().into_owned();
+            ffi::LLVMDisposeErrorMessage(msg);
+            out
+        };
+        Err(text)
+    }
+}
+
+/// Run a compiled object buffer in-process under ORC LLJIT and invoke
+/// its `zyl_main` entry, returning the program's exit code. Runtime
+/// symbols are supplied as host absolute symbols; process-wide library
+/// symbols (libc) resolve through a dynamic search generator.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn jit_run_object(object: &[u8], runtime_symbols: &[(&str, usize)]) -> Result<i32, String> {
+    init_targets();
+    unsafe {
+        let mut jtmb: Raw = std::ptr::null_mut();
+        orc_check(ffi::LLVMOrcJITTargetMachineBuilderDetectHost(&mut jtmb))?;
+        let builder = ffi::LLVMOrcCreateLLJITBuilder();
+        ffi::LLVMOrcLLJITBuilderSetJITTargetMachineBuilder(builder, jtmb);
+        let mut jit: Raw = std::ptr::null_mut();
+        orc_check(ffi::LLVMOrcCreateLLJIT(&mut jit, builder))?;
+        let result = jit_run_object_inner(jit, object, runtime_symbols);
+        let dispose = ffi::LLVMOrcDisposeLLJIT(jit);
+        if let Err(error) = result {
+            return Err(error);
+        }
+        orc_check(dispose)?;
+        result
+    }
+}
+
+fn jit_run_object_inner(
+    jit: Raw,
+    object: &[u8],
+    runtime_symbols: &[(&str, usize)],
+) -> Result<i32, String> {
+    unsafe {
+        let main_dylib = ffi::LLVMOrcLLJITGetMainJITDylib(jit);
+        // Absolute runtime symbols.
+        let mut pairs: Vec<OrcCSymbolMapPair> = Vec::with_capacity(runtime_symbols.len());
+        for (name, address) in runtime_symbols {
+            let cname = CString::new(*name).map_err(|_| "symbol name contains NUL".to_string())?;
+            let entry = ffi::LLVMOrcLLJITMangleAndIntern(jit, cname.as_ptr());
+            pairs.push(OrcCSymbolMapPair {
+                name: entry,
+                address: *address as u64,
+                // Exported | Callable.
+                flags: OrcSymbolFlags {
+                    generic: 0b0101,
+                    target: 0,
+                },
+            });
+        }
+        let mu = ffi::LLVMOrcAbsoluteSymbols(pairs.as_mut_ptr(), pairs.len());
+        orc_check(ffi::LLVMOrcJITDylibDefine(main_dylib, mu))?;
+        // Process library symbols (memcpy, ...) as a fallback.
+        let mut generator: Raw = std::ptr::null_mut();
+        orc_check(ffi::LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
+            &mut generator,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ))?;
+        ffi::LLVMOrcJITDylibAddGenerator(main_dylib, generator);
+        // The object buffer (copied; ownership transfers to the JIT).
+        let buffer_name = CString::new("zyl-jit-object").expect("static name");
+        let buffer = ffi::LLVMCreateMemoryBufferWithMemoryRangeCopy(
+            object.as_ptr() as *const c_void,
+            object.len(),
+            buffer_name.as_ptr(),
+        );
+        if buffer.is_null() {
+            return Err("could not create JIT object buffer".to_string());
+        }
+        orc_check(ffi::LLVMOrcLLJITAddObjectFile(jit, main_dylib, buffer))?;
+        let entry_name = CString::new("zyl_main").expect("static name");
+        let mut address: u64 = 0;
+        orc_check(ffi::LLVMOrcLLJITLookup(
+            jit,
+            &mut address,
+            entry_name.as_ptr(),
+        ))?;
+        if address == 0 {
+            return Err("JIT entry `zyl_main` resolved to null".to_string());
+        }
+        let entry: extern "C" fn() -> c_int = std::mem::transmute(address as usize);
+        Ok(entry())
     }
 }
 
@@ -693,6 +923,8 @@ pub const ONE: c_int = 6;
 mod ffi {
     use std::ffi::{c_char, c_int, c_uint, c_void};
 
+    use super::OrcCSymbolMapPair;
+
     pub const LLVM_RELOC_PIC: c_int = 2;
     pub const LLVM_CODE_MODEL_LARGE: c_int = 5;
 
@@ -725,6 +957,107 @@ mod ffi {
         pub fn LLVMSetDataLayout(m: *mut c_void, layout: *const c_char);
         pub fn LLVMCreateBuilderInContext(ctx: *mut c_void) -> *mut c_void;
         pub fn LLVMDisposeBuilder(b: *mut c_void);
+        // Debug info (DIBuilder).
+        pub fn LLVMCreateDIBuilder(m: *mut c_void) -> *mut c_void;
+        pub fn LLVMDIBuilderFinalize(b: *mut c_void);
+        pub fn LLVMDisposeDIBuilder(b: *mut c_void);
+        pub fn LLVMDIBuilderCreateFile(
+            b: *mut c_void,
+            filename: *const c_char,
+            filename_len: usize,
+            directory: *const c_char,
+            directory_len: usize,
+        ) -> *mut c_void;
+        pub fn LLVMDIBuilderCreateCompileUnit(
+            b: *mut c_void,
+            lang: c_uint,
+            file: *mut c_void,
+            producer: *const c_char,
+            producer_len: usize,
+            is_optimized: c_int,
+            flags: *const c_char,
+            flags_len: usize,
+            runtime_ver: c_uint,
+            split_name: *const c_char,
+            split_name_len: usize,
+            kind: c_uint,
+            dwo_id: c_uint,
+            split_debug_inlining: c_int,
+            debug_info_for_profiling: c_int,
+            sys_root: *const c_char,
+            sys_root_len: usize,
+            sdk: *const c_char,
+            sdk_len: usize,
+        ) -> *mut c_void;
+        pub fn LLVMDIBuilderCreateSubroutineType(
+            b: *mut c_void,
+            file: *mut c_void,
+            param_types: *mut *mut c_void,
+            num_param_types: c_uint,
+            flags: c_uint,
+        ) -> *mut c_void;
+        pub fn LLVMDIBuilderCreateFunction(
+            b: *mut c_void,
+            scope: *mut c_void,
+            name: *const c_char,
+            name_len: usize,
+            linkage_name: *const c_char,
+            linkage_name_len: usize,
+            file: *mut c_void,
+            line_no: c_uint,
+            ty: *mut c_void,
+            is_local_to_unit: c_int,
+            is_definition: c_int,
+            scope_line: c_uint,
+            flags: c_uint,
+            is_optimized: c_int,
+        ) -> *mut c_void;
+        pub fn LLVMDIBuilderCreateDebugLocation(
+            ctx: *mut c_void,
+            line: c_uint,
+            column: c_uint,
+            scope: *mut c_void,
+            inlined_at: *mut c_void,
+        ) -> *mut c_void;
+        pub fn LLVMSetSubprogram(func: *mut c_void, subprogram: *mut c_void);
+        pub fn LLVMSetCurrentDebugLocation2(b: *mut c_void, loc: *mut c_void);
+        // ORC LLJIT.
+        pub fn LLVMOrcCreateLLJITBuilder() -> *mut c_void;
+        pub fn LLVMOrcLLJITBuilderSetJITTargetMachineBuilder(b: *mut c_void, jtmb: *mut c_void);
+        pub fn LLVMOrcCreateLLJIT(result: *mut *mut c_void, b: *mut c_void) -> *mut c_void;
+        pub fn LLVMOrcDisposeLLJIT(j: *mut c_void) -> *mut c_void;
+        pub fn LLVMOrcLLJITGetMainJITDylib(j: *mut c_void) -> *mut c_void;
+        pub fn LLVMOrcLLJITMangleAndIntern(j: *mut c_void, name: *const c_char) -> *mut c_void;
+        pub fn LLVMOrcAbsoluteSymbols(
+            syms: *mut OrcCSymbolMapPair,
+            num_pairs: usize,
+        ) -> *mut c_void;
+        pub fn LLVMOrcJITDylibDefine(jd: *mut c_void, mu: *mut c_void) -> *mut c_void;
+        pub fn LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
+            result: *mut *mut c_void,
+            global_prefix: c_char,
+            filter: *mut c_void,
+            filter_ctx: *mut c_void,
+        ) -> *mut c_void;
+        pub fn LLVMOrcJITDylibAddGenerator(jd: *mut c_void, dg: *mut c_void);
+        pub fn LLVMOrcLLJITAddObjectFile(
+            j: *mut c_void,
+            jd: *mut c_void,
+            buffer: *mut c_void,
+        ) -> *mut c_void;
+        pub fn LLVMOrcLLJITLookup(
+            j: *mut c_void,
+            result: *mut u64,
+            name: *const c_char,
+        ) -> *mut c_void;
+        pub fn LLVMOrcJITTargetMachineBuilderDetectHost(result: *mut *mut c_void) -> *mut c_void;
+        pub fn LLVMCreateMemoryBufferWithMemoryRangeCopy(
+            input: *const c_void,
+            length: usize,
+            buffer_name: *const c_char,
+        ) -> *mut c_void;
+        pub fn LLVMGetErrorMessage(err: *mut c_void) -> *mut c_char;
+        pub fn LLVMDisposeErrorMessage(msg: *mut c_char);
         pub fn LLVMPositionBuilderAtEnd(b: *mut c_void, block: *mut c_void);
         pub fn LLVMAppendBasicBlockInContext(
             ctx: *mut c_void,

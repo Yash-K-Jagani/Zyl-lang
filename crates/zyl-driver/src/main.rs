@@ -351,9 +351,18 @@ fn finish_outcome(result: Result<run::Outcome, run::Failure>) -> i32 {
     }
 }
 
+/// `--workers` value: a positive logical worker bound (interp only).
+fn parse_workers(text: &str) -> Option<usize> {
+    match text.parse::<usize>() {
+        Ok(n) if (1..=1024).contains(&n) => Some(n),
+        _ => None,
+    }
+}
+
 fn cmd_run(args: &[String]) -> i32 {
     let mut engine = run::Engine::Native;
     let mut engine_seen = false;
+    let mut workers: Option<usize> = None;
     let mut json = false;
     let mut path: Option<PathBuf> = None;
     let mut index = 0;
@@ -375,6 +384,20 @@ fn cmd_run(args: &[String]) -> i32 {
                 None => return usage_error("`--engine` takes `native`, `jit`, or `interp`"),
             };
             engine_seen = true;
+        } else if let Some(value) = arg.strip_prefix("--workers=") {
+            match parse_workers(value) {
+                Some(n) => workers = Some(n),
+                None => return usage_error("`--workers` takes a positive integer"),
+            }
+        } else if arg == "--workers" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return usage_error("`--workers` needs a value");
+            };
+            match parse_workers(value) {
+                Some(n) => workers = Some(n),
+                None => return usage_error("`--workers` takes a positive integer"),
+            }
         } else if arg == "--json" {
             json = true;
         } else if arg.starts_with('-') {
@@ -387,10 +410,13 @@ fn cmd_run(args: &[String]) -> i32 {
         index += 1;
     }
     let _ = engine_seen;
+    if workers.is_some() && engine != run::Engine::Interp {
+        return usage_error("`--workers` is a deterministic-scheduler flag for `--engine=interp`");
+    }
     let Some(path) = path else {
         return usage_error("`run` takes exactly one file");
     };
-    let result = run::run_path(&path, engine, None);
+    let result = run::run_path_workers(&path, engine, None, workers.unwrap_or(1));
     if json {
         finish_outcome_json(result)
     } else {
@@ -400,6 +426,7 @@ fn cmd_run(args: &[String]) -> i32 {
 
 fn cmd_test(args: &[String]) -> i32 {
     let mut engine = run::Engine::Native;
+    let mut workers: Option<usize> = None;
     let mut json = false;
     let mut path: Option<PathBuf> = None;
     let mut index = 0;
@@ -419,6 +446,20 @@ fn cmd_test(args: &[String]) -> i32 {
                 Some(engine) => engine,
                 None => return usage_error("`--engine` takes `native`, `jit`, or `interp`"),
             };
+        } else if let Some(value) = arg.strip_prefix("--workers=") {
+            match parse_workers(value) {
+                Some(n) => workers = Some(n),
+                None => return usage_error("`--workers` takes a positive integer"),
+            }
+        } else if arg == "--workers" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return usage_error("`--workers` needs a value");
+            };
+            match parse_workers(value) {
+                Some(n) => workers = Some(n),
+                None => return usage_error("`--workers` takes a positive integer"),
+            }
         } else if arg == "--json" {
             json = true;
         } else if arg.starts_with('-') {
@@ -429,6 +470,9 @@ fn cmd_test(args: &[String]) -> i32 {
             return usage_error("`test` takes exactly one directory or file");
         }
         index += 1;
+    }
+    if workers.is_some() && engine != run::Engine::Interp {
+        return usage_error("`--workers` is a deterministic-scheduler flag for `--engine=interp`");
     }
     let Some(path) = path else {
         return usage_error("`test` takes exactly one directory or file");
@@ -463,7 +507,7 @@ fn cmd_test(args: &[String]) -> i32 {
     let mut entries: Vec<String> = Vec::new();
     for file in &files {
         let display = file.display().to_string();
-        match run::run_path(file, engine, Some(&[])) {
+        match run::run_path_workers(file, engine, Some(&[]), workers.unwrap_or(1)) {
             Ok(outcome) if outcome.exit_code == 0 => {
                 passed += 1;
                 if json {
@@ -599,6 +643,7 @@ fn cmd_build(args: &[String]) -> i32 {
     let mut offline = false;
     let mut mode = run::EmitMode::Binary;
     let mut release = false;
+    let mut debug_info = false;
     let mut sanitize: Option<String> = None;
     let mut path: Option<PathBuf> = None;
     let mut index = 0;
@@ -613,6 +658,19 @@ fn cmd_build(args: &[String]) -> i32 {
                 out = Some(PathBuf::from(value));
             }
             "--release" => release = true,
+            "--debug-info" => debug_info = true,
+            "--pgo-generate" => {
+                return usage_error(
+                    "`--pgo-generate` is not implemented yet: the LLVM C API exposes no \
+                     InstrProf instrumentation surface to build it on",
+                );
+            }
+            _ if arg.starts_with("--pgo=") || arg == "--pgo" => {
+                return usage_error(
+                    "`--pgo` is not implemented yet: the LLVM C API exposes no \
+                     InstrProf profile surface to consume a profile with",
+                );
+            }
             "--json" => json = true,
             "--locked" => locked = true,
             "--offline" => offline = true,
@@ -678,7 +736,7 @@ fn cmd_build(args: &[String]) -> i32 {
         eprintln!("zyl build: --locked/--offline need a zyl.toml project");
         return exit::USAGE;
     }
-    let result = run::build_path(&path, mode, out, release, sanitize);
+    let result = run::build_path(&path, mode, out, release, debug_info, sanitize);
     // SBOM per build (best-effort alongside a project).
     if result.is_ok()
         && let Some((dir, manifest)) = &project
@@ -1734,8 +1792,8 @@ usage:
   zyl check <file>... [--json] [--level=check|strict|prove]
   zyl bindgen <header.h>
   zyl fmt <file> [--check] [--stdout]
-  zyl run [--engine=native|jit|interp] <file> [--json]
-  zyl test [--engine=native|jit|interp] <dir-or-file> [--json]
+  zyl run [--engine=native|jit|interp] [--workers=N] <file> [--json]
+  zyl test [--engine=native|jit|interp] [--workers=N] <dir-or-file> [--json]
   zyl doc [--check] [dir]
   zyl fix <file>
   zyl explain <CODE>
@@ -1745,7 +1803,7 @@ usage:
   zyl man
   zyl grammar
   zyl lsp
-  zyl build <file> [-o <path>] [--release] [--json] [--locked] [--offline] [--emit=obj|llvm-ir|mir] [--sanitize=address]
+  zyl build <file> [-o <path>] [--release] [--debug-info] [--json] [--locked] [--offline] [--emit=obj|llvm-ir|mir] [--sanitize=address]
   zyl new <name>
   zyl lock [--check]
   zyl add <name@version|name@path>

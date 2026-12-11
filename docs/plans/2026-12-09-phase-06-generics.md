@@ -24,7 +24,7 @@ The standard library is the first consumer. Building collections on non-generic 
 
 ### Task 2: Traits
 
-- [ ] `trait` with required methods, default methods, associated types. (Declarations/definitions validated — `E3015`–`E3017`; associated-type *references* (`T::Item` projection) still pending.)
+- [x] `trait` with required methods, default methods, associated types. (Declarations/definitions validated — `E3015`–`E3017`; associated-type references (`T::Item`, `Self::Item`, concrete `S::Item`) resolve via `Ty::Projection` with impl lookup at substitution/monomorphization, `E3020` when unresolvable.)
 - [x] `impl Trait for Type`; coherence: one impl per (trait, type) (`E3002`); the orphan rule (`E3001`) — a prelude trait needs a local type, a local trait may target a prelude type.
 - [x] Supertraits: `trait Ord: Eq` (must be implemented too, `E3008`; supertrait methods reachable from defaults).
 - [x] Method resolution is by receiver type; no inheritance, no `super`.

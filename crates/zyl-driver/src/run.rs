@@ -1,10 +1,10 @@
 //! `zyl run` / `zyl build`: load, check, lower, then execute or link.
 //!
 //! Engines: `interp` (MIR interpreter oracle), `native` (object →
-//! rust-lld → execute, the default), and `jit` (currently the same codegen
-//! path through the native fallback; ORC JIT wiring is tracked in the
-//! Phase 4 notes and never silently pretends otherwise — it prints a note
-//! to stderr when chosen).
+//! rust-lld → execute, the default), and `jit` (ORC LLJIT in-process:
+//! the object is handed to LLJIT and `zyl_main` is called directly,
+//! with `zyl-runtime` host symbols supplied as absolute symbols;
+//! explicit stdin bytes fall back to the native path with a note).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -110,6 +110,18 @@ pub fn run_path(
     engine: Engine,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<Outcome, Failure> {
+    run_path_workers(path, engine, stdin_bytes, 1)
+}
+
+/// `run_path` with a deterministic logical worker bound for the interp
+/// engine (`--workers`, at least 1). Native/JIT scheduling is the OS's,
+/// so callers restrict the flag to interp.
+pub fn run_path_workers(
+    path: &Path,
+    engine: Engine,
+    stdin_bytes: Option<&[u8]>,
+    workers: usize,
+) -> Result<Outcome, Failure> {
     let (graph, program) = load_and_lower(path)?;
     match engine {
         Engine::Interp => {
@@ -121,7 +133,7 @@ pub fn run_path(
                     buf
                 }
             };
-            let mut interp = zyl_interp::Interpreter::new(&program, &input);
+            let mut interp = zyl_interp::Interpreter::new(&program, &input).with_workers(workers);
             let outcome = interp.run_entry();
             let mut stderr = outcome.stderr.clone();
             if let Some(panic) = outcome.panic.as_ref() {
@@ -134,8 +146,42 @@ pub fn run_path(
             })
         }
         Engine::Native | Engine::Jit => {
+            // ORC LLJIT: compile in-process and call `zyl_main` directly
+            // when stdin is inherited. With explicit stdin bytes the JIT
+            // cannot redirect this process's stdin, so fall back to the
+            // native object path (piped stdin) with a note.
+            if engine == Engine::Jit && stdin_bytes.is_none() {
+                let dir = temp_dir("jit");
+                let object = dir.join("main.o");
+                let options = CompileOptions {
+                    opt: OptLevel::O0,
+                    triple: Some(host_triple()),
+                    kind: EmitKind::Object,
+                    debug_info: false,
+                };
+                let compiled = compile_to_file(&program, &graph.source_map, &options, &object)
+                    .map_err(internal_error);
+                let outcome = compiled.and_then(|()| {
+                    let bytes = std::fs::read(&object).map_err(|error| {
+                        internal_error(format!("cannot read JIT object: {error}"))
+                    })?;
+                    let symbols = crate::jit_symbols::runtime_symbols();
+                    let code =
+                        zyl_codegen::capi::jit_run_object(&bytes, &symbols).map_err(internal_error);
+                    // The CRT `main` normally flushes; do it here.
+                    zyl_runtime::zyl_flush();
+                    code
+                });
+                let _ = std::fs::remove_dir_all(&dir);
+                return Ok(Outcome {
+                    exit_code: outcome?,
+                    stdout: None,
+                    stderr: String::new(),
+                });
+            }
             let note = if engine == Engine::Jit {
-                "zyl: note: ORC JIT is not wired yet; using the native object path\n".to_string()
+                "zyl: note: explicit stdin needs the native object path; ORC JIT uses inherited stdin\n"
+                    .to_string()
             } else {
                 String::new()
             };
@@ -150,6 +196,7 @@ pub fn run_path(
                 opt: OptLevel::O0,
                 triple: Some(host_triple()),
                 kind: EmitKind::Object,
+                debug_info: false,
             };
             compile_to_file(&program, &graph.source_map, &options, &object)
                 .map_err(internal_error)?;
@@ -185,6 +232,7 @@ pub fn build_path(
     mode: EmitMode,
     out: Option<PathBuf>,
     release: bool,
+    debug_info: bool,
     sanitize: Option<String>,
 ) -> Result<Outcome, Failure> {
     let (graph, program) = load_and_lower(path)?;
@@ -204,6 +252,7 @@ pub fn build_path(
                 opt,
                 triple: Some(host_triple()),
                 kind: EmitKind::Ir,
+                debug_info,
             };
             let ir =
                 compile_to_ir(&program, &graph.source_map, &options).map_err(internal_error)?;
@@ -219,6 +268,7 @@ pub fn build_path(
                 opt,
                 triple: Some(host_triple()),
                 kind: EmitKind::Object,
+                debug_info,
             };
             compile_to_file(&program, &graph.source_map, &options, &object)
                 .map_err(internal_error)?;
@@ -242,6 +292,7 @@ pub fn build_path(
                 opt,
                 triple: Some(host_triple()),
                 kind: EmitKind::Object,
+                debug_info,
             };
             compile_to_file(&program, &graph.source_map, &options, &object)
                 .map_err(internal_error)?;

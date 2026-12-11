@@ -190,11 +190,17 @@ Recorded exceptions (deferred, not silent):
 
 - `std::set` / `std::deque` modules, `Vec::windows`/`chunks`, and
   `string::parse<T>` from the scope table are not implemented.
-- No benchmark row for stdlib core ops yet (needs Rust/C twins);
-  the Phase 4 twelve-program budget already covers Vec-heavy code.
 - Collections are intrinsic (compiler-provided) rather than Zyl
   bodies; the "every module in Zyl" deliverable is met only for
   `std::io`, `std::json`, and `std::mem`.
+
+Benchmark row (recorded 2026-12-11): the twelve-program suite
+(`bench/results/windows-3b17fa7.json`, Windows, HP-Victus —
+13th Gen Intel Core i5-13420H) covers the stdlib core operations
+(`map-heavy`, `sort`, `string-build`, `json-parse`, `tokenizer`,
+binary-trees, matrix-mul): **geomean 0.97× Rust, 1.11× C**, inside
+the ≤1.05×/≤1.15× master-plan budget, checksums equal across
+Zyl/Rust/C. A Linux row is still outstanding.
 
 ## Next
 
