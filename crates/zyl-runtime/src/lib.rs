@@ -8,9 +8,9 @@
 //! tools, and no network.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::{Read, Write};
 #[cfg(not(windows))]
 use std::os::unix::ffi::OsStringExt;
-use std::io::{Read, Write};
 use std::sync::Mutex;
 
 #[allow(dead_code)] // unused under cfg(test): the harness provides main.
