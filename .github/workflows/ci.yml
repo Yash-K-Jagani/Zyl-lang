@@ -72,7 +72,7 @@ jobs:
           chmod +x ci/fake-bin/clang
           echo "$PWD/ci/fake-bin" >> "$GITHUB_PATH"
           echo "ZYL_CLANG_MARKER=$marker" >> "$GITHUB_ENV"
-      - run: cargo build -p zyl-runtime
+      - run: cargo build -p zyl-runtime --features crt-main
       - run: cargo test --workspace
       - run: cargo run -p zyl-driver -- doctor
       - name: assert clang was never executed
