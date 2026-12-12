@@ -204,6 +204,66 @@ fn fs_native_roundtrip() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// `std::process` + raw `std::mem` allocation are native-only:
+/// the interpreter refuses the extern calls; native must spawn
+/// itself, observe exit codes, and round-trip memory copies.
+#[test]
+fn process_native_roundtrip() {
+    let program = std_dir().join("process.zyl");
+
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
+        .unwrap_or_else(|_| panic!("process must check in the interpreter"));
+    assert_ne!(
+        interp.exit_code, 0,
+        "the interpreter must refuse extern calls"
+    );
+    assert!(
+        interp.stderr.contains("external function"),
+        "unexpected interpreter stderr: {}",
+        interp.stderr
+    );
+
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping native process check: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping native process check: runtime archive not built");
+        return;
+    }
+    let exe = std_dir().join("process-test.exe");
+    let built = zyl_driver::run::build_path(
+        &program,
+        zyl_driver::run::EmitMode::Binary,
+        Some(exe.clone()),
+        false,
+        false,
+        None,
+        None,
+        None,
+    );
+    built.unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("process failed to build: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("process build: {message}"),
+    });
+    let output = Command::new(&exe)
+        .output()
+        .unwrap_or_else(|error| panic!("run process: {error}"));
+    assert_eq!(output.status.code(), Some(0), "process native exit");
+    let expected = "2\n3\n0\nchild code=7\nempty err=-1\ndone\n";
+    assert_eq!(output.stdout, expected.as_bytes(), "process native output");
+    // Direct exit-code check.
+    let exiting = Command::new(&exe)
+        .arg("exit3")
+        .output()
+        .unwrap_or_else(|error| panic!("run process exit3: {error}"));
+    assert_eq!(exiting.status.code(), Some(3), "process::exit code");
+    assert_eq!(exiting.stdout, b"", "process::exit stdout");
+    let _ = std::fs::remove_file(&exe);
+}
+
 /// `std::env` is differential with explicit program args + env:
 /// argv\[0\] differs per engine presentation, so the fixture only
 /// prints its non-emptiness.

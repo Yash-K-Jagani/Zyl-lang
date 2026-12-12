@@ -85,3 +85,13 @@ return is `0` on success, `1` on error unless noted.
 | `zyl_fs_create_dir_all` | `i64(const u8*, i64)` | Create path and parents. |
 | `zyl_fs_remove_file` | `i64(const u8*, i64)` | Remove a file. |
 | `zyl_fs_remove_dir` | `i64(const u8*, i64)` | Remove an empty directory. |
+
+## Process and raw memory (`std::process`, `std::mem`)
+
+| Symbol | Signature | Meaning |
+|---|---|---|
+| `zyl_process_exit` | `void(i64 code) -> !` | Flush stdout, exit with `code`. |
+| `zyl_process_run` | `i64(i64 argc, const u8** argv, const i64* lens)` | Spawn argv[0] (stdio inherited); exit code, or -1 on spawn failure/signal. Arguments are (ptr,len) views. |
+| `zyl_mem_alloc` | `void*(usize size, usize align)` | Alias of `zyl_alloc` for Zyl `extern` declarations. |
+| `zyl_mem_free` | `void(void* ptr, usize size, usize align)` | Alias of `zyl_free`. |
+| `zyl_mem_copy` | `void(void* dst, const void* src, usize n)` | Alias of `zyl_memcpy`. |

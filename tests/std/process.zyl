@@ -1,0 +1,62 @@
+// std::process + std::mem raw allocation round-trip (native only:
+// extern calls the interpreter refuses by design — see
+// `process_native_roundtrip`). The program re-executes itself:
+// with arg `child` it exits 7, with `exit3` it exits 3.
+fn main() -> () {
+    let args = std::env::args();
+    if args.len() > 1 && args[1] == "child" {
+        std::process::exit(7);
+    }
+    if args.len() > 1 && args[1] == "exit3" {
+        std::process::exit(3);
+    }
+    // Raw allocation: alloc_array / copy_bytes / zero_bytes / frees.
+    let p: *mut int = std::mem::alloc_array(3);
+    unsafe {
+        p[0] = 1;
+        p[1] = 2;
+        p[2] = 3;
+    }
+    print(unsafe { *(p + 1) });
+    print("\n");
+    let q = std::mem::alloc_bytes(24, 8);
+    std::mem::copy_bytes(q, p as *const u8, 24);
+    let qi = q as *mut int;
+    print(unsafe { *(qi + 2) });
+    print("\n");
+    std::mem::zero_bytes(q, 24);
+    print(unsafe { *qi });
+    print("\n");
+    std::mem::free_array(p, 3);
+    std::mem::free_bytes(q, 24, 8);
+    // Spawn ourselves as a child and observe its exit code.
+    let mut child: Vec<string> = Vec::new();
+    child.push(args[0].to_string());
+    child.push("child");
+    match std::process::run(&child) {
+        Result::Ok(code) => {
+            print("child code=");
+            print(code);
+            print("\n");
+        }
+        Result::Err(c) => {
+            print("child err=");
+            print(c);
+            print("\n");
+        }
+    }
+    let empty: Vec<string> = Vec::new();
+    match std::process::run(&empty) {
+        Result::Ok(c) => {
+            print("empty ok=");
+            print(c);
+            print("\n");
+        }
+        Result::Err(c) => {
+            print("empty err=");
+            print(c);
+            print("\n");
+        }
+    }
+    print("done\n");
+}

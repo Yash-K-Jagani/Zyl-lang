@@ -276,6 +276,75 @@ pub extern "C" fn zyl_fs_remove_dir(ptr: *const u8, len: usize) -> i64 {
     }
 }
 
+/// `std::process::exit`: flush buffered stdout, then exit with
+/// `code`. Never returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_process_exit(code: i64) -> ! {
+    flush_stdout();
+    std::process::exit(code as i32)
+}
+
+/// `std::process::run`: spawn `argv[0]` with `argv[1..]`, stdio
+/// inherited, and return its exit code. Returns -1 when the child
+/// cannot be spawned or dies by signal. Arguments are explicit
+/// (ptr, len) views (Zyl strings are not NUL-terminated); a null
+/// pointer or non-positive length means "".
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_process_run(
+    argc: i64,
+    argv: *const *const u8,
+    lens: *const i64,
+) -> i64 {
+    if argc <= 0 || argv.is_null() || lens.is_null() {
+        return -1;
+    }
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for i in 0..argc as usize {
+        // SAFETY: the caller passes valid argc/argv/lens arrays;
+        // each view is valid for its length (or empty).
+        let ptr = unsafe { *argv.add(i) };
+        let len = unsafe { *lens.add(i) };
+        if ptr.is_null() || len <= 0 {
+            parts.push(std::ffi::OsString::new());
+            continue;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        #[cfg(windows)]
+        parts.push(std::ffi::OsString::from(
+            String::from_utf8_lossy(bytes).into_owned(),
+        ));
+        #[cfg(not(windows))]
+        parts.push(std::ffi::OsString::from_vec(bytes.to_vec()));
+    }
+    let mut command = std::process::Command::new(&parts[0]);
+    command.args(&parts[1..]);
+    match command.status() {
+        Ok(status) => status.code().map(i64::from).unwrap_or(-1),
+        Err(_) => -1,
+    }
+}
+
+/// Zyl-facing aliases for the alloc/free/memcpy entry points
+/// (`std::mem`): distinct symbols so user `extern` declarations do
+/// not collide with codegen's own runtime declarations of
+/// `zyl_alloc`/`zyl_free`/`zyl_memcpy` (LLVM would rename the
+/// second declaration to `zyl_alloc.1`, which does not exist).
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_mem_alloc(size: usize, align: usize) -> *mut c_void {
+    zyl_alloc(size, align)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zyl_mem_free(ptr: *mut c_void, size: usize, align: usize) {
+    // SAFETY: forwarded from the caller contract (matches `zyl_free`).
+    unsafe { zyl_free(ptr, size, align) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_mem_copy(dst: *mut c_void, src: *const c_void, n: usize) {
+    zyl_memcpy(dst, src, n)
+}
+
 /// Aligned allocation for generated code. Returns null on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn zyl_alloc(size: usize, align: usize) -> *mut c_void {

@@ -1,0 +1,59 @@
+// std::process — exit codes and child processes. Native-only:
+// the interpreter refuses the extern calls by design (like
+// `std::io`/`std::fs`). The self-hosted compiler uses `run` to
+// drive the platform linker/`llc` when it emits LLVM IR text.
+
+extern "C" {
+    fn zyl_process_exit(code: i64) -> ();
+    fn zyl_process_run(argc: i64, argv: borrowed *const *mut u8, lens: borrowed *const i64) -> i64;
+}
+
+/// Terminate the process with `code` (stdout is flushed first).
+/// Does not return.
+pub fn exit(code: int) -> () {
+    unsafe { zyl_process_exit(code) }
+}
+
+/// Run `args[0]` with `args[1..]` as arguments, stdio inherited,
+/// returning the child's exit code. `Err(-1)` when the child
+/// cannot be spawned (or dies by signal); an empty `args` is
+/// also `Err(-1)`.
+pub fn run(args: &Vec<string>) -> Result<int, int> {
+    if args.is_empty() {
+        return Result::Err(-1);
+    }
+    // Own copies first: `argv` holds raw pointers into these
+    // buffers, so they must outlive the spawn (per-iteration
+    // element copies would drop and free the buffers).
+    let mut owned: Vec<string> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let text: &str = &args[i];
+        match from_bytes(text.bytes()) {
+            Option::Some(s) => owned.push(s),
+            Option::None => owned.push("".to_string()),
+        }
+        i = i + 1;
+    }
+    let mut argv: Vec<*mut u8> = Vec::new();
+    let mut lens: Vec<i64> = Vec::new();
+    let mut j = 0;
+    while j < owned.len() {
+        let text: &str = &owned[j];
+        let bytes = text.bytes();
+        if bytes.len() == 0 {
+            argv.push(unsafe { 0 as *mut u8 });
+            lens.push(0);
+        } else {
+            argv.push(unsafe { &bytes[0] as *mut u8 });
+            lens.push(bytes.len() as i64);
+        }
+        j = j + 1;
+    }
+    let code = unsafe { zyl_process_run(argv.len() as i64, &argv[0] as *const *mut u8, &lens[0] as *const i64) };
+    if code < 0 {
+        Result::Err(code)
+    } else {
+        Result::Ok(code)
+    }
+}

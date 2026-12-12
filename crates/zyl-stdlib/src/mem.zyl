@@ -2,14 +2,57 @@
 // `align_of::<T>()` are compiler intrinsics (layout is a property of
 // the target, not of this source); `swap` and `replace` are ordinary
 // generic functions over mutable references. The `destroy_*` /
-// `release_*` wrappers are the only door to the runtime's
-// raw-handle teardown entry points, so `unsafe` in the standard
-// library stays inside `std::io` and this module.
+// `release_*` wrappers and the raw alloc/copy entry points are
+// doors to the runtime, so `unsafe` in the standard library stays
+// inside `std::io`, `std::fs`, `std::process`, and this module.
+// The alloc/copy surface is native-only (extern calls the
+// interpreter refuses, like `std::io`).
 
 extern "C" {
     fn zyl_mutex_destroy(handle: owned *mut u8) -> ();
     fn zyl_rwlock_destroy(handle: owned *mut u8) -> ();
     fn zyl_channel_release(handle: owned *mut u8) -> ();
+    fn zyl_mem_alloc(size: i64, align: i64) -> *mut u8;
+    fn zyl_mem_free(ptr: owned *mut u8, size: i64, align: i64) -> ();
+    fn zyl_mem_copy(dst: out *mut u8, src: borrowed *const u8, n: i64) -> ();
+}
+
+/// Allocate `size` bytes with alignment `align` (null on failure).
+/// Pair with `free_bytes` using the same size/align.
+pub fn alloc_bytes(size: int, align: int) -> *mut u8 {
+    unsafe { zyl_mem_alloc(size, align) }
+}
+
+/// Free memory from `alloc_bytes` (same size/align; null is a no-op).
+pub fn free_bytes(ptr: *mut u8, size: int, align: int) -> () {
+    unsafe { zyl_mem_free(ptr, size, align) }
+}
+
+/// Allocate a zero-initialized array of `n` values of type `T`
+/// (null on failure). Pair with `free_array`. `T` appears only in
+/// the return type, so annotate the binding (`let p: *mut T = ...`)
+/// for inference, like `Vec::new()`.
+pub fn alloc_array<T>(n: int) -> *mut T {
+    unsafe { zyl_mem_alloc(n * std::mem::size_of::<T>(), std::mem::align_of::<T>()) as *mut T }
+}
+
+/// Free memory from `alloc_array` (same `n`; null is a no-op).
+pub fn free_array<T>(ptr: *mut T, n: int) -> () {
+    free_bytes(ptr as *mut u8, n * std::mem::size_of::<T>(), std::mem::align_of::<T>())
+}
+
+/// Copy `n` bytes from `src` to `dst` (non-overlapping ranges).
+pub fn copy_bytes(dst: *mut u8, src: *const u8, n: int) -> () {
+    unsafe { zyl_mem_copy(dst, src, n) }
+}
+
+/// Zero `n` bytes at `ptr`.
+pub fn zero_bytes(ptr: *mut u8, n: int) -> () {
+    let mut i = 0;
+    while i < n {
+        unsafe { ptr[i] = 0; }
+        i = i + 1;
+    }
 }
 
 /// Destroy a mutex handle created by the runtime. Takes ownership of
