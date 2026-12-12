@@ -720,6 +720,7 @@ fn cmd_build(args: &[String]) -> i32 {
     let mut mode = run::EmitMode::Binary;
     let mut release = false;
     let mut debug_info = false;
+    let mut unchecked = false;
     let mut pgo_generate: Option<String> = None;
     let mut pgo_profile: Option<String> = None;
     let mut sanitize: Option<String> = None;
@@ -737,6 +738,7 @@ fn cmd_build(args: &[String]) -> i32 {
             }
             "--release" => release = true,
             "--debug-info" => debug_info = true,
+            "--unchecked" => unchecked = true,
             "--pgo-generate" => pgo_generate = Some("default.profdata".to_string()),
             _ if arg.starts_with("--pgo-generate=") => {
                 pgo_generate = Some(arg["--pgo-generate=".len()..].to_string());
@@ -815,6 +817,13 @@ fn cmd_build(args: &[String]) -> i32 {
     } else if locked || offline {
         eprintln!("zyl build: --locked/--offline need a zyl.toml project");
         return exit::USAGE;
+    }
+    if unchecked {
+        // Measurement mode: lower every body as if wrapped in
+        // `unchecked {}` (see `zyl-bench --unchecked`).
+        // SAFETY: single-threaded CLI startup; no other thread reads the
+        // environment concurrently at this point.
+        unsafe { std::env::set_var("ZYL_UNCHECKED", "1") };
     }
     let result = run::build_path(
         &path,
@@ -1951,7 +1960,7 @@ usage:
   zyl man
   zyl grammar
   zyl lsp
-  zyl build <file> [-o <path>] [--release] [--debug-info] [--json] [--locked] [--offline] [--emit=obj|llvm-ir|mir] [--sanitize=address]
+  zyl build <file> [-o <path>] [--release] [--debug-info] [--unchecked] [--json] [--locked] [--offline] [--emit=obj|llvm-ir|mir] [--sanitize=address]
   zyl new <name>
   zyl lock [--check]
   zyl add <name@version|name@path>

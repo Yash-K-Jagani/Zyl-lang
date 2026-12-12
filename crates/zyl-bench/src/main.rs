@@ -92,23 +92,26 @@ fn time_runs(exe: &Path, runs: usize) -> Result<(f64, String), String> {
     Ok((median_ms(&mut times), stdout))
 }
 
-fn build_zyl(program: &str, out_dir: &Path) -> Result<PathBuf, String> {
+fn build_zyl(program: &str, out_dir: &Path, unchecked: bool) -> Result<PathBuf, String> {
     let source = zyl_bench::stub("zyl", program);
     let exe = out_dir.join(format!(
-        "zyl-{program}{}",
+        "{}zyl-{program}{}",
+        if unchecked { "unchecked-" } else { "" },
         if cfg!(windows) { ".exe" } else { "" }
     ));
     let zyl = zyl_exe();
-    let (stdout, ok) = run_capture(
-        &zyl,
-        &[
-            "build",
-            "--release",
-            source.to_string_lossy().as_ref(),
-            "-o",
-            exe.to_string_lossy().as_ref(),
-        ],
-    )?;
+    let mut build_args: Vec<String> = vec![
+        "build".to_string(),
+        "--release".to_string(),
+        source.to_string_lossy().into_owned(),
+        "-o".to_string(),
+        exe.to_string_lossy().into_owned(),
+    ];
+    if unchecked {
+        build_args.push("--unchecked".to_string());
+    }
+    let arg_refs: Vec<&str> = build_args.iter().map(String::as_str).collect();
+    let (stdout, ok) = run_capture(&zyl, &arg_refs)?;
     if !ok {
         return Err(format!("zyl build {program} failed: {stdout}"));
     }
@@ -255,6 +258,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let check = args.iter().any(|arg| arg == "--check");
     let write_results = args.iter().any(|arg| arg == "--write-results");
+    let unchecked = args.iter().any(|arg| arg == "--unchecked");
     let runs: usize = args
         .iter()
         .position(|arg| arg == "--runs")
@@ -275,7 +279,7 @@ fn main() {
     for program in zyl_bench::PROGRAMS {
         let program = program.to_string();
         let result = (|| -> Result<Row, String> {
-            let zyl_exe = build_zyl(&program, &out_dir)?;
+            let zyl_exe = build_zyl(&program, &out_dir, unchecked)?;
             let rust_exe = build_rust(&program, &out_dir)?;
             let c_exe = build_c(&program, &out_dir)?;
             let (zyl_ms, zyl_out) = time_runs(&zyl_exe, runs)?;
@@ -316,14 +320,19 @@ fn main() {
         let g_c = geomean(&vs_c);
         let (cold_ms, incr_ms) = feedback_row();
         println!(
-            "runtime  geomean {g_rust:.2}x rust  {g_c:.2}x c   ({} programs)",
-            rows.len()
+            "runtime  geomean {g_rust:.2}x rust  {g_c:.2}x c   ({} programs){}",
+            rows.len(),
+            if unchecked {
+                " [unchecked arithmetic]"
+            } else {
+                ""
+            }
         );
         println!(
             "feed     cold {cold_ms:.0}ms  warm {incr_ms:.0}ms   (synthetic ~56k lines; body-level check cache)"
         );
         if write_results {
-            write_results_json(&rows, g_rust, g_c, cold_ms, incr_ms);
+            write_results_json(&rows, g_rust, g_c, cold_ms, incr_ms, unchecked);
         }
         if check && (g_rust > 1.05 || g_c > 1.15) {
             eprintln!(
@@ -342,7 +351,14 @@ fn main() {
     }
 }
 
-fn write_results_json(rows: &[Row], g_rust: f64, g_c: f64, cold_ms: f64, incr_ms: f64) {
+fn write_results_json(
+    rows: &[Row],
+    g_rust: f64,
+    g_c: f64,
+    cold_ms: f64,
+    incr_ms: f64,
+    unchecked: bool,
+) {
     let commit = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
         .output()
@@ -356,7 +372,8 @@ fn write_results_json(rows: &[Row], g_rust: f64, g_c: f64, cold_ms: f64, incr_ms
         "  \"commit\": \"{commit}\",\n  \"os\": \"{os}\",\n"
     ));
     json.push_str(&format!(
-        "  \"geomean_vs_rust\": {g_rust:.4}, \"geomean_vs_c\": {g_c:.4},\n  \"cold_check_ms\": {cold_ms:.1}, \"incremental_check_ms\": {incr_ms:.1},\n  \"programs\": [\n"
+        "  \"unchecked\": {},\n  \"geomean_vs_rust\": {g_rust:.4}, \"geomean_vs_c\": {g_c:.4},\n  \"cold_check_ms\": {cold_ms:.1}, \"incremental_check_ms\": {incr_ms:.1},\n  \"programs\": [\n",
+        if unchecked { "true" } else { "false" }
     ));
     for (index, row) in rows.iter().enumerate() {
         json.push_str(&format!(
@@ -372,7 +389,8 @@ fn write_results_json(rows: &[Row], g_rust: f64, g_c: f64, cold_ms: f64, incr_ms
     json.push_str("  ]\n}\n");
     let dir = zyl_bench::bench_root().join("results");
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("{os}-{commit}.json"));
+    let suffix = if unchecked { "-unchecked" } else { "" };
+    let path = dir.join(format!("{os}-{commit}{suffix}.json"));
     let _ = std::fs::write(&path, &json);
     println!("wrote {}", path.display());
 }

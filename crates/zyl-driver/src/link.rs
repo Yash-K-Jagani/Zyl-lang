@@ -99,8 +99,11 @@ fn run_command(program: &Path, args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Link `object` + runtime archive into `out` with rust-lld.
-pub fn link(object: &Path, out: &Path) -> Result<(), String> {
+/// Link `object` + runtime archive into `out` with rust-lld. When
+/// `strip` is set (release builds without `--debug-info`), symbols and
+/// DWARF are left out of the binary: the runtime archive's objects carry
+/// megabytes of std debug sections that otherwise inflate every output.
+pub fn link(object: &Path, out: &Path, strip: bool) -> Result<(), String> {
     let runtime = find_runtime_archive().ok_or_else(|| {
         "cannot find the zyl runtime archive (`libzyl_runtime.a`); \
          build it with `cargo build -p zyl-runtime --features crt-main` or set ZYL_RUNTIME_DIR"
@@ -110,9 +113,9 @@ pub fn link(object: &Path, out: &Path) -> Result<(), String> {
         .ok_or_else(|| "cannot find `rust-lld` in the active Rust toolchain".to_string())?;
 
     if cfg!(windows) {
-        link_windows(&lld, object, &runtime, out)
+        link_windows(&lld, object, &runtime, out, strip)
     } else {
-        link_unix(&lld, object, &runtime, out)
+        link_unix(&lld, object, &runtime, out, strip)
     }
 }
 
@@ -252,7 +255,13 @@ fn find_gcc_driver() -> Option<PathBuf> {
         })
 }
 
-fn link_windows_gcc(gcc: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<(), String> {
+fn link_windows_gcc(
+    gcc: &Path,
+    object: &Path,
+    runtime: &Path,
+    out: &Path,
+    strip: bool,
+) -> Result<(), String> {
     // The GNU toolchain's own driver (what rustc uses for this target):
     // it supplies crtbegin/crtend and the MinGW startup objects that a
     // bare lld invocation cannot recreate from the Rust sysroot alone.
@@ -262,6 +271,9 @@ fn link_windows_gcc(gcc: &Path, object: &Path, runtime: &Path, out: &Path) -> Re
         "-o".to_string(),
         out.display().to_string(),
     ];
+    if strip {
+        args.push("-s".to_string());
+    }
     for lib in [
         "kernel32",
         "ntdll",
@@ -285,27 +297,33 @@ fn link_windows_gcc(gcc: &Path, object: &Path, runtime: &Path, out: &Path) -> Re
     run_command(gcc, &args)
 }
 
-fn link_windows(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<(), String> {
+fn link_windows(
+    lld: &Path,
+    object: &Path,
+    runtime: &Path,
+    out: &Path,
+    strip: bool,
+) -> Result<(), String> {
     let choice = std::env::var("ZYL_LINKER").unwrap_or_else(|_| "auto".to_string());
     match choice.as_str() {
         "gcc" | "cc" => {
             let gcc = find_gcc_driver().ok_or_else(|| {
                 "ZYL_LINKER=gcc but no gcc driver was found (set ZYL_CC)".to_string()
             })?;
-            return link_windows_gcc(&gcc, object, runtime, out);
+            return link_windows_gcc(&gcc, object, runtime, out, strip);
         }
-        "gnu-lld" | "lld" => return link_windows_gnu_lld(lld, object, runtime, out),
-        "msvc" | "lld-link" => return link_windows_msvc(lld, object, runtime, out),
+        "gnu-lld" | "lld" => return link_windows_gnu_lld(lld, object, runtime, out, strip),
+        "msvc" | "lld-link" => return link_windows_msvc(lld, object, runtime, out, strip),
         _ => {}
     }
     if TARGET.contains("gnu") {
         if let Some(gcc) = find_gcc_driver() {
-            return link_windows_gcc(&gcc, object, runtime, out);
+            return link_windows_gcc(&gcc, object, runtime, out, strip);
         }
         // No gcc: rust-lld with the rust-mingw component's own CRT.
-        return link_windows_gnu_lld(lld, object, runtime, out);
+        return link_windows_gnu_lld(lld, object, runtime, out, strip);
     }
-    link_windows_msvc(lld, object, runtime, out)
+    link_windows_msvc(lld, object, runtime, out, strip)
 }
 
 /// Link a console PE with rust-lld's GNU flavor and the toolchain's
@@ -317,6 +335,7 @@ fn link_windows_gnu_lld(
     object: &Path,
     runtime: &Path,
     out: &Path,
+    strip: bool,
 ) -> Result<(), String> {
     let crt = gnu_crt_dir().ok_or_else(|| {
         "cannot link natively: no gcc driver and no bundled CRT. Run \
@@ -340,6 +359,9 @@ fn link_windows_gnu_lld(
         "mainCRTStartup".to_string(),
         format!("-L{}", crt.display()),
     ];
+    if strip {
+        args.push("--strip-all".to_string());
+    }
     for lib in [
         "mingw32",
         "mingwex",
@@ -380,7 +402,13 @@ fn pe_emulation() -> String {
 
 /// Link COFF with rust-lld's link flavor, discovering MSVC and Windows
 /// SDK import libraries through vswhere when LIB is not set.
-fn link_windows_msvc(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<(), String> {
+fn link_windows_msvc(
+    lld: &Path,
+    object: &Path,
+    runtime: &Path,
+    out: &Path,
+    strip: bool,
+) -> Result<(), String> {
     // The MSVC linker cannot consume the GNU-built runtime (different
     // unwinder/main symbols and import libraries). Prefer a `.lib` built
     // by the MSVC toolchain and fail with instructions instead of a wall
@@ -422,6 +450,9 @@ fn link_windows_msvc(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> R
         "/SUBSYSTEM:CONSOLE".to_string(),
         "/NOLOGO".to_string(),
     ];
+    if strip {
+        args.push("/DEBUG:NONE".to_string());
+    }
     for dir in &dirs {
         args.push(format!("/LIBPATH:{}", dir.display()));
     }
@@ -447,7 +478,13 @@ fn link_windows_msvc(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> R
     run_command(lld, &args)
 }
 
-fn link_unix(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<(), String> {
+fn link_unix(
+    lld: &Path,
+    object: &Path,
+    runtime: &Path,
+    out: &Path,
+    strip: bool,
+) -> Result<(), String> {
     let mut args: Vec<String> = vec![
         "-flavor".to_string(),
         "gnu".to_string(),
@@ -459,6 +496,9 @@ fn link_unix(lld: &Path, object: &Path, runtime: &Path, out: &Path) -> Result<()
         // argc/argv/envp and call `__libc_start_main` (init_array,
         // TLS). Entering `main` directly segfaults before user code.
     ];
+    if strip {
+        args.push("--strip-all".to_string());
+    }
     // CRT startup objects live in the libc development directories.
     // Take them from the first matching directory only: on
     // usr-merged systems `/lib` is a symlink to `/usr/lib`, and
@@ -562,6 +602,7 @@ mod tests {
             Path::new("obj.o"),
             &runtime,
             &dir.join("out.exe"),
+            false,
         )
         .expect_err("a GNU runtime must be refused");
         assert!(error.contains("MSVC toolchain"), "{error}");

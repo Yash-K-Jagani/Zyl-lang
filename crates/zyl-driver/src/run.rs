@@ -349,7 +349,7 @@ pub fn run_path_workers(
             };
             compile_to_file(&program, &graph.source_map, &options, &object)
                 .map_err(internal_error)?;
-            link::link(&object, &exe).map_err(internal_error)?;
+            link::link(&object, &exe, false).map_err(internal_error)?;
             let mut command = Command::new(&exe);
             if stdin_bytes.is_some() {
                 command.stdin(Stdio::piped());
@@ -463,7 +463,10 @@ pub fn build_path(
             let result = if let Some(kind) = &sanitize {
                 link_sanitized(&object, &exe, kind).map_err(internal_error)
             } else {
-                link::link(&object, &exe).map_err(internal_error)
+                // Release binaries ship stripped unless the user asked
+                // for debug info: unstripped, the runtime archive's std
+                // DWARF inflates every binary by megabytes.
+                link::link(&object, &exe, release && !debug_info).map_err(internal_error)
             };
             let _ = std::fs::remove_dir_all(&dir);
             result?;

@@ -141,6 +141,7 @@ fn lower_checked_inner(
         last_closure_captures: Vec::new(),
         send_errors: Vec::new(),
         body_filter,
+        force_unchecked: std::env::var("ZYL_UNCHECKED").is_ok_and(|value| value == "1"),
     };
     let program = lowerer.lower_program();
     if !lowerer.send_errors.is_empty() {
@@ -223,6 +224,12 @@ struct Lowerer<'g> {
     /// hash)` pairs. Matching functions get a signature-only stub: the
     /// check path never reads their bodies.
     body_filter: Option<std::collections::HashSet<(u64, u64)>>,
+    /// Measurement mode (`ZYL_UNCHECKED=1`, set by `zyl build
+    /// --unchecked`): every function body lowers as if wrapped in
+    /// `unchecked {}`, disabling overflow checks only. Exists so the
+    /// benchmark suite can publish the checked/unchecked pair the
+    /// budget sanctions; not a language feature.
+    force_unchecked: bool,
 }
 
 struct LocalBinding {
@@ -421,7 +428,7 @@ fn mir_is_copy(ty: &MirTy) -> bool {
 }
 
 impl Builder {
-    fn new() -> Self {
+    fn new(unchecked: bool) -> Self {
         let entry = BasicBlock {
             id: BlockId(0),
             stmts: Vec::new(),
@@ -437,7 +444,7 @@ impl Builder {
             loops: Vec::new(),
             ret: MirTy::Error,
             self_adt: None,
-            unchecked: false,
+            unchecked,
         }
     }
 
@@ -1631,7 +1638,7 @@ impl<'g> Lowerer<'g> {
         let module = info.module;
         self.checker.current_module = module;
         let tree = self.checker.tree_of(module);
-        let mut builder = Builder::new();
+        let mut builder = Builder::new(self.force_unchecked);
         builder.ret = info.ret.clone();
         let saved_refs = std::mem::take(&mut self.capture_refs);
         for (name, ty) in &info.captures {
@@ -1735,7 +1742,7 @@ impl<'g> Lowerer<'g> {
         self.checker.current_module = module;
         let sig = self.checker.fns[fn_id].sig.clone();
         let ret = self.mir_ty(sig.ret);
-        let mut builder = Builder::new();
+        let mut builder = Builder::new(self.force_unchecked);
         builder.ret = ret.clone();
         builder.self_adt = self_adt;
         let mut params = Vec::new();
