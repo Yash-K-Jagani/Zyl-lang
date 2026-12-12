@@ -1,5 +1,6 @@
 /target
 /bench/results
+*.bookexe
 *.profdata
 *.pdb
 /zyl-*.zip
