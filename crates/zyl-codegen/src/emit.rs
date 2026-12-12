@@ -4922,7 +4922,9 @@ impl<'p> Codegen<'p> {
                 _ => None,
             },
         };
-        if let Some(inner) = lhs_raw_inner {
+        if let Some(inner) = lhs_raw_inner
+            && matches!(op, BinOp::Add | BinOp::Sub)
+        {
             let i64t = self.ctx.int64();
             let elem_llvm = self.ty(&inner);
             let rhs_ty = state.func.local_ty(rhs_local);
