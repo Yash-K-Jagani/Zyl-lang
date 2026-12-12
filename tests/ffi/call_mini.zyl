@@ -1,0 +1,14 @@
+// Calling a project-built shared library: build mini.c as a shared
+// object next to this file, then link it in with
+// `zyl build --link-lib=<lib> call_mini.zyl` (or ZYL_LINK_LIBS).
+extern "C" {
+    fn mini_add(a: i32, b: i32) -> i32;
+    fn mini_len(s: borrowed *const u8) -> int;
+}
+
+fn main() -> () {
+    print(unsafe { mini_add(20, 22) });
+    let msg: [u8; 6] = [104, 101, 108, 108, 111, 0];
+    let p = unsafe { &msg[0] as *const u8 };
+    print(unsafe { mini_len(p) });
+}

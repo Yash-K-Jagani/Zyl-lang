@@ -99,6 +99,29 @@ fn run_command(program: &Path, args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Extra link inputs from `ZYL_LINK_LIBS` (path-list separated; the
+/// `--link-lib` flags set it): project-built libraries (`.a`/`.lib`
+/// archives or `.dll`/`.so` shared objects) linked after the runtime
+/// archive. Missing entries are an error, not a silent skip.
+pub fn extra_link_libs() -> Result<Vec<PathBuf>, String> {
+    let Ok(value) = std::env::var("ZYL_LINK_LIBS") else {
+        return Ok(Vec::new());
+    };
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let libs: Vec<PathBuf> = std::env::split_paths(&value).collect();
+    for lib in &libs {
+        if !lib.is_file() {
+            return Err(format!(
+                "link input `{}` does not exist (from --link-lib / ZYL_LINK_LIBS)",
+                lib.display()
+            ));
+        }
+    }
+    Ok(libs)
+}
+
 /// Link `object` + runtime archive into `out` with rust-lld. When
 /// `strip` is set (release builds without `--debug-info`), symbols and
 /// DWARF are left out of the binary: the runtime archive's objects carry
@@ -111,11 +134,12 @@ pub fn link(object: &Path, out: &Path, strip: bool) -> Result<(), String> {
     })?;
     let lld = find_rust_lld()
         .ok_or_else(|| "cannot find `rust-lld` in the active Rust toolchain".to_string())?;
+    let extras = extra_link_libs()?;
 
     if cfg!(windows) {
-        link_windows(&lld, object, &runtime, out, strip)
+        link_windows(&lld, object, &runtime, out, strip, &extras)
     } else {
-        link_unix(&lld, object, &runtime, out, strip)
+        link_unix(&lld, object, &runtime, out, strip, &extras)
     }
 }
 
@@ -261,6 +285,7 @@ fn link_windows_gcc(
     runtime: &Path,
     out: &Path,
     strip: bool,
+    extras: &[PathBuf],
 ) -> Result<(), String> {
     // The GNU toolchain's own driver (what rustc uses for this target):
     // it supplies crtbegin/crtend and the MinGW startup objects that a
@@ -273,6 +298,9 @@ fn link_windows_gcc(
     ];
     if strip {
         args.push("-s".to_string());
+    }
+    for extra in extras {
+        args.push(extra.display().to_string());
     }
     for lib in [
         "kernel32",
@@ -303,6 +331,7 @@ fn link_windows(
     runtime: &Path,
     out: &Path,
     strip: bool,
+    extras: &[PathBuf],
 ) -> Result<(), String> {
     let choice = std::env::var("ZYL_LINKER").unwrap_or_else(|_| "auto".to_string());
     match choice.as_str() {
@@ -310,20 +339,20 @@ fn link_windows(
             let gcc = find_gcc_driver().ok_or_else(|| {
                 "ZYL_LINKER=gcc but no gcc driver was found (set ZYL_CC)".to_string()
             })?;
-            return link_windows_gcc(&gcc, object, runtime, out, strip);
+            return link_windows_gcc(&gcc, object, runtime, out, strip, extras);
         }
-        "gnu-lld" | "lld" => return link_windows_gnu_lld(lld, object, runtime, out, strip),
-        "msvc" | "lld-link" => return link_windows_msvc(lld, object, runtime, out, strip),
+        "gnu-lld" | "lld" => return link_windows_gnu_lld(lld, object, runtime, out, strip, extras),
+        "msvc" | "lld-link" => return link_windows_msvc(lld, object, runtime, out, strip, extras),
         _ => {}
     }
     if TARGET.contains("gnu") {
         if let Some(gcc) = find_gcc_driver() {
-            return link_windows_gcc(&gcc, object, runtime, out, strip);
+            return link_windows_gcc(&gcc, object, runtime, out, strip, extras);
         }
         // No gcc: rust-lld with the rust-mingw component's own CRT.
-        return link_windows_gnu_lld(lld, object, runtime, out, strip);
+        return link_windows_gnu_lld(lld, object, runtime, out, strip, extras);
     }
-    link_windows_msvc(lld, object, runtime, out, strip)
+    link_windows_msvc(lld, object, runtime, out, strip, extras)
 }
 
 /// Link a console PE with rust-lld's GNU flavor and the toolchain's
@@ -336,6 +365,7 @@ fn link_windows_gnu_lld(
     runtime: &Path,
     out: &Path,
     strip: bool,
+    extras: &[PathBuf],
 ) -> Result<(), String> {
     let crt = gnu_crt_dir().ok_or_else(|| {
         "cannot link natively: no gcc driver and no bundled CRT. Run \
@@ -361,6 +391,9 @@ fn link_windows_gnu_lld(
     ];
     if strip {
         args.push("--strip-all".to_string());
+    }
+    for extra in extras {
+        args.push(extra.display().to_string());
     }
     for lib in [
         "mingw32",
@@ -408,6 +441,7 @@ fn link_windows_msvc(
     runtime: &Path,
     out: &Path,
     strip: bool,
+    extras: &[PathBuf],
 ) -> Result<(), String> {
     // The MSVC linker cannot consume the GNU-built runtime (different
     // unwinder/main symbols and import libraries). Prefer a `.lib` built
@@ -453,6 +487,9 @@ fn link_windows_msvc(
     if strip {
         args.push("/DEBUG:NONE".to_string());
     }
+    for extra in extras {
+        args.push(extra.display().to_string());
+    }
     for dir in &dirs {
         args.push(format!("/LIBPATH:{}", dir.display()));
     }
@@ -484,6 +521,7 @@ fn link_unix(
     runtime: &Path,
     out: &Path,
     strip: bool,
+    extras: &[PathBuf],
 ) -> Result<(), String> {
     let mut args: Vec<String> = vec![
         "-flavor".to_string(),
@@ -498,6 +536,14 @@ fn link_unix(
     ];
     if strip {
         args.push("--strip-all".to_string());
+    }
+    if !extras.is_empty() {
+        for extra in extras {
+            args.push(extra.display().to_string());
+        }
+        // Extra shared objects usually sit next to the executable (the
+        // --link-lib use case); find them there at runtime.
+        args.push("--rpath=$ORIGIN".to_string());
     }
     // CRT startup objects live in the libc development directories.
     // Take them from the first matching directory only: on
@@ -584,6 +630,9 @@ pub fn link_with_clang(
         out.display().to_string(),
     ];
     args.extend(extra.iter().cloned());
+    for lib in extra_link_libs()? {
+        args.push(lib.display().to_string());
+    }
     run_command(clang, &args)
 }
 
@@ -603,6 +652,7 @@ mod tests {
             &runtime,
             &dir.join("out.exe"),
             false,
+            &[],
         )
         .expect_err("a GNU runtime must be refused");
         assert!(error.contains("MSVC toolchain"), "{error}");

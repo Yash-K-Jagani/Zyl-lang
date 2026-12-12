@@ -164,6 +164,97 @@ fn extern_c_calls_native() {
     let _ = std::fs::remove_file(&exe);
 }
 
+fn find_cc() -> Option<String> {
+    for name in ["cc", "gcc", "clang"] {
+        let exe = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        };
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                if dir.join(&exe).is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A project-built shared library links and runs: `mini.c` is compiled
+/// to a shared object at test time (never a checked-in binary), linked
+/// into `call_mini.zyl` through `ZYL_LINK_LIBS`, and called natively.
+#[test]
+fn shared_library_calls_native() {
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping shared-lib check: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping shared-lib check: runtime archive not built");
+        return;
+    }
+    let Some(cc) = find_cc() else {
+        eprintln!("skipping shared-lib check: no C compiler on PATH");
+        return;
+    };
+    let lib_name = if cfg!(windows) {
+        "mini-test.dll"
+    } else {
+        "libmini-test.so"
+    };
+    let lib = ffi_dir().join(lib_name);
+    let mut build_lib = Command::new(&cc);
+    build_lib
+        .args(["-shared", "-o"])
+        .arg(&lib)
+        .arg(ffi_dir().join("mini.c"));
+    if !cfg!(windows) {
+        build_lib.arg("-fPIC");
+    }
+    let built_lib = build_lib
+        .output()
+        .unwrap_or_else(|error| panic!("run {cc} for shared lib: {error}"));
+    assert!(
+        built_lib.status.success(),
+        "shared lib build failed: {}",
+        String::from_utf8_lossy(&built_lib.stderr)
+    );
+
+    let program = ffi_dir().join("call_mini.zyl");
+    let exe = ffi_dir().join("call_mini-test.exe");
+    // SAFETY: restored below before any other test in this process can
+    // observe it meaningfully (other links would simply also link the
+    // mini library, which is harmless while it exists).
+    unsafe { std::env::set_var("ZYL_LINK_LIBS", &lib) };
+    let built = zyl_driver::run::build_path(
+        &program,
+        zyl_driver::run::EmitMode::Binary,
+        Some(exe.clone()),
+        false,
+        false,
+        None,
+        None,
+        None,
+    );
+    // SAFETY: see the set_var above.
+    unsafe { std::env::remove_var("ZYL_LINK_LIBS") };
+    built.unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("call_mini failed to build: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("call_mini build: {message}"),
+    });
+    let output = Command::new(&exe)
+        .output()
+        .unwrap_or_else(|error| panic!("run {name}: {error}", name = exe.display()));
+    assert_eq!(output.status.code(), Some(0), "call_mini native exit");
+    assert_eq!(output.stdout, b"425", "call_mini native output");
+    let _ = std::fs::remove_file(&exe);
+    let _ = std::fs::remove_file(&lib);
+}
+
 fn assert_agrees(name: &str) {
     let program = ffi_dir().join(format!("{name}.zyl"));
     let expected = read(&ffi_dir().join(format!("{name}.out")));

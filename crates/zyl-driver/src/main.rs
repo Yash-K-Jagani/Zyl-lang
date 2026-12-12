@@ -435,11 +435,29 @@ fn parse_workers(text: &str) -> Option<usize> {
     }
 }
 
+/// Fold `--link-lib` paths into `ZYL_LINK_LIBS` so every link flavor in
+/// `link.rs` picks them up (project archives/shared objects linked
+/// after the runtime archive).
+fn apply_link_libs(libs: &[PathBuf]) {
+    if libs.is_empty() {
+        return;
+    }
+    let mut all: Vec<PathBuf> = std::env::var_os("ZYL_LINK_LIBS")
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_default();
+    all.extend(libs.iter().cloned());
+    if let Ok(joined) = std::env::join_paths(&all) {
+        // SAFETY: CLI startup, before any worker threads spawn.
+        unsafe { std::env::set_var("ZYL_LINK_LIBS", joined) };
+    }
+}
+
 fn cmd_run(args: &[String]) -> i32 {
     let mut engine = run::Engine::Native;
     let mut engine_seen = false;
     let mut workers: Option<usize> = None;
     let mut json = false;
+    let mut link_libs: Vec<PathBuf> = Vec::new();
     let mut path: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
@@ -476,6 +494,14 @@ fn cmd_run(args: &[String]) -> i32 {
             }
         } else if arg == "--json" {
             json = true;
+        } else if let Some(value) = arg.strip_prefix("--link-lib=") {
+            link_libs.push(PathBuf::from(value));
+        } else if arg == "--link-lib" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return usage_error("`--link-lib` needs a path");
+            };
+            link_libs.push(PathBuf::from(value));
         } else if arg.starts_with('-') {
             return usage_error(&format!("`run` does not take `{arg}`"));
         } else if path.is_none() {
@@ -492,6 +518,7 @@ fn cmd_run(args: &[String]) -> i32 {
     let Some(path) = path else {
         return usage_error("`run` takes exactly one file");
     };
+    apply_link_libs(&link_libs);
     let result = run::run_path_workers(&path, engine, None, workers.unwrap_or(1));
     if json {
         finish_outcome_json(result)
@@ -504,6 +531,7 @@ fn cmd_test(args: &[String]) -> i32 {
     let mut engine = run::Engine::Native;
     let mut workers: Option<usize> = None;
     let mut json = false;
+    let mut link_libs: Vec<PathBuf> = Vec::new();
     let mut path: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
@@ -538,6 +566,14 @@ fn cmd_test(args: &[String]) -> i32 {
             }
         } else if arg == "--json" {
             json = true;
+        } else if let Some(value) = arg.strip_prefix("--link-lib=") {
+            link_libs.push(PathBuf::from(value));
+        } else if arg == "--link-lib" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return usage_error("`--link-lib` needs a path");
+            };
+            link_libs.push(PathBuf::from(value));
         } else if arg.starts_with('-') {
             return usage_error(&format!("`test` does not take `{arg}`"));
         } else if path.is_none() {
@@ -578,6 +614,7 @@ fn cmd_test(args: &[String]) -> i32 {
         eprintln!("zyl: no .zyl files in `{}`", path.display());
         return exit::USAGE;
     }
+    apply_link_libs(&link_libs);
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut entries: Vec<String> = Vec::new();
@@ -721,6 +758,7 @@ fn cmd_build(args: &[String]) -> i32 {
     let mut release = false;
     let mut debug_info = false;
     let mut unchecked = false;
+    let mut link_libs: Vec<PathBuf> = Vec::new();
     let mut pgo_generate: Option<String> = None;
     let mut pgo_profile: Option<String> = None;
     let mut sanitize: Option<String> = None;
@@ -739,6 +777,16 @@ fn cmd_build(args: &[String]) -> i32 {
             "--release" => release = true,
             "--debug-info" => debug_info = true,
             "--unchecked" => unchecked = true,
+            _ if arg.starts_with("--link-lib=") => {
+                link_libs.push(PathBuf::from(&arg["--link-lib=".len()..]));
+            }
+            "--link-lib" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return usage_error("`--link-lib` needs a path");
+                };
+                link_libs.push(PathBuf::from(value));
+            }
             "--pgo-generate" => pgo_generate = Some("default.profdata".to_string()),
             _ if arg.starts_with("--pgo-generate=") => {
                 pgo_generate = Some(arg["--pgo-generate=".len()..].to_string());
@@ -825,6 +873,7 @@ fn cmd_build(args: &[String]) -> i32 {
         // environment concurrently at this point.
         unsafe { std::env::set_var("ZYL_UNCHECKED", "1") };
     }
+    apply_link_libs(&link_libs);
     let result = run::build_path(
         &path,
         mode,
@@ -1949,8 +1998,8 @@ usage:
   zyl check <file>... [--json] [--level=check|strict|prove]
   zyl bindgen <header.h>
   zyl fmt <file> [--check] [--stdout]
-  zyl run [--engine=native|jit|interp] [--workers=N] <file> [--json]
-  zyl test [--engine=native|jit|interp] [--workers=N] <dir-or-file> [--json]
+  zyl run [--engine=native|jit|interp] [--workers=N] [--link-lib=<path>] <file> [--json]
+  zyl test [--engine=native|jit|interp] [--workers=N] [--link-lib=<path>] <dir-or-file> [--json]
   zyl doc [--check] [dir]
   zyl fix <file>
   zyl explain <CODE>
@@ -1960,7 +2009,7 @@ usage:
   zyl man
   zyl grammar
   zyl lsp
-  zyl build <file> [-o <path>] [--release] [--debug-info] [--unchecked] [--json] [--locked] [--offline] [--emit=obj|llvm-ir|mir] [--sanitize=address]
+  zyl build <file> [-o <path>] [--release] [--debug-info] [--unchecked] [--link-lib=<path>] [--json] [--locked] [--offline] [--emit=obj|llvm-ir|mir] [--sanitize=address]
   zyl new <name>
   zyl lock [--check]
   zyl add <name@version|name@path>

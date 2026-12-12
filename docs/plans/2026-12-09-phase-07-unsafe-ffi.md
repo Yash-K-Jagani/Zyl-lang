@@ -48,14 +48,18 @@ A systems language that cannot call the operating system is a toy. The no-`clang
 $ zyl run tests/ffi/platform.zyl          # file write/read, time, env
 $ zyl bindgen tests/ffi/mini.h > mini.zyl
 $ zyl check mini.zyl
-$ zyl run tests/ffi/call_mini.zyl         # calls a prebuilt shared library
+$ cc -shared -o mini.dll tests/ffi/mini.c # (or .so with -fPIC on Unix)
+$ zyl run --link-lib=mini.dll tests/ffi/call_mini.zyl   # project shared library
 $ zyl check tests/ffi/safe_escape.zyl
 error[E5002]: raw pointer cannot be created in safe code
 $ zyl check tests/ffi/arena_drop.zyl
 error[E4009]: a type with `Drop` cannot be arena-allocated
 ```
 
-The gate machine has no C compiler; the shared library used by `call_mini` is checked into the corpus as a prebuilt binary per platform.
+The shared library is built from `tests/ffi/mini.c` at test time
+(`shared_library_calls_native` in `crates/zyl-driver/tests/ffi.rs`);
+no prebuilt binary is checked in. `--link-lib` folds into
+`ZYL_LINK_LIBS`, the same mechanism tests use in-process.
 
 ## Demo
 

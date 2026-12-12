@@ -162,10 +162,10 @@ Phase 7 exceptions, final status 2026-12-12:
 - Interpreter refuses foreign calls and address casts — **by design**
   (no process addresses in the interpreter; it panics instead of
   returning engine-specific values).
-- `zyl run tests/ffi/call_mini.zyl` (linking a *project-built* shared
-  library) — **accepted limit.** The gate outcome — calling a C library
-  through generated declarations — is verified against the platform CRT
-  (`c_abs.zyl`, `platform.zyl`, `layout_probe.zyl`); there is no
-  project-shared-library link flag yet, and the fixture was never
-  added. Recorded in
-  `.zyl/progress/2026-12-10-post-1.0-exceptions.md`.
+- Linking a *project-built* shared library — **closed 2026-12-12**:
+  `zyl build|run|test --link-lib=<path>` (repeatable) folds into
+  `ZYL_LINK_LIBS`, linked after the runtime archive in every linker
+  flavor (Unix adds `--rpath=$ORIGIN`); missing inputs are a hard
+  error. `tests/ffi/call_mini.zyl` + `mini.c` pin it
+  (`shared_library_calls_native` builds the shared object at test time;
+  the interpreter still refuses the foreign call itself, by design).
