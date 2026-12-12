@@ -52,7 +52,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: build the runtime archive (slice differential needs it)
-        run: cargo build -p zyl-runtime
+        run: cargo build -p zyl-runtime --features crt-main
       - run: cargo test --workspace
       - run: cargo run -p zyl-driver -- doctor
       - run: cargo run -p zyl-driver -- doctor --json
