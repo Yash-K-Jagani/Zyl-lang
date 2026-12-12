@@ -297,3 +297,60 @@ impl<K: Eq + Hash, V> HashMap<K, V> {
         &self.buckets
     }
 }
+
+/// A bucketed set of `T`, stored as a `HashMap<T, ()>`. Iteration order is
+/// unspecified.
+pub struct HashSet<T> {
+    map: HashMap<T, ()>,
+}
+
+impl<T: Eq + Hash> HashSet<T> {
+    /// An empty set with room for roughly 16 entries before growing.
+    pub fn new() -> HashSet<T> {
+        HashSet { map: HashMap::new() }
+    }
+
+    /// An empty set with at least `capacity` buckets (rounded up to a
+    /// power of two).
+    pub fn with_capacity(capacity: int) -> HashSet<T> {
+        HashSet {
+            map: HashMap::with_capacity(capacity),
+        }
+    }
+
+    /// The number of elements.
+    pub fn len(&self) -> int {
+        self.map.len()
+    }
+
+    /// Whether the set has no elements.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Remove all elements.
+    pub fn clear(&mut self) -> () {
+        self.map.clear();
+    }
+
+    /// Whether `value` is in the set.
+    pub fn contains(&self, value: &T) -> bool {
+        self.map.contains_key(value)
+    }
+
+    /// Insert `value`; returns `true` when it was not already present.
+    pub fn insert(&mut self, value: T) -> bool {
+        match self.map.insert(value, ()) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    /// Remove `value`; returns `true` when it was present.
+    pub fn remove(&mut self, value: &T) -> bool {
+        match self.map.remove(value) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+}

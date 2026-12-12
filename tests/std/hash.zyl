@@ -128,4 +128,38 @@ fn main() -> () {
     let same = "x".to_string();
     print(moved == same);
     print("\n");
+
+    // HashSet: dedup, membership, removal, growth, clear.
+    let mut seen: std::hash::HashSet<string> = std::hash::HashSet::new();
+    print(seen.insert("a".to_string()));
+    print("\n");
+    print(seen.insert("a".to_string()));
+    print("\n");
+    print(seen.insert("b".to_string()));
+    print("\n");
+    print(seen.len());
+    print("\n");
+    let a = "a".to_string();
+    print(seen.contains(&a));
+    print("\n");
+    let c = "c".to_string();
+    print(seen.contains(&c));
+    print("\n");
+    print(seen.remove(&a));
+    print("\n");
+    print(seen.contains(&a));
+    print("\n");
+    print(seen.len());
+    print("\n");
+    let mut nums: std::hash::HashSet<int> = std::hash::HashSet::with_capacity(1);
+    let mut n = 0;
+    while n < 40 {
+        nums.insert(n);
+        n = n + 1;
+    }
+    print(nums.len());
+    print("\n");
+    nums.clear();
+    print(nums.is_empty());
+    print("\n");
 }
