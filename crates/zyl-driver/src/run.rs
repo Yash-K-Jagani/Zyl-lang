@@ -227,13 +227,20 @@ fn load_and_lower(path: &Path) -> Result<(ModuleGraph, Program), Failure> {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
+    // The pid separates processes; the counter separates threads
+    // within one process (the test binaries build native programs in
+    // parallel, and two threads landing on the same nanosecond would
+    // otherwise share one `main.o` and link each other's object).
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "zyl-{tag}-{}-{}",
+        "zyl-{tag}-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        serial
     ));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     dir
