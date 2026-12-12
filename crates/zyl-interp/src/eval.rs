@@ -358,7 +358,15 @@ impl<'p> Interpreter<'p> {
                     Value::Dyn { data, vtable } => Some((*vtable, data.borrow().clone())),
                     _ => None,
                 };
-                if let Some((vtable, data_value)) = dyn_drop {
+                let place_ty = self.place_ty(func, place);
+                let is_container = matches!(
+                    place_ty.deref_ref(),
+                    MirTy::Adt { name, .. }
+                        if matches!(name.as_str(), "Vec" | "Map" | "ArenaVec")
+                );
+                if is_container {
+                    self.drop_value_typed(&value, &place_ty, *span)?;
+                } else if let Some((vtable, data_value)) = dyn_drop {
                     if let Some(drop_fn) =
                         self.program.vtables.get(vtable).and_then(|def| def.drop_fn)
                     {
@@ -409,6 +417,162 @@ impl<'p> Interpreter<'p> {
                 Ok(Flow::Continue)
             }
         }
+    }
+
+    /// The type of a place, mirroring codegen's `place_ty_of`
+    /// (used to drive typed element drops).
+    fn place_ty(&self, func: &zyl_mir::Function, place: &Place) -> MirTy {
+        match place {
+            Place::Local(id) => func.local_ty(*id),
+            Place::Deref(base) => {
+                let base_ty = self.place_ty(func, base);
+                match &base_ty {
+                    MirTy::Adt { name, args, .. } if name == "Box" && args.len() == 1 => {
+                        args[0].clone()
+                    }
+                    _ => base_ty.deref_ref().clone(),
+                }
+            }
+            Place::Field(base, index) => {
+                let base_ty = self.place_ty(func, base);
+                match base_ty.deref_ref() {
+                    MirTy::Adt { id, args, .. } => {
+                        let def = &self.program.adts[id.0 as usize];
+                        let fields = def
+                            .variants
+                            .first()
+                            .map(|variant| variant.fields.clone())
+                            .unwrap_or_default();
+                        Program::instantiate(&fields, args)
+                            .get(*index)
+                            .cloned()
+                            .unwrap_or(MirTy::Error)
+                    }
+                    _ => MirTy::Error,
+                }
+            }
+            Place::Index(base, _) => {
+                let base_ty = self.place_ty(func, base);
+                match base_ty.deref_ref().clone() {
+                    MirTy::Adt { name, args, .. }
+                        if matches!(name.as_str(), "Vec" | "ArenaVec") =>
+                    {
+                        args.first().cloned().unwrap_or(MirTy::Error)
+                    }
+                    MirTy::Array(elem, _) | MirTy::Slice(elem) => *elem,
+                    _ => MirTy::Error,
+                }
+            }
+            Place::EnumPayload(base, variant, index) => {
+                let base_ty = self.place_ty(func, base);
+                match base_ty.deref_ref() {
+                    MirTy::Adt { id, args, .. } => {
+                        let def = &self.program.adts[id.0 as usize];
+                        let fields = def
+                            .variants
+                            .get(*variant)
+                            .map(|v| v.fields.clone())
+                            .unwrap_or_default();
+                        Program::instantiate(&fields, args)
+                            .get(*index)
+                            .cloned()
+                            .unwrap_or(MirTy::Error)
+                    }
+                    _ => MirTy::Error,
+                }
+            }
+        }
+    }
+
+    /// Drop a value the way codegen's `gen_drop` would for an owned
+    /// local of `ty`: containers drop their elements front to back,
+    /// `Box` drops through to the pointee, ADTs with a `drop` fn run
+    /// it, everything else is a no-op. Only called for container
+    /// places and their elements, whose types fully determine the
+    /// recursion (`Map` entries are `[key, value]` tuples here).
+    fn drop_value_typed(&mut self, value: &Value, ty: &MirTy, span: Span) -> Result<(), Panic> {
+        if let Value::Ref(cell) = value {
+            let inner = cell.borrow().clone();
+            let next_ty = match ty.deref_ref() {
+                // A concrete `Box<T>` is a cell holding the pointee.
+                MirTy::Adt { name, args, .. } if name == "Box" => {
+                    args.first().cloned().unwrap_or(MirTy::Error)
+                }
+                // A borrowed snapshot cell holding the container.
+                t @ MirTy::Adt { name, .. }
+                    if matches!(name.as_str(), "Vec" | "Map" | "ArenaVec") =>
+                {
+                    t.clone()
+                }
+                // Dropping through a plain reference is a no-op.
+                _ => return Ok(()),
+            };
+            return self.drop_value_typed(&inner, &next_ty, span);
+        }
+        match ty.deref_ref().clone() {
+            MirTy::Adt { id, name, args } => match name.as_str() {
+                "Vec" | "ArenaVec" => {
+                    if let (Value::Array(data), Some(elem_ty)) = (value, args.first()) {
+                        let elements = data.borrow().clone();
+                        for element in &elements {
+                            self.drop_value_typed(element, elem_ty, span)?;
+                        }
+                    }
+                }
+                "Map" => {
+                    if let Value::Array(data) = value
+                        && args.len() >= 2
+                    {
+                        let entries = data.borrow().clone();
+                        for entry in &entries {
+                            if let Value::Tuple(pair) = entry {
+                                let fields = pair.borrow().clone();
+                                if fields.len() >= 2 {
+                                    self.drop_value_typed(&fields[0], &args[0], span)?;
+                                    self.drop_value_typed(&fields[1], &args[1], span)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                "Box" => {
+                    if let Value::Dyn { data, vtable } = value
+                        && let Some(drop_fn) = self
+                            .program
+                            .vtables
+                            .get(*vtable)
+                            .and_then(|def| def.drop_fn)
+                    {
+                        let data_value = data.borrow().clone();
+                        self.call_function(drop_fn, vec![data_value], span)?;
+                    }
+                }
+                _ => {
+                    if let Some(drop_fn) = self
+                        .program
+                        .functions
+                        .iter()
+                        .position(|f| f.self_adt == Some(id) && f.name == "drop")
+                    {
+                        self.call_function(drop_fn, vec![value.clone()], span)?;
+                    }
+                }
+            },
+            MirTy::Dyn { .. } => {
+                if let Value::Dyn { data, vtable } = value
+                    && let Some(drop_fn) = self
+                        .program
+                        .vtables
+                        .get(*vtable)
+                        .and_then(|def| def.drop_fn)
+                {
+                    let data_value = data.borrow().clone();
+                    self.call_function(drop_fn, vec![data_value], span)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn adt_id_named(&self, name: &str) -> AdtId {
@@ -1683,16 +1847,48 @@ impl<'p> Interpreter<'p> {
                     _ => Value::Array(Rc::new(RefCell::new(Vec::new()))),
                 }
             }
-            Rvalue::VecWithLen { vec, len } | Rvalue::ArenaVecWithLen { vec, len } => {
+            Rvalue::VecWithLen {
+                vec,
+                len,
+                drop_removed,
+            }
+            | Rvalue::ArenaVecWithLen {
+                vec,
+                len,
+                drop_removed,
+            } => {
                 // The interpreter's vector length is derived from the
                 // shared buffer, so the write-back truncates it (the
-                // matching `VecPop` only peeks).
+                // matching `VecPop` only peeks). `clear` additionally
+                // drops the removed tail, front to back.
                 let new_len = match &locals[len.0 as usize] {
                     Value::Int(bits) => *bits as usize,
                     _ => 0,
                 };
                 match &self.get_place(func, locals, vec, span)? {
                     Value::Array(data) => {
+                        if *drop_removed {
+                            let removed: Vec<Value> = {
+                                let borrowed = data.borrow();
+                                if new_len < borrowed.len() {
+                                    borrowed[new_len..].to_vec()
+                                } else {
+                                    Vec::new()
+                                }
+                            };
+                            if !removed.is_empty() {
+                                let place_ty = self.place_ty(func, vec);
+                                let elem_ty = match place_ty.deref_ref() {
+                                    MirTy::Adt { args, .. } => {
+                                        args.first().cloned().unwrap_or(MirTy::Error)
+                                    }
+                                    _ => MirTy::Error,
+                                };
+                                for element in &removed {
+                                    self.drop_value_typed(element, &elem_ty, span)?;
+                                }
+                            }
+                        }
                         data.borrow_mut().truncate(new_len);
                         Value::Array(data.clone())
                     }

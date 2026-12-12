@@ -1422,8 +1422,21 @@ impl Parser {
             let vec = self.parse_place()?;
             self.expect_sym(",")?;
             let len = self.parse_local_id()?;
+            let drop_removed = if self.eat_sym(",") {
+                let word = self.expect_ident()?;
+                if word != "drop" {
+                    return Err(format!("expected `drop`, found `{word}`"));
+                }
+                true
+            } else {
+                false
+            };
             self.expect_sym(")")?;
-            return Ok(Rvalue::VecWithLen { vec, len });
+            return Ok(Rvalue::VecWithLen {
+                vec,
+                len,
+                drop_removed,
+            });
         }
         if self.eat_ident("arena_alloc") {
             self.expect_sym("(")?;
@@ -1460,8 +1473,21 @@ impl Parser {
             let vec = self.parse_place()?;
             self.expect_sym(",")?;
             let len = self.parse_local_id()?;
+            let drop_removed = if self.eat_sym(",") {
+                let word = self.expect_ident()?;
+                if word != "drop" {
+                    return Err(format!("expected `drop`, found `{word}`"));
+                }
+                true
+            } else {
+                false
+            };
             self.expect_sym(")")?;
-            return Ok(Rvalue::ArenaVecWithLen { vec, len });
+            return Ok(Rvalue::ArenaVecWithLen {
+                vec,
+                len,
+                drop_removed,
+            });
         }
         if self.eat_ident("arena_vec_get") {
             self.expect_sym("(")?;

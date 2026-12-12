@@ -27,6 +27,7 @@ fn std_agrees_across_engines() {
     assert_agrees("deque");
     assert_agrees("range");
     assert_agrees("arena_vec");
+    assert_agrees("vec_drop");
     assert_agrees("consts");
 }
 

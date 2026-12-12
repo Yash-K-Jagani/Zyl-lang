@@ -7284,11 +7284,13 @@ impl<'g> Lowerer<'g> {
                             Rvalue::ArenaVecWithLen {
                                 vec: place.clone(),
                                 len: zero,
+                                drop_removed: true,
                             }
                         } else {
                             Rvalue::VecWithLen {
                                 vec: place.clone(),
                                 len: zero,
+                                drop_removed: true,
                             }
                         },
                         span,
@@ -7624,11 +7626,13 @@ impl<'g> Lowerer<'g> {
                             Rvalue::ArenaVecWithLen {
                                 vec: place.clone(),
                                 len: new_len,
+                                drop_removed: false,
                             }
                         } else {
                             Rvalue::VecWithLen {
                                 vec: place.clone(),
                                 len: new_len,
+                                drop_removed: false,
                             }
                         },
                         span,

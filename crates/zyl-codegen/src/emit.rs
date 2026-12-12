@@ -604,7 +604,7 @@ impl<'p> Codegen<'p> {
     fn is_drop_local_ty(&mut self, ty: &MirTy) -> bool {
         match ty.deref_ref() {
             MirTy::Adt { id, name, .. } => {
-                name == "Vec"
+                matches!(name.as_str(), "Vec" | "Map" | "ArenaVec")
                     || self
                         .program
                         .functions
@@ -1080,39 +1080,148 @@ impl<'p> Codegen<'p> {
         // allocation at the same align `gen_box_cast` allocated with.
         // `Box<dyn Trait>` additionally reads the vtable header
         // (drop/size/align) so the concrete type is never named here.
-        if let MirTy::Adt { name, args, .. } = ty.deref_ref()
+        if let MirTy::Adt { name, .. } = ty.deref_ref()
             && name == "Box"
         {
-            let inner = args.first().cloned().unwrap_or(MirTy::Error);
             let addr = self.gen_place_addr(state, place, span)?;
-            let agg_ty = self.ty(&ty.deref_ref().clone());
-            let loaded = self.builder.load(agg_ty, addr, "boxdrop");
-            let data = self.builder.extract_value(loaded, 0, "boxptr");
-            let i64t = self.ctx.int64();
-            match &inner {
-                MirTy::Dyn { .. } => {
-                    let vtable = self.builder.extract_value(loaded, 1, "boxvt");
-                    self.gen_dyn_drop(state, data, vtable, span)?;
-                }
-                _ => {
-                    self.gen_drop_typed(state, &inner, place, Some(data), span)?;
-                    let size = size_of_type(self.tm.data, self.ty(&inner));
-                    let (callee, fn_ty) = self.runtime.free;
-                    self.builder.call(
-                        fn_ty,
-                        callee,
-                        &[
-                            data,
-                            self.ctx.const_int(i64t, size as u128, false),
-                            self.ctx.const_int(i64t, 16, false),
-                        ],
-                        "boxfree",
-                    );
-                }
-            }
-            return Ok(());
+            let ty = ty.clone();
+            return self.gen_drop_box_at(state, &ty, addr, place, span);
         }
         self.gen_drop_typed(state, &ty, place, None, span)
+    }
+
+    /// Whether dropping a value of `ty` has an action in
+    /// `gen_drop`/`gen_drop_typed`: a `drop` fn, a `Box`, a container
+    /// buffer to free (whose elements may themselves drop), or a
+    /// large heap array. Mirrors exactly what those paths act on, so
+    /// element loops skip types whose standalone drop is a no-op
+    /// (scalars, `string`, small arrays, drop-less structs).
+    fn ty_needs_drop_action(&mut self, ty: &MirTy) -> bool {
+        match ty.deref_ref() {
+            MirTy::Adt { id, name, .. } => {
+                matches!(name.as_str(), "Vec" | "Map" | "ArenaVec" | "Box")
+                    || self
+                        .program
+                        .functions
+                        .iter()
+                        .any(|func| func.self_adt == Some(*id) && func.name == "drop")
+            }
+            MirTy::Array(elem, count) => {
+                let elem = elem.clone();
+                let count = *count;
+                let elem_llvm = self.ty(&elem);
+                size_of_type(self.tm.data, elem_llvm) * count > LARGE_ARRAY_BYTES
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop the value of `ty` stored at `addr` (a container element
+    /// slot), mirroring `gen_drop` for owned locals.
+    fn gen_drop_elem_at(
+        &mut self,
+        state: &mut FnState,
+        ty: &MirTy,
+        addr: Value,
+        place: &Place,
+        span: Span,
+    ) -> Result<(), String> {
+        if !self.ty_needs_drop_action(ty) {
+            return Ok(());
+        }
+        if let MirTy::Adt { name, .. } = ty.deref_ref()
+            && name == "Box"
+        {
+            let ty = ty.clone();
+            return self.gen_drop_box_at(state, &ty, addr, place, span);
+        }
+        self.gen_drop_typed(state, ty, place, Some(addr), span)
+    }
+
+    /// Drop the container elements in `start..end` of the buffer at
+    /// `ptr` (front to back), each at `gep(elem, ptr, i)`.
+    #[allow(clippy::too_many_arguments)]
+    fn gen_drop_range(
+        &mut self,
+        state: &mut FnState,
+        elem_ty: &MirTy,
+        ptr: Value,
+        start: Value,
+        end: Value,
+        place: &Place,
+        span: Span,
+    ) -> Result<(), String> {
+        if !self.ty_needs_drop_action(elem_ty) {
+            return Ok(());
+        }
+        let elem_ty = elem_ty.clone();
+        let i64t = self.ctx.int64();
+        let slot = self.builder.alloca(i64t, "droprange.i");
+        self.builder.store(start, slot);
+        let header = self.ctx.append_block(state.llvm_fn, "droprange.head");
+        let body = self.ctx.append_block(state.llvm_fn, "droprange.body");
+        let exit = self.ctx.append_block(state.llvm_fn, "droprange.exit");
+        self.builder.br(header);
+        self.set_builder(state, header);
+        let i = self.builder.load(i64t, slot, "droprange.iv");
+        let has = self.builder.icmp(ICMP_SLT, i, end, "droprange.has");
+        self.builder.cond_br(has, body, exit);
+        self.set_builder(state, body);
+        let idx = self.builder.load(i64t, slot, "droprange.idx");
+        let elem_llvm = self.ty(&elem_ty);
+        let elem_addr = self.builder.gep(elem_llvm, ptr, &[idx], "droprange.elem");
+        self.gen_drop_elem_at(state, &elem_ty, elem_addr, place, span)?;
+        let next = self
+            .builder
+            .add(idx, self.ctx.const_int(i64t, 1, false), "droprange.next");
+        self.builder.store(next, slot);
+        self.builder.br(header);
+        self.set_builder(state, exit);
+        Ok(())
+    }
+
+    /// `Box` drop for a box value stored at `addr`: run the pointee's
+    /// drop (if any), then free the allocation at the align
+    /// `gen_box_cast` allocated with (16). Trait objects go through
+    /// the vtable header instead.
+    fn gen_drop_box_at(
+        &mut self,
+        state: &mut FnState,
+        ty: &MirTy,
+        addr: Value,
+        place: &Place,
+        span: Span,
+    ) -> Result<(), String> {
+        let inner = match ty.deref_ref() {
+            MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
+            _ => MirTy::Error,
+        };
+        let agg_ty = self.ty(ty.deref_ref());
+        let loaded = self.builder.load(agg_ty, addr, "boxdrop");
+        let data = self.builder.extract_value(loaded, 0, "boxptr");
+        let i64t = self.ctx.int64();
+        match &inner {
+            MirTy::Dyn { .. } => {
+                let vtable = self.builder.extract_value(loaded, 1, "boxvt");
+                self.gen_dyn_drop(state, data, vtable, span)?;
+            }
+            _ => {
+                self.gen_drop_typed(state, &inner, place, Some(data), span)?;
+                let size = size_of_type(self.tm.data, self.ty(&inner));
+                let (callee, fn_ty) = self.runtime.free;
+                self.builder.call(
+                    fn_ty,
+                    callee,
+                    &[
+                        data,
+                        self.ctx.const_int(i64t, size as u128, false),
+                        self.ctx.const_int(i64t, 16, false),
+                    ],
+                    "boxfree",
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Drop logic for a value of `ty` whose address is `known_addr` when
@@ -1164,12 +1273,22 @@ impl<'p> Codegen<'p> {
             let agg_ty = self.ty(&ty.deref_ref().clone());
             let loaded = self.builder.load(agg_ty, addr, "vecdrop");
             let ptr = self.builder.extract_value(loaded, 0, "vecptr");
+            let len = self.builder.extract_value(loaded, 1, "veclen");
             let cap = self.builder.extract_value(loaded, 2, "veccap");
             let elem_ty = args.first().cloned().unwrap_or(MirTy::Error);
+            let i64t = self.ctx.int64();
+            self.gen_drop_range(
+                state,
+                &elem_ty,
+                ptr,
+                self.ctx.const_int(i64t, 0, false),
+                len,
+                place,
+                span,
+            )?;
             let elem_llvm = self.ty(&elem_ty);
             let size = size_of_type(self.tm.data, elem_llvm).max(1);
             let align = align_of_type(self.tm.data, elem_llvm) as u64;
-            let i64t = self.ctx.int64();
             let (callee, fn_ty) = self.runtime.vec_free;
             self.builder.call(
                 fn_ty,
@@ -1183,6 +1302,96 @@ impl<'p> Codegen<'p> {
                 "vecfree",
             );
             let _ = span;
+            return Ok(());
+        }
+        // Prelude `Map<K, V>` drop: drop every key and value, then
+        // free the entry buffer (`zyl_vec_free` contract, entry size
+        // and align as in the `MapInsert` arm).
+        if let MirTy::Adt { name, args, .. } = ty.deref_ref()
+            && name == "Map"
+        {
+            let key_ty = args.first().cloned().unwrap_or(MirTy::Error);
+            let val_ty = args.get(1).cloned().unwrap_or(MirTy::Error);
+            let addr = addr_of(self, state)?;
+            let agg_ty = self.ty(ty.deref_ref());
+            let loaded = self.builder.load(agg_ty, addr, "mapdrop");
+            let ptr = self.builder.extract_value(loaded, 0, "mapptr");
+            let len = self.builder.extract_value(loaded, 1, "maplen");
+            let cap = self.builder.extract_value(loaded, 2, "mapcap");
+            let key_llvm = self.ty(&key_ty);
+            let val_llvm = self.ty(&val_ty);
+            let entry_ty = self.ctx.struct_ty(&[key_llvm, val_llvm]);
+            let entry_size = size_of_type(self.tm.data, entry_ty);
+            let entry_align = align_of_type(self.tm.data, entry_ty) as u64;
+            if self.ty_needs_drop_action(&key_ty) || self.ty_needs_drop_action(&val_ty) {
+                let i64t = self.ctx.int64();
+                let i32t = self.ctx.int32();
+                let zero32 = self.ctx.const_int(i32t, 0, false);
+                let one32 = self.ctx.const_int(i32t, 1, false);
+                let slot = self.builder.alloca(i64t, "mapdrop.i");
+                self.builder.store(self.ctx.const_int(i64t, 0, false), slot);
+                let header = self.ctx.append_block(state.llvm_fn, "mapdrop.head");
+                let body = self.ctx.append_block(state.llvm_fn, "mapdrop.body");
+                let exit = self.ctx.append_block(state.llvm_fn, "mapdrop.exit");
+                self.builder.br(header);
+                self.set_builder(state, header);
+                let i = self.builder.load(i64t, slot, "mapdrop.iv");
+                let has = self.builder.icmp(ICMP_SLT, i, len, "mapdrop.has");
+                self.builder.cond_br(has, body, exit);
+                self.set_builder(state, body);
+                let idx = self.builder.load(i64t, slot, "mapdrop.idx");
+                let entry_addr = self.builder.gep(entry_ty, ptr, &[idx], "mapdrop.entry");
+                let key_addr =
+                    self.builder
+                        .gep(entry_ty, entry_addr, &[zero32, zero32], "mapdrop.key");
+                let val_addr =
+                    self.builder
+                        .gep(entry_ty, entry_addr, &[zero32, one32], "mapdrop.val");
+                self.gen_drop_elem_at(state, &key_ty, key_addr, place, span)?;
+                self.gen_drop_elem_at(state, &val_ty, val_addr, place, span)?;
+                let next =
+                    self.builder
+                        .add(idx, self.ctx.const_int(i64t, 1, false), "mapdrop.next");
+                self.builder.store(next, slot);
+                self.builder.br(header);
+                self.set_builder(state, exit);
+            }
+            let i64t = self.ctx.int64();
+            let (callee, fn_ty) = self.runtime.vec_free;
+            self.builder.call(
+                fn_ty,
+                callee,
+                &[
+                    ptr,
+                    cap,
+                    self.ctx.const_int(i64t, entry_size as u128, false),
+                    self.ctx.const_int(i64t, entry_align as u128, false),
+                ],
+                "mapfree",
+            );
+            return Ok(());
+        }
+        // Prelude `ArenaVec<T>` drop: drop the elements; the buffer
+        // stays in the arena (freed wholesale at block end).
+        if let MirTy::Adt { name, args, .. } = ty.deref_ref()
+            && name == "ArenaVec"
+        {
+            let elem_ty = args.first().cloned().unwrap_or(MirTy::Error);
+            let addr = addr_of(self, state)?;
+            let agg_ty = self.ty(ty.deref_ref());
+            let loaded = self.builder.load(agg_ty, addr, "avecdrop");
+            let ptr = self.builder.extract_value(loaded, 1, "avecptr");
+            let len = self.builder.extract_value(loaded, 2, "aveclen");
+            let i64t = self.ctx.int64();
+            self.gen_drop_range(
+                state,
+                &elem_ty,
+                ptr,
+                self.ctx.const_int(i64t, 0, false),
+                len,
+                place,
+                span,
+            )?;
             return Ok(());
         }
         let Some((adt, _)) = ty.deref_ref().adt() else {
@@ -2574,10 +2783,17 @@ impl<'p> Codegen<'p> {
                 self.set_builder(state, join_block);
                 self.builder.load(whole_llvm, slot, "popresult")
             }
-            Rvalue::VecWithLen { vec, len } => {
+            Rvalue::VecWithLen {
+                vec,
+                len,
+                drop_removed,
+            } => {
                 let vec_ty = self.place_ty_of(state, vec);
-                let (_elem, vec_addr, ptr, _old_len, cap) = self.vec_parts(state, vec, span)?;
+                let (elem_ty, vec_addr, ptr, old_len, cap) = self.vec_parts(state, vec, span)?;
                 let new_len = self.gen_use(state, *len, span)?;
+                if *drop_removed {
+                    self.gen_drop_range(state, &elem_ty, ptr, new_len, old_len, vec, span)?;
+                }
                 let built = self.build_aggregate(state, &vec_ty, &[ptr, new_len, cap], span)?;
                 self.builder.store(built, vec_addr);
                 built
@@ -2748,11 +2964,18 @@ impl<'p> Codegen<'p> {
                 self.set_builder(state, join_block);
                 self.builder.load(whole_llvm, slot, "apopresult")
             }
-            Rvalue::ArenaVecWithLen { vec, len } => {
+            Rvalue::ArenaVecWithLen {
+                vec,
+                len,
+                drop_removed,
+            } => {
                 let vec_ty = self.place_ty_of(state, vec);
-                let (_elem, vec_addr, arena, ptr, _old_len, cap) =
+                let (elem_ty, vec_addr, arena, ptr, old_len, cap) =
                     self.arena_vec_parts(state, vec, span)?;
                 let new_len = self.gen_use(state, *len, span)?;
+                if *drop_removed {
+                    self.gen_drop_range(state, &elem_ty, ptr, new_len, old_len, vec, span)?;
+                }
                 let built =
                     self.build_aggregate(state, &vec_ty, &[arena, ptr, new_len, cap], span)?;
                 self.builder.store(built, vec_addr);

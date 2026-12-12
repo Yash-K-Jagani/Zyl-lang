@@ -1,0 +1,56 @@
+// Container element drops: dropping a Vec/Map/ArenaVec runs each
+// element's drop (front to back); clear() drops the removed tail;
+// pop() moves its element out (no drop). Both engines must agree.
+struct S {
+    v: int,
+}
+
+impl Drop for S {
+    fn drop(&mut self) -> () {
+        print("drop");
+        print(self.v);
+        print("\n");
+    }
+}
+
+fn main() -> () {
+    let mut a: Vec<S> = Vec::new();
+    a.push(S { v: 1 });
+    a.push(S { v: 2 });
+    a.clear();
+    print("cleared\n");
+    let mut b: Vec<S> = Vec::new();
+    b.push(S { v: 3 });
+    b.push(S { v: 4 });
+    match b.pop() {
+        Option::Some(x) => {
+            print("popped\n");
+            let _held = x;
+        }
+        Option::None => print("none\n"),
+    }
+    print("after pop block\n");
+    let mut outer: Vec<Vec<S>> = Vec::new();
+    let mut inner1: Vec<S> = Vec::new();
+    inner1.push(S { v: 5 });
+    outer.push(inner1);
+    let mut inner2: Vec<S> = Vec::new();
+    inner2.push(S { v: 6 });
+    inner2.push(S { v: 7 });
+    outer.push(inner2);
+    print("nested built\n");
+    let mut boxes: Vec<Box<S>> = Vec::new();
+    let s8 = S { v: 8 };
+    boxes.push(s8 as Box<S>);
+    print("boxes built\n");
+    let mut m: Map<int, S> = Map::new();
+    m.insert(1, S { v: 9 });
+    m.insert(2, S { v: 10 });
+    print("map built\n");
+    arena ar {
+        let mut av: ArenaVec<S> = ArenaVec::new_in(&ar);
+        av.push(S { v: 11 });
+        print("arena built\n");
+    }
+    print("arena done\n");
+}

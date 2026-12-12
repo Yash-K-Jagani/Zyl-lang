@@ -200,9 +200,13 @@ pub enum Rvalue {
         vec: Place,
     },
     /// The same vector with its length replaced (pop write-back).
+    /// `drop_removed` (`clear`) drops the elements in
+    /// `new_len..old_len`; pop write-back passes false (the popped
+    /// element was moved out).
     VecWithLen {
         vec: Place,
         len: LocalId,
+        drop_removed: bool,
     },
     /// `Vec::get`: `Option<&T>` at `index` (`None` out of bounds).
     VecGet {
@@ -266,10 +270,12 @@ pub enum Rvalue {
     ArenaVecPop {
         vec: Place,
     },
-    /// `ArenaVec` with its length replaced (pop write-back).
+    /// `ArenaVec` with its length replaced (pop write-back);
+    /// `drop_removed` mirrors `VecWithLen`.
     ArenaVecWithLen {
         vec: Place,
         len: LocalId,
+        drop_removed: bool,
     },
     /// `ArenaVec::get`: `Option<&T>` at `index`.
     ArenaVecGet {
@@ -604,8 +610,16 @@ impl fmt::Display for Rvalue {
                 write!(f, "vec_push({vec}, _{})", value.0)
             }
             Rvalue::VecPop { vec } => write!(f, "vec_pop({vec})"),
-            Rvalue::VecWithLen { vec, len } => {
-                write!(f, "vec_with_len({vec}, _{})", len.0)
+            Rvalue::VecWithLen {
+                vec,
+                len,
+                drop_removed,
+            } => {
+                if *drop_removed {
+                    write!(f, "vec_with_len({vec}, _{}, drop)", len.0)
+                } else {
+                    write!(f, "vec_with_len({vec}, _{})", len.0)
+                }
             }
             Rvalue::VecGet { vec, index } => {
                 write!(f, "vec_get({vec}, _{})", index.0)
@@ -633,8 +647,16 @@ impl fmt::Display for Rvalue {
                 write!(f, "arena_vec_push({vec}, _{})", value.0)
             }
             Rvalue::ArenaVecPop { vec } => write!(f, "arena_vec_pop({vec})"),
-            Rvalue::ArenaVecWithLen { vec, len } => {
-                write!(f, "arena_vec_with_len({vec}, _{})", len.0)
+            Rvalue::ArenaVecWithLen {
+                vec,
+                len,
+                drop_removed,
+            } => {
+                if *drop_removed {
+                    write!(f, "arena_vec_with_len({vec}, _{}, drop)", len.0)
+                } else {
+                    write!(f, "arena_vec_with_len({vec}, _{})", len.0)
+                }
             }
             Rvalue::ArenaVecGet { vec, index } => {
                 write!(f, "arena_vec_get({vec}, _{})", index.0)

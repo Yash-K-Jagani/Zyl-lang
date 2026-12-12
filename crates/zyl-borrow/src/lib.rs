@@ -268,7 +268,7 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*value);
         }
         Rvalue::VecPop { vec } => place_locals(vec, &mut out),
-        Rvalue::VecWithLen { vec, len } => {
+        Rvalue::VecWithLen { vec, len, .. } => {
             place_locals(vec, &mut out);
             out.push(*len);
         }
@@ -282,7 +282,7 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*value);
         }
         Rvalue::ArenaVecPop { vec } => place_locals(vec, &mut out),
-        Rvalue::ArenaVecWithLen { vec, len } => {
+        Rvalue::ArenaVecWithLen { vec, len, .. } => {
             place_locals(vec, &mut out);
             out.push(*len);
         }
@@ -1200,7 +1200,7 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push(Place::Local(*value));
         }
         Rvalue::VecPop { vec } => out.push((*vec).clone()),
-        Rvalue::VecWithLen { vec, len } => {
+        Rvalue::VecWithLen { vec, len, .. } => {
             out.push((*vec).clone());
             out.push(Place::Local(*len));
         }
@@ -1214,7 +1214,7 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push(Place::Local(*value));
         }
         Rvalue::ArenaVecPop { vec } => out.push((*vec).clone()),
-        Rvalue::ArenaVecWithLen { vec, len } => {
+        Rvalue::ArenaVecWithLen { vec, len, .. } => {
             out.push((*vec).clone());
             out.push(Place::Local(*len));
         }

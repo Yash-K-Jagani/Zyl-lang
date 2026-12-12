@@ -178,6 +178,21 @@ was parsed as negation (comma-lookahead disambiguates, like `*`).
 - `tests/std/closures.zyl` and `tests/std/higher.zyl` byte-identical
   across engines.
 
+## Done — container element drops (2026-12-12)
+
+Dropping a `Vec`/`Map`/`ArenaVec` now runs element drops front to
+back (previously only the buffer was freed — `Map` buffers leaked
+entirely), and `clear()` drops the removed tail via the new
+`drop_removed` flag on `VecWithLen`/`ArenaVecWithLen` (pop
+write-back passes `false`). Panic-unwind glue covers `Map`/
+`ArenaVec` locals. Pinned by `tests/std/vec_drop.zyl` on all
+engines. A full Zyl-body `Vec`/`Map` rewrite was re-assessed the
+same day and rejected: no raw-pointer arithmetic/indexing exists
+in the language, and the interpreter has no modeled raw heap
+(it refuses ptr→int casts and foreign calls), so Zyl-over-extern
+containers would break interp agreement for every Zyl-over-Vec
+module. Details in the exceptions ledger.
+
 ## Phase 9 gate evaluation (2026-12-10)
 
 Gate commands all pass:
