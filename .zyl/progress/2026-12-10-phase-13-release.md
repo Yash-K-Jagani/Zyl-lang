@@ -1,7 +1,7 @@
 # Phase 13 progress — 1.0 milestone audit
 
 **Started:** 2026-12-10 (after Phase 12)
-**Status:** complete — commits `f750564`…`2ccbfed` plus the post-1.0 sweeps; Windows + Linux gates green 2026-12-12; one published over-budget runtime row (dated exception, see below).
+**Status:** complete — commits `f750564`…`2ccbfed` plus the post-1.0 sweeps; Windows + Linux gates green 2026-12-12; runtime rows published checked + unchecked at `7d4fabb` (see below).
 
 ## Done — conformance and never-panics hardening
 
@@ -38,15 +38,16 @@
   twelve programs — inside the ≤1.05×/≤1.15× budget. Checksums
   equal across Zyl/Rust/C. Row recorded in
   `bench/results/windows-3b17fa7.json`.
-- **Current tree (2026-12-12): 1.04× Rust (met) / 1.19× C (over
-  1.15)** — `bench/results/windows-e5dc2eb.json`, twelve programs,
-  checksums equal. The C gap is integer-bound programs (`sort` 1.44,
-  `json-parse` 1.29, `k-nucleotide` 1.29, `tokenizer` 1.28) where Zyl
-  keeps checked arithmetic on by design; an empty Zyl program is
-  22.2 ms against 19.6 ms for C on this host, so ~1.5–2.5 ms of each
-  ratio is process start. The master plan's sanctioned unchecked row
-  is not built yet, so the C number stays published as over budget.
-  Full analysis in
+- **Current rows (2026-12-12, `7d4fabb`): checked 1.01× Rust / 1.15× C**
+  (`geomean_vs_c` 1.1545 — a hair over the 1.15 limit), **unchecked
+  1.01× / 1.18×** — `bench/results/windows-7d4fabb.json` and
+  `windows-7d4fabb-unchecked.json`, twelve programs, checksums equal.
+  Release stripping (`aa8ce6e`: 5.1 MB → 0.9 MB binaries) brought the
+  checked row down from 1.19×; the harness now interleaves runs
+  round-robin (`7d4fabb`). Remaining outliers vs C: `binary-trees`
+  ~1.32 (allocation-bound), `sort`/`matrix-mul` ~1.2. At ~20 ms
+  runtimes the geomean still carries ±0.03–0.05 host noise between
+  identical reruns. Full analysis in
   `.zyl/progress/2026-12-10-post-1.0-exceptions.md`.
 - Feedback: the body-level cache makes the warm path real — release
   1.58 s cold / 0.43 s warm at 56k lines; debug bench row 9348 ms cold

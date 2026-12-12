@@ -1,7 +1,7 @@
 # Phase 9 progress — standard library
 
 **Started:** 2026-12-10
-**Status:** complete — commits `2e58d0e`…`603d412`; Windows + Linux gates green 2026-12-12; C benchmark row over budget (dated exception, see below).
+**Status:** complete — commits `2e58d0e`…`603d412`; Windows + Linux gates green 2026-12-12; benchmark rows published at `7d4fabb` (see below).
 
 ## Done — Vec foundation (first slice)
 
@@ -203,12 +203,12 @@ Exceptions, final status 2026-12-12:
   excluded by rule (`E4009`, drop types) — see the Phase 7 ledger.
   `unsafe` is confined to `std::io`/`std::mem`.
 
-Benchmark rows (two, published): earlier Windows row
+Benchmark rows (published): earlier Windows rows
 `windows-4e0bcc6.json` and `windows-3b17fa7.json` met both budgets
-(0.98× Rust / 1.13× C and 0.97× / 1.11×). The current tree
-(`windows-e5dc2eb.json`, 2026-12-12) is **1.04× Rust (met) / 1.19× C
-(over 1.15)**; Linux (WSL2, `linux-a7344ea.json`) is 1.14× / 1.23×.
-Checksums agree across Zyl/Rust/C on every row. The C gap concentrates
-in integer-bound programs where Zyl keeps checked arithmetic on by
-design; the sanctioned unchecked row is not built yet. Full analysis:
-`.zyl/progress/2026-12-10-post-1.0-exceptions.md`.
+(0.98× Rust / 1.13× C and 0.97× / 1.11×). Current rows at `7d4fabb`
+(release-stripped binaries, interleaved harness): **checked 1.01×
+Rust / 1.15× C** (`windows-7d4fabb.json`, `geomean_vs_c` 1.1545) and
+the sanctioned **unchecked row 1.01× / 1.18×**
+(`windows-7d4fabb-unchecked.json`). Linux (WSL2, `linux-a7344ea.json`,
+pre-strip) is 1.14× / 1.23×. Checksums agree across Zyl/Rust/C on every
+row. Full analysis: `.zyl/progress/2026-12-10-post-1.0-exceptions.md`.
