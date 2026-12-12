@@ -1099,6 +1099,25 @@ impl<'g> Checker<'g> {
             return;
         };
         let init_ty = self.infer_expr(module, init_node, env, annotation);
+        // The annotation is the local's type, so the initializer must
+        // actually produce it: literals re-infer against the annotation
+        // (range checks included), but any other expression is checked
+        // here. Without this, `let n: int = some_bool;` silently types
+        // the local as `int` and the mismatch only surfaces at runtime
+        // (or as an engine disagreement).
+        //
+        // Call inference does not yet take the expected type, so
+        // `let v: Vec<int> = Vec::new()` still infers `Vec<T>` with an
+        // open parameter; leave open types alone rather than reporting
+        // every constructor.
+        if let Some(expected) = annotation
+            && !self.contains_param(init_ty)
+            && !self.contains_param(expected)
+            && !self.types_equal(init_ty, expected)
+            && !self.is_unsizing_of(init_ty, expected)
+        {
+            self.expect_ty(tree.span(init_node), init_ty, expected);
+        }
         let value_ty = annotation.unwrap_or(init_ty);
         let Some(pattern_node) = pattern else {
             return;

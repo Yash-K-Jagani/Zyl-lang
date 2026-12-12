@@ -1,0 +1,5 @@
+error[E2009]: expected `int`, found `bool`
+  --> input.zyl:3:17
+  |
+3 |     let n: int = b;
+  |                 ^^ here
