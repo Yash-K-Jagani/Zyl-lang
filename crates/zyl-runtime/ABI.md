@@ -59,3 +59,15 @@ yet; Phase 5 owns freeing).
 | `zyl_read_text` | `void({ptr,len}* out)` | All of stdin as UTF-8 bytes. |
 | `zyl_read_ints` | `void({ptr,len}* out)` | Whitespace-separated i64s from stdin (bad tokens skipped), native-endian array. |
 | `zyl_cstr_len` | `usize(const char*)` | NUL-terminated length (0 for null). |
+
+## Process environment
+
+Recorded by the CRT `main` (or the JIT driver) before `zyl_main`
+runs; read by `std::env` in Zyl programs.
+
+| Symbol | Signature | Meaning |
+|---|---|---|
+| `zyl_set_args` | `void(int argc, const char** argv)` | Record process arguments. |
+| `zyl_env_argc` | `i64()` | Number of recorded arguments (including argv[0]). |
+| `zyl_env_argv` | `const char*(i64 i)` | The i-th argument, or null when out of range. |
+| `zyl_env_var` | `const char*(const u8* name, i64 len)` | Variable value (process-lifetime leak), or null when unset. |

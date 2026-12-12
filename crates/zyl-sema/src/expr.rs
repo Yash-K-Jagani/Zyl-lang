@@ -1508,6 +1508,8 @@ fn is_builtin_name(name: &str) -> bool {
             | "read_text"
             | "read_line_raw"
             | "from_bytes"
+            | "env_args"
+            | "env_var"
             | "new_in"
     )
 }
@@ -1850,6 +1852,17 @@ impl<'g> Checker<'g> {
         Some(match name {
             "print" | "eprint" => self.interner.intern(Ty::Fn(vec![error], unit)),
             "from_bytes" => self.interner.intern(Ty::Fn(vec![error], error)),
+            "env_var" => self.interner.intern(Ty::Fn(vec![error], error)),
+            "env_args" => {
+                let string_ty = self.interner.prim(Ty::String);
+                match self.prelude.get("Vec").copied() {
+                    Some(id) => {
+                        let vec_ty = self.interner.intern(Ty::Adt(id, vec![string_ty]));
+                        self.interner.intern(Ty::Fn(vec![], vec_ty))
+                    }
+                    None => return None,
+                }
+            }
             "read_line_raw" => self.interner.intern(Ty::Fn(vec![], error)),
             // `new_in(&arena, value) -> &mut T`; types are checked in
             // `call_builtin`, like `print`.
@@ -1973,6 +1986,47 @@ impl<'g> Checker<'g> {
                 let expected_ty = self.interner.intern(Ty::Ref {
                     mutable: false,
                     inner: slice,
+                });
+                let ty = self.infer_expr(module, args[0], env, Some(expected_ty));
+                self.expect_ty(tree.span(args[0]), ty, expected_ty);
+                match self.prelude.get("Option").copied() {
+                    Some(id) => {
+                        let string_ty = self.interner.prim(Ty::String);
+                        self.interner.intern(Ty::Adt(id, vec![string_ty]))
+                    }
+                    None => self.error_ty(),
+                }
+            }
+            "env_args" => {
+                if !args.is_empty() {
+                    self.diag(
+                        "E2006",
+                        format!("expected 0 arguments, found {}", args.len()),
+                        span,
+                    );
+                    self.infer_args_discarded(module, args, env);
+                    return self.error_ty();
+                }
+                let string_ty = self.interner.prim(Ty::String);
+                match self.prelude.get("Vec").copied() {
+                    Some(id) => self.interner.intern(Ty::Adt(id, vec![string_ty])),
+                    None => self.error_ty(),
+                }
+            }
+            "env_var" => {
+                if args.len() != 1 {
+                    self.diag(
+                        "E2006",
+                        format!("expected 1 argument, found {}", args.len()),
+                        span,
+                    );
+                    self.infer_args_discarded(module, args, env);
+                    return self.error_ty();
+                }
+                let str_ty = self.interner.prim(Ty::Str);
+                let expected_ty = self.interner.intern(Ty::Ref {
+                    mutable: false,
+                    inner: str_ty,
                 });
                 let ty = self.infer_expr(module, args[0], env, Some(expected_ty));
                 self.expect_ty(tree.span(args[0]), ty, expected_ty);

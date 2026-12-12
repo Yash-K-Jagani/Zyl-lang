@@ -459,10 +459,14 @@ fn cmd_run(args: &[String]) -> i32 {
     let mut json = false;
     let mut link_libs: Vec<PathBuf> = Vec::new();
     let mut path: Option<PathBuf> = None;
+    let mut program_args: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
-        if let Some(value) = arg.strip_prefix("--engine=") {
+        if arg == "--" {
+            program_args.extend(args[index + 1..].iter().cloned());
+            break;
+        } else if let Some(value) = arg.strip_prefix("--engine=") {
             engine = run::Engine::parse(value).unwrap_or_else(|| {
                 eprintln!("zyl: `--engine` takes `native`, `jit`, or `interp`");
                 std::process::exit(exit::USAGE);
@@ -519,7 +523,7 @@ fn cmd_run(args: &[String]) -> i32 {
         return usage_error("`run` takes exactly one file");
     };
     apply_link_libs(&link_libs);
-    let result = run::run_path_workers(&path, engine, None, workers.unwrap_or(1));
+    let result = run::run_path_workers(&path, engine, None, workers.unwrap_or(1), &program_args);
     if json {
         finish_outcome_json(result)
     } else {
@@ -620,7 +624,7 @@ fn cmd_test(args: &[String]) -> i32 {
     let mut entries: Vec<String> = Vec::new();
     for file in &files {
         let display = file.display().to_string();
-        match run::run_path_workers(file, engine, Some(&[]), workers.unwrap_or(1)) {
+        match run::run_path_workers(file, engine, Some(&[]), workers.unwrap_or(1), &[]) {
             Ok(outcome) if outcome.exit_code == 0 => {
                 passed += 1;
                 if json {

@@ -282,6 +282,13 @@ pub enum Rvalue {
         vec: Place,
         index: LocalId,
     },
+    /// `std::env::args()`: process arguments (including argv[0]) as
+    /// owned strings.
+    EnvArgs,
+    /// `std::env::var(name)`: `Some(value)` when the variable is set.
+    EnvVar {
+        name: LocalId,
+    },
     /// `string::push(char)`: the updated string.
     StrPushChar {
         string: Place,
@@ -661,6 +668,8 @@ impl fmt::Display for Rvalue {
             Rvalue::ArenaVecGet { vec, index } => {
                 write!(f, "arena_vec_get({vec}, _{})", index.0)
             }
+            Rvalue::EnvArgs => write!(f, "env_args()"),
+            Rvalue::EnvVar { name } => write!(f, "env_var(_{})", name.0),
             Rvalue::StrPushChar { string, ch } => {
                 write!(f, "str_push_char({string}, _{})", ch.0)
             }

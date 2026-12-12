@@ -82,6 +82,10 @@ struct RuntimeFns {
     vec_ensure: (Function, Type),
     vec_free: (Function, Type),
     arena_vec_ensure: (Function, Type),
+    env_argc: (Function, Type),
+    env_argv: (Function, Type),
+    env_var: (Function, Type),
+    cstr_len: (Function, Type),
     memcpy: (Function, Type),
     bytes_eq: (Function, Type),
     map_insert: (Function, Type),
@@ -298,6 +302,10 @@ impl<'p> Codegen<'p> {
                     ptr,
                     &[ptr, ptr, i64t, i64t, i64t, i64t, i64t, ptr],
                 )?,
+                env_argc: declare("zyl_env_argc", i64t, &[])?,
+                env_argv: declare("zyl_env_argv", ptr, &[i64t])?,
+                env_var: declare("zyl_env_var", ptr, &[ptr, i64t])?,
+                cstr_len: declare("zyl_cstr_len", i64t, &[ptr])?,
                 memcpy: declare("zyl_memcpy", void, &[ptr, ptr, i64t])?,
                 bytes_eq: declare("zyl_bytes_eq", i32t, &[ptr, ptr, i64t])?,
                 map_insert: declare(
@@ -3021,6 +3029,163 @@ impl<'p> Codegen<'p> {
                 self.builder.br(join_block);
                 self.set_builder(state, join_block);
                 self.builder.load(whole_llvm, slot, "agetresult")
+            }
+            Rvalue::EnvArgs => {
+                let i64t = self.ctx.int64();
+                let ptr_t = self.ctx.ptr_ty();
+                let vec_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Vec")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(2));
+                let whole = MirTy::Adt {
+                    id: vec_id,
+                    name: "Vec".to_string(),
+                    args: vec![MirTy::String],
+                };
+                let whole_llvm = self.ty(&whole);
+                let slot = self.builder.alloca(whole_llvm, "envargs.slot");
+                let zero = self.ctx.const_int(i64t, 0, false);
+                let empty = self.build_aggregate(
+                    state,
+                    &whole,
+                    &[self.ctx.null_ptr(ptr_t), zero, zero],
+                    span,
+                )?;
+                self.builder.store(empty, slot);
+                let (argc_fn, argc_ty) = self.runtime.env_argc;
+                let argc = self.builder.call(argc_ty, argc_fn, &[], "envargc");
+                let idx_slot = self.builder.alloca(i64t, "envargs.i");
+                self.builder.store(zero, idx_slot);
+                let header = self.ctx.append_block(state.llvm_fn, "envargs.head");
+                let body = self.ctx.append_block(state.llvm_fn, "envargs.body");
+                let exit = self.ctx.append_block(state.llvm_fn, "envargs.exit");
+                self.builder.br(header);
+                self.set_builder(state, header);
+                let i = self.builder.load(i64t, idx_slot, "envargs.iv");
+                let has = self.builder.icmp(ICMP_SLT, i, argc, "envargs.has");
+                self.builder.cond_br(has, body, exit);
+                self.set_builder(state, body);
+                let idx = self.builder.load(i64t, idx_slot, "envargs.idx");
+                let (argv_fn, argv_ty) = self.runtime.env_argv;
+                let arg_ptr = self.builder.call(argv_ty, argv_fn, &[idx], "envargv");
+                let (clen_fn, clen_ty) = self.runtime.cstr_len;
+                let arg_len = self
+                    .builder
+                    .call(clen_ty, clen_fn, &[arg_ptr], "envargvlen");
+                let str_val =
+                    self.build_aggregate(state, &MirTy::String, &[arg_ptr, arg_len, zero], span)?;
+                // Append with zyl_vec_ensure (element = string fat).
+                let cur = self.builder.load(whole_llvm, slot, "envargs.cur");
+                let c_ptr = self.builder.extract_value(cur, 0, "envargs.ptr");
+                let c_len = self.builder.extract_value(cur, 1, "envargs.len");
+                let c_cap = self.builder.extract_value(cur, 2, "envargs.cap");
+                let needed =
+                    self.builder
+                        .add(c_len, self.ctx.const_int(i64t, 1, false), "envargs.needed");
+                let out_cap = self.builder.alloca(i64t, "envargs.capout");
+                let (ensure_fn, ensure_ty) = self.runtime.vec_ensure;
+                let new_ptr = self.builder.call(
+                    ensure_ty,
+                    ensure_fn,
+                    &[
+                        c_ptr,
+                        c_len,
+                        c_cap,
+                        self.ctx.const_int(i64t, 24, false),
+                        self.ctx.const_int(i64t, 8, false),
+                        needed,
+                        out_cap,
+                    ],
+                    "envargs.ensure",
+                );
+                let new_cap = self.builder.load(i64t, out_cap, "envargs.newcap");
+                let str_llvm = self.ty(&MirTy::String);
+                let elem_addr = self
+                    .builder
+                    .gep(str_llvm, new_ptr, &[c_len], "envargs.slot");
+                self.builder.store(str_val, elem_addr);
+                let grown =
+                    self.build_aggregate(state, &whole, &[new_ptr, needed, new_cap], span)?;
+                self.builder.store(grown, slot);
+                let next =
+                    self.builder
+                        .add(idx, self.ctx.const_int(i64t, 1, false), "envargs.next");
+                self.builder.store(next, idx_slot);
+                self.builder.br(header);
+                self.set_builder(state, exit);
+                self.builder.load(whole_llvm, slot, "envargs.result")
+            }
+            Rvalue::EnvVar { name } => {
+                let i64t = self.ctx.int64();
+                let name_ty = state.func.local_ty(*name);
+                let (name_ptr, name_len) = match &name_ty {
+                    MirTy::Ref { inner, .. } => {
+                        let addr = self.gen_use(state, *name, span)?;
+                        let fat_ty = self.ty(inner);
+                        let fat = self.builder.load(fat_ty, addr, "envvarname");
+                        (
+                            self.builder.extract_value(fat, 0, "envvarname.ptr"),
+                            self.builder.extract_value(fat, 1, "envvarname.len"),
+                        )
+                    }
+                    MirTy::String | MirTy::Str => {
+                        let fat = self.gen_use(state, *name, span)?;
+                        (
+                            self.builder.extract_value(fat, 0, "envvarname.ptr"),
+                            self.builder.extract_value(fat, 1, "envvarname.len"),
+                        )
+                    }
+                    _ => (
+                        self.ctx.null_ptr(self.ctx.ptr_ty()),
+                        self.ctx.const_int(i64t, 0, false),
+                    ),
+                };
+                let (var_fn, var_ty) = self.runtime.env_var;
+                let res_ptr = self
+                    .builder
+                    .call(var_ty, var_fn, &[name_ptr, name_len], "envvar");
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(0));
+                let whole = MirTy::Adt {
+                    id: option_id,
+                    name: "Option".to_string(),
+                    args: vec![MirTy::String],
+                };
+                let whole_llvm = self.ty(&whole);
+                let slot = self.builder.alloca(whole_llvm, "envvarslot");
+                let is_none = self.builder.icmp(
+                    ICMP_EQ,
+                    res_ptr,
+                    self.ctx.null_ptr(self.ctx.ptr_ty()),
+                    "envvar_none",
+                );
+                let then_block = self.ctx.append_block(state.llvm_fn, "envvar.none");
+                let else_block = self.ctx.append_block(state.llvm_fn, "envvar.some");
+                let join_block = self.ctx.append_block(state.llvm_fn, "envvar.join");
+                self.builder.cond_br(is_none, then_block, else_block);
+                self.builder.position_at_end(then_block);
+                let none_val = self.build_variant(state, &whole, 1, &[], span)?;
+                self.builder.store(none_val, slot);
+                self.builder.br(join_block);
+                self.builder.position_at_end(else_block);
+                let (clen_fn, clen_ty) = self.runtime.cstr_len;
+                let res_len = self.builder.call(clen_ty, clen_fn, &[res_ptr], "envvarlen");
+                let zero = self.ctx.const_int(i64t, 0, false);
+                let string_val =
+                    self.build_aggregate(state, &MirTy::String, &[res_ptr, res_len, zero], span)?;
+                let some_val = self.build_variant(state, &whole, 0, &[string_val], span)?;
+                self.builder.store(some_val, slot);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                self.builder.load(whole_llvm, slot, "envvarresult")
             }
             Rvalue::VecExtend { vec, src } => {
                 let vec_ty = self.place_ty_of(state, vec);

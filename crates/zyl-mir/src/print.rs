@@ -1417,6 +1417,17 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Rvalue::VecExtend { vec, src });
         }
+        if self.eat_ident("env_args") {
+            self.expect_sym("(")?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::EnvArgs);
+        }
+        if self.eat_ident("env_var") {
+            self.expect_sym("(")?;
+            let name = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::EnvVar { name });
+        }
         if self.eat_ident("vec_with_len") {
             self.expect_sym("(")?;
             let vec = self.parse_place()?;

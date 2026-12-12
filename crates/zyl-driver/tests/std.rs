@@ -150,6 +150,86 @@ fn main_error_prints_message() {
     let _ = std::fs::remove_file(&exe);
 }
 
+/// `std::env` is differential with explicit program args + env:
+/// argv\[0\] differs per engine presentation, so the fixture only
+/// prints its non-emptiness.
+#[test]
+fn env_agrees_across_engines() {
+    // SAFETY: this test owns the variable name; other tests do not read it.
+    unsafe { std::env::set_var("ZYL_TEST_ENV", "hello-env") };
+    let program = std_dir().join("env.zyl");
+    let expected = "argc=3\nalpha,beta\nargv0_nonempty=true\nhello-env\nunset\n";
+    let program_args: Vec<String> = vec!["alpha".to_string(), "beta".to_string()];
+
+    let interp = zyl_driver::run::run_path_workers(
+        &program,
+        zyl_driver::run::Engine::Interp,
+        Some(&[]),
+        1,
+        &program_args,
+    )
+    .unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("env failed to check: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("env: internal: {message}"),
+    });
+    assert_eq!(interp.exit_code, 0, "env interp exit: {}", interp.stderr);
+    assert_eq!(
+        interp.stdout.as_deref().unwrap_or(""),
+        expected,
+        "env interp output"
+    );
+
+    let jit = zyl_driver::run::run_path_workers(
+        &program,
+        zyl_driver::run::Engine::Jit,
+        None,
+        1,
+        &program_args,
+    )
+    .unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("env jit failed: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("env jit: internal: {message}"),
+    });
+    assert_eq!(jit.exit_code, 0, "env jit exit");
+
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping native env check: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping native env check: runtime archive not built");
+        return;
+    }
+    let exe = std_dir().join("env-test.exe");
+    let built = zyl_driver::run::build_path(
+        &program,
+        zyl_driver::run::EmitMode::Binary,
+        Some(exe.clone()),
+        false,
+        false,
+        None,
+        None,
+        None,
+    );
+    built.unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("env failed to build: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("env build: {message}"),
+    });
+    let output = Command::new(&exe)
+        .args(["alpha", "beta"])
+        .output()
+        .unwrap_or_else(|error| panic!("run env: {error}"));
+    assert_eq!(output.status.code(), Some(0), "env native exit");
+    assert_eq!(output.stdout, expected.as_bytes(), "env native output");
+    let _ = std::fs::remove_file(&exe);
+}
+
 /// `read_line` is differential: same stdin, same lines, both engines.
 #[test]
 fn read_line_agrees_across_engines() {

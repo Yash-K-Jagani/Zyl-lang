@@ -127,6 +127,18 @@ pub fn runtime_symbols() -> Vec<(&'static str, usize)> {
             zyl_runtime::zyl_cstr_len as *const () as usize,
         ),
         (
+            "zyl_env_argc",
+            zyl_runtime::zyl_env_argc as *const () as usize,
+        ),
+        (
+            "zyl_env_argv",
+            zyl_runtime::zyl_env_argv as *const () as usize,
+        ),
+        (
+            "zyl_env_var",
+            zyl_runtime::zyl_env_var as *const () as usize,
+        ),
+        (
             "zyl_eprint_int",
             zyl_runtime::zyl_eprint_int as *const () as usize,
         ),

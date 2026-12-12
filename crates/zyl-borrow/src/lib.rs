@@ -277,6 +277,7 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*index);
         }
         Rvalue::ArenaVecNew { arena, .. } => out.push(*arena),
+        Rvalue::EnvVar { name } => out.push(*name),
         Rvalue::ArenaVecPush { vec, value } => {
             place_locals(vec, &mut out);
             out.push(*value);
@@ -397,7 +398,7 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             place_locals(nursery, &mut out);
             out.push(*closure);
         }
-        Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew => {}
+        Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew | Rvalue::EnvArgs => {}
     }
     out
 }
@@ -1194,7 +1195,7 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push(Place::Local(*arena));
             out.push(Place::Local(*value));
         }
-        Rvalue::VecNew { .. } => {}
+        Rvalue::VecNew { .. } | Rvalue::EnvArgs => {}
         Rvalue::VecPush { vec, value } => {
             out.push((*vec).clone());
             out.push(Place::Local(*value));
@@ -1209,6 +1210,7 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push(Place::Local(*index));
         }
         Rvalue::ArenaVecNew { arena, .. } => out.push(Place::Local(*arena)),
+        Rvalue::EnvVar { name } => out.push(Place::Local(*name)),
         Rvalue::ArenaVecPush { vec, value } => {
             out.push((*vec).clone());
             out.push(Place::Local(*value));

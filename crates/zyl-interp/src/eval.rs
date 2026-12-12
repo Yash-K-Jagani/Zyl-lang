@@ -63,6 +63,8 @@ pub struct Interpreter<'p> {
     /// what makes `--workers=1` and `--workers=4` produce identical
     /// traces under the interp engine.
     workers: usize,
+    program_args: Vec<String>,
+    program_env: HashMap<String, String>,
     /// Write-back slots for snapshot `&mut` cells taken from a
     /// field/index place of a shared aggregate (e.g. `&mut self.a`
     /// inside an `IndexMut` impl): cell address -> (container, slot).
@@ -119,6 +121,8 @@ impl<'p> Interpreter<'p> {
             task_depth: 0,
             frame_inits: Vec::new(),
             workers: 1,
+            program_args: Vec::new(),
+            program_env: HashMap::new(),
             slot_writebacks: RefCell::new(HashMap::new()),
         }
     }
@@ -126,6 +130,18 @@ impl<'p> Interpreter<'p> {
     /// Set the logical worker bound (at least 1). See `workers`.
     pub fn with_workers(mut self, workers: usize) -> Self {
         self.workers = workers.max(1);
+        self
+    }
+
+    /// Process arguments for `std::env::args()` (index 0 is argv\[0\]).
+    pub fn with_program_args(mut self, args: Vec<String>) -> Self {
+        self.program_args = args;
+        self
+    }
+
+    /// Environment for `std::env::var()` lookups.
+    pub fn with_program_env(mut self, env: HashMap<String, String>) -> Self {
+        self.program_env = env;
         self
     }
 
@@ -913,6 +929,35 @@ impl<'p> Interpreter<'p> {
                 },
                 other => other.clone(),
             },
+            Rvalue::EnvArgs => Value::Array(Rc::new(RefCell::new(
+                self.program_args
+                    .iter()
+                    .map(|arg| Value::Str(arg.clone()))
+                    .collect(),
+            ))),
+            Rvalue::EnvVar { name } => {
+                let option_id = self.adt_id_named("Option");
+                let name_text = match &locals[name.0 as usize] {
+                    Value::Str(text) => text.clone(),
+                    Value::Ref(cell) => match &*cell.borrow() {
+                        Value::Str(text) => text.clone(),
+                        _ => String::new(),
+                    },
+                    _ => String::new(),
+                };
+                match self.program_env.get(&name_text) {
+                    Some(value) => Value::Enum {
+                        adt: option_id,
+                        variant: 0,
+                        fields: Rc::new(RefCell::new(vec![Value::Str(value.clone())])),
+                    },
+                    None => Value::Enum {
+                        adt: option_id,
+                        variant: 1,
+                        fields: Rc::new(RefCell::new(Vec::new())),
+                    },
+                }
+            }
             Rvalue::StrFromBytes { src } => {
                 let option_id = self
                     .program

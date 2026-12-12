@@ -7,7 +7,7 @@
 //! runtime must work on a bare toolchain, with no `clang`, no system LLVM
 //! tools, and no network.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{Read, Write};
 use std::sync::Mutex;
 
@@ -58,6 +58,66 @@ pub fn flush_stdout() {
     }
 }
 
+/// Process arguments as observed by `std::env::args`, recorded by the
+/// CRT `main` (or the JIT driver) before `zyl_main` runs. The
+/// pointers are owned by the CRT/driver for the process lifetime.
+static ENV_ARGV: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Record `argc`/`argv` for [`zyl_env_argc`]/[`zyl_env_argv`].
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_set_args(argc: c_int, argv: *const *const c_char) {
+    if let Ok(mut slot) = ENV_ARGV.lock() {
+        slot.clear();
+        if argc > 0 && !argv.is_null() {
+            for i in 0..argc as usize {
+                // SAFETY: the caller passes a valid `argc`/`argv` array.
+                slot.push(unsafe { *argv.add(i) } as usize);
+            }
+        }
+    }
+}
+
+/// Number of recorded process arguments (including argv\[0\]).
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_env_argc() -> i64 {
+    ENV_ARGV.lock().map(|slot| slot.len() as i64).unwrap_or(0)
+}
+
+/// The `i`-th process argument as a NUL-terminated string, or null
+/// when out of range.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_env_argv(i: i64) -> *const u8 {
+    if i < 0 {
+        return std::ptr::null();
+    }
+    match ENV_ARGV.lock() {
+        Ok(slot) => slot.get(i as usize).copied().unwrap_or(0) as *const u8,
+        Err(_) => std::ptr::null(),
+    }
+}
+
+/// Environment variable lookup by (ptr, len) name: a NUL-terminated
+/// value (leaked for the process lifetime), or null when unset.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_env_var(name_ptr: *const u8, name_len: usize) -> *const u8 {
+    if name_ptr.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: the caller passes a valid name view.
+    let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+    let name = String::from_utf8_lossy(bytes).into_owned();
+    match std::env::var_os(&name) {
+        None => std::ptr::null(),
+        Some(value) => {
+            let lossy = value.to_string_lossy().into_owned();
+            match CString::new(lossy) {
+                Ok(cstring) => Box::leak(Box::new(cstring)).as_ptr() as *const u8,
+                Err(_) => std::ptr::null(),
+            }
+        }
+    }
+}
+
 /// Entry point the linker starts from. Calls the generated `zyl_main`,
 /// flushes, and propagates its exit code. Excluded under `cfg(test)`:
 /// the test harness owns `main` there. Also excluded when the
@@ -65,7 +125,8 @@ pub fn flush_stdout() {
 /// rlib for JIT symbols).
 #[cfg(all(not(test), feature = "crt-main"))]
 #[unsafe(no_mangle)]
-pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
+pub extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
+    zyl_set_args(argc, argv);
     let code = unsafe { zyl_main() };
     flush_stdout();
     code
@@ -1751,5 +1812,37 @@ mod tests {
     #[test]
     fn cstr_len_handles_null() {
         assert_eq!(zyl_cstr_len(std::ptr::null()), 0);
+    }
+
+    #[test]
+    fn env_args_and_var_round_trip() {
+        let a0 = CString::new("prog").unwrap();
+        let a1 = CString::new("hello").unwrap();
+        let argv = [a0.as_ptr(), a1.as_ptr()];
+        zyl_set_args(2, argv.as_ptr());
+        assert_eq!(zyl_env_argc(), 2);
+        let arg1 = zyl_env_argv(1);
+        assert!(!arg1.is_null());
+        assert_eq!(
+            unsafe { CStr::from_ptr(arg1 as *const c_char) }
+                .to_str()
+                .unwrap(),
+            "hello"
+        );
+        assert!(zyl_env_argv(9).is_null());
+        assert!(zyl_env_argv(-1).is_null());
+        // SAFETY: this test owns the variable name.
+        unsafe { std::env::set_var("ZYL_RUNTIME_TEST_VAR", "v1") };
+        let name = b"ZYL_RUNTIME_TEST_VAR";
+        let ptr = zyl_env_var(name.as_ptr(), name.len());
+        assert!(!ptr.is_null());
+        assert_eq!(
+            unsafe { CStr::from_ptr(ptr as *const c_char) }
+                .to_str()
+                .unwrap(),
+            "v1"
+        );
+        let missing = b"ZYL_RUNTIME_TEST_NOPE";
+        assert!(zyl_env_var(missing.as_ptr(), missing.len()).is_null());
     }
 }

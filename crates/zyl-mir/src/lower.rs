@@ -5736,6 +5736,40 @@ impl<'g> Lowerer<'g> {
                     span,
                 )
             }
+            "env_args" => {
+                let vec_ty = match self.checker.prelude.get("Vec").copied() {
+                    Some(id) => MirTy::Adt {
+                        id,
+                        name: "Vec".to_string(),
+                        args: vec![MirTy::String],
+                    },
+                    None => MirTy::Error,
+                };
+                builder.assign_new(vec_ty, Rvalue::EnvArgs, span)
+            }
+            "env_var" => {
+                let name_local = match args.first() {
+                    Some(arg_node) => self.lower_expr(
+                        module,
+                        builder,
+                        *arg_node,
+                        Some(MirTy::Ref {
+                            mutable: false,
+                            inner: Box::new(MirTy::Str),
+                        }),
+                    ),
+                    None => self.unit_local(builder, span),
+                };
+                let option_ty = match self.checker.prelude.get("Option").copied() {
+                    Some(id) => MirTy::Adt {
+                        id,
+                        name: "Option".to_string(),
+                        args: vec![MirTy::String],
+                    },
+                    None => MirTy::Error,
+                };
+                builder.assign_new(option_ty, Rvalue::EnvVar { name: name_local }, span)
+            }
             "from_bytes" => {
                 let slice_ty = MirTy::Slice(Box::new(MirTy::U8));
                 let src = match args.first() {
@@ -8567,6 +8601,8 @@ fn is_builtin_name(name: &str) -> bool {
             | "read_text"
             | "read_line_raw"
             | "from_bytes"
+            | "env_args"
+            | "env_var"
             | "new_in"
     )
 }

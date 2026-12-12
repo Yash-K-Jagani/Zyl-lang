@@ -255,7 +255,7 @@ pub fn run_path(
     engine: Engine,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<Outcome, Failure> {
-    run_path_workers(path, engine, stdin_bytes, 1)
+    run_path_workers(path, engine, stdin_bytes, 1, &[])
 }
 
 /// `run_path` with a deterministic logical worker bound for the interp
@@ -266,6 +266,7 @@ pub fn run_path_workers(
     engine: Engine,
     stdin_bytes: Option<&[u8]>,
     workers: usize,
+    program_args: &[String],
 ) -> Result<Outcome, Failure> {
     let (graph, program) = load_and_lower(path)?;
     match engine {
@@ -278,7 +279,20 @@ pub fn run_path_workers(
                     buf
                 }
             };
-            let mut interp = zyl_interp::Interpreter::new(&program, &input).with_workers(workers);
+            let mut argv = vec![path.display().to_string()];
+            argv.extend(program_args.iter().cloned());
+            let env: std::collections::HashMap<String, String> = std::env::vars_os()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect();
+            let mut interp = zyl_interp::Interpreter::new(&program, &input)
+                .with_workers(workers)
+                .with_program_args(argv)
+                .with_program_env(env);
             let outcome = interp.run_entry();
             let mut stderr = outcome.stderr.clone();
             if let Some(panic) = outcome.panic.as_ref() {
@@ -313,6 +327,15 @@ pub fn run_path_workers(
                         internal_error(format!("cannot read JIT object: {error}"))
                     })?;
                     let symbols = crate::jit_symbols::runtime_symbols();
+                    let mut argv_c: Vec<std::ffi::CString> = vec![
+                        std::ffi::CString::new(path.display().to_string()).unwrap_or_default(),
+                    ];
+                    for a in program_args {
+                        argv_c.push(std::ffi::CString::new(a.as_str()).unwrap_or_default());
+                    }
+                    let argv_ptrs: Vec<*const std::ffi::c_char> =
+                        argv_c.iter().map(|c| c.as_ptr()).collect();
+                    zyl_runtime::zyl_set_args(argv_ptrs.len() as i32, argv_ptrs.as_ptr());
                     let code =
                         zyl_codegen::capi::jit_run_object(&bytes, &symbols).map_err(internal_error);
                     // The CRT `main` normally flushes; do it here.
@@ -351,6 +374,7 @@ pub fn run_path_workers(
                 .map_err(internal_error)?;
             link::link(&object, &exe, false).map_err(internal_error)?;
             let mut command = Command::new(&exe);
+            command.args(program_args);
             if stdin_bytes.is_some() {
                 command.stdin(Stdio::piped());
             }
