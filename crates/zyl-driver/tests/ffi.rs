@@ -223,7 +223,7 @@ fn shared_library_calls_native() {
         cmd.output()
             .unwrap_or_else(|error| panic!("run {cc} for shared lib: {error}"))
     };
-    let mut built_lib = if cfg!(windows) {
+    let built_lib = if cfg!(windows) {
         let with_implib = build_shared(&[format!("-Wl,--out-implib,{}", implib.display())]);
         if with_implib.status.success() {
             with_implib
