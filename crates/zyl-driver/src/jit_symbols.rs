@@ -14,12 +14,32 @@ unsafe extern "C" {
 }
 
 #[cfg(all(windows, target_env = "msvc"))]
-unsafe extern "C" {
-    // MSVC's CRT provides the same helper as `__chkstk_ms` (also what
-    // compiler-generated stack probes in this binary resolve to); the
-    // GNU triple-underscore spelling does not exist there.
-    #[link_name = "__chkstk_ms"]
-    fn chkstk_ms();
+#[unsafe(export_name = "__chkstk_ms")]
+pub extern "C" fn chkstk_ms() {
+    // MSVC x64 stack probe (compiler-rt algorithm): RAX holds the
+    // frame size to probe; touch each page being allocated. The MSVC
+    // CRT libs linked into Rust binaries do not provide this symbol
+    // (only MinGW's libgcc does, under the triple-underscore name), so
+    // the driver supplies it: both our own probe calls and the address
+    // registered for JIT'd frames resolve here.
+    unsafe {
+        core::arch::asm!(
+            "cmp rax, 0x1000",
+            "jb 3f",
+            "2:",
+            "sub rsp, 0x1000",
+            "test dword ptr [rsp], ecx",
+            "sub rax, 0x1000",
+            "cmp rax, 0x1000",
+            "jae 2b",
+            "3:",
+            "sub rsp, rax",
+            "test dword ptr [rsp], ecx",
+            "add rsp, rax",
+            "ret",
+            options(noreturn)
+        );
+    }
 }
 
 #[allow(unused_mut)] // `mut` is only needed for the Windows stack-probe pushes below.
