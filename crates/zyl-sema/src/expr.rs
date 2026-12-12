@@ -1106,12 +1106,11 @@ impl<'g> Checker<'g> {
         // the local as `int` and the mismatch only surfaces at runtime
         // (or as an engine disagreement).
         //
-        // Call inference does not yet take the expected type, so
-        // `let v: Vec<int> = Vec::new()` still infers `Vec<T>` with an
-        // open parameter; leave open types alone rather than reporting
-        // every constructor.
+        // An open expected type means the enclosing declaration is
+        // still generic (`let v: Vec<T> = Vec::new()` inside a generic
+        // fn); comparing against the caller's parameter indices would
+        // confuse them with the callee's, so leave those alone.
         if let Some(expected) = annotation
-            && !self.contains_param(init_ty)
             && !self.contains_param(expected)
             && !self.types_equal(init_ty, expected)
             && !self.is_unsizing_of(init_ty, expected)
@@ -2108,7 +2107,7 @@ impl<'g> Checker<'g> {
             return self.error_ty();
         };
         if tree.kind(*callee) == NodeKind::FieldExpr {
-            return self.infer_method_call(module, node, *callee, args, env);
+            return self.infer_method_call(module, node, *callee, args, env, expected);
         }
         if tree.kind(*callee) == NodeKind::PathExpr {
             let source = self.source_of(module);
@@ -2266,7 +2265,7 @@ impl<'g> Checker<'g> {
             }
             match self.resolve_path(module, &segments, true) {
                 Some(Resolved::Fn(id)) => {
-                    return self.call_fn(module, node, id, args, env, false, None, None);
+                    return self.call_fn(module, node, id, args, env, false, None, None, expected);
                 }
                 Some(Resolved::Variant { adt, index }) => {
                     return self.call_variant(module, node, adt, index, args, env, expected);
@@ -2441,6 +2440,7 @@ impl<'g> Checker<'g> {
         skip_self: bool,
         recv_ty: Option<TyId>,
         recv_name: Option<&str>,
+        expected: Option<TyId>,
     ) -> TyId {
         let tree = self.tree_of(module);
         let (is_unsafe, is_extern) = {
@@ -2543,6 +2543,20 @@ impl<'g> Checker<'g> {
                 // lowers the unsizing conversion).
             } else {
                 self.expect_ty(tree.span(*arg), *arg_ty, expected_ty);
+            }
+        }
+        // The use site's expected type resolves return-position
+        // parameters the arguments did not (associated constructors:
+        // `let v: Vec<int> = Vec::new()`, `HashMap::new()`). Receiver
+        // and argument unification run first, so `expected` only fills
+        // parameters that are still open; a conflicting expectation
+        // fails the ordinary `expect_ty` at the use site (or the
+        // enclosing return check) instead of silently retyping the
+        // call.
+        if let Some(exp) = expected {
+            let ret = self.substitute(sig.ret, &subs);
+            if self.contains_param(ret) {
+                self.unify(ret, exp, &mut subs);
             }
         }
         // Propagate resolved inference variables back into the
@@ -2683,6 +2697,7 @@ impl<'g> Checker<'g> {
         callee: NodeId,
         args: &[NodeId],
         env: &mut Env,
+        expected: Option<TyId>,
     ) -> TyId {
         let tree = self.tree_of(module);
         let source = self.source_of(module);
@@ -2909,6 +2924,7 @@ impl<'g> Checker<'g> {
                 true,
                 Some(recv_ty),
                 recv_name.as_deref(),
+                expected,
             );
         }
         // A type-parameter receiver whose bound provides the method
@@ -2934,6 +2950,7 @@ impl<'g> Checker<'g> {
                         true,
                         Some(recv_ty),
                         recv_name.as_deref(),
+                        expected,
                     );
                 }
             }
@@ -2952,6 +2969,7 @@ impl<'g> Checker<'g> {
                 true,
                 Some(recv_ty),
                 recv_name.as_deref(),
+                expected,
             );
             let mut seed: std::collections::HashMap<u32, TyId> = std::collections::HashMap::new();
             seed.insert(0, bare_recv);
@@ -2971,6 +2989,7 @@ impl<'g> Checker<'g> {
                     true,
                     Some(recv_ty),
                     recv_name.as_deref(),
+                    expected,
                 );
             }
             MethodLookup::Ambiguous(traits) => {

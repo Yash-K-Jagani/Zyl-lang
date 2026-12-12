@@ -140,6 +140,37 @@ fn casts_are_explicit_and_validated() {
 }
 
 #[test]
+fn let_annotations_check_non_literal_initializers() {
+    // Literals were always range-checked against the annotation; any
+    // other initializer used to be accepted and the local retyped.
+    assert_codes(
+        "fn f() -> int { let b = true; let n: int = b; n }",
+        &["E2009"],
+    );
+    // Constructors whose return parameter is still open resolve it
+    // from the annotation (`Vec::new` is `Vec<T>`), so this is clean...
+    assert!(error_codes("fn f() -> int { let v: Vec<int> = Vec::new(); v.len() }").is_empty());
+    // ... and the element type is really pinned: a conflicting local
+    // or argument is rejected instead of the call being retyped.
+    assert_codes(
+        "fn f() -> int { let v: Vec<int> = Vec::new(); let w: Vec<string> = v; w.len() }",
+        &["E2009"],
+    );
+    assert_codes(
+        "fn f() -> int { let mut v: Vec<int> = Vec::new(); v.push(\"x\"); v.len() }",
+        &["E2009"],
+    );
+    // Generic calls take the return type from the annotation as well.
+    assert!(
+        error_codes("fn id<T>(x: T) -> T { x }\nfn f() -> int { let n: int = id(1); n }")
+            .is_empty()
+    );
+    // An annotation that still mentions the enclosing generic stays
+    // open: callee and caller parameter indices are not comparable.
+    assert!(error_codes("fn f<T>(x: T) -> int { let v: Vec<T> = Vec::new(); v.len() }").is_empty());
+}
+
+#[test]
 fn unknown_name_is_one_error_not_one_per_use() {
     let diagnostics = diagnostics("fn f() -> int { missing + missing }");
     let errors: Vec<_> = diagnostics.iter().filter(|d| d.is_error()).collect();
