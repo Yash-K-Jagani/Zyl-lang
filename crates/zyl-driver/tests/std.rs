@@ -150,6 +150,59 @@ fn main_error_prints_message() {
     let _ = std::fs::remove_file(&exe);
 }
 
+/// `std::fs` + byte I/O are native-only (extern calls); the
+/// interpreter must refuse them, native must round-trip.
+#[test]
+fn fs_native_roundtrip() {
+    let program = std_dir().join("fs.zyl");
+    let scratch = std_dir().join("std_fs_scratch");
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
+        .unwrap_or_else(|_| panic!("fs must check in the interpreter"));
+    assert_ne!(interp.exit_code, 0, "the interpreter must refuse extern calls");
+    assert!(
+        interp.stderr.contains("external function"),
+        "unexpected interpreter stderr: {}",
+        interp.stderr
+    );
+
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping native fs check: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping native fs check: runtime archive not built");
+        return;
+    }
+    let exe = std_dir().join("fs-test.exe");
+    let built = zyl_driver::run::build_path(
+        &program,
+        zyl_driver::run::EmitMode::Binary,
+        Some(exe.clone()),
+        false,
+        false,
+        None,
+        None,
+        None,
+    );
+    built.unwrap_or_else(|failure| match failure {
+        zyl_driver::run::Failure::Diagnostics(_, diagnostics) => {
+            panic!("fs failed to build: {diagnostics:?}")
+        }
+        zyl_driver::run::Failure::Internal(message) => panic!("fs build: {message}"),
+    });
+    let output = Command::new(&exe)
+        .current_dir(std_dir())
+        .output()
+        .unwrap_or_else(|error| panic!("run fs: {error}"));
+    assert_eq!(output.status.code(), Some(0), "fs native exit");
+    let expected = "a/b\na/b\nmkdir ok\ntrue\ntrue\nwrite ok\n4\n258\ndata.bin\nrm file ok\nrm sub ok\nrm dir ok\nfalse\n";
+    assert_eq!(output.stdout, expected.as_bytes(), "fs native output");
+    let _ = std::fs::remove_file(&exe);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 /// `std::env` is differential with explicit program args + env:
 /// argv\[0\] differs per engine presentation, so the fixture only
 /// prints its non-emptiness.

@@ -71,3 +71,17 @@ runs; read by `std::env` in Zyl programs.
 | `zyl_env_argc` | `i64()` | Number of recorded arguments (including argv[0]). |
 | `zyl_env_argv` | `const char*(i64 i)` | The i-th argument, or null when out of range. |
 | `zyl_env_var` | `const char*(const u8* name, i64 len)` | Variable value (process-lifetime leak), or null when unset. |
+
+## Filesystem (`std::fs`)
+
+Paths are `(const u8* ptr, i64 len)` views (lossy UTF-8). Status
+return is `0` on success, `1` on error unless noted.
+
+| Symbol | Signature | Meaning |
+|---|---|---|
+| `zyl_fs_read_dir` | `i64(const u8*, i64, const u8** out_ptr, i64* out_len)` | Entry names NUL-joined in a leaked buffer (lossy UTF-8). |
+| `zyl_fs_exists` | `i64(const u8*, i64)` | 1 when the path exists, else 0. |
+| `zyl_fs_is_dir` | `i64(const u8*, i64)` | 1 when the path is a directory, else 0. |
+| `zyl_fs_create_dir_all` | `i64(const u8*, i64)` | Create path and parents. |
+| `zyl_fs_remove_file` | `i64(const u8*, i64)` | Remove a file. |
+| `zyl_fs_remove_dir` | `i64(const u8*, i64)` | Remove an empty directory. |

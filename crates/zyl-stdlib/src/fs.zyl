@@ -1,0 +1,127 @@
+// std::fs — directory listing and path operations. The OS-specific
+// parts live in the runtime (`zyl_fs_*`, cross-platform via Rust's
+// std::fs); this module is the safe Zyl surface over them. Like
+// `std::io`, it is native-only: the interpreter refuses the extern
+// calls by design. Errors are the `int` code `1` (operation failed).
+
+extern "C" {
+    fn zyl_fs_read_dir(path: borrowed *const u8, len: i64, out_ptr: out *mut *mut u8, out_len: out *mut i64) -> i64;
+    fn zyl_fs_exists(path: borrowed *const u8, len: i64) -> i64;
+    fn zyl_fs_is_dir(path: borrowed *const u8, len: i64) -> i64;
+    fn zyl_fs_create_dir_all(path: borrowed *const u8, len: i64) -> i64;
+    fn zyl_fs_remove_file(path: borrowed *const u8, len: i64) -> i64;
+    fn zyl_fs_remove_dir(path: borrowed *const u8, len: i64) -> i64;
+}
+
+struct PathView {
+    ptr: *const u8,
+    len: i64,
+}
+
+fn path_view(path: &str) -> PathView {
+    let bytes = path.bytes();
+    if bytes.len() == 0 {
+        return PathView { ptr: unsafe { 0 as *const u8 }, len: 0 };
+    }
+    PathView { ptr: unsafe { &bytes[0] as *const u8 }, len: bytes.len() as i64 }
+}
+
+/// Entry names in `path` (order is the OS's; sort for determinism).
+/// Names are lossy UTF-8.
+pub fn read_dir(path: &str) -> Result<Vec<string>, int> {
+    let view = path_view(path);
+    let mut out_ptr: *mut u8 = unsafe { 0 as *mut u8 };
+    let mut out_len: i64 = 0;
+    let status = unsafe { zyl_fs_read_dir(view.ptr, view.len, &mut out_ptr as *mut *mut u8, &mut out_len as *mut i64) };
+    if status != 0 {
+        return Result::Err(1);
+    }
+    let mut raw: Vec<u8> = Vec::new();
+    let mut i: i64 = 0;
+    while i < out_len {
+        raw.push(unsafe { *((out_ptr as int + i) as *mut u8) });
+        i = i + 1;
+    }
+    let mut names: Vec<string> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut j = 0;
+    while j < raw.len() {
+        if raw[j] == 0 {
+            match from_bytes(current.iter()) {
+                Option::Some(name) => names.push(name),
+                Option::None => print(""),
+            }
+            let fresh: Vec<u8> = Vec::new();
+            current = fresh;
+        } else {
+            current.push(raw[j]);
+        }
+        j = j + 1;
+    }
+    Result::Ok(names)
+}
+
+/// Whether `path` exists (file or directory).
+pub fn exists(path: &str) -> bool {
+    let view = path_view(path);
+    let r = unsafe { zyl_fs_exists(view.ptr, view.len) };
+    r == 1
+}
+
+/// Whether `path` is a directory.
+pub fn is_dir(path: &str) -> bool {
+    let view = path_view(path);
+    let r = unsafe { zyl_fs_is_dir(view.ptr, view.len) };
+    r == 1
+}
+
+/// Create `path` and any missing parents.
+pub fn create_dir_all(path: &str) -> Result<(), int> {
+    let view = path_view(path);
+    let r = unsafe { zyl_fs_create_dir_all(view.ptr, view.len) };
+    if r == 0 {
+        Result::Ok(())
+    } else {
+        Result::Err(1)
+    }
+}
+
+/// Remove a file.
+pub fn remove_file(path: &str) -> Result<(), int> {
+    let view = path_view(path);
+    let r = unsafe { zyl_fs_remove_file(view.ptr, view.len) };
+    if r == 0 {
+        Result::Ok(())
+    } else {
+        Result::Err(1)
+    }
+}
+
+/// Remove an empty directory.
+pub fn remove_dir(path: &str) -> Result<(), int> {
+    let view = path_view(path);
+    let r = unsafe { zyl_fs_remove_dir(view.ptr, view.len) };
+    if r == 0 {
+        Result::Ok(())
+    } else {
+        Result::Err(1)
+    }
+}
+
+/// Join two path segments with `/` (no normalization; a trailing
+/// slash on `a` is not duplicated).
+pub fn join(a: &str, b: &str) -> string {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend(a.bytes());
+    if a.bytes().len() > 0 && b.bytes().len() > 0 {
+        let a_bytes = a.bytes();
+        if a_bytes[a_bytes.len() - 1] != 47 {
+            buf.push(47);
+        }
+    }
+    buf.extend(b.bytes());
+    match from_bytes(buf.iter()) {
+        Option::Some(s) => s,
+        Option::None => "".to_string(),
+    }
+}

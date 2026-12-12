@@ -193,6 +193,89 @@ fn slice_str(ptr: *const u8, len: usize) -> String {
         .to_string()
 }
 
+/// `std::fs` path view from a (ptr, len) pair (lossy UTF-8).
+fn fs_path(ptr: *const u8, len: usize) -> std::path::PathBuf {
+    if ptr.is_null() || len == 0 {
+        return std::path::PathBuf::new();
+    }
+    // SAFETY: the caller passes a valid path view.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// List `path`'s entries NUL-joined into a leaked buffer written
+/// through `out_ptr`/`out_len`. Returns 0 on success, 1 on error
+/// (including unopenable directory). Entry names are lossy UTF-8.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_fs_read_dir(
+    ptr: *const u8,
+    len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut i64,
+) -> i64 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return 1;
+    }
+    let path = fs_path(ptr, len);
+    match std::fs::read_dir(&path) {
+        Err(_) => 1,
+        Ok(entries) => {
+            let mut buf: Vec<u8> = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                buf.extend_from_slice(name.to_string_lossy().as_bytes());
+                buf.push(0);
+            }
+            let leaked: &'static mut [u8] = Box::leak(buf.into_boxed_slice());
+            // SAFETY: null-checked above; caller passes valid out-params.
+            unsafe {
+                *out_len = leaked.len() as i64;
+                *out_ptr = leaked.as_mut_ptr();
+            }
+            0
+        }
+    }
+}
+
+/// 1 when `path` exists (file or directory), else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_fs_exists(ptr: *const u8, len: usize) -> i64 {
+    if fs_path(ptr, len).exists() { 1 } else { 0 }
+}
+
+/// 1 when `path` is a directory, else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_fs_is_dir(ptr: *const u8, len: usize) -> i64 {
+    if fs_path(ptr, len).is_dir() { 1 } else { 0 }
+}
+
+/// Create `path` and parents. Returns 0 on success, 1 on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_fs_create_dir_all(ptr: *const u8, len: usize) -> i64 {
+    match std::fs::create_dir_all(fs_path(ptr, len)) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// Remove a file. Returns 0 on success, 1 on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_fs_remove_file(ptr: *const u8, len: usize) -> i64 {
+    match std::fs::remove_file(fs_path(ptr, len)) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// Remove an empty directory. Returns 0 on success, 1 on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_fs_remove_dir(ptr: *const u8, len: usize) -> i64 {
+    match std::fs::remove_dir(fs_path(ptr, len)) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
 /// Aligned allocation for generated code. Returns null on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn zyl_alloc(size: usize, align: usize) -> *mut c_void {
@@ -1844,5 +1927,56 @@ mod tests {
         );
         let missing = b"ZYL_RUNTIME_TEST_NOPE";
         assert!(zyl_env_var(missing.as_ptr(), missing.len()).is_null());
+    }
+
+    #[test]
+    fn fs_ops_round_trip() {
+        let base = std::env::temp_dir().join(format!(
+            "zyl-fs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = base.join("sub");
+        // Keep the encoded strings alive for every call below.
+        let sub_s = sub.to_string_lossy().into_owned();
+        let file = sub.join("a.txt");
+        let file_s = file.to_string_lossy().into_owned();
+        let base_s = base.to_string_lossy().into_owned();
+        let missing = base.join("nope");
+        let missing_s = missing.to_string_lossy().into_owned();
+        // create_dir_all via the C ABI, then exists/is_dir checks.
+        assert_eq!(zyl_fs_create_dir_all(sub_s.as_ptr(), sub_s.len()), 0);
+        assert_eq!(zyl_fs_exists(sub_s.as_ptr(), sub_s.len()), 1);
+        assert_eq!(zyl_fs_is_dir(sub_s.as_ptr(), sub_s.len()), 1);
+        // A file inside, then list the directory.
+        std::fs::write(&file, b"data").unwrap();
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: i64 = -1;
+        assert_eq!(
+            zyl_fs_read_dir(sub_s.as_ptr(), sub_s.len(), &mut out_ptr, &mut out_len),
+            0
+        );
+        assert!(!out_ptr.is_null() && out_len > 0);
+        let buf = unsafe { std::slice::from_raw_parts(out_ptr, out_len as usize) };
+        assert!(buf.windows(5).any(|w| w == b"a.txt"));
+        // Missing directory errors; remove_file/remove_dir clean up.
+        assert_eq!(zyl_fs_exists(missing_s.as_ptr(), missing_s.len()), 0);
+        let mut null_ptr: *mut u8 = std::ptr::null_mut();
+        let mut null_len: i64 = 0;
+        assert_eq!(
+            zyl_fs_read_dir(
+                missing_s.as_ptr(),
+                missing_s.len(),
+                &mut null_ptr,
+                &mut null_len
+            ),
+            1
+        );
+        assert_eq!(zyl_fs_remove_file(file_s.as_ptr(), file_s.len()), 0);
+        assert_eq!(zyl_fs_remove_dir(sub_s.as_ptr(), sub_s.len()), 0);
+        assert_eq!(zyl_fs_remove_dir(base_s.as_ptr(), base_s.len()), 0);
     }
 }

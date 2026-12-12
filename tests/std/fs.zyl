@@ -1,0 +1,97 @@
+// std::fs + std::io byte I/O round-trip (native only: extern calls
+// the interpreter refuses by design — see `fs_native_roundtrip`).
+fn main() -> () {
+    let dir = "std_fs_scratch";
+    let sub = std::fs::join(dir, "sub");
+    print(std::fs::join("a/", "b"));
+    print("\n");
+    print(std::fs::join("a", "b"));
+    print("\n");
+    match std::fs::create_dir_all(&sub) {
+        Result::Ok(_) => print("mkdir ok\n"),
+        Result::Err(c) => {
+            print("mkdir err ");
+            print(c);
+            print("\n");
+            return ();
+        }
+    }
+    print(std::fs::exists(&sub));
+    print("\n");
+    print(std::fs::is_dir(&sub));
+    print("\n");
+    let file = std::fs::join(&sub, "data.bin");
+    let payload: [u8; 4] = [0, 1, 2, 255];
+    match std::io::write_bytes(&file, &payload) {
+        Result::Ok(_) => print("write ok\n"),
+        Result::Err(c) => {
+            print("write err ");
+            print(c);
+            print("\n");
+            return ();
+        }
+    }
+    match std::io::read_bytes(&file) {
+        Result::Ok(bytes) => {
+            print(bytes.len());
+            print("\n");
+            let mut sum = 0;
+            for b in bytes.iter() {
+                sum = sum + b as int;
+            }
+            print(sum);
+            print("\n");
+        }
+        Result::Err(c) => {
+            print("read err ");
+            print(c);
+            print("\n");
+            return ();
+        }
+    }
+    match std::fs::read_dir(&sub) {
+        Result::Ok(names0) => {
+            let mut names = names0;
+            names.sort();
+            for n in names.iter() {
+                print(n);
+                print("\n");
+            }
+        }
+        Result::Err(c) => {
+            print("dir err ");
+            print(c);
+            print("\n");
+            return ();
+        }
+    }
+    match std::fs::remove_file(&file) {
+        Result::Ok(_) => print("rm file ok\n"),
+        Result::Err(c) => {
+            print("rm file err ");
+            print(c);
+            print("\n");
+            return ();
+        }
+    }
+    match std::fs::remove_dir(&sub) {
+        Result::Ok(_) => print("rm sub ok\n"),
+        Result::Err(c) => {
+            print("rm sub err ");
+            print(c);
+            print("\n");
+            return ();
+        }
+    }
+    match std::fs::remove_dir(dir) {
+        Result::Ok(_) => print("rm dir ok\n"),
+        Result::Err(c) => {
+            print("rm dir err ");
+            print(c);
+            print("\n");
+            return ();
+        }
+    }
+    print(std::fs::exists(&sub));
+    print("\n");
+}

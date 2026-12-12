@@ -139,6 +139,30 @@ pub fn runtime_symbols() -> Vec<(&'static str, usize)> {
             zyl_runtime::zyl_env_var as *const () as usize,
         ),
         (
+            "zyl_fs_read_dir",
+            zyl_runtime::zyl_fs_read_dir as *const () as usize,
+        ),
+        (
+            "zyl_fs_exists",
+            zyl_runtime::zyl_fs_exists as *const () as usize,
+        ),
+        (
+            "zyl_fs_is_dir",
+            zyl_runtime::zyl_fs_is_dir as *const () as usize,
+        ),
+        (
+            "zyl_fs_create_dir_all",
+            zyl_runtime::zyl_fs_create_dir_all as *const () as usize,
+        ),
+        (
+            "zyl_fs_remove_file",
+            zyl_runtime::zyl_fs_remove_file as *const () as usize,
+        ),
+        (
+            "zyl_fs_remove_dir",
+            zyl_runtime::zyl_fs_remove_dir as *const () as usize,
+        ),
+        (
             "zyl_eprint_int",
             zyl_runtime::zyl_eprint_int as *const () as usize,
         ),

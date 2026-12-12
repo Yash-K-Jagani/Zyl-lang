@@ -3923,6 +3923,30 @@ impl<'p> Codegen<'p> {
                 let operand_ty = state.func.local_ty(*value);
                 let derefed = operand_ty.deref_ref().clone();
                 let mut raw = self.gen_use(state, *value, span)?;
+                // `str`/`string` operands copy their bytes out owned
+                // (the format helpers below only cover scalars). Fat
+                // references are passed by value, so `raw` already is
+                // the fat struct — the generic ref-load below must
+                // not run for them (it would reinterpret the bytes).
+                if matches!(derefed, MirTy::Str | MirTy::String) {
+                    let i64t0 = self.ctx.int64();
+                    let src_ptr = self.builder.extract_value(raw, 0, "tostrptr");
+                    let src_len = self.builder.extract_value(raw, 1, "tostrlen");
+                    let out_len = self.builder.alloca(i64t0, "tostrlenout");
+                    let out_cap = self.builder.alloca(i64t0, "tostrcapout");
+                    let (callee, ty) = self.runtime.str_from_bytes;
+                    let new_ptr =
+                        self.builder
+                            .call(ty, callee, &[src_ptr, src_len, out_len, out_cap], "tostr");
+                    let new_len = self.builder.load(i64t0, out_len, "tostrnewlen");
+                    let new_cap = self.builder.load(i64t0, out_cap, "tostrnewcap");
+                    return self.build_aggregate(
+                        state,
+                        &MirTy::String,
+                        &[new_ptr, new_len, new_cap],
+                        span,
+                    );
+                }
                 if matches!(operand_ty, MirTy::Ref { .. }) {
                     let pointee_ty = self.ty(&derefed);
                     raw = self.builder.load(pointee_ty, raw, "tostringderef");

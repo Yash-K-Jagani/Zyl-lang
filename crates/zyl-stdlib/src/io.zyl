@@ -78,6 +78,60 @@ pub fn read_file(path: &str) -> Result<string, int> {
     }
 }
 
+/// Write raw `data` bytes to `path`, creating or truncating it.
+/// Same error codes as `write_file`.
+pub fn write_bytes(path: &str, data: &[u8]) -> Result<(), int> {
+    let cpath = c_string(path);
+    let mode: [u8; 3] = [119, 98, 0];
+    let stream = unsafe { fopen(&cpath[0] as *const u8, &mode[0] as *const u8) };
+    if is_null(stream as *const u8) {
+        return Result::Err(1);
+    }
+    let mut written: u64 = 0;
+    if data.len() > 0 {
+        let ptr = unsafe { &data[0] as *const u8 };
+        written = unsafe { fwrite(ptr, 1, data.len() as u64, stream) };
+    }
+    let closed = unsafe { fclose(stream) };
+    if written != data.len() as u64 {
+        return Result::Err(2);
+    }
+    if closed != 0 {
+        return Result::Err(3);
+    }
+    Result::Ok(())
+}
+
+/// Read the whole file at `path` as raw bytes (any content,
+/// including invalid UTF-8). Same error codes as `read_file`
+/// (except 4, which cannot occur).
+pub fn read_bytes(path: &str) -> Result<Vec<u8>, int> {
+    let cpath = c_string(path);
+    let mode: [u8; 3] = [114, 98, 0];
+    let stream = unsafe { fopen(&cpath[0] as *const u8, &mode[0] as *const u8) };
+    if is_null(stream as *const u8) {
+        return Result::Err(1);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk: [u8; 4096] = [0; 4096];
+    loop {
+        let n = unsafe { fread(&mut chunk[0] as *mut u8, 1, 4096, stream) };
+        if n == 0 {
+            break;
+        }
+        let mut i: u64 = 0;
+        while i < n {
+            buf.push(chunk[i as int]);
+            i = i + 1;
+        }
+    }
+    let closed = unsafe { fclose(stream) };
+    if closed != 0 {
+        return Result::Err(3);
+    }
+    Result::Ok(buf)
+}
+
 /// Read one line from stdin (terminator stripped), or `None` at EOF.
 pub fn read_line() -> Option<string> {
     read_line_raw()
