@@ -200,8 +200,13 @@ Exceptions, final status 2026-12-12:
   (+ `map`/`filter`/`fold`/`sort_by` via closures), `Set`/`Deque`,
   `string::parse::<int|float|bool>`, `std::mem` layout intrinsics,
   `std::json`, `zyl test`, and the doc catalogue. `Vec::new_in` is
-  excluded by rule (`E4009`, drop types) — see the Phase 7 ledger.
-  `unsafe` is confined to `std::io`/`std::mem`.
+  excluded by rule (`E4009`, drop types), and the arena-backed
+  container is `ArenaVec<T>` (2026-12-12): `ArenaVec::new_in(&a)` with
+  `push`/`pop`/`len`/`is_empty`/`get`/`clear`, growth allocated from
+  the arena; pinned by `tests/std/arena_vec.zyl`,
+  `arena_vec_return_escape_is_e4007`, and
+  `crates/zyl-sema/tests/check.rs::arena_allocations` — see the
+  Phase 7 ledger. `unsafe` is confined to `std::io`/`std::mem`.
 
 Benchmark rows (published): earlier Windows rows
 `windows-4e0bcc6.json` and `windows-3b17fa7.json` met both budgets
