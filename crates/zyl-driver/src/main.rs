@@ -1361,19 +1361,75 @@ fn cmd_audit(args: &[String]) -> i32 {
         eprintln!("zyl audit: {message}");
         return exit::DIAGNOSTICS;
     }
-    match project::write_sbom(&dir, &manifest) {
-        Ok(path) => {
-            println!(
-                "audit: OK, {} dependencies, no advisories, SBOM written to {}",
-                manifest.dependencies.len(),
-                path.display()
-            );
-            exit::OK
-        }
+    let sbom_path = match project::write_sbom(&dir, &manifest) {
+        Ok(path) => path,
         Err(message) => {
             eprintln!("zyl audit: {message}");
-            exit::INTERNAL
+            return exit::INTERNAL;
         }
+    };
+    // Advisory check over every locked package (direct + transitive).
+    let advisories = match project::load_advisories() {
+        Ok(advisories) => advisories,
+        Err(message) => {
+            eprintln!("zyl audit: {message}");
+            return exit::INTERNAL;
+        }
+    };
+    if advisories.is_empty() {
+        println!(
+            "audit: OK, {} dependencies, no advisories, SBOM written to {}",
+            manifest.dependencies.len(),
+            sbom_path.display()
+        );
+        return exit::OK;
+    }
+    let packages = match project::generate_lock(&dir, &manifest, false) {
+        Ok(packages) => packages,
+        Err(message) => {
+            eprintln!("zyl audit: {message}");
+            return exit::INTERNAL;
+        }
+    };
+    let matches = match project::audit_matches(&packages, &advisories) {
+        Ok(matches) => matches,
+        Err(message) => {
+            eprintln!("zyl audit: {message}");
+            return exit::INTERNAL;
+        }
+    };
+    if matches.is_empty() {
+        println!(
+            "audit: OK, {} dependencies locked, no matching advisories ({} advisories checked), SBOM written to {}",
+            packages.len(),
+            advisories.len(),
+            sbom_path.display()
+        );
+        exit::OK
+    } else {
+        let mut affected: Vec<String> = Vec::new();
+        for (advisory, package) in &matches {
+            println!(
+                "advisory: {} ({}) affects {}@{} [{}]: {}",
+                advisory.id,
+                advisory.severity,
+                package.name,
+                package.version,
+                advisory.affected,
+                advisory.summary
+            );
+            let key = format!("{}@{}", package.name, package.version);
+            if !affected.contains(&key) {
+                affected.push(key);
+            }
+        }
+        println!(
+            "audit: FAIL, {} advisories affect {} locked dependencies, SBOM written to {}",
+            matches.len(),
+            affected.len(),
+            sbom_path.display()
+        );
+        exit::DIAGNOSTICS
     }
 }
 

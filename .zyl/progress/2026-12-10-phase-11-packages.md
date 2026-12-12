@@ -61,6 +61,9 @@
   `registry serve --tls-cert/--tls-key`); clients trust webpki roots
   plus an optional `ZYL_REGISTRY_CA`. Plain HTTP remains available
   for localhost/trusted networks.
-- **Advisory feed — accepted limit.** `zyl audit` verifies lock hashes
-  and writes an SBOM but consults no advisory service; a
-  self-contained toolchain has no network advisory source.
+- **Advisory feed — closed 2026-12-12.** `zyl audit` consults
+  `ZYL_ADVISORIES` (file) and/or `ZYL_ADVISORY_URL` (http/https),
+  optionally SHA-256-pinned via `ZYL_ADVISORY_SHA256`, and fails
+  (exit 1) listing every advisory affecting a locked package.
+  Feed entries: `id`, `package`, `affected` range, `severity`,
+  `summary` (JSON array or JSON Lines).
