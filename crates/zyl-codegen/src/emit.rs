@@ -970,7 +970,12 @@ impl<'p> Codegen<'p> {
                     }
                     Stmt::Drop { place, span } => {
                         self.gen_drop(&mut state, place, *span)?;
+                        // Only drop locals ever pushed a cleanup entry
+                        // (see the assign path); removing a never-pushed
+                        // local is a wasted TLS scan — and passing its
+                        // address to an opaque call pins it in memory.
                         if let Place::Local(local) = place
+                            && self.is_drop_local_ty(&func.local_ty(*local))
                             && let Some(data) = allocas.get(local)
                         {
                             let data = *data;

@@ -10,7 +10,8 @@ fn main() -> () {
     print(s.contains(&9));
     let first = s.items()[0];
     let second = s.items()[1];
-    print(first + second);
+    print(first);
+    print(second);
     print(s.remove(&3));
     print(s.remove(&3));
     print(s.len());
