@@ -52,12 +52,15 @@
   registry); `lock_check` compares by `(name, source)` and names
   drift. Pinned by
   `project::tests::transitive_path_dependencies_are_locked_and_drift_checked`.
-- **Registry signing/hosting — closed 2026-12-11.** `zyl registry
-  publish/serve/yank/list/rotate` signs per-version indexes and serves
-  them over std-only HTTP/1.1 with Bearer auth, mirror fallback, and
-  key rotation; `zyl add name@version` verifies the index signature
-  and every file hash. Plain HTTP is intentional (signatures carry
-  trust; TLS belongs to a reverse proxy).
+- **Registry signing/hosting — closed 2026-12-11; native TLS
+  2026-12-12.** `zyl registry publish/serve/yank/list/rotate` signs
+  per-version indexes and serves them over HTTP/1.1 with Bearer auth,
+  mirror fallback, and key rotation; `zyl add name@version` verifies
+  the index signature and every file hash. HTTPS is native when
+  `ZYL_REGISTRY_TLS_CERT`/`ZYL_REGISTRY_TLS_KEY` are set (or
+  `registry serve --tls-cert/--tls-key`); clients trust webpki roots
+  plus an optional `ZYL_REGISTRY_CA`. Plain HTTP remains available
+  for localhost/trusted networks.
 - **Advisory feed — accepted limit.** `zyl audit` verifies lock hashes
   and writes an SBOM but consults no advisory service; a
   self-contained toolchain has no network advisory source.

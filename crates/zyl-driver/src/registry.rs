@@ -2,8 +2,13 @@
 //!
 //! A package is a directory of `.zyl` sources plus its `zyl.toml`. The
 //! registry publishes one signed index per `name@version` and serves the
-//! source files over plain HTTP; the client verifies the signature, the
+//! source files over HTTP; the client verifies the signature, the
 //! per-file SHA-256, and a pinned public key before installing anything.
+//
+//! Transport: plain HTTP by default; set `ZYL_REGISTRY_TLS_CERT` and
+//! `ZYL_REGISTRY_TLS_KEY` (PEM paths) to serve HTTPS natively, and
+//! `ZYL_REGISTRY_CA` to trust an extra CA on the client. Signatures are
+//! what make a fetched package trustworthy; TLS hides it in transit.
 //!
 //! Layout (`<root>` is the registry directory):
 //!
@@ -12,10 +17,6 @@
 //! files/<name>/<version>/<path>   package bytes
 //! yanked/<name>/<version>         marker; versions are never deleted
 //! ```
-//!
-//! There is no TLS here by design: put the server behind a reverse proxy
-//! for HTTPS, or use it on a trusted network. Signatures are what make a
-//! fetched package trustworthy; TLS only hides it in transit.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -445,22 +446,91 @@ fn project_registry_dir(project_dir: &Path) -> PathBuf {
 
 /// Serve a registry directory until `stop` is set. The bound address is
 /// returned after the loop ends; `start` is the non-blocking variant.
+/// TLS is enabled when both `ZYL_REGISTRY_TLS_CERT` and
+/// `ZYL_REGISTRY_TLS_KEY` name PEM files.
 pub fn serve(root: &Path, addr: &str, stop: Option<Arc<AtomicBool>>) -> Result<String, String> {
     let (bound, listener) = bind(addr)?;
     let stop = stop.unwrap_or_default();
-    accept_loop(listener, root.to_path_buf(), stop);
+    accept_loop(listener, root.to_path_buf(), stop, tls_server_config()?);
     Ok(bound)
 }
 
 /// Bind a registry server in a background thread. Returns the address
-/// and the flag that stops it.
+/// and the flag that stops it. TLS comes from the `ZYL_REGISTRY_TLS_*`
+/// environment (see [`start_with_tls`] for the explicit form).
 pub fn start(root: &Path, addr: &str) -> Result<(String, Arc<AtomicBool>), String> {
+    start_with_tls(root, addr, tls_server_config()?)
+}
+
+/// Like [`start`], with an explicit server TLS configuration instead of
+/// the environment: `Some(config)` serves HTTPS, `None` plain HTTP.
+pub fn start_with_tls(
+    root: &Path,
+    addr: &str,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) -> Result<(String, Arc<AtomicBool>), String> {
     let (bound, listener) = bind(addr)?;
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let root = root.to_path_buf();
-    std::thread::spawn(move || accept_loop(listener, root, flag));
+    std::thread::spawn(move || accept_loop(listener, root, flag, tls));
     Ok((bound, stop))
+}
+
+/// The ring crypto provider, passed explicitly to both builders (no
+/// process-global install needed).
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Server TLS configuration from `ZYL_REGISTRY_TLS_CERT` /
+/// `ZYL_REGISTRY_TLS_KEY` (PEM paths). Both or neither.
+fn tls_server_config() -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+    let cert_path = std::env::var("ZYL_REGISTRY_TLS_CERT")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let key_path = std::env::var("ZYL_REGISTRY_TLS_KEY")
+        .ok()
+        .filter(|v| !v.is_empty());
+    match (cert_path, key_path) {
+        (None, None) => Ok(None),
+        (Some(cert_path), Some(key_path)) => Ok(Some(tls_server_config_from(
+            Path::new(&cert_path),
+            Path::new(&key_path),
+        )?)),
+        _ => Err("ZYL_REGISTRY_TLS_CERT and ZYL_REGISTRY_TLS_KEY must be set together".to_string()),
+    }
+}
+
+fn tls_server_config_from(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    {
+        let cert_file = std::fs::File::open(cert_path)
+            .map_err(|e| format!("cannot read TLS cert `{}`: {e}", cert_path.display()))?;
+        let mut cert_reader = std::io::BufReader::new(cert_file);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("bad TLS cert `{}`: {e}", cert_path.display()))?;
+        if certs.is_empty() {
+            return Err(format!("no certificates in `{}`", cert_path.display()));
+        }
+        let key_file = std::fs::File::open(key_path)
+            .map_err(|e| format!("cannot read TLS key `{}`: {e}", key_path.display()))?;
+        let mut key_reader = std::io::BufReader::new(key_file);
+        let key = rustls_pemfile::private_key(&mut key_reader)
+            .map_err(|e| format!("bad TLS key `{}`: {e}", key_path.display()))?
+            .ok_or_else(|| format!("no private key in `{}`", key_path.display()))?;
+        let config = rustls::ServerConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("invalid TLS protocol versions: {e}"))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("invalid TLS configuration: {e}"))?;
+        Ok(Arc::new(config))
+    }
 }
 
 fn bind(addr: &str) -> Result<(String, TcpListener), String> {
@@ -476,13 +546,41 @@ fn bind(addr: &str) -> Result<(String, TcpListener), String> {
     Ok((bound, listener))
 }
 
-fn accept_loop(listener: TcpListener, root: PathBuf, stop: Arc<AtomicBool>) {
+fn accept_loop(
+    listener: TcpListener,
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) {
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((mut stream, _)) => {
                 let root = root.clone();
+                let tls = tls.clone();
                 std::thread::spawn(move || {
-                    let _ = handle_connection(stream, &root);
+                    // Accepted sockets inherit the listener's
+                    // nonblocking mode; connection handling (and TLS
+                    // handshakes in particular) needs blocking I/O.
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    match tls {
+                        Some(config) => {
+                            let Ok(mut conn) = rustls::ServerConnection::new(config) else {
+                                return;
+                            };
+                            {
+                                let mut tls_stream = rustls::Stream::new(&mut conn, &mut stream);
+                                let _ = handle_connection(&mut tls_stream, &root);
+                            }
+                            // Clean TLS shutdown: without close_notify a
+                            // strict client reads the EOF as an error.
+                            conn.send_close_notify();
+                            let _ = conn.complete_io(&mut stream);
+                        }
+                        None => {
+                            let _ = handle_connection(&mut stream, &root);
+                        }
+                    }
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -511,13 +609,12 @@ fn authorized(request: &str, token: Option<&str>) -> bool {
     presented == format!("Bearer {token}")
 }
 
-fn handle_connection(mut stream: TcpStream, root: &Path) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+fn handle_connection<S: Read + Write>(mut stream: &mut S, root: &Path) -> std::io::Result<()> {
     let mut buffer = [0u8; 4096];
     let read = stream.read(&mut buffer)?;
     let request = String::from_utf8_lossy(&buffer[..read]);
     let Some(line) = request.lines().next() else {
-        return respond(&mut stream, 400, "bad request", b"bad request\n");
+        return respond(stream, 400, "bad request", b"bad request\n");
     };
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -531,7 +628,7 @@ fn handle_connection(mut stream: TcpStream, root: &Path) -> std::io::Result<()> 
         .ok()
         .filter(|token| !token.is_empty());
     if !authorized(&request, token.as_deref()) {
-        return respond(&mut stream, 401, "unauthorized", b"unauthorized\n");
+        return respond(stream, 401, "unauthorized", b"unauthorized\n");
     }
     if method != "GET" && method != "HEAD" {
         return respond(
@@ -549,7 +646,7 @@ fn handle_connection(mut stream: TcpStream, root: &Path) -> std::io::Result<()> 
         );
         stream.write_all(header.as_bytes())
     } else {
-        respond(&mut stream, status, content_type, &body)
+        respond(stream, status, content_type, &body)
     }
 }
 
@@ -625,8 +722,8 @@ fn serve_versions(root: &Path, name: &str) -> (u16, &'static str, Vec<u8>) {
     (200, "text/plain", body.into_bytes())
 }
 
-fn respond(
-    stream: &mut TcpStream,
+fn respond<S: Write>(
+    stream: &mut S,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -652,12 +749,51 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Fetch `http://host[:port]/path` and return the body. Plain HTTP only:
-/// signatures protect the bytes, TLS is left to a reverse proxy.
+/// A registry client connection: plain TCP or a TLS stream.
+enum ConnStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for ConnStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            ConnStream::Plain(stream) => stream.read(buf),
+            ConnStream::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for ConnStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ConnStream::Plain(stream) => stream.write(buf),
+            ConnStream::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ConnStream::Plain(stream) => stream.flush(),
+            ConnStream::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+/// Fetch `http://host[:port]/path` or `https://host[:port]/path` and
+/// return the body. HTTPS uses webpki roots plus an optional extra CA
+/// from `ZYL_REGISTRY_CA` (PEM path, e.g. a private registry's CA).
+/// Signatures still protect the bytes either way.
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("unsupported registry URL `{url}` (only http:// is built in)"))?;
+    let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(format!(
+            "unsupported registry URL `{url}` (only http:// and https:// are built in)"
+        ));
+    };
     let (authority, path) = match rest.find('/') {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, "/"),
@@ -665,21 +801,62 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     if authority.is_empty() {
         return Err(format!("registry URL `{url}` has no host"));
     }
+    let default_port = if tls { 443 } else { 80 };
     let address = if authority.contains(':') {
         authority.to_string()
     } else {
-        format!("{authority}:80")
+        format!("{authority}:{default_port}")
     };
-    let mut stream = TcpStream::connect_timeout(
+    let tcp = TcpStream::connect_timeout(
         &address
             .parse()
             .map_err(|_| format!("invalid registry host `{authority}`"))?,
         Duration::from_secs(10),
     )
     .map_err(|error| format!("cannot reach `{authority}`: {error}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+    tcp.set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(|error| error.to_string())?;
+    let mut stream: ConnStream = if tls {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Ok(ca_path) = std::env::var("ZYL_REGISTRY_CA")
+            && !ca_path.is_empty()
+        {
+            let ca_file = std::fs::File::open(&ca_path)
+                .map_err(|e| format!("cannot read ZYL_REGISTRY_CA `{ca_path}`: {e}"))?;
+            let mut ca_reader = std::io::BufReader::new(ca_file);
+            let certs: Vec<_> = rustls_pemfile::certs(&mut ca_reader)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("bad CA certificate `{ca_path}`: {e}"))?;
+            for cert in certs {
+                roots
+                    .add(cert)
+                    .map_err(|e| format!("bad CA certificate `{ca_path}`: {e}"))?;
+            }
+        }
+        let config = rustls::ClientConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("invalid TLS protocol versions: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let host = match authority.strip_prefix('[').and_then(|rest| rest.find(']')) {
+            Some(end) => &authority[1..1 + end],
+            None => authority.split(':').next().unwrap_or(authority),
+        };
+        let server_name: rustls::pki_types::ServerName<'_> = match host.parse::<std::net::IpAddr>()
+        {
+            Ok(ip) => rustls::pki_types::ServerName::IpAddress(ip.into()),
+            Err(_) => rustls::pki_types::ServerName::DnsName(
+                rustls::pki_types::DnsName::try_from(host.to_string())
+                    .map_err(|_| format!("invalid registry host `{authority}`"))?,
+            ),
+        };
+        let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
+            .map_err(|e| format!("cannot start TLS to `{authority}`: {e}"))?;
+        ConnStream::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
+    } else {
+        ConnStream::Plain(tcp)
+    };
     let auth = match std::env::var("ZYL_REGISTRY_TOKEN") {
         Ok(token) if !token.is_empty() => format!("Authorization: Bearer {token}\r\n"),
         _ => String::new(),
@@ -1003,6 +1180,93 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
     }
 
+    // Throwaway self-signed cert/key for 127.0.0.1 (regenerate with
+    // `openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=127.0.0.1
+    // -addext subjectAltName=IP:127.0.0.1`). Test fixtures only.
+    const TEST_TLS_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIDGzCCAgOgAwIBAgIUXlSaTj9qKqbN2UvUPBzfYNK+AawwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJMTI3LjAuMC4xMB4XDTI2MTIxMjA3NDUyNloXDTM2MTIw
+OTA3NDUyNlowFDESMBAGA1UEAwwJMTI3LjAuMC4xMIIBIjANBgkqhkiG9w0BAQEF
+AAOCAQ8AMIIBCgKCAQEAsbv3udsEtyofWsxUOClt2SP9J4uIAOHAo/Wm/h8EV2+4
+k+L6PkfPWKGcY62muo5F4aBeSjMUGgTQliTGeT5/aqA1Z5vi+p/eHqS94cy9IOCz
+9NyG45Fcjrqkntrt/M7Ca/KqJ0ltCq0/2pcoeaAtgtYHn41HzdD2WpFMajEdpIw7
+J5j9VGichaA91muvkf0d/YYQxwmkfN5pV/6DICZa+XY7j+R8fnN788uRprOUEtSv
+FT7jvyEfPbDDWIjRbUicpGGj8PJqcvQ7ThzkcVhfhAwhzW7h5p8j/377kWZOAqu/
+gnEgPtRlxa4ZR8XG7kbG40yYl2lmrWsmyCp653iGFwIDAQABo2UwYzAdBgNVHQ4E
+FgQUVeDISXjwMvv2U92YjMRfr9eju4IwDwYDVR0RBAgwBocEfwAAATAMBgNVHRMB
+Af8EAjAAMA4GA1UdDwEB/wQEAwIFoDATBgNVHSUEDDAKBggrBgEFBQcDATANBgkq
+hkiG9w0BAQsFAAOCAQEApnV+CUxcL/YXFXAHVlW/2dD3tXBk4XE9eSKr0uqeFVX5
+tRN1MDiyd7zAVRiUyLKz4AH1Qt+xFpm8d5Uswm+G7LldKxb9gxLmcQvenxQcGWxM
+arG6HDSqs78qf8OVzPLWopFNkfDPHnF5L3deAu7eWZ9AGXwdJkDt3QoIvgYJL41L
+L1pTC8QdNtS7sYn1mTvVuxa1hAcnX53wRp6PZ0Zil7f5sqD2/hOzw5kg5au/t8nD
+N0SoBVa9VBp5OF/ddymHY85+f7ZZ8xNJPJZTax+mC/AdXHeFBwHMpa7WICrj+Jk8
+UUyVVJaw0meqxidtx8mv1d2sn0iRG/P3GTvKvVQ8CQ==
+-----END CERTIFICATE-----
+";
+    const TEST_TLS_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCxu/e52wS3Kh9a
+zFQ4KW3ZI/0ni4gA4cCj9ab+HwRXb7iT4vo+R89YoZxjraa6jkXhoF5KMxQaBNCW
+JMZ5Pn9qoDVnm+L6n94epL3hzL0g4LP03IbjkVyOuqSe2u38zsJr8qonSW0KrT/a
+lyh5oC2C1gefjUfN0PZakUxqMR2kjDsnmP1UaJyFoD3Wa6+R/R39hhDHCaR83mlX
+/oMgJlr5djuP5Hx+c3vzy5Gms5QS1K8VPuO/IR89sMNYiNFtSJykYaPw8mpy9DtO
+HORxWF+EDCHNbuHmnyP/fvuRZk4Cq7+CcSA+1GXFrhlHxcbuRsbjTJiXaWataybI
+KnrneIYXAgMBAAECggEABygphotiOjnw/0gBEC3i5X6EgCYnONneVvvaWJtJIng2
+N4ZJS16647fGQ2FHuHVoLPi3M0exRIbzG0ip0VIJ8XI4FE77qdnsKNG7b6894mgJ
+9w82Q02kK38qh9cLBEYTICOqZGCZineFfbjegV9I1d7mea9Ht+r1MJpvOEt4BRsr
+FnK5o47RCX9duLx+psd8gFEBWk3m64HChbivVeWJ3hs8XBbXFO3s7OpXw6EreDl3
+NpPtAFqxMNxnMcjyJRGHqznFxlbMMG50OQjm1Ua5UXrZUUWlPQnFIfsmK0ytKF57
+uUvW5bUWxvw1ktt5DxZOqZHKoHbzrMTep4fZGJKmcQKBgQD5mL4S1yFxeI8Y7IS9
+v0F2Fh70/vF5hmTeDjA7kG3yvNaZMvNA/3jGH2GT6psWQqnqC+QMlhwfYgZtk/EB
+USnP8oLaCV1/xac6dveVl5yqCxiTXBvQsCOuHX9PI9AtSDwAUCmOBKPHDV7SvyYK
+/qCmsCbCAFY4nxcRZunqyQ00eQKBgQC2S0KCqj6rv4ULrpw2SHxIkNLqLmlXKHbT
+OGvo06MWsFecOFn7l1PGuWuTB8Rgk3KDEWSU+YQfPAg7XSuoVfe7QeHLvKY6yDTJ
+A6jcj0Z3qNs6OraksXxRJDoOjhk8d7scoo7y/JeYBPIxL5FJzV7A2rscs3ERkCrQ
+kEBnuStLDwKBgQDrsR6br+Z2vj9ya7YVb8si9VSaSTxBY3VQctl9Ba+tbkC/PeuS
+zyt++xcrlHiKlrzYtA3PDNjVkb08MF1+vuPa58hEmF9gTobRoJG/AwH/WKcGUA48
+DHhE7LnRQ6JLgFCYgxoab6swRiHqpHIKI9QUU3bl72d75E7mMeZlvSDpEQKBgDgf
+iZWS9oKID10eYAeyX1k0BUuGCHaGBbdX6pke91oX5pE5JDL6TxeipIT64jHdk2bY
+5v+aplu7bslgEP3docysJulD5mW4l8+/abCmB8r1WLFfvDWOUzjkD1/Fze0464mQ
+XrReoglylGIiQ/fV27NCZFMcx9Xhbd0SXFHSx4pvAoGBAKtfHpuC1PI2ToDC86Zt
++kP36ccKOT1Xf6a22esnDqD17QxIDcrstudJxfzKkXChKI1ywQWxg97NQwTkWIJ2
+ruvywps0EMIxEOaJ7DdNKacO9qBJwJ/ZdTTOJCaFb1MHwN9CJsARN0xaKPAEwrD9
+tMgkev/jMNPvWq0owdwvWSHc
+-----END PRIVATE KEY-----
+";
+
+    #[test]
+    fn publish_and_install_over_https() {
+        let dir = scratch("https");
+        let project = project(&dir, "demo", "1.0.0");
+        let registry = dir.join("registry");
+        let index = publish(&project, &registry, SEED).expect("publish");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, TEST_TLS_CERT).expect("cert");
+        std::fs::write(&key_path, TEST_TLS_KEY).expect("key");
+        let config = tls_server_config_from(&cert_path, &key_path).expect("tls config");
+        let (addr, stop) = start_with_tls(&registry, "127.0.0.1:0", Some(config)).expect("start");
+        // SAFETY: the custom CA is read only on the https fetch path;
+        // restored immediately after the install below.
+        unsafe { std::env::set_var("ZYL_REGISTRY_CA", &cert_path) };
+        let client = dir.join("client");
+        std::fs::create_dir_all(client.join(".zyl")).expect("client .zyl");
+        std::fs::write(
+            client.join(".zyl/trusted_keys"),
+            hex(&zyl_crypto::public_key(&parse_seed(SEED).unwrap())),
+        )
+        .expect("trusted keys");
+        let installed = install(&client, "demo", "1.0.0", &format!("https://{addr}"));
+        // SAFETY: see above.
+        unsafe { std::env::remove_var("ZYL_REGISTRY_CA") };
+        stop.store(true, Ordering::Relaxed);
+        let installed = installed.expect("install over https");
+        assert_eq!(installed, index);
+        assert!(
+            client
+                .join(".zyl/registry/demo/1.0.0/src/lib.zyl")
+                .is_file()
+        );
+    }
     #[test]
     fn tampered_package_bytes_are_rejected() {
         let dir = scratch("tamper");

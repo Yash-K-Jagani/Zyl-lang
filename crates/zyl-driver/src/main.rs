@@ -1551,6 +1551,8 @@ fn cmd_registry(args: &[String]) -> i32 {
         "serve" => {
             let mut dir: Option<&str> = None;
             let mut addr = "127.0.0.1:7878".to_string();
+            let mut tls_cert: Option<String> = None;
+            let mut tls_key: Option<String> = None;
             let mut index = 1;
             while index < args.len() {
                 match args[index].as_str() {
@@ -1560,6 +1562,28 @@ fn cmd_registry(args: &[String]) -> i32 {
                         };
                         addr = value.clone();
                         index += 2;
+                    }
+                    "--tls-cert" => {
+                        let Some(value) = args.get(index + 1) else {
+                            return usage_error("`--tls-cert` needs a path");
+                        };
+                        tls_cert = Some(value.clone());
+                        index += 2;
+                    }
+                    "--tls-key" => {
+                        let Some(value) = args.get(index + 1) else {
+                            return usage_error("`--tls-key` needs a path");
+                        };
+                        tls_key = Some(value.clone());
+                        index += 2;
+                    }
+                    other if other.starts_with("--tls-cert=") => {
+                        tls_cert = Some(other["--tls-cert=".len()..].to_string());
+                        index += 1;
+                    }
+                    other if other.starts_with("--tls-key=") => {
+                        tls_key = Some(other["--tls-key=".len()..].to_string());
+                        index += 1;
                     }
                     other if other.starts_with("--") => {
                         return usage_error(&format!("unknown serve flag `{other}`"));
@@ -1574,11 +1598,28 @@ fn cmd_registry(args: &[String]) -> i32 {
                 }
             }
             let Some(dir) = dir else {
-                return usage_error("usage: zyl registry serve <dir> [--addr <host:port>]");
+                return usage_error(
+                    "usage: zyl registry serve <dir> [--addr <host:port>] [--tls-cert <pem>] [--tls-key <pem>]",
+                );
             };
+            if (tls_cert.is_some() || tls_key.is_some())
+                && let (Some(cert), Some(key)) = (&tls_cert, &tls_key)
+            {
+                // SAFETY: CLI startup before serving; tests set these
+                // around `start` the same way.
+                unsafe {
+                    std::env::set_var("ZYL_REGISTRY_TLS_CERT", cert);
+                    std::env::set_var("ZYL_REGISTRY_TLS_KEY", key);
+                }
+            } else if tls_cert.is_some() || tls_key.is_some() {
+                return usage_error("`registry serve` needs both --tls-cert and --tls-key");
+            }
             match zyl_driver::registry::start(Path::new(dir), &addr) {
                 Ok((bound, _stop)) => {
-                    println!("serving {dir} on http://{bound} (Ctrl+C to stop)");
+                    let tls_on = tls_cert.is_some()
+                        || std::env::var_os("ZYL_REGISTRY_TLS_CERT").is_some_and(|v| !v.is_empty());
+                    let scheme = if tls_on { "https" } else { "http" };
+                    println!("serving {dir} on {scheme}://{bound} (Ctrl+C to stop)");
                     loop {
                         std::thread::park();
                     }
@@ -2022,7 +2063,7 @@ usage:
   zyl release keygen
   zyl release sign <archive> --key <seed-hex> [--out <sig>]
   zyl release verify <archive> [--sig <sig>] [--public-key <hex>]
-  zyl registry serve <dir> [--addr <host:port>]
+  zyl registry serve <dir> [--addr <host:port>] [--tls-cert <pem>] [--tls-key <pem>]
   zyl registry publish <dir> --key <seed-hex> [--registry <dir>]
   zyl registry yank <name@version> [--registry <dir>]
   zyl registry rotate <name> --key <new-seed-hex> [--registry <dir>]

@@ -25,4 +25,7 @@ zyl-manifest.workspace = true
 zyl-cache.workspace = true
 zyl-crypto.workspace = true
 zyl-runtime = { workspace = true, default-features = false }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2.0"
+webpki-roots = "1.0.12"
 
