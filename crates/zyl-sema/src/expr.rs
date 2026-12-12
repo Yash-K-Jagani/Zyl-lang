@@ -318,8 +318,99 @@ impl<'g> Checker<'g> {
                     None => self.ensures_variants_plain(module, expr, hyps),
                 }
             }
+            NodeKind::Match => match self.match_ensures_variants(module, expr, hyps) {
+                Some(variants) => variants,
+                None => self.ensures_variants_plain(module, expr, hyps),
+            },
             _ => self.ensures_variants_plain(module, expr, hyps),
         }
+    }
+
+    /// Branch-sensitive variants for a `match` tail over integer
+    /// literal patterns (plus a catch-all): each arm is proved under
+    /// `scrutinee == pattern` (and its guard), later arms additionally
+    /// under the negation of every earlier arm's condition. Patterns
+    /// outside that subset (ranges, variants, struct destructure)
+    /// return `None` and the whole match stays a plain atom.
+    fn match_ensures_variants(
+        &self,
+        module: ModuleId,
+        expr: NodeId,
+        hyps: &[zyl_verify::Prop],
+    ) -> Option<Vec<(Vec<zyl_verify::Prop>, crate::prove::Subst)>> {
+        let tree = self.tree_of(module);
+        let children = syntax::child_nodes(tree, expr);
+        let scrutinee = *children.first()?;
+        let scrut = crate::prove::translate_lin(self, module, scrutinee, &Default::default())?;
+        let mut excluded: Vec<zyl_verify::Prop> = Vec::new();
+        let mut out = Vec::new();
+        for arm in children.iter().skip(1) {
+            let parts = syntax::child_nodes(tree, *arm);
+            let pattern = *parts.first()?;
+            let (guard, body) = match parts.len() {
+                2 => (None, parts[1]),
+                3 => (Some(parts[1]), parts[2]),
+                _ => return None,
+            };
+            let pattern_eq = self.pattern_equality(module, pattern, &scrut);
+            let mut arm_hyps = hyps.to_vec();
+            match &pattern_eq {
+                Some(eq) => arm_hyps.push(eq.clone()),
+                None => {
+                    if !excluded.is_empty() {
+                        let mut negated = excluded[0].clone();
+                        for earlier in &excluded[1..] {
+                            negated =
+                                zyl_verify::Prop::Or(Box::new(negated), Box::new(earlier.clone()));
+                        }
+                        arm_hyps.push(zyl_verify::Prop::Not(Box::new(negated)));
+                    }
+                }
+            }
+            if let Some(guard_node) = guard {
+                let guard_prop =
+                    crate::prove::translate_bool(self, module, guard_node, &Default::default())?;
+                arm_hyps.push(guard_prop.clone());
+                if let Some(eq) = &pattern_eq {
+                    excluded.push(zyl_verify::Prop::And(
+                        Box::new(eq.clone()),
+                        Box::new(guard_prop),
+                    ));
+                }
+            } else if let Some(eq) = &pattern_eq {
+                excluded.push(eq.clone());
+            }
+            out.extend(self.ensures_variants(module, body, &arm_hyps));
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    /// `scrutinee == pattern` for literal integer patterns (including
+    /// negative literals). `None` for every other pattern shape
+    /// (catch-all, binding, variant, range, …): those arms get no
+    /// equality hypothesis and do not exclude later arms, which only
+    /// weakens later hypotheses — conservative, never unsound.
+    fn pattern_equality(
+        &self,
+        module: ModuleId,
+        pattern: NodeId,
+        scrut: &zyl_verify::Lin,
+    ) -> Option<zyl_verify::Prop> {
+        let tree = self.tree_of(module);
+        let lin = match tree.kind(pattern) {
+            NodeKind::Literal => {
+                crate::prove::translate_lin(self, module, pattern, &Default::default())?
+            }
+            NodeKind::Unary => {
+                crate::prove::translate_lin(self, module, pattern, &Default::default())?
+            }
+            _ => return None,
+        };
+        Some(zyl_verify::Prop::Cmp(
+            scrut.clone(),
+            zyl_verify::CmpOp::Eq,
+            lin,
+        ))
     }
 
     fn ensures_variants_plain(

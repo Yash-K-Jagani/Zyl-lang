@@ -689,6 +689,29 @@ fn prove_discharge() {
         "{:?}",
         diagnostics("fn pick<T>(x: int, _t: T) -> int requires x >= 0 { x }\n@level(prove)\nfn g(y: int) -> int requires y >= 0 { pick(y, 0) }")
     );
+    // Match tails discharge per arm: the equality (or its negation for
+    // the catch-all) is added to the hypotheses.
+    assert!(
+        error_codes(
+            "@level(prove)\nfn f(x: int) -> int requires x >= 0 ensures result >= 0 { match x { 0 => 0, _ => x } }"
+        )
+        .is_empty(),
+        "{:?}",
+        diagnostics("@level(prove)\nfn f(x: int) -> int requires x >= 0 ensures result >= 0 { match x { 0 => 0, _ => x } }")
+    );
+    assert_codes(
+        "@level(prove)\nfn f(x: int) -> int requires x >= 0 ensures result >= 0 { match x { 0 => 0 - 1, _ => x } }",
+        &["E6004"],
+    );
+    // Guards contribute hypotheses to their arm.
+    assert!(
+        error_codes(
+            "@level(prove)\nfn f(x: int) -> int ensures result >= 0 { match x { n if n > 0 => n, _ => 0 } }"
+        )
+        .is_empty(),
+        "{:?}",
+        diagnostics("@level(prove)\nfn f(x: int) -> int ensures result >= 0 { match x { n if n > 0 => n, _ => 0 } }")
+    );
 }
 
 #[test]
