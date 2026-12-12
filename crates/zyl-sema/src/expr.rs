@@ -3096,6 +3096,20 @@ impl<'g> Checker<'g> {
             Ty::Adt(id, args) if Some(id) == self.prelude.get("Vec").copied() => {
                 args.first().copied().unwrap_or_else(|| self.error_ty())
             }
+            Ty::RawPtr { inner, .. } => {
+                if env.unsafe_depth == 0 {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E5001",
+                            "raw pointer indexing is only allowed in `unsafe`".to_string(),
+                            tree.span(*base),
+                        )
+                        .with_primary_label("indexing outside `unsafe`")
+                        .with_help("wrap this expression in `unsafe { ... }`"),
+                    );
+                }
+                inner
+            }
             Ty::Error => self.error_ty(),
             Ty::Adt(..) => {
                 // Trait indexing: `Index` for reads, `IndexMut` for writes.
@@ -3610,11 +3624,14 @@ impl<'g> Checker<'g> {
             (lhs_ty, rhs_ty)
         } else {
             let lhs_ty = self.infer_expr(module, lhs, env, expected);
-            let rhs_ty = if matches!(op_kind, TokenKind::EqEq | TokenKind::BangEq)
-                && matches!(self.interner.get(lhs_ty), Ty::RawPtr { .. })
+            let rhs_ty = if matches!(
+                op_kind,
+                TokenKind::EqEq | TokenKind::BangEq | TokenKind::Plus | TokenKind::Minus
+            ) && matches!(self.interner.get(lhs_ty), Ty::RawPtr { .. })
                 && self.tree_of(module).kind(rhs) == NodeKind::Literal
             {
-                // `p != 0`: the zero literal compares against the pointer.
+                // `p != 0` / `p + 1`: the literal stays an integer here;
+                // pointer arithmetic/addition is handled below.
                 self.infer_expr(module, rhs, env, None)
             } else {
                 self.infer_expr(module, rhs, env, Some(lhs_ty))
@@ -3711,6 +3728,52 @@ impl<'g> Checker<'g> {
             | TokenKind::Slash
             | TokenKind::Percent => {
                 let _ = expected;
+                // Raw-pointer arithmetic (unsafe only): `p + i`,
+                // `p - i`, and `p - q` element distance.
+                if matches!(op_kind, TokenKind::Plus | TokenKind::Minus)
+                    && matches!(self.interner.get(lhs_ty), Ty::RawPtr { .. })
+                {
+                    if env.unsafe_depth == 0 {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E5001",
+                                "raw pointer arithmetic is only allowed in `unsafe`".to_string(),
+                                op_span,
+                            )
+                            .with_primary_label("pointer arithmetic outside `unsafe`")
+                            .with_help("wrap this expression in `unsafe { ... }`"),
+                        );
+                    }
+                    let rhs_kind = self.interner.get(rhs_ty).clone();
+                    if matches!(rhs_kind, Ty::RawPtr { .. }) {
+                        if op_kind == TokenKind::Minus && rhs_ty == lhs_ty {
+                            return self.interner.int_ty();
+                        }
+                        self.diag(
+                            "E2009",
+                            format!(
+                                "cannot apply `{}` to a raw pointer and `{}`",
+                                op_text,
+                                self.ty_name(rhs_ty)
+                            ),
+                            op_span,
+                        );
+                        return self.error_ty();
+                    }
+                    if rhs_kind.is_integral_no_char() {
+                        return lhs_ty;
+                    }
+                    self.diag(
+                        "E2009",
+                        format!(
+                            "cannot apply `{}` to a raw pointer and `{}`",
+                            op_text,
+                            self.ty_name(rhs_ty)
+                        ),
+                        op_span,
+                    );
+                    return self.error_ty();
+                }
                 if self.check_binary_operands(
                     module,
                     node,

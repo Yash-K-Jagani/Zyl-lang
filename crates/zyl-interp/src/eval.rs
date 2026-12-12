@@ -2240,6 +2240,76 @@ impl<'p> Interpreter<'p> {
                 !equal
             }));
         }
+        // Raw-pointer arithmetic over container slots: `p ± i`
+        // shifts the registered slot, `p - q` is the slot distance
+        // within one container. Pointers without a slot (standalone
+        // locals, forged integers) refuse, like ptr→int casts.
+        let slot_of = |v: &Value| -> Option<(SlotContainer, i128)> {
+            if let Value::Ref(cell) = v {
+                self.slot_writebacks
+                    .borrow()
+                    .get(&(Rc::as_ptr(cell) as usize))
+                    .map(|(c, s)| (c.clone(), *s as i128))
+            } else {
+                None
+            }
+        };
+        // `p - q` types as `int` in MIR, so slot-carrying operands
+        // trigger the path even when `ty` is not a pointer type.
+        let both_slots = slot_of(lhs).is_some() && slot_of(rhs).is_some();
+        if (matches!(ty, MirTy::RawPtr { .. })
+            || matches!(ty.deref_ref(), MirTy::RawPtr { .. })
+            || both_slots)
+            && matches!(op, BinOp::Add | BinOp::Sub)
+        {
+            let refuse = |span: Span| Panic {
+                message: "raw pointer arithmetic is not available in the interpreter".to_string(),
+                span,
+            };
+            match slot_of(lhs) {
+                Some((container, base_slot)) => {
+                    if let Some((other, other_slot)) = slot_of(rhs) {
+                        if !Rc::ptr_eq(&container, &other) {
+                            return Err(Panic {
+                                message: "raw pointer difference across containers".to_string(),
+                                span,
+                            });
+                        }
+                        if matches!(op, BinOp::Sub) {
+                            return Ok(Value::Int((base_slot - other_slot) as u128));
+                        }
+                        return Err(refuse(span));
+                    }
+                    if matches!(rhs, Value::Ref(_)) {
+                        return Err(refuse(span));
+                    }
+                    let offset = int_bits(rhs) as i64 as i128;
+                    let target = if matches!(op, BinOp::Add) {
+                        base_slot + offset
+                    } else {
+                        base_slot - offset
+                    };
+                    let len = container.borrow().len() as i128;
+                    if target < 0 || target >= len {
+                        return Err(Panic {
+                            message: format!(
+                                "raw pointer arithmetic out of bounds: index {target}, length {len}"
+                            ),
+                            span,
+                        });
+                    }
+                    let cell = Rc::new(RefCell::new(
+                        container.borrow()[target as usize].clone(),
+                    ));
+                    self.slot_writebacks.borrow_mut().insert(
+                        Rc::as_ptr(&cell) as usize,
+                        (container, target as usize),
+                    );
+                    return Ok(Value::Ref(cell));
+                }
+                None => return Err(refuse(span)),
+            }
+        }
         // Floats first.
         if let (Value::Float(a), Value::Float(b)) = (lhs, rhs) {
             return Ok(match op {
@@ -2470,6 +2540,30 @@ impl<'p> Interpreter<'p> {
             Place::Index(base, index) => {
                 let value = self.get_place(_func, locals, base, span)?;
                 let at = locals[index.0 as usize].clone();
+                // Raw-pointer base with a registered container slot:
+                // index relative to the slot (see `slot_writebacks`).
+                if let Value::Ref(cell) = &value
+                    && let Some((container, slot)) = self
+                        .slot_writebacks
+                        .borrow()
+                        .get(&(Rc::as_ptr(cell) as usize))
+                        .cloned()
+                {
+                    let idx = int_bits(&at) as i64 as i128;
+                    let pos = slot as i128 + idx;
+                    let borrowed = container.borrow();
+                    if pos < 0 || pos >= borrowed.len() as i128 {
+                        return Err(Panic {
+                            message: format!(
+                                "index out of bounds: index {}, length {}",
+                                pos,
+                                borrowed.len()
+                            ),
+                            span,
+                        });
+                    }
+                    return Ok(borrowed[pos as usize].clone());
+                }
                 index_value(&value, &at, span)
             }
             Place::EnumPayload(base, _variant, index) => {
@@ -2534,6 +2628,29 @@ impl<'p> Interpreter<'p> {
             Place::Index(base, index) => {
                 let target = self.get_place(func, locals, base, span)?;
                 let at = locals[index.0 as usize].clone();
+                if let Value::Ref(cell) = &target
+                    && let Some((container, slot)) = self
+                        .slot_writebacks
+                        .borrow()
+                        .get(&(Rc::as_ptr(cell) as usize))
+                        .cloned()
+                {
+                    let idx = int_bits(&at) as i64 as i128;
+                    let pos = slot as i128 + idx;
+                    let mut borrowed = container.borrow_mut();
+                    if pos < 0 || pos >= borrowed.len() as i128 {
+                        return Err(Panic {
+                            message: format!(
+                                "index out of bounds: index {}, length {}",
+                                pos,
+                                borrowed.len()
+                            ),
+                            span,
+                        });
+                    }
+                    borrowed[pos as usize] = value;
+                    return Ok(());
+                }
                 set_index(&target, &at, value, span)
             }
             Place::EnumPayload(base, _variant, index) => {

@@ -4775,6 +4775,16 @@ impl<'p> Codegen<'p> {
         index_local: LocalId,
         span: Span,
     ) -> Result<Value, String> {
+        // Raw-pointer bases index by the pointer value itself;
+        // `aggregate_addr` would dereference it to the pointee.
+        let base_ty0 = self.place_ty_of(state, base);
+        if let MirTy::RawPtr { inner, .. } = base_ty0.clone() {
+            let idx = self.gen_use(state, index_local, span)?;
+            let base_addr = self.gen_place_addr(state, base, span)?;
+            let ptr = self.builder.load(self.ctx.ptr_ty(), base_addr, "rawptr");
+            let elem_llvm_ty = self.ty(&inner);
+            return Ok(self.builder.gep(elem_llvm_ty, ptr, &[idx], "rawindex"));
+        }
         let (addr, base_ty) = self.aggregate_addr(state, base, span)?;
         let idx = self.gen_use(state, index_local, span)?;
         match base_ty.clone() {
@@ -4809,6 +4819,13 @@ impl<'p> Codegen<'p> {
                 let elem_ty = index_elem_ty(&base_ty);
                 let elem_llvm_ty = self.ty(&elem_ty);
                 Ok(self.builder.gep(elem_llvm_ty, ptr, &[idx], "index"))
+            }
+            MirTy::RawPtr { inner, .. } => {
+                // Raw-pointer indexing (unsafe in source): no bounds
+                // check — the caller owns the invariant, like `*p`.
+                let elem_llvm_ty = self.ty(&inner);
+                let ptr = self.builder.load(self.ctx.ptr_ty(), addr, "rawptr");
+                Ok(self.builder.gep(elem_llvm_ty, ptr, &[idx], "rawindex"))
             }
             _ => Err(format!("cannot index type `{base_ty}`")),
         }
@@ -4893,6 +4910,39 @@ impl<'p> Codegen<'p> {
         let lhs = self.gen_use(state, lhs_local, span)?;
         let rhs = self.gen_use(state, rhs_local, span)?;
         let lhs_ty = state.func.local_ty(lhs_local);
+        // Raw-pointer arithmetic (unsafe in source): `p ± i` is a GEP
+        // by element, `p - q` the element distance.
+        let lhs_raw_inner = match lhs_ty.clone() {
+            MirTy::RawPtr { inner, .. } => Some(*inner),
+            _ => match lhs_ty.deref_ref().clone() {
+                MirTy::RawPtr { inner, .. } => Some(*inner),
+                _ => None,
+            },
+        };
+        if let Some(inner) = lhs_raw_inner {
+            let i64t = self.ctx.int64();
+            let elem_llvm = self.ty(&inner);
+            let rhs_ty = state.func.local_ty(rhs_local);
+            if matches!(rhs_ty, MirTy::RawPtr { .. })
+                || matches!(rhs_ty.deref_ref(), MirTy::RawPtr { .. })
+            {
+                let li = self.builder.ptrtoint(lhs, i64t, "ptrdiff.l");
+                let ri = self.builder.ptrtoint(rhs, i64t, "ptrdiff.r");
+                let d = self.builder.sub(li, ri, "ptrdiff");
+                let size = size_of_type(self.tm.data, elem_llvm).max(1);
+                return Ok(self
+                    .builder
+                    .sdiv(d, self.ctx.const_int(i64t, size as u128, false), "ptrdiff.n"));
+            }
+            let idx = self.as_i64(state, rhs, &rhs_ty);
+            let idx = if matches!(op, BinOp::Sub) {
+                self.builder
+                    .sub(self.ctx.const_int(i64t, 0, false), idx, "ptrneg")
+            } else {
+                idx
+            };
+            return Ok(self.builder.gep(elem_llvm, lhs, &[idx], "ptradd"));
+        }
         // String equality: aggregates cannot icmp. Compare lengths,
         // then bytes via the runtime helper (guarded so a shorter
         // operand is never over-read).
@@ -5901,8 +5951,12 @@ impl Also for Value {
 }
 
 fn index_elem_ty(base_ty: &MirTy) -> MirTy {
+    if let MirTy::RawPtr { inner, .. } = base_ty {
+        return (**inner).clone();
+    }
     match base_ty.deref_ref() {
         MirTy::Slice(elem) => (**elem).clone(),
+        MirTy::RawPtr { inner, .. } => (**inner).clone(),
         MirTy::Array(elem, _) => (**elem).clone(),
         MirTy::Str | MirTy::String => MirTy::U8,
         MirTy::Adt { name, args, .. } if name == "Vec" => {

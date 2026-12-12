@@ -941,3 +941,25 @@ fn extern_declarations_and_calls() {
     // Declarations only: an `extern` item cannot carry a Zyl body yet.
     assert_codes("extern \"C\" fn bad() -> () { }", &["E5010"]);
 }
+
+#[test]
+fn raw_pointer_arithmetic_needs_unsafe() {
+    assert_codes("fn f(p: *mut int) -> *mut int { p + 1 }", &["E5001"]);
+    assert_codes("fn f(p: *mut int) -> int { p[0] }", &["E5001"]);
+    assert_codes("fn f(p: *mut int) -> int { p - p }", &["E5001"]);
+    assert!(
+        error_codes("fn f(p: *mut int) -> *mut int { unsafe { p + 1 } }").is_empty(),
+        "{:?}",
+        diagnostics("fn f(p: *mut int) -> *mut int { unsafe { p + 1 } }")
+    );
+    assert!(
+        error_codes("fn f(p: *mut int) -> int { unsafe { p[0] } }").is_empty(),
+        "{:?}",
+        diagnostics("fn f(p: *mut int) -> int { unsafe { p[0] } }")
+    );
+    assert!(
+        error_codes("fn f(p: *mut int, q: *mut int) -> int { unsafe { p - q } }").is_empty(),
+        "{:?}",
+        diagnostics("fn f(p: *mut int, q: *mut int) -> int { unsafe { p - q } }")
+    );
+}

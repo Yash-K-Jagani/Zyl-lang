@@ -1,0 +1,27 @@
+// Raw-pointer arithmetic and indexing (unsafe only; E5001 outside
+// `unsafe`, pinned in zyl-sema tests). Both engines must agree:
+// the interpreter models pointers into Vec buffers via its slot
+// write-back cells.
+fn main() -> () {
+    let mut buf: Vec<int> = Vec::new();
+    buf.push(10);
+    buf.push(20);
+    buf.push(30);
+    buf.push(40);
+    let base = unsafe { &mut buf[0] as *mut int };
+    print(unsafe { *base });
+    print(unsafe { *(base + 2) });
+    print("\n");
+    unsafe {
+        base[1] = 99;
+    }
+    print(buf[1]);
+    print("\n");
+    let p2 = unsafe { base + 3 };
+    print(unsafe { *p2 });
+    print("\n");
+    print(unsafe { p2 - base });
+    print("\n");
+    print(unsafe { *(p2 - 1) });
+    print("\n");
+}

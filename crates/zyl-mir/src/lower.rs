@@ -4533,8 +4533,15 @@ impl<'g> Lowerer<'g> {
             (lhs, rhs, lhs_ty.clone())
         };
         let op = binop_of(op_token.kind).unwrap_or(BinOp::Add);
+        // `p - q` over raw pointers is an `int` element distance,
+        // not a pointer (sema types it so; MIR must agree).
+        let ptr_diff = matches!(op, BinOp::Sub)
+            && matches!(lhs_ty, MirTy::RawPtr { .. })
+            && matches!(builder.local_ty(rhs), MirTy::RawPtr { .. });
         let result_ty = if op.is_comparison() {
             MirTy::Bool
+        } else if ptr_diff {
+            MirTy::Int
         } else {
             lhs_ty.clone()
         };
@@ -4545,7 +4552,7 @@ impl<'g> Lowerer<'g> {
                 lhs,
                 rhs,
                 checked: !builder.unchecked,
-                ty: lhs_ty,
+                ty: if ptr_diff { MirTy::Int } else { lhs_ty },
             },
             span,
         )
