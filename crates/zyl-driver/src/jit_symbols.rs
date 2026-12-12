@@ -4,12 +4,21 @@
 //! the runtime without `crt-main`: the JIT program supplies its own
 //! `zyl_main` entry in its dylib.)
 
-#[cfg(windows)]
+#[cfg(all(windows, target_env = "gnu"))]
 unsafe extern "C" {
     // Provided by libgcc already linked into this binary; JIT'd Windows
     // frames probe their stacks through it. MinGW's libgcc exports the
     // symbol with a leading underscore (`___chkstk_ms`).
     #[link_name = "___chkstk_ms"]
+    fn chkstk_ms();
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
+unsafe extern "C" {
+    // MSVC's CRT provides the same helper as `__chkstk_ms` (also what
+    // compiler-generated stack probes in this binary resolve to); the
+    // GNU triple-underscore spelling does not exist there.
+    #[link_name = "__chkstk_ms"]
     fn chkstk_ms();
 }
 
@@ -290,9 +299,11 @@ pub fn runtime_symbols() -> Vec<(&'static str, usize)> {
             zyl_runtime::zyl_vec_sort_ctx as *const () as usize,
         ),
     ];
-    #[cfg(windows)]
+    #[cfg(all(windows, target_env = "gnu"))]
     symbols.push(("__chkstk_ms", chkstk_ms as *const () as usize));
-    #[cfg(windows)]
+    #[cfg(all(windows, target_env = "gnu"))]
     symbols.push(("___chkstk_ms", chkstk_ms as *const () as usize));
+    #[cfg(all(windows, target_env = "msvc"))]
+    symbols.push(("__chkstk_ms", chkstk_ms as *const () as usize));
     symbols
 }
