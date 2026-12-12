@@ -157,8 +157,8 @@
 ## Known limits
 
 - Interp references are copies: writing through `IndexMut` to a
-  primitive element does not propagate back in the interpreter
-  (native is correct). Differential fixtures avoid that pattern.
+  primitive element — **fixed 2026-12-12** via slot write-back
+  (`tests/generics/indexmut.zyl`, both engines agree).
 - Associated-type projection (`T::Item`): **supported** since the
   2026-12-11 sweep (`associated_type_projections_resolve`).
 
@@ -168,7 +168,8 @@
   native agree byte-for-byte.
 - Sema: orphan `E3001`, separate `ne` `E3004`, no-Deref-autoderef
   `E2019`, Mul/Div/Rem compile.
-- Manual: `IndexMut` write, `&mut dyn` mutation — native correct.
+- Manual: `IndexMut` write, `&mut dyn` mutation — both engines agree
+  since 2026-12-12 (`indexmut.zyl` fixture).
 
 ## Phase gate (2026-12-10)
 
@@ -196,10 +197,9 @@
 3. ~~No method autoderef on `Box<Concrete>`~~ — **closed 2026-12-12**:
    `b.m()`, `b.field` and `*b` all autoderef the pointee (sema peeling +
    MIR `Deref` receiver places), same fixture.
-4. Interp references are copies: a write through `IndexMut` to a
-   primitive element of a by-value receiver does not propagate in the
-   interpreter (native is correct). `&mut` parameters of `Vec`/arrays
-   do propagate. **Accepted limit**, documented in the ledger.
+4. ~~Interp references are copies~~ — **closed 2026-12-12**: writes
+   through `IndexMut` to primitive elements now propagate in the
+   interpreter via slot write-back (`tests/generics/indexmut.zyl`).
 
 ## Next
 

@@ -1,0 +1,22 @@
+struct Pair { a: int, b: int }
+
+impl Index<int> for Pair {
+    fn index(&self, i: int) -> &int {
+        if i == 0 { &self.a } else { &self.b }
+    }
+}
+
+impl IndexMut<int> for Pair {
+    fn index_mut(&mut self, i: int) -> &mut int {
+        if i == 0 { &mut self.a } else { &mut self.b }
+    }
+}
+
+fn main() -> () {
+    let mut p = Pair { a: 1, b: 2 };
+    p[0] = 9;
+    p[1] = 7;
+    print(p[0]);
+    print(p[1]);
+    print("\n");
+}

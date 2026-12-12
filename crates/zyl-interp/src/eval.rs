@@ -32,6 +32,10 @@ enum Flow {
     Continue,
 }
 
+/// Shared element storage of an aggregate value (struct fields, array
+/// elements, …), for slot write-back aliasing.
+type SlotContainer = Rc<RefCell<Vec<Value>>>;
+
 pub struct Interpreter<'p> {
     program: &'p Program,
     input: Vec<u8>,
@@ -59,6 +63,13 @@ pub struct Interpreter<'p> {
     /// what makes `--workers=1` and `--workers=4` produce identical
     /// traces under the interp engine.
     workers: usize,
+    /// Write-back slots for snapshot `&mut` cells taken from a
+    /// field/index place of a shared aggregate (e.g. `&mut self.a`
+    /// inside an `IndexMut` impl): cell address -> (container, slot).
+    /// Writes through the cell mirror into the container, matching
+    /// native aliasing; without this the write lands in a snapshot
+    /// cell nobody reads again.
+    slot_writebacks: RefCell<HashMap<usize, (SlotContainer, usize)>>,
 }
 
 struct TaskState {
@@ -108,6 +119,7 @@ impl<'p> Interpreter<'p> {
             task_depth: 0,
             frame_inits: Vec::new(),
             workers: 1,
+            slot_writebacks: RefCell::new(HashMap::new()),
         }
     }
 
@@ -333,6 +345,13 @@ impl<'p> Interpreter<'p> {
             }
             Stmt::Drop { place, span } => {
                 let value = self.get_place(func, locals, place, *span)?;
+                // Bound the slot write-back registry by live borrows:
+                // dropping a snapshot cell unregisters it.
+                if let Value::Ref(cell) = &value {
+                    self.slot_writebacks
+                        .borrow_mut()
+                        .remove(&(Rc::as_ptr(cell) as usize));
+                }
                 // Trait objects drop through the vtable header's drop
                 // slot (the concrete `Drop` instance), mirroring native.
                 let dyn_drop = match &value {
@@ -556,6 +575,36 @@ impl<'p> Interpreter<'p> {
                 // (wrapped by an earlier `&mut`) aliases that cell.
                 if let Value::Ref(cell) = &value {
                     return Ok(Value::Ref(cell.clone()));
+                }
+                // Borrows of a field/index place of a shared aggregate
+                // alias the slot: snapshot the element into a cell and
+                // mirror writes back into the container (`&mut self.a`
+                // inside `index_mut`, and assignment through an
+                // `Index`-returned `&int`, must reach the caller's
+                // struct like native). Mutability is not gated on:
+                // the assignment path writes through whatever reference
+                // `index` returned, exactly as native writes through
+                // the returned address.
+                if let Some((container, slot)) = self.ref_slot_target(func, locals, place, span)? {
+                    let current = container.borrow().get(slot).cloned();
+                    match current {
+                        Some(current) => {
+                            let cell = Rc::new(RefCell::new(current));
+                            self.slot_writebacks
+                                .borrow_mut()
+                                .insert(Rc::as_ptr(&cell) as usize, (container, slot));
+                            return Ok(Value::Ref(cell));
+                        }
+                        None => {
+                            return Err(Panic {
+                                message: format!(
+                                    "index out of bounds: index {slot}, length {}",
+                                    container.borrow().len()
+                                ),
+                                span,
+                            });
+                        }
+                    }
                 }
                 Value::Ref(Rc::new(RefCell::new(value)))
             }
@@ -2127,6 +2176,32 @@ impl<'p> Interpreter<'p> {
         }
     }
 
+    /// The (container, slot) a mutable borrow of `place` aliases, when
+    /// the place is a field/index of a shared aggregate.
+    fn ref_slot_target(
+        &self,
+        func: &zyl_mir::Function,
+        locals: &[Value],
+        place: &Place,
+        span: Span,
+    ) -> Result<Option<(SlotContainer, usize)>, Panic> {
+        match place {
+            Place::Field(base, index) => {
+                let value = self.get_place(func, locals, base, span)?;
+                Ok(aggregate_container(&value)
+                    .map(|(container, offset)| (container, offset + *index)))
+            }
+            Place::Index(base, index) => {
+                let value = self.get_place(func, locals, base, span)?;
+                let at = locals[index.0 as usize].clone();
+                let index = int_bits(&at) as usize;
+                Ok(aggregate_container(&value)
+                    .map(|(container, offset)| (container, offset + index)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn get_place(
         &self,
         _func: &zyl_mir::Function,
@@ -2179,7 +2254,20 @@ impl<'p> Interpreter<'p> {
                 let target = self.get_place(func, locals, base, span)?;
                 match target {
                     Value::Ref(cell) => {
-                        *cell.borrow_mut() = value;
+                        *cell.borrow_mut() = value.clone();
+                        // Mirror into the aliased aggregate slot, if this
+                        // snapshot cell was taken from one.
+                        if let Some((container, slot)) = self
+                            .slot_writebacks
+                            .borrow()
+                            .get(&(Rc::as_ptr(&cell) as usize))
+                            .cloned()
+                        {
+                            let mut container = container.borrow_mut();
+                            if slot < container.len() {
+                                container[slot] = value;
+                            }
+                        }
                         Ok(())
                     }
                     Value::Dyn { data, .. } => {
@@ -2400,6 +2488,24 @@ fn set_field(target: &Value, index: usize, value: Value, span: Span) -> Result<(
             message: format!("value of kind `{}` has no fields", target.kind_name()),
             span,
         }),
+    }
+}
+
+/// The shared element storage and base offset of an aggregate value
+/// (through any `Ref`/`Dyn` wrappers), for slot write-back aliasing.
+fn aggregate_container(value: &Value) -> Option<(SlotContainer, usize)> {
+    let mut current = value.clone();
+    loop {
+        match current {
+            Value::Ref(cell) => current = cell.borrow().clone(),
+            Value::Dyn { data, .. } => current = data.borrow().clone(),
+            Value::Struct { fields, .. } | Value::Tuple(fields) | Value::Enum { fields, .. } => {
+                return Some((fields, 0));
+            }
+            Value::Array(data) => return Some((data, 0)),
+            Value::Slice { data, start, .. } => return Some((data, start)),
+            _ => return None,
+        }
     }
 }
 
