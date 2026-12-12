@@ -82,7 +82,14 @@ pub fn translate_bool(
                     let (l, r) = if contains_float_literal(checker, module, lhs)
                         || contains_float_literal(checker, module, rhs)
                     {
-                        translate_float_cmp(checker, module, lhs, rhs, subst)?
+                        translate_float_cmp(
+                            checker,
+                            module,
+                            lhs,
+                            rhs,
+                            subst,
+                            matches!(op, TokenKind::LtEq | TokenKind::GtEq),
+                        )?
                     } else {
                         (
                             translate_lin(checker, module, lhs, subst)?,
@@ -229,34 +236,43 @@ fn contains_float_literal(checker: &Checker, module: ModuleId, node: NodeId) -> 
 }
 
 /// Float comparison operands, scaled to integers by the common
-/// denominator. Sound subset only: operands are variables, opaque
-/// atoms (calls/fields as whole operands), unary minus, parentheses,
-/// and literals that are *exactly* representable as `f64` dyadic
-/// rationals (`exact_dyadic`). No float arithmetic is modelled, so
-/// rounding can never manufacture a proof: `f64` values embed in the
-/// rationals and the comparison consequences proved here hold of the
-/// embedded values, hence of the floats.
+/// denominator. Sound subset only: operands are affine forms over
+/// variables/atoms with `+`, `-`, unary `-`, multiplication or
+/// division by constants, and literals that are *exactly*
+/// representable as `f64` dyadic rationals (`exact_dyadic`).
+/// Arithmetic is modelled over the rationals; because rounding is
+/// monotone, a proved *non-strict* comparison (`>=`/`<=`) of such
+/// affine forms cannot be inverted by rounding, while strict and
+/// equality goals over arithmetic stay outside the fragment
+/// (`allow_arith` is false for them). Overflow to infinity and
+/// subnormals are not modelled.
 fn translate_float_cmp(
     checker: &Checker,
     module: ModuleId,
     lhs: NodeId,
     rhs: NodeId,
     subst: &Subst,
+    allow_arith: bool,
 ) -> Option<(Lin, Lin)> {
-    let (l, l_den) = translate_float_lin(checker, module, lhs, subst)?;
-    let (r, r_den) = translate_float_lin(checker, module, rhs, subst)?;
+    let (l, l_den, l_arith) = translate_float_lin(checker, module, lhs, subst)?;
+    let (r, r_den, r_arith) = translate_float_lin(checker, module, rhs, subst)?;
+    if (l_arith || r_arith) && !allow_arith {
+        return None;
+    }
     let common = lcm(l_den, r_den)?;
     let l = l.scale(common.checked_div(l_den)?)?;
     let r = r.scale(common.checked_div(r_den)?)?;
     Some((l, r))
 }
 
+/// A float operand as `(linear form, denominator, used_arithmetic)`:
+/// the exact rational value is `form / denominator`.
 fn translate_float_lin(
     checker: &Checker,
     module: ModuleId,
     node: NodeId,
     subst: &Subst,
-) -> Option<(Lin, i128)> {
+) -> Option<(Lin, i128, bool)> {
     let tree = checker.tree_of(module);
     let source = checker.source_of(module);
     match tree.kind(node) {
@@ -267,11 +283,11 @@ fn translate_float_lin(
                     match token.kind {
                         TokenKind::Float => {
                             let (num, den) = exact_dyadic(token.text(source))?;
-                            return Some((Lin::constant(num), den));
+                            return Some((Lin::constant(num), den, false));
                         }
                         TokenKind::Int => {
                             let value = zyl_lexer::literal::parse_int(token.text(source))?;
-                            return Some((Lin::constant(i128::try_from(value).ok()?), 1));
+                            return Some((Lin::constant(i128::try_from(value).ok()?), 1, false));
                         }
                         _ => {}
                     }
@@ -284,11 +300,11 @@ fn translate_float_lin(
             if segments.len() == 1 {
                 let name = &segments[0].0;
                 if let Some(lin) = subst.get(name) {
-                    return Some((lin.clone(), 1));
+                    return Some((lin.clone(), 1, false));
                 }
-                Some((Lin::var(name.clone()), 1))
+                Some((Lin::var(name.clone()), 1, false))
             } else {
-                Some((atom(checker, module, node), 1))
+                Some((atom(checker, module, node), 1, false))
             }
         }
         NodeKind::Unary => {
@@ -297,19 +313,68 @@ fn translate_float_lin(
                 matches!(element, Element::Token(t) if tree.token(t).kind == TokenKind::Minus)
             });
             if is_neg {
-                let (lin, den) = translate_float_lin(checker, module, inner, subst)?;
-                Some((lin.neg()?, den))
+                let (lin, den, arith) = translate_float_lin(checker, module, inner, subst)?;
+                Some((lin.neg()?, den, arith))
             } else {
-                Some((atom(checker, module, node), 1))
+                Some((atom(checker, module, node), 1, false))
             }
         }
         NodeKind::Paren => {
             let inner = syntax::child_nodes(tree, node).first().copied()?;
             translate_float_lin(checker, module, inner, subst)
         }
-        // Any other whole operand (call, field, arithmetic) is opaque:
-        // identical texts share an atom, different ones are unrelated.
-        _ => Some((atom(checker, module, node), 1)),
+        NodeKind::Binary => {
+            let (op, lhs, rhs) = binary_parts(checker, module, node)?;
+            let normalize = |lin: Lin, den: i128| -> Option<(Lin, i128)> {
+                if den < 0 {
+                    Some((lin.scale(-1)?, den.checked_neg()?))
+                } else {
+                    Some((lin, den))
+                }
+            };
+            match op {
+                TokenKind::Plus | TokenKind::Minus => {
+                    let (l, l_den, _) = translate_float_lin(checker, module, lhs, subst)?;
+                    let (r, r_den, _) = translate_float_lin(checker, module, rhs, subst)?;
+                    let common = lcm(l_den, r_den)?;
+                    let l = l.scale(common.checked_div(l_den)?)?;
+                    let r = r.scale(common.checked_div(r_den)?)?;
+                    let combined = if op == TokenKind::Plus {
+                        l.add(&r)?
+                    } else {
+                        l.sub(&r)?
+                    };
+                    Some((combined, common, true))
+                }
+                TokenKind::Star => {
+                    let (l, l_den, _) = translate_float_lin(checker, module, lhs, subst)?;
+                    let (r, r_den, _) = translate_float_lin(checker, module, rhs, subst)?;
+                    if l.terms.is_empty() {
+                        let (lin, den) = normalize(r.scale(l.konst)?, r_den.checked_mul(l_den)?)?;
+                        Some((lin, den, true))
+                    } else if r.terms.is_empty() {
+                        let (lin, den) = normalize(l.scale(r.konst)?, l_den.checked_mul(r_den)?)?;
+                        Some((lin, den, true))
+                    } else {
+                        None
+                    }
+                }
+                TokenKind::Slash => {
+                    let (l, l_den, _) = translate_float_lin(checker, module, lhs, subst)?;
+                    let (r, r_den, _) = translate_float_lin(checker, module, rhs, subst)?;
+                    if !r.terms.is_empty() || r.konst == 0 {
+                        return None;
+                    }
+                    // l/l_den / (r.konst/r_den) = l*r_den / (l_den*r.konst)
+                    let (lin, den) = normalize(l.scale(r_den)?, l_den.checked_mul(r.konst)?)?;
+                    Some((lin, den, true))
+                }
+                // Any other whole operand (call, field, %, …) is opaque:
+                // identical texts share an atom, different ones unrelated.
+                _ => Some((atom(checker, module, node), 1, false)),
+            }
+        }
+        _ => Some((atom(checker, module, node), 1, false)),
     }
 }
 

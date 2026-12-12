@@ -712,6 +712,35 @@ fn prove_discharge() {
         "{:?}",
         diagnostics("@level(prove)\nfn f(x: int) -> int ensures result >= 0 { match x { n if n > 0 => n, _ => 0 } }")
     );
+    // Float arithmetic over dyadic constants discharges for
+    // non-strict goals (affine forms); strict goals over arithmetic
+    // stay runtime-checked because rounding can flip them.
+    assert!(
+        error_codes(
+            "@level(prove)\nfn f(x: float) -> float requires x >= 0.5 ensures result >= 1.0 { x * 2.0 }"
+        )
+        .is_empty(),
+        "{:?}",
+        diagnostics("@level(prove)\nfn f(x: float) -> float requires x >= 0.5 ensures result >= 1.0 { x * 2.0 }")
+    );
+    assert!(
+        error_codes(
+            "@level(prove)\nfn f(x: float) -> float requires x >= 0.0 ensures result + 0.5 >= 0.5 { x }"
+        )
+        .is_empty(),
+        "{:?}",
+        diagnostics("@level(prove)\nfn f(x: float) -> float requires x >= 0.0 ensures result + 0.5 >= 0.5 { x }")
+    );
+    let strict =
+        "@level(prove)\nfn f(x: float) -> float requires x > 0.5 ensures result > 1.0 { x * 2.0 }";
+    assert!(error_codes(strict).is_empty(), "{:?}", diagnostics(strict));
+    assert!(
+        diagnostics(strict)
+            .iter()
+            .any(|d| d.code.0 == "E6005" && !d.is_error()),
+        "{:?}",
+        diagnostics(strict)
+    );
 }
 
 #[test]

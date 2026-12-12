@@ -459,9 +459,10 @@ The **decidable fragment** the verifier accepts is deliberately small:
   (nonlinear terms, calls and field accesses are opaque atoms:
   identical texts share one, different ones are unrelated)
 - float *comparisons* over variables/atoms and literals that are
-  exactly representable as `f64` (dyadic rationals such as `0.5`);
-  float arithmetic and non-dyadic literals stay outside — rounding
-  can never manufacture a proof
+  exactly representable as `f64` (dyadic rationals such as `0.5`),
+  including affine arithmetic (`+`, `-`, `*`/`/` by constants) for
+  non-strict goals only — strict/equality float goals over arithmetic
+  stay runtime-checked, since rounding can flip them
 - branch-sensitive `ensures`: an `if`/`else` or literal-pattern
   `match` tail is proved per arm under the branch condition (or its
   negation for later arms)
