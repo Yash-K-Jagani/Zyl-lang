@@ -60,6 +60,8 @@ pub fn layout_of(program: &Program, ty: &MirTy) -> (u64, u64) {
                     }
                     AdtKind::Opaque => match name.as_str() {
                         "Vec" | "Map" => (24, 8),
+                        // (arena, buffer, len, cap)
+                        "ArenaVec" => (32, 8),
                         "Box" => match args.first() {
                             Some(MirTy::Dyn { .. }) => (16, 8),
                             _ => (8, 8),

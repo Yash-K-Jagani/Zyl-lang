@@ -575,6 +575,22 @@ fn arena_allocations() {
     );
     // The arena name must be bound by an enclosing `arena` block.
     assert_codes("fn f() -> () { let x = new_in(&nope, 42); }", &["E4010"]);
+    // `ArenaVec::new_in` needs a named enclosing arena too, and its
+    // element type comes from the annotation.
+    assert_codes(
+        "fn f() -> () { let v: ArenaVec<int> = ArenaVec::new_in(&nope); }",
+        &["E4010"],
+    );
+    assert!(
+        error_codes(
+            "fn f() -> () { arena a { let mut v: ArenaVec<int> = ArenaVec::new_in(&a); v.push(1); } }"
+        )
+        .is_empty(),
+        "{:?}",
+        diagnostics(
+            "fn f() -> () { arena a { let mut v: ArenaVec<int> = ArenaVec::new_in(&a); v.push(1); } }"
+        )
+    );
     // Plain data allocates fine, and `to_owned()` copies out.
     assert!(
         error_codes("fn f() -> int { arena a { let x = new_in(&a, 42); x.to_owned() } }")

@@ -331,6 +331,54 @@ pub extern "C" fn zyl_vec_free(ptr: *mut c_void, cap: usize, elem_size: usize, e
     }
 }
 
+/// Grow an arena-owned buffer (the `ArenaVec` push path): allocate the
+/// new capacity from `arena`, copy the live elements, and leak the old
+/// buffer into the arena (freed wholesale with the arena). Mirrors
+/// `zyl_vec_ensure`'s contract (`len` live elements, `out_cap`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)] // ABI: generated code passes all six.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffers come from zyl_arena_alloc.
+pub extern "C" fn zyl_arena_vec_ensure(
+    arena: *mut c_void,
+    ptr: *mut c_void,
+    len: usize,
+    cap: usize,
+    elem_size: usize,
+    elem_align: usize,
+    needed: usize,
+    out_cap: *mut usize,
+) -> *mut c_void {
+    if cap >= needed {
+        // SAFETY: out_cap is a valid out-pointer from generated code.
+        unsafe {
+            out_cap.write(cap);
+        }
+        return ptr;
+    }
+    let size = elem_size.max(1);
+    let align = elem_align.max(1);
+    let new_cap = cap.saturating_mul(2).max(needed).max(4);
+    let Some(bytes) = new_cap.checked_mul(size) else {
+        return std::ptr::null_mut();
+    };
+    let new_ptr = zyl_arena_alloc(arena, bytes, align);
+    if new_ptr.is_null() {
+        return new_ptr;
+    }
+    if !ptr.is_null() && len > 0 {
+        // SAFETY: both buffers hold `len` elements of `size` bytes; the
+        // old buffer stays allocated in the arena until it is freed.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr as *const u8, new_ptr as *mut u8, len * size);
+        }
+    }
+    // SAFETY: out_cap is a valid out-pointer from generated code.
+    unsafe {
+        out_cap.write(new_cap);
+    }
+    new_ptr
+}
+
 /// Byte equality for generated map key comparators.
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: generated code passes valid key slots.
@@ -1679,6 +1727,25 @@ mod tests {
         let ptr = zyl_alloc(32, 8);
         assert!(!ptr.is_null());
         unsafe { zyl_free(ptr, 32, 8) };
+    }
+
+    #[test]
+    fn arena_vec_ensure_grows_in_arena() {
+        let arena = zyl_arena_new();
+        assert!(!arena.is_null());
+        let mut cap = 0usize;
+        let mut ptr = zyl_arena_vec_ensure(arena, std::ptr::null_mut(), 0, 0, 8, 8, 1, &mut cap);
+        assert!(!ptr.is_null() && cap >= 1);
+        unsafe {
+            (ptr as *mut i64).write(41);
+        }
+        let first = ptr;
+        ptr = zyl_arena_vec_ensure(arena, ptr, 1, cap, 8, 8, cap + 8, &mut cap);
+        assert!(!ptr.is_null() && cap >= 9);
+        // Live element was copied to the grown buffer.
+        assert_eq!(unsafe { (first as *const i64).read() }, 41);
+        assert_eq!(unsafe { (ptr as *const i64).read() }, 41);
+        zyl_arena_free(arena);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::ty::{AdtId, Ty};
 /// phase. Not part of the released code space; currently unused.
 pub const E_FEATURE: &str = "E0000";
 
-pub const PRELUDE: [&str; 6] = ["Option", "Result", "Vec", "Map", "Range", "Box"];
+pub const PRELUDE: [&str; 7] = ["Option", "Result", "Vec", "Map", "Range", "Box", "ArenaVec"];
 
 /// Prelude trait names (the closed operator-trait set). Like `PRELUDE`,
 /// these cannot be redefined by user code (`E1004`).
@@ -603,13 +603,14 @@ pub fn check_graph(graph: &ModuleGraph) -> Vec<Diagnostic> {
 
 impl<'g> Checker<'g> {
     pub fn register_prelude(&mut self) {
-        let specs: [(&str, usize); 6] = [
+        let specs: [(&str, usize); 7] = [
             ("Option", 1),
             ("Result", 2),
             ("Vec", 1),
             ("Map", 2),
             ("Range", 1),
             ("Box", 1),
+            ("ArenaVec", 1),
         ];
         for (name, generics) in specs {
             let id = AdtId(self.adts.len() as u32);
@@ -685,6 +686,7 @@ impl<'g> Checker<'g> {
         self.register_prelude_traits();
         self.register_vec_intrinsics();
         self.register_map_intrinsics();
+        self.register_arena_vec_intrinsics();
     }
 
     /// Prelude `Map<K, V>` surface as intrinsic methods (insertion
@@ -803,6 +805,126 @@ impl<'g> Checker<'g> {
             ids.push(id);
         }
         self.inherent_methods.insert(map_id, ids);
+    }
+
+    /// Prelude `ArenaVec<T>` surface as intrinsic methods: the
+    /// arena-owned sibling of `Vec<T>`. Buffers are allocated from the
+    /// arena named at `new_in` (growth leaks the old buffer into the
+    /// arena; dropping the vector frees nothing). `new_in`'s arena
+    /// argument is typed by name in `infer_call`, hence the `Error`
+    /// parameter type here (it matches anything).
+    fn register_arena_vec_intrinsics(&mut self) {
+        let Some(vec_id) = self.prelude.get("ArenaVec").copied() else {
+            return;
+        };
+        let option_id = self.prelude.get("Option").copied();
+        let dummy = Span::empty(FileId(0), 0);
+        let t = self.interner.intern(Ty::Param(0));
+        let vec_t = self.interner.intern(Ty::Adt(vec_id, vec![t]));
+        let ref_vec = self.interner.intern(Ty::Ref {
+            mutable: false,
+            inner: vec_t,
+        });
+        let ref_mut_vec = self.interner.intern(Ty::Ref {
+            mutable: true,
+            inner: vec_t,
+        });
+        let option_t = option_id.map(|id| self.interner.intern(Ty::Adt(id, vec![t])));
+        let option_ref_t = option_id.map(|id| {
+            let ref_t = self.interner.intern(Ty::Ref {
+                mutable: false,
+                inner: t,
+            });
+            self.interner.intern(Ty::Adt(id, vec![ref_t]))
+        });
+        let int_ty = self.interner.intern(Ty::Int);
+        let bool_ty = self.interner.intern(Ty::Bool);
+        let unit = self.unit_ty();
+        let param = |name: &str, ty: TyId, kind: ParamKind| ParamDef {
+            name: name.to_string(),
+            ty,
+            kind,
+            span: dummy,
+            ownership: None,
+        };
+        let specs: Vec<(&str, Vec<ParamDef>, TyId, bool)> = vec![
+            (
+                "new_in",
+                vec![param("arena", self.error_ty(), ParamKind::Normal)],
+                vec_t,
+                false,
+            ),
+            (
+                "push",
+                vec![
+                    param("self", ref_mut_vec, ParamKind::SelfMutRef),
+                    param("value", t, ParamKind::Normal),
+                ],
+                unit,
+                true,
+            ),
+            (
+                "pop",
+                vec![param("self", ref_mut_vec, ParamKind::SelfMutRef)],
+                option_t.unwrap_or(vec_t),
+                true,
+            ),
+            (
+                "len",
+                vec![param("self", ref_vec, ParamKind::SelfRef)],
+                int_ty,
+                true,
+            ),
+            (
+                "is_empty",
+                vec![param("self", ref_vec, ParamKind::SelfRef)],
+                bool_ty,
+                true,
+            ),
+            (
+                "get",
+                vec![
+                    param("self", ref_vec, ParamKind::SelfRef),
+                    param("index", int_ty, ParamKind::Normal),
+                ],
+                option_ref_t.unwrap_or(vec_t),
+                true,
+            ),
+            (
+                "clear",
+                vec![param("self", ref_mut_vec, ParamKind::SelfMutRef)],
+                unit,
+                true,
+            ),
+        ];
+        let mut ids = Vec::new();
+        for (name, params, ret, is_method) in specs {
+            let id = self.fns.len();
+            self.fns.push(FnDef {
+                name: name.to_string(),
+                module: self.graph.root,
+                node: NodeId(0),
+                sig: FnSig { params, ret },
+                name_span: dummy,
+                is_method,
+                is_unsafe: false,
+                is_extern: false,
+                has_requires: false,
+                self_adt: Some(vec_id),
+                has_arrow: true,
+                sig_resolved: true,
+                generic_params: Vec::new(),
+                owner_generic_params: vec!["T".to_string()],
+                impl_self_ty: Some(vec_t),
+                trait_id: None,
+                bounds: Vec::new(),
+                level: 0,
+                pure: false,
+                intrinsic: true,
+            });
+            ids.push(id);
+        }
+        self.inherent_methods.insert(vec_id, ids);
     }
 
     /// Prelude `Vec<T>` surface as intrinsic methods (no bodies; MIR,

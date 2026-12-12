@@ -347,6 +347,24 @@ fn escape() -> &mut int {
 }
 
 #[test]
+fn arena_vec_return_escape_is_e4007() {
+    let source = "\
+fn escape() -> ArenaVec<int> {
+    arena a {
+        let mut v: ArenaVec<int> = ArenaVec::new_in(&a);
+        v.push(1);
+        v
+    }
+}
+";
+    assert!(
+        codes(source).contains(&"E4007".to_string()),
+        "{:?}",
+        borrow_diags(source)
+    );
+}
+
+#[test]
 fn arena_use_after_block_is_e4007() {
     let source = "\
 fn f() -> int {

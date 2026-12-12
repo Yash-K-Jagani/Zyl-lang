@@ -5235,6 +5235,51 @@ impl<'g> Lowerer<'g> {
                             );
                         }
                     }
+                    // Intrinsic `ArenaVec::new_in(&arena)`: resolve the
+                    // arena handle by name from the builder's arena stack
+                    // (the argument is `&<name>`, validated in sema).
+                    if self.checker.fns[id].intrinsic && self.checker.fns[id].name == "new_in" {
+                        let adt_name = self.checker.fns[id]
+                            .self_adt
+                            .map(|adt| self.checker.adts[adt.0 as usize].name.clone())
+                            .unwrap_or_default();
+                        if adt_name == "ArenaVec" {
+                            let arena_local = args.first().and_then(|arg| {
+                                let tree = self.tree(module);
+                                let source = self.source(module);
+                                let inner = syntax::child_nodes(tree, *arg)
+                                    .first()
+                                    .copied()
+                                    .unwrap_or(*arg);
+                                let name = syntax::path_segments(tree, source, inner)
+                                    .first()
+                                    .map(|(text, _, _)| text.clone())?;
+                                self.arenas
+                                    .iter()
+                                    .find(|(n, _)| *n == name)
+                                    .map(|(_, handle)| *handle)
+                            });
+                            let whole = match &expected {
+                                Some(MirTy::Adt { args, .. }) if !args.is_empty() => {
+                                    expected.clone().unwrap()
+                                }
+                                _ => ret_ty.clone(),
+                            };
+                            let elem = match &whole {
+                                MirTy::Adt { args, .. } => {
+                                    args.first().cloned().unwrap_or(MirTy::Error)
+                                }
+                                _ => MirTy::Error,
+                            };
+                            if let Some(arena) = arena_local {
+                                return builder.assign_new(
+                                    whole,
+                                    Rvalue::ArenaVecNew { arena, elem },
+                                    span,
+                                );
+                            }
+                        }
+                    }
                     // Intrinsic `Vec::new()`: no body to instantiate; the
                     // element type comes from the expected type (the
                     // annotation), falling back to the signature.
@@ -7187,7 +7232,7 @@ impl<'g> Lowerer<'g> {
                         span,
                     )
                 }
-                ("Vec", "get") => {
+                ("Vec", "get") | ("ArenaVec", "get") => {
                     let elem_ty = recv_deref
                         .adt()
                         .and_then(|(_, args)| args.first().cloned())
@@ -7218,22 +7263,33 @@ impl<'g> Lowerer<'g> {
                         }
                         _ => option_ty,
                     };
-                    builder.assign_new(
-                        option_ty,
+                    let get_rvalue = if recv_adt_name == "ArenaVec" {
+                        Rvalue::ArenaVecGet {
+                            vec: place.clone(),
+                            index: index_local,
+                        }
+                    } else {
                         Rvalue::VecGet {
                             vec: place.clone(),
                             index: index_local,
-                        },
-                        span,
-                    )
+                        }
+                    };
+                    builder.assign_new(option_ty, get_rvalue, span)
                 }
-                ("Vec", "clear") => {
+                ("Vec", "clear") | ("ArenaVec", "clear") => {
                     let zero = self.int_const(builder, 0, MirTy::Int, span);
                     let _updated = builder.assign_new(
                         vec_ty.clone(),
-                        Rvalue::VecWithLen {
-                            vec: place.clone(),
-                            len: zero,
+                        if recv_adt_name == "ArenaVec" {
+                            Rvalue::ArenaVecWithLen {
+                                vec: place.clone(),
+                                len: zero,
+                            }
+                        } else {
+                            Rvalue::VecWithLen {
+                                vec: place.clone(),
+                                len: zero,
+                            }
                         },
                         span,
                     );
@@ -7431,7 +7487,7 @@ impl<'g> Lowerer<'g> {
                         span,
                     )
                 }
-                ("Vec", "push") => {
+                ("Vec", "push") | ("ArenaVec", "push") => {
                     let elem_ty = match &sig.params.get(1) {
                         Some(param) => self.mir_ty_clone(param.ty),
                         None => MirTy::Error,
@@ -7460,7 +7516,7 @@ impl<'g> Lowerer<'g> {
                                 name,
                                 args: type_args,
                             } = &root_ty
-                                && name == "Vec"
+                                && (name == "Vec" || name == "ArenaVec")
                                 && matches!(
                                     type_args.first(),
                                     Some(MirTy::Error) | Some(MirTy::Param(_))
@@ -7490,16 +7546,23 @@ impl<'g> Lowerer<'g> {
                     }
                     let _updated = builder.assign_new(
                         vec_ty.clone(),
-                        Rvalue::VecPush {
-                            vec: place.clone(),
-                            value: arg_local,
+                        if recv_adt_name == "ArenaVec" {
+                            Rvalue::ArenaVecPush {
+                                vec: place.clone(),
+                                value: arg_local,
+                            }
+                        } else {
+                            Rvalue::VecPush {
+                                vec: place.clone(),
+                                value: arg_local,
+                            }
                         },
                         span,
                     );
                     // (generation updates the receiver place in place)
                     self.unit_local(builder, span)
                 }
-                ("Vec", "pop") => {
+                ("Vec", "pop") | ("ArenaVec", "pop") => {
                     let elem = recv_deref
                         .adt()
                         .and_then(|(_, args)| args.first().cloned())
@@ -7512,8 +7575,15 @@ impl<'g> Lowerer<'g> {
                         },
                         None => self.mir_ty_clone(sig.ret),
                     };
-                    let popped =
-                        builder.assign_new(option_ty, Rvalue::VecPop { vec: place.clone() }, span);
+                    let popped = builder.assign_new(
+                        option_ty,
+                        if recv_adt_name == "ArenaVec" {
+                            Rvalue::ArenaVecPop { vec: place.clone() }
+                        } else {
+                            Rvalue::VecPop { vec: place.clone() }
+                        },
+                        span,
+                    );
                     let len_local =
                         builder.assign_new(MirTy::Int, Rvalue::Len(place.clone()), span);
                     let zero = self.int_const(builder, 0, MirTy::Int, span);
@@ -7550,9 +7620,16 @@ impl<'g> Lowerer<'g> {
                     );
                     let _updated = builder.assign_new(
                         vec_ty.clone(),
-                        Rvalue::VecWithLen {
-                            vec: place.clone(),
-                            len: new_len,
+                        if recv_adt_name == "ArenaVec" {
+                            Rvalue::ArenaVecWithLen {
+                                vec: place.clone(),
+                                len: new_len,
+                            }
+                        } else {
+                            Rvalue::VecWithLen {
+                                vec: place.clone(),
+                                len: new_len,
+                            }
                         },
                         span,
                     );

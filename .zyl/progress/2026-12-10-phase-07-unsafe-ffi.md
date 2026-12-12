@@ -103,11 +103,14 @@
 - `E4010` `new_in` naming no enclosing arena.
 - `E4008` individual free: rule exists in the checker, but no per-value
   free syntax exists yet, so it is unreachable from source (reserved).
-- **`Vec::new_in(&a)` is excluded by rule, not deferred** (2026-12-12):
-  `new_in` rejects drop types (`E4009`) and `Vec` owns a heap buffer,
-  so `new_in(&a, v)` *is* `E4009` — pinned by
-  `crates/zyl-sema/tests/check.rs::arena_allocations`. Arena-backed
-  storage would be a different container.
+- **`Vec::new_in(&a)` is excluded by rule; `ArenaVec<T>` is the
+  arena-backed container** (2026-12-12): `new_in` rejects drop types
+  (`E4009`) and `Vec`'s drop frees its heap buffer, so `new_in(&a, v)`
+  *is* `E4009` — pinned by `crates/zyl-sema/tests/check.rs::arena_allocations`.
+  `ArenaVec::new_in(&a)` (push/pop/len/is_empty/get/clear) grows by
+  allocating from the arena and copies out via `get`; dropping it
+  frees nothing. Pinned by `tests/std/arena_vec.zyl` on both engines
+  and `arena_vec_return_escape_is_e4007`.
 - **`break`/`continue` out of an `arena` inside a loop — fixed
   2026-12-12.** MIR lowering frees every arena opened inside the loop
   body before the jump (`Lowerer::free_arenas_since`), pinned by

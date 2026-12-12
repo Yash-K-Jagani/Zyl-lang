@@ -167,7 +167,7 @@ pub fn default_value(program: &Program, ty: &MirTy, depth: usize) -> Value {
                             inclusive: false,
                             elem: args.first().cloned().unwrap_or(MirTy::Int),
                         }
-                    } else if def.name == "Vec" || def.name == "Map" {
+                    } else if def.name == "Vec" || def.name == "Map" || def.name == "ArenaVec" {
                         Value::Array(Rc::new(RefCell::new(Vec::new())))
                     } else {
                         Value::Struct {

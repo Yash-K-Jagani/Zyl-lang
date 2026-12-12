@@ -59,6 +59,10 @@ pub fn runtime_symbols() -> Vec<(&'static str, usize)> {
             zyl_runtime::zyl_arena_new as *const () as usize,
         ),
         (
+            "zyl_arena_vec_ensure",
+            zyl_runtime::zyl_arena_vec_ensure as *const () as usize,
+        ),
+        (
             "zyl_atomic_cas_i64",
             zyl_runtime::zyl_atomic_cas_i64 as *const () as usize,
         ),

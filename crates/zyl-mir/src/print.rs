@@ -1433,6 +1433,44 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Rvalue::ArenaAlloc { arena, value });
         }
+        if self.eat_ident("arena_vec_new") {
+            self.expect_sym("(")?;
+            let arena = self.parse_local_id()?;
+            self.expect_sym(",")?;
+            let elem = self.parse_ty()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ArenaVecNew { arena, elem });
+        }
+        if self.eat_ident("arena_vec_push") {
+            self.expect_sym("(")?;
+            let vec = self.parse_place()?;
+            self.expect_sym(",")?;
+            let value = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ArenaVecPush { vec, value });
+        }
+        if self.eat_ident("arena_vec_pop") {
+            self.expect_sym("(")?;
+            let vec = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ArenaVecPop { vec });
+        }
+        if self.eat_ident("arena_vec_with_len") {
+            self.expect_sym("(")?;
+            let vec = self.parse_place()?;
+            self.expect_sym(",")?;
+            let len = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ArenaVecWithLen { vec, len });
+        }
+        if self.eat_ident("arena_vec_get") {
+            self.expect_sym("(")?;
+            let vec = self.parse_place()?;
+            self.expect_sym(",")?;
+            let index = self.parse_local_id()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::ArenaVecGet { vec, index });
+        }
         if self.eat_ident("cast") {
             let operand = self.parse_local_id()?;
             if !self.eat_ident("as") {

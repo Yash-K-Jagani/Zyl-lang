@@ -247,6 +247,35 @@ pub enum Rvalue {
         vec: Place,
         cmp_fn: Option<usize>,
     },
+    /// `ArenaVec::new_in(&arena)`: empty arena-owned vector for
+    /// `ArenaVec<elem>`; the arena handle is stored in the value and
+    /// every growth buffer is arena-allocated (leaked until the arena
+    /// block ends, then freed wholesale — dropping the vector itself
+    /// frees nothing).
+    ArenaVecNew {
+        arena: LocalId,
+        elem: MirTy,
+    },
+    /// `ArenaVec::push`: append, growing from the arena when full.
+    ArenaVecPush {
+        vec: Place,
+        value: LocalId,
+    },
+    /// `ArenaVec::pop`: `Option<T>` of the last element (length
+    /// write-back via `ArenaVecWithLen`, like `Vec`).
+    ArenaVecPop {
+        vec: Place,
+    },
+    /// `ArenaVec` with its length replaced (pop write-back).
+    ArenaVecWithLen {
+        vec: Place,
+        len: LocalId,
+    },
+    /// `ArenaVec::get`: `Option<&T>` at `index`.
+    ArenaVecGet {
+        vec: Place,
+        index: LocalId,
+    },
     /// `string::push(char)`: the updated string.
     StrPushChar {
         string: Place,
@@ -597,6 +626,19 @@ impl fmt::Display for Rvalue {
                 Some(slot) => write!(f, "vec_sort_cmp({vec}, {slot})"),
                 None => write!(f, "vec_sort({vec})"),
             },
+            Rvalue::ArenaVecNew { arena, elem } => {
+                write!(f, "arena_vec_new(_{}, {elem})", arena.0)
+            }
+            Rvalue::ArenaVecPush { vec, value } => {
+                write!(f, "arena_vec_push({vec}, _{})", value.0)
+            }
+            Rvalue::ArenaVecPop { vec } => write!(f, "arena_vec_pop({vec})"),
+            Rvalue::ArenaVecWithLen { vec, len } => {
+                write!(f, "arena_vec_with_len({vec}, _{})", len.0)
+            }
+            Rvalue::ArenaVecGet { vec, index } => {
+                write!(f, "arena_vec_get({vec}, _{})", index.0)
+            }
             Rvalue::StrPushChar { string, ch } => {
                 write!(f, "str_push_char({string}, _{})", ch.0)
             }

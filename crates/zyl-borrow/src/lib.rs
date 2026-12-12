@@ -156,6 +156,14 @@ fn check_arenas(func: &Function, diagnostics: &mut Vec<Diagnostic>) {
                             Rvalue::ArenaAlloc { arena, .. } => {
                                 derived.insert(*dest, *arena);
                             }
+                            Rvalue::ArenaVecNew { arena, .. } => {
+                                derived.insert(*dest, *arena);
+                            }
+                            Rvalue::ArenaVecPush { vec, .. } => {
+                                if let Some(arena) = derived.get(&place_root(vec)) {
+                                    derived.insert(*dest, *arena);
+                                }
+                            }
                             Rvalue::Use(src) => {
                                 if let Some(arena) = derived.get(src) {
                                     derived.insert(*dest, *arena);
@@ -264,9 +272,19 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             place_locals(vec, &mut out);
             out.push(*len);
         }
-        Rvalue::VecGet { vec, index } => {
+        Rvalue::VecGet { vec, index } | Rvalue::ArenaVecGet { vec, index } => {
             place_locals(vec, &mut out);
             out.push(*index);
+        }
+        Rvalue::ArenaVecNew { arena, .. } => out.push(*arena),
+        Rvalue::ArenaVecPush { vec, value } => {
+            place_locals(vec, &mut out);
+            out.push(*value);
+        }
+        Rvalue::ArenaVecPop { vec } => place_locals(vec, &mut out),
+        Rvalue::ArenaVecWithLen { vec, len } => {
+            place_locals(vec, &mut out);
+            out.push(*len);
         }
         Rvalue::VecExtend { vec, src } => {
             place_locals(vec, &mut out);
@@ -1186,9 +1204,19 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push((*vec).clone());
             out.push(Place::Local(*len));
         }
-        Rvalue::VecGet { vec, index } => {
+        Rvalue::VecGet { vec, index } | Rvalue::ArenaVecGet { vec, index } => {
             out.push((*vec).clone());
             out.push(Place::Local(*index));
+        }
+        Rvalue::ArenaVecNew { arena, .. } => out.push(Place::Local(*arena)),
+        Rvalue::ArenaVecPush { vec, value } => {
+            out.push((*vec).clone());
+            out.push(Place::Local(*value));
+        }
+        Rvalue::ArenaVecPop { vec } => out.push((*vec).clone()),
+        Rvalue::ArenaVecWithLen { vec, len } => {
+            out.push((*vec).clone());
+            out.push(Place::Local(*len));
         }
         Rvalue::VecExtend { vec, src } => {
             out.push((*vec).clone());

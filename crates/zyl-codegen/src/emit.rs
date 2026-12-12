@@ -81,6 +81,7 @@ struct RuntimeFns {
     arena_free: (Function, Type),
     vec_ensure: (Function, Type),
     vec_free: (Function, Type),
+    arena_vec_ensure: (Function, Type),
     memcpy: (Function, Type),
     bytes_eq: (Function, Type),
     map_insert: (Function, Type),
@@ -292,6 +293,11 @@ impl<'p> Codegen<'p> {
                     &[ptr, i64t, i64t, i64t, i64t, i64t, ptr],
                 )?,
                 vec_free: declare("zyl_vec_free", void, &[ptr, i64t, i64t, i64t])?,
+                arena_vec_ensure: declare(
+                    "zyl_arena_vec_ensure",
+                    ptr,
+                    &[ptr, ptr, i64t, i64t, i64t, i64t, i64t, ptr],
+                )?,
                 memcpy: declare("zyl_memcpy", void, &[ptr, ptr, i64t])?,
                 bytes_eq: declare("zyl_bytes_eq", i32t, &[ptr, ptr, i64t])?,
                 map_insert: declare(
@@ -469,6 +475,11 @@ impl<'p> Codegen<'p> {
                     let ptr = self.ctx.ptr_ty();
                     let i64t = self.ctx.int64();
                     vec![ptr, i64t, i64t]
+                } else if def.name == "ArenaVec" {
+                    // (arena handle, buffer ptr, len, cap).
+                    let ptr = self.ctx.ptr_ty();
+                    let i64t = self.ctx.int64();
+                    vec![ptr, ptr, i64t, i64t]
                 } else if def.name == "Box" {
                     // `Box<T>` is one heap pointer; `Box<dyn Trait>` is the
                     // fat (data, vtable) pair.
@@ -2611,6 +2622,183 @@ impl<'p> Codegen<'p> {
                 self.set_builder(state, join_block);
                 self.builder.load(whole_llvm, slot, "getresult")
             }
+            Rvalue::ArenaVecNew { arena, elem } => {
+                let vec_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "ArenaVec")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(6));
+                let whole = MirTy::Adt {
+                    id: vec_id,
+                    name: "ArenaVec".to_string(),
+                    args: vec![elem.clone()],
+                };
+                let i64t = self.ctx.int64();
+                let ptr = self.ctx.ptr_ty();
+                let arena_val = self.gen_use(state, *arena, span)?;
+                self.build_aggregate(
+                    state,
+                    &whole,
+                    &[
+                        arena_val,
+                        self.ctx.null_ptr(ptr),
+                        self.ctx.const_int(i64t, 0, false),
+                        self.ctx.const_int(i64t, 0, false),
+                    ],
+                    span,
+                )?
+            }
+            Rvalue::ArenaVecPush { vec, value } => {
+                let vec_ty = self.place_ty_of(state, vec);
+                let (elem_ty, vec_addr, arena, ptr, len, cap) =
+                    self.arena_vec_parts(state, vec, span)?;
+                let i64t = self.ctx.int64();
+                let elem_llvm = self.ty(&elem_ty);
+                let size = size_of_type(self.tm.data, elem_llvm).max(1);
+                let align = align_of_type(self.tm.data, elem_llvm) as u64;
+                let needed = self
+                    .builder
+                    .add(len, self.ctx.const_int(i64t, 1, false), "needed");
+                let concrete = self.gen_use(state, *value, span)?;
+                let full = self.builder.icmp(ICMP_ULT, cap, needed, "push.full");
+                let grow_block = self.ctx.append_block(state.llvm_fn, "apush.grow");
+                let fast_block = self.ctx.append_block(state.llvm_fn, "apush.fast");
+                let join_block = self.ctx.append_block(state.llvm_fn, "apush.join");
+                self.builder.cond_br(full, grow_block, fast_block);
+                self.set_builder(state, grow_block);
+                let out_cap = self.builder.alloca(i64t, "aveccap");
+                let (callee, ty) = self.runtime.arena_vec_ensure;
+                let new_ptr = self.builder.call(
+                    ty,
+                    callee,
+                    &[
+                        arena,
+                        ptr,
+                        len,
+                        cap,
+                        self.ctx.const_int(i64t, size as u128, false),
+                        self.ctx.const_int(i64t, align as u128, false),
+                        needed,
+                        out_cap,
+                    ],
+                    "avecensure",
+                );
+                let new_cap = self.builder.load(i64t, out_cap, "newcap");
+                let elem_addr = self.builder.gep(elem_llvm, new_ptr, &[len], "apushslot");
+                self.builder.store(concrete, elem_addr);
+                let grown =
+                    self.build_aggregate(state, &vec_ty, &[arena, new_ptr, needed, new_cap], span)?;
+                self.builder.store(grown, vec_addr);
+                self.builder.br(join_block);
+                self.set_builder(state, fast_block);
+                let elem_addr = self.builder.gep(elem_llvm, ptr, &[len], "apushslot.fast");
+                self.builder.store(concrete, elem_addr);
+                let fast =
+                    self.build_aggregate(state, &vec_ty, &[arena, ptr, needed, cap], span)?;
+                self.builder.store(fast, vec_addr);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                let vec_llvm = self.ty(&vec_ty);
+                self.builder.load(vec_llvm, vec_addr, "apusched")
+            }
+            Rvalue::ArenaVecPop { vec } => {
+                let (elem_ty, _addr, _arena, ptr, len, _cap) =
+                    self.arena_vec_parts(state, vec, span)?;
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(0));
+                let whole = MirTy::Adt {
+                    id: option_id,
+                    name: "Option".to_string(),
+                    args: vec![elem_ty.clone()],
+                };
+                let whole_llvm = self.ty(&whole);
+                let slot = self.builder.alloca(whole_llvm, "apopslot");
+                let i64t = self.ctx.int64();
+                let has = self.builder.icmp(
+                    ICMP_SGT,
+                    len,
+                    self.ctx.const_int(i64t, 0, false),
+                    "has_elem",
+                );
+                let then_block = self.ctx.append_block(state.llvm_fn, "apop.some");
+                let else_block = self.ctx.append_block(state.llvm_fn, "apop.none");
+                let join_block = self.ctx.append_block(state.llvm_fn, "apop.join");
+                self.builder.cond_br(has, then_block, else_block);
+                self.builder.position_at_end(then_block);
+                let last_index =
+                    self.builder
+                        .sub(len, self.ctx.const_int(i64t, 1, false), "last_index");
+                let elem_llvm = self.ty(&elem_ty);
+                let elem_addr = self.builder.gep(elem_llvm, ptr, &[last_index], "popelem");
+                let loaded = self.builder.load(elem_llvm, elem_addr, "popped");
+                let some_val = self.build_variant(state, &whole, 0, &[loaded], span)?;
+                self.builder.store(some_val, slot);
+                self.builder.br(join_block);
+                self.builder.position_at_end(else_block);
+                let none_val = self.build_variant(state, &whole, 1, &[], span)?;
+                self.builder.store(none_val, slot);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                self.builder.load(whole_llvm, slot, "apopresult")
+            }
+            Rvalue::ArenaVecWithLen { vec, len } => {
+                let vec_ty = self.place_ty_of(state, vec);
+                let (_elem, vec_addr, arena, ptr, _old_len, cap) =
+                    self.arena_vec_parts(state, vec, span)?;
+                let new_len = self.gen_use(state, *len, span)?;
+                let built =
+                    self.build_aggregate(state, &vec_ty, &[arena, ptr, new_len, cap], span)?;
+                self.builder.store(built, vec_addr);
+                built
+            }
+            Rvalue::ArenaVecGet { vec, index } => {
+                let (elem_ty, _addr, _arena, ptr, len, _cap) =
+                    self.arena_vec_parts(state, vec, span)?;
+                let option_id = self
+                    .program
+                    .adts
+                    .iter()
+                    .find(|def| def.name == "Option")
+                    .map(|def| def.id)
+                    .unwrap_or(AdtId(0));
+                let ref_ty = MirTy::Ref {
+                    mutable: false,
+                    inner: Box::new(elem_ty.clone()),
+                };
+                let whole = MirTy::Adt {
+                    id: option_id,
+                    name: "Option".to_string(),
+                    args: vec![ref_ty],
+                };
+                let whole_llvm = self.ty(&whole);
+                let slot = self.builder.alloca(whole_llvm, "agetSlot");
+                let idx = self.gen_use(state, *index, span)?;
+                let idx64 = self.as_i64(state, idx, &state.func.local_ty(*index));
+                let in_bounds = self.builder.icmp(ICMP_ULT, idx64, len, "in_bounds");
+                let then_block = self.ctx.append_block(state.llvm_fn, "aget.some");
+                let else_block = self.ctx.append_block(state.llvm_fn, "aget.none");
+                let join_block = self.ctx.append_block(state.llvm_fn, "aget.join");
+                self.builder.cond_br(in_bounds, then_block, else_block);
+                self.builder.position_at_end(then_block);
+                let elem_llvm = self.ty(&elem_ty);
+                let elem_ptr = self.builder.gep(elem_llvm, ptr, &[idx], "getelem");
+                let some_val = self.build_variant(state, &whole, 0, &[elem_ptr], span)?;
+                self.builder.store(some_val, slot);
+                self.builder.br(join_block);
+                self.builder.position_at_end(else_block);
+                let none_val = self.build_variant(state, &whole, 1, &[], span)?;
+                self.builder.store(none_val, slot);
+                self.builder.br(join_block);
+                self.set_builder(state, join_block);
+                self.builder.load(whole_llvm, slot, "agetresult")
+            }
             Rvalue::VecExtend { vec, src } => {
                 let vec_ty = self.place_ty_of(state, vec);
                 let (elem_ty, vec_addr, ptr, len, cap) = self.vec_parts(state, vec, span)?;
@@ -4237,6 +4425,12 @@ impl<'p> Codegen<'p> {
                 let loaded = self.builder.load(agg_ty, addr, "lenagg");
                 Ok(self.builder.extract_value(loaded, 1, "len"))
             }
+            MirTy::Adt { name, .. } if name == "ArenaVec" => {
+                let (addr, base_ty) = self.aggregate_addr(state, place, span)?;
+                let agg_ty = self.ty(&base_ty);
+                let loaded = self.builder.load(agg_ty, addr, "lenagg");
+                Ok(self.builder.extract_value(loaded, 2, "len"))
+            }
             MirTy::Adt { name, .. } if name == "Vec" || name == "Map" => {
                 let (addr, base_ty) = self.aggregate_addr(state, place, span)?;
                 let agg_ty = self.ty(&base_ty);
@@ -4667,6 +4861,29 @@ impl<'p> Codegen<'p> {
         let len = self.builder.extract_value(value, 1, "veclen");
         let cap = self.builder.extract_value(value, 2, "veccap");
         Ok((elem_ty, addr, ptr, len, cap))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Load the `(arena, ptr, len, cap)` fields of an `ArenaVec<T>` place.
+    fn arena_vec_parts(
+        &mut self,
+        state: &mut FnState,
+        place: &Place,
+        span: Span,
+    ) -> Result<(MirTy, Value, Value, Value, Value, Value), String> {
+        let vec_ty = self.place_ty_of(state, place);
+        let elem_ty = match &vec_ty.deref_ref() {
+            MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
+            _ => MirTy::Error,
+        };
+        let addr = self.gen_place_addr(state, place, span)?;
+        let agg_ty = self.ty(&vec_ty.deref_ref().clone());
+        let value = self.builder.load(agg_ty, addr, "avecagg");
+        let arena = self.builder.extract_value(value, 0, "avecarena");
+        let ptr = self.builder.extract_value(value, 1, "avecptr");
+        let len = self.builder.extract_value(value, 2, "aveclen");
+        let cap = self.builder.extract_value(value, 3, "aveccap");
+        Ok((elem_ty, addr, arena, ptr, len, cap))
     }
 
     /// Generate (once per key type) the `key == key -> i32` comparator

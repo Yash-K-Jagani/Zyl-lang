@@ -1,0 +1,24 @@
+// ArenaVec: arena-owned vector. Growth buffers are allocated from
+// the arena (old buffers leak into it until the block ends); the
+// vector itself frees nothing on drop. Both engines must agree.
+fn main() -> () {
+    arena a {
+        let mut v: ArenaVec<int> = ArenaVec::new_in(&a);
+        v.push(10);
+        v.push(20);
+        v.push(30);
+        print(v.len());
+        match v.get(1) {
+            Option::Some(x) => print(*x),
+            Option::None => print(0),
+        }
+        print("\n");
+        match v.pop() {
+            Option::Some(x) => print(x),
+            Option::None => print(0),
+        }
+        print(v.len());
+        print("\n");
+    }
+    print("done\n");
+}

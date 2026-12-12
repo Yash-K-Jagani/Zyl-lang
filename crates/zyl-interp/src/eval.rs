@@ -1582,14 +1582,20 @@ impl<'p> Interpreter<'p> {
                 Value::Unit
             }
             Rvalue::VecNew { .. } => Value::Array(Rc::new(RefCell::new(Vec::new()))),
-            Rvalue::VecPush { vec, value } => match &self.get_place(func, locals, vec, span)? {
-                Value::Array(data) => {
-                    data.borrow_mut().push(locals[value.0 as usize].clone());
-                    Value::Array(data.clone())
+            // ArenaVec is represented exactly like Vec in the
+            // interpreter (a shared buffer); the arena handle is not
+            // observable here, and arena frees are unobservable too.
+            Rvalue::ArenaVecNew { .. } => Value::Array(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::VecPush { vec, value } | Rvalue::ArenaVecPush { vec, value } => {
+                match &self.get_place(func, locals, vec, span)? {
+                    Value::Array(data) => {
+                        data.borrow_mut().push(locals[value.0 as usize].clone());
+                        Value::Array(data.clone())
+                    }
+                    _ => Value::Array(Rc::new(RefCell::new(Vec::new()))),
                 }
-                _ => Value::Array(Rc::new(RefCell::new(Vec::new()))),
-            },
-            Rvalue::VecPop { vec } => {
+            }
+            Rvalue::VecPop { vec } | Rvalue::ArenaVecPop { vec } => {
                 let option_id = self
                     .program
                     .adts
@@ -1620,7 +1626,7 @@ impl<'p> Interpreter<'p> {
                     },
                 }
             }
-            Rvalue::VecGet { vec, index } => {
+            Rvalue::VecGet { vec, index } | Rvalue::ArenaVecGet { vec, index } => {
                 let option_id = self
                     .program
                     .adts
@@ -1677,7 +1683,7 @@ impl<'p> Interpreter<'p> {
                     _ => Value::Array(Rc::new(RefCell::new(Vec::new()))),
                 }
             }
-            Rvalue::VecWithLen { vec, len } => {
+            Rvalue::VecWithLen { vec, len } | Rvalue::ArenaVecWithLen { vec, len } => {
                 // The interpreter's vector length is derived from the
                 // shared buffer, so the write-back truncates it (the
                 // matching `VecPop` only peeks).

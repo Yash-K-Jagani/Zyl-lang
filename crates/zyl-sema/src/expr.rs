@@ -2097,6 +2097,60 @@ impl<'g> Checker<'g> {
                 }
                 return self.interner.int_ty();
             }
+            // `ArenaVec::new_in(&arena)`: the arena argument is a name,
+            // not a typed value (like free `new_in`), so it is validated
+            // here and never inferred as an expression. The element
+            // type comes from the expected type (or is pinned by the
+            // first push in MIR, like `Vec::new()`).
+            if segments.len() == 2 && segments[0].0 == "ArenaVec" && segments[1].0 == "new_in" {
+                if args.len() != 1 {
+                    self.diag(
+                        "E2006",
+                        format!("expected 1 argument, found {}", args.len()),
+                        tree.span(*callee),
+                    );
+                    self.infer_args_discarded(module, args, env);
+                    return self.error_ty();
+                }
+                let first_tokens = ident_tokens(self, module, args[0]);
+                let arena_ref_ok = syntax::first_significant_token(tree, args[0])
+                    .is_some_and(|(_, kind, _)| kind == TokenKind::Amp);
+                match first_tokens.first() {
+                    Some((arena, name_span)) if arena_ref_ok => {
+                        if !env.arenas.iter().any(|a| a == arena) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "E4010",
+                                    format!("no enclosing arena named `{arena}`"),
+                                    *name_span,
+                                )
+                                .with_primary_label("arena names are bound by `arena name { ... }`")
+                                .with_help(
+                                    "write `ArenaVec::new_in(&<arena>)` inside that arena's block",
+                                ),
+                            );
+                        }
+                    }
+                    _ => {
+                        self.diag(
+                            "E4010",
+                            "expected `&<arena>` as the argument to `ArenaVec::new_in`".to_string(),
+                            tree.span(args[0]),
+                        );
+                    }
+                }
+                let Some(vec_id) = self.prelude.get("ArenaVec").copied() else {
+                    return self.error_ty();
+                };
+                let elem_ty = match expected {
+                    Some(exp) => match self.interner.get(exp).clone() {
+                        Ty::Adt(id, args) if id == vec_id && args.len() == 1 => args[0],
+                        _ => self.error_ty(),
+                    },
+                    None => self.error_ty(),
+                };
+                return self.interner.intern(Ty::Adt(vec_id, vec![elem_ty]));
+            }
             // Local closure / function value.
             if segments.len() == 1 {
                 if let Some(binding) = env.lookup(&segments[0].0).cloned() {
