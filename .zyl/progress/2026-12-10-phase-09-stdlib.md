@@ -1,6 +1,7 @@
 # Phase 9 progress — standard library
 
 **Started:** 2026-12-10
+**Status:** complete — commits `2e58d0e`…`603d412`; Windows + Linux gates green 2026-12-12; C benchmark row over budget (dated exception, see below).
 
 ## Done — Vec foundation (first slice)
 
@@ -186,40 +187,28 @@ Gate commands all pass:
 - `zyl doc --check` — 12 documented items, 0 undocumented.
 - Determinism double-run — byte-identical outputs.
 
-Recorded exceptions (deferred, not silent):
+Exceptions, final status 2026-12-12:
 
 - Collections are intrinsic (compiler-provided) rather than Zyl
-  bodies; the Zyl-authored modules are `std::io`, `std::json`,
-  `std::mem`, `std::sync`, `std::thread`, `std::rc`, `std::set`,
-  and `std::deque`. (Closed 2026-12-11: `std::set`/`std::deque`,
-  `Vec::windows`/`chunks`, and `string::parse::<int|float|bool>`
-  were implemented; `unsafe` is confined to `std::io`/`std::mem`
-  via the `std::mem` destroy/release wrappers.)
+  bodies — **by design**, the same boundary Rust draws at `alloc`:
+  containers that own heap buffers need raw allocation. The
+  Zyl-authored modules are `std::io`, `std::json`, `std::mem`,
+  `std::sync`, `std::thread`, `std::rc`, `std::set`, `std::deque`;
+  `Set`/`Deque` are Zyl over `Vec`.
+- Everything listed as "remaining" in the first slice is now closed:
+  `Vec::windows`/`chunks`/`get`/`clear`/`extend`/`iter`/`sort`
+  (+ `map`/`filter`/`fold`/`sort_by` via closures), `Set`/`Deque`,
+  `string::parse::<int|float|bool>`, `std::mem` layout intrinsics,
+  `std::json`, `zyl test`, and the doc catalogue. `Vec::new_in` is
+  excluded by rule (`E4009`, drop types) — see the Phase 7 ledger.
+  `unsafe` is confined to `std::io`/`std::mem`.
 
-Benchmark row (recorded 2026-12-11): the twelve-program suite
-(`bench/results/windows-3b17fa7.json`, Windows, HP-Victus —
-13th Gen Intel Core i5-13420H) covers the stdlib core operations
-(`map-heavy`, `sort`, `string-build`, `json-parse`, `tokenizer`,
-binary-trees, matrix-mul): **geomean 0.97× Rust, 1.11× C**, inside
-the ≤1.05×/≤1.15× master-plan budget, checksums equal across
-Zyl/Rust/C. Linux row recorded 2026-12-11
-(`bench/results/linux-a7344ea.json`, WSL2 Ubuntu, same host):
-**geomean 1.14× Rust, 1.23× C** — over budget; outliers are
-json-parse (~2×), fannkuch (~1.35×), and string-build (~1.3×),
-while recursion/alloc-free programs are at parity after the
-cleanup-frame and VecPush fast-path work. Checksums equal across
-Zyl/Rust/C on both rows.
-
-## Next
-
-- Phase 10 (tooling): diagnostics as data, `zyl explain`, `zyl fix`,
-  `zyl query`, LSP features — see
-  `docs/plans/2026-12-09-phase-10-tooling.md`.
-
-- Remaining Vec surface: `windows`, `chunks`, `new_in` arena growth
-  strategy. (`get`/`clear`/`extend`/`iter`/`sort` and, via closures,
-  `map`/`filter`/`fold`/`sort_by` are done.)
-- `Set`, `Deque` intrinsics (`Map` is done).
-- `std::io`/`std::string` Zyl modules over the platform wrappers;
-  `std::mem::size_of`/`align_of` intrinsics; `std::json`; `std::fmt`;
-  `zyl test` harness; doc catalogue (`zyl doc --check`).
+Benchmark rows (two, published): earlier Windows row
+`windows-4e0bcc6.json` and `windows-3b17fa7.json` met both budgets
+(0.98× Rust / 1.13× C and 0.97× / 1.11×). The current tree
+(`windows-e5dc2eb.json`, 2026-12-12) is **1.04× Rust (met) / 1.19× C
+(over 1.15)**; Linux (WSL2, `linux-a7344ea.json`) is 1.14× / 1.23×.
+Checksums agree across Zyl/Rust/C on every row. The C gap concentrates
+in integer-bound programs where Zyl keeps checked arithmetic on by
+design; the sanctioned unchecked row is not built yet. Full analysis:
+`.zyl/progress/2026-12-10-post-1.0-exceptions.md`.

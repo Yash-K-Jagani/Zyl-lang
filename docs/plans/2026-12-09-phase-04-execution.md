@@ -121,9 +121,10 @@ Byte-identical stdout and exit code for all three programs across JIT, native bi
 
 ## Status
 
-Implementation complete locally; gate pending CI. Interpreter, JIT, and
+Implementation complete; Windows and Linux gates green on this tree
+2026-12-12. Interpreter, JIT, and
 native engines agree byte-for-byte on the three slice programs
-(`tests/slice/{evaluator,wc,tokenizer}`); the Linux CI job exercises
+(`tests/slice/{evaluator,wc,tokenizer}`); the Linux gate runs
 the native path there. Runtime budget row is published by
 `scripts/bench.ps1 --check` (see the phase ledger for the recorded run).
 

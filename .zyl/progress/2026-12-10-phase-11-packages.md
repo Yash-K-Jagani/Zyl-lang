@@ -1,6 +1,7 @@
 # Phase 11 progress — packages
 
 **Started:** 2026-12-10 (after Phase 10)
+**Status:** complete — commit `0f55b8e` plus registry/dep-loading work (`e61c697`); Windows + Linux gates green 2026-12-12.
 
 ## Done — manifest, lockfile, local registry/store
 
@@ -39,13 +40,22 @@
   binaries byte-identical across rebuilds and directories —
   verified with SHA-256 over a copied project.
 
-## Exceptions (recorded)
+## Exceptions (final status 2026-12-12)
 
-- Dependency sources are hashed/pinned/vendored but not yet wired
-  into compilation: builds compile the project's own `src/`.
-  Module wiring for path/registry deps is the remaining Phase 11
-  work item.
-- Lockfile pins direct dependencies; transitive path dependencies
-  appear in `tree`/`why` but are not separately locked.
-- Registry signing/hosting and advisories are cut for 1.0 (local
-  registry directory only, per the plan's risk note).
+- **Dependency source loading — closed 2026-12-11.**
+  `zyl-sema` reads the manifest and loads path/vendor/registry
+  dependencies as top-level modules (`crate::<dep>::item`, vendor →
+  path → registry order); `crate::text::shout() + 41 == 42` verified.
+- **Transitive path dependencies — accepted limit.** `zyl.lock` pins
+  every direct dependency; `zyl tree`/`zyl why` show transitive path
+  edges. A path dependency is the user's own source tree, so there is
+  no registry version to pin separately.
+- **Registry signing/hosting — closed 2026-12-11.** `zyl registry
+  publish/serve/yank/list/rotate` signs per-version indexes and serves
+  them over std-only HTTP/1.1 with Bearer auth, mirror fallback, and
+  key rotation; `zyl add name@version` verifies the index signature
+  and every file hash. Plain HTTP is intentional (signatures carry
+  trust; TLS belongs to a reverse proxy).
+- **Advisory feed — accepted limit.** `zyl audit` verifies lock hashes
+  and writes an SBOM but consults no advisory service; a
+  self-contained toolchain has no network advisory source.

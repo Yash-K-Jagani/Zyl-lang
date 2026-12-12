@@ -152,6 +152,10 @@ impl<'a> Printer<'a> {
         parent: NodeKind,
         cur_node: Option<NodeKind>,
     ) -> bool {
+        // Interpolation chunks hug their expressions: `"a${x}b"`.
+        if parent == NodeKind::InterpolatedString {
+            return false;
+        }
         // Attachments: `(...)`, `<...>` hug the preceding name.
         if matches!(
             cur_node,

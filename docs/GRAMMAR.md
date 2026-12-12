@@ -18,17 +18,23 @@ and `crates/zyl-parser` agree, and the design is the one to fix.
   struct trait true type unchecked unsafe where while`.
 - Primitive type keywords (never shadowable): `int float char bool str string
   i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64`. `int` is `i64`, `float` is
-  `f64`; the formatter normalises `i64` → `int` and `f64` → `float` — not yet:
-  today it preserves the spelling. (Normalisation is a Phase 10 formatter
-  concern; recorded here so nobody relies on it.)
+  `f64` (`int_and_i64_are_the_same_type_by_construction`). The formatter
+  preserves the spelling the author wrote (`i64` stays `i64`) rather than
+  rewriting it to `int`: the names are the same type, and normalisation
+  would rewrite tokens without changing meaning. (Decided 2026-12-12;
+  earlier drafts of this page promised normalisation.)
 - Integer literals: decimal, `0x` hex, `0b` binary, `0o` octal, `_` between
   digits only. Float literals: `3.5`, `1_000.5_0`, `1e10`, `1E-3`.
 - Character literals hold exactly one Unicode scalar: `'a'`, `'\n'`,
   `'\u{1F600}'`.
 - Strings: `"..."` with escapes and `${expr}` interpolation sections;
   `r"..."` / `r#"..."#` raw strings; `b"..."` / `br"..."` byte strings.
-  An interpolated string is one token in the tree; the expression parts are
-  decomposed by semantics (Phase 3), keeping the bytes intact until then.
+  The parser decomposes an interpolated string into an
+  `InterpolatedString` node: chunk tokens (`" ... ${`, `} ... "`) alternate
+  with the parsed `${expr}` expressions, all partitioning the original
+  token span so the tree stays lossless. Semantics restricts parts to
+  int/float/bool/char/string/`str` (else `E2009`); MIR lowering desugars
+  to concatenation with `to_string()`. An escaped `\${` is literal text.
 
 ## Grammar
 

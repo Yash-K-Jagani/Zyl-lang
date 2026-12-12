@@ -16,7 +16,7 @@ A systems language that cannot call the operating system is a toy. The no-`clang
 
 ### Task 1: Arena tier
 
-- [x] `arena a { ... }` allocates from a bump arena; `new_in(&a, value)` copies a value in and returns `&mut T`; the block frees everything at exit, on every path (`return` frees before returning; panics exit the process, so no leak is observable). `Vec::new_in(&a)` is deferred: `Vec`'s heap-buffer runtime has no arena growth strategy yet, so arena `Vec`s wait for the stdlib tier (Phase 10).
+- [x] `arena a { ... }` allocates from a bump arena; `new_in(&a, value)` copies a value in and returns `&mut T`; the block frees everything at exit, on every path (`return`, `break` and `continue` free before jumping — the loop-exit leak was fixed 2026-12-12; panics exit the process, so no leak is observable). `Vec::new_in(&a)` is excluded by rule, not deferred: `new_in` rejects `Drop` types (`E4009`) and `Vec` owns a heap buffer, so arena-backed storage would be a different container (`arena_allocations` in `crates/zyl-sema/tests/check.rs`).
 - [x] A value may not escape the block by reference. `to_owned()` copies; any other escape is `E4007` (checked over MIR: propagation through locals, return, and stores into outer places).
 - [x] Allocating a `Drop` type in an arena is `E4009` ("arena data must have no destructor").
 - [x] Freeing an arena value individually is `E4008`; the block owns it. (No per-value free operation exists in the language yet, so `E4008` is currently unreachable from source and reserved; the checker has the rule ready.)

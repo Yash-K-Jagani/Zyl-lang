@@ -152,8 +152,10 @@ Recorded simplifications and decisions:
   (no cascades); full closure inference is later work.
 - Array lengths must be integer literals in Phase 3 (`E2014` otherwise);
   named constants follow when const evaluation lands.
-- mnterpolated-string expressions are not yet decomposed or checked
-  (the literal is one token); Phase 4/9 territory.
+- Interpolated-string expressions were not decomposed in the Phase 3
+  slice (the literal was one token); **closed 2026-12-12** — the parser
+  now builds `InterpolatedString` nodes and both engines evaluate them
+  (see GRAMMAR.md).
 
 ## Demo
 

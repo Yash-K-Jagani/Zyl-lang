@@ -1,8 +1,9 @@
 # Phase 4 progress
 
 **Started:** 2026-12-09
-**Status:** implementation complete; gate pending CI and the bench row.
-**Measurement:** bench geomean 0.98x Rust, 1.13x C (12 programs, Windows, 10-run medians; bench/results/windows-4e0bcc6.json). Cold check of ~100k-line synthetic workspace 865 ms; incremental (full recheck, no cache yet) 745 ms.
+**Status:** complete. Windows and Linux gates green on this tree
+2026-12-12 (the phase's own demo and corpus ran at `4e0bcc6`).
+**Measurement:** bench geomean 0.98x Rust, 1.13x C (12 programs, Windows, 10-run medians; bench/results/windows-4e0bcc6.json) — both budgets met. Cold check of ~100k-line synthetic workspace 865 ms; incremental (full recheck, no cache yet) 745 ms.
 
 ## Done — Task 1, MIR
 

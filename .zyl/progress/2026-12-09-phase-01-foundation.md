@@ -42,12 +42,13 @@
 - **Corpus scope.** Phase 1 cases exercise the diagnostic spine. The
   lexer/parser split replaces them in Phase 2.
 
-## Open
+## Open — closed by later phases (status 2026-12-12)
 
-- Full uninstall-proof LLVM bundling is a Phase 13 installer job. Phase 1 proves
-  in-process linking and that no LLVM executable is needed at runtime.
-- `zyl check` still rejects every non-empty file; the lexer and parser are
-  Phase 2.
+- Full uninstall-proof LLVM bundling was a Phase 13 installer job —
+  **closed**: the driver links in-process with `rust-lld` and no system
+  LLVM (`zyl doctor` verifies; gates green on Windows + Linux).
+- `zyl check` rejecting every non-empty file: **closed in Phase 2/3** —
+  it runs the full front end.
 
 ## Next
 

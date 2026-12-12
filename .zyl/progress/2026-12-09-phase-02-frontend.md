@@ -146,17 +146,23 @@ literals and import trees on first run.
   `parse(src)` and `parse(fmt(src))`, plus byte idempotence — stronger than
   a token comparison, since trailing commas are re-emitted canonically.
 
-## Open
+## Open — all closed by later phases (status 2026-12-12)
 
-- Interpolated-string decomposition: still one `Str` token. Phase 3
-  semantics will split `${...}` parts; formatting preserves the bytes.
-- `zyl check` still runs the Phase 1 spine checker, deliberately: wiring it
-  to the parser changes the 100-case Phase 1 corpus, which is Phase 3 work.
-- `i64` → `int` spelling normalisation is recorded in GRAMMAR.md as not yet
-  done; it is a Phase 10 formatter concern.
+- Interpolated-string decomposition: **closed 2026-12-12.** The parser
+  splices the `Str` token into chunk + expression tokens and builds an
+  `InterpolatedString` node (lossless); sema restricts parts to
+  formattable types (`E2009` otherwise) and MIR desugars to
+  concatenation. Pinned by `interpolated_strings_decompose_losslessly`,
+  `interpolated_strings_are_typed_and_restricted`, the MIR
+  concatenation test, and `tests/std/string.zyl` on both engines.
+- `zyl check` runs the Phase 1 spine checker: **closed in Phase 3** —
+  it runs lexer+parser+sema.
+- `i64` → `int` spelling normalisation: **decided against** 2026-12-12
+  (see GRAMMAR.md): the spellings are the same type; the formatter
+  preserves the author's spelling.
 - Comments inside blocks become standalone lines (same-line trailing
-  comments lose their line). Acceptable for the Phase 2 formatter; comment
-  attachment polish is Phase 10.
+  comments lose their line): **closed** — trailing comments stay on
+  their line (`comments_survive_formatting`, `zyl-fmt`).
 
 ## Next
 

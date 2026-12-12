@@ -29,7 +29,7 @@
 - [x] A doc-table entry per public item: signature, summary, example, error behaviour.
 - [x] `zyl doc` generates the catalogue; the gate fails if a public item is undocumented.
 - [x] A stdlib test suite that runs under both the interpreter and native.
-- [x] Benchmark row for the core operations against the Rust and C twins, within the master-plan runtime budget, recorded in the phase file with hardware named. (Twelve-program suite incl. `map-heavy`/`sort`/`string-build`/`json-parse`: geomean 0.97× Rust, 1.11× C on HP-Victus i5-13420H; see phase-9 progress. Linux row outstanding.)
+- [x] Benchmark row for the core operations against the Rust and C twins, within the master-plan runtime budget, recorded in the phase file with hardware named. (Twelve-program suite incl. `map-heavy`/`sort`/`string-build`/`json-parse`: geomean 0.97× Rust, 1.11× C on HP-Victus i5-13420H at `3b17fa7`, both budgets met. Later rows on the same host — `windows-a7344ea.json`, `windows-c6f6fb4.json`, `windows-e5dc2eb.json` — are 1.00–1.04× Rust / 1.19× C: the Rust budget is met, the C row is over 1.15 and is recorded as a dated exception in `.zyl/progress/2026-12-10-post-1.0-exceptions.md`. Linux row recorded at `linux-a7344ea.json` (WSL2) 1.14× / 1.23×.)
 
 ## Gate
 

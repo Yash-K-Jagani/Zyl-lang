@@ -1,6 +1,7 @@
 # Phase 10 progress — tooling and machine surface
 
 **Started:** 2026-12-10 (after the Phase 9 gate evaluation)
+**Status:** complete — commits `3e03376`/`181413d`/`96df15b`/`037e33c`/`78a5bf0`; Windows + Linux gates green 2026-12-12.
 
 ## Done — diagnostics as data, first slice
 
@@ -33,8 +34,10 @@
   contract level from the retained `FnDef`.
 - `zyl query type <file>:<byte-offset>`: MIR type of the innermost
   local covering the offset.
-- `why-type` is deferred: per-expression type provenance is not
-  retained by the checker yet (recorded exception).
+- `why-type` — **closed 2026-12-11**: annotation spans are retained by
+  the checker (`let_annotations`, including use sites), so
+  `zyl query why-type` answers without a syntax re-walk; pinned by
+  `why_type_reports_annotation_and_inference`.
 
 ## Done — JSON parity across commands
 
@@ -77,8 +80,11 @@
   `zyl fix` + re-check exits 0.
 - `zyl query callers parse --json` returns the
   `jq '.[].span.file'` array shape.
-- `cargo test -p zyl-lsp conformance` — scripted session passes
-  (two-editor conformance unavailable here; recorded exception).
+- `cargo test -p zyl-lsp conformance` — scripted session passes.
+  Two-editor conformance — **closed**: a real headless Neovim session
+  (`tests/lsp/nvim_conformance.lua`) and a real VS Code session
+  (`editors/vscode`, `npm test`) verify diagnostics, hover and
+  malformed-input recovery.
 - `./scripts/bench.ps1 --feedback-only`:
   **edit->diag p50 9173ms, p95 9841ms** on the 8,000-function /
   56k-line synthetic workspace, debug build, whole-program

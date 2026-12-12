@@ -1,6 +1,7 @@
 # Phase 8 progress — contracts
 
 **Started:** 2026-12-10
+**Status:** complete — commits `5d08f5d`/`7752d56`/`3885865`/`6564ba5`; Windows + Linux gates green 2026-12-12.
 
 ## Done — runtime contract checks (Task 1, check level)
 
@@ -75,9 +76,18 @@
   `run violate.zyl` panics with the named clause on both engines.
 - `check refine.zyl` passes; `refine_bad.zyl` is `E6003` as specified.
 - `cargo test -p zyl-verify` — solver corpus green.
-- Remaining exceptions, recorded in the plan: float clauses, `pure`
-  functions, branch-sensitive ensures, generic call-site discharge,
-  JSON runtime-checked-vs-unproven distinction.
+- Exceptions, final status 2026-12-12:
+  - `@pure` checking (`E6006`) — **closed** in the plan-completion batch.
+  - JSON runtime-checked vs unproven distinction — **closed**:
+    outside-fragment clauses are `E6005` warnings reported as
+    runtime-checked (`severity: "warning"` in `--json`); refutations
+    stay `E6004` errors.
+  - Float clauses, branch-sensitive `ensures`, generic call-site
+    discharge — **fragment boundary, by design**: the solver decides an
+    integer/straight-line/monomorphic fragment; anything else is
+    `E6005` + runtime check, so an obligation is never silently
+    dropped. `prove_discharge` and the `E6005` warning test pin both
+    sides.
 
 ## Next
 

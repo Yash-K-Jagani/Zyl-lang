@@ -236,6 +236,11 @@ struct LoopFrame {
     header: BlockId,
     break_block: BlockId,
     result: Option<LocalId>,
+    /// Number of enclosing arenas when this loop was entered. A
+    /// `break`/`continue` that leaves the loop must free every arena
+    /// opened after this depth (they are lexically inside the body);
+    /// arenas opened before it enclose the loop and stay live.
+    arena_depth: usize,
 }
 
 struct Builder {
@@ -3215,6 +3220,9 @@ impl<'g> Lowerer<'g> {
         let span = tree.span(node);
         match tree.kind(node) {
             NodeKind::Literal => self.lower_literal(module, builder, node, expected),
+            NodeKind::InterpolatedString => {
+                self.lower_interpolated_string(module, builder, node, expected)
+            }
             NodeKind::PathExpr => self.lower_path_value(module, builder, node, expected),
             NodeKind::Block => self.lower_block(module, builder, node, expected),
             NodeKind::Paren => {
@@ -3279,10 +3287,15 @@ impl<'g> Lowerer<'g> {
             NodeKind::Continue => {
                 let tree = self.tree(module);
                 let label = label_token(tree, self.source(module), node);
-                let header = find_loop(builder, label.as_deref())
-                    .map(|frame| frame.header)
-                    .unwrap_or(BlockId(0));
-                builder.goto(header);
+                let frame = find_loop(builder, label.as_deref())
+                    .map(|frame| (frame.header, frame.arena_depth));
+                match frame {
+                    Some((header, arena_depth)) => {
+                        self.free_arenas_since(builder, arena_depth, span);
+                        builder.goto(header);
+                    }
+                    None => builder.goto(BlockId(0)),
+                }
                 self.unit_local(builder, span)
             }
             NodeKind::Closure => self.lower_closure_expr(module, builder, node, expected, span),
@@ -3326,6 +3339,126 @@ impl<'g> Lowerer<'g> {
                 result
             }
             _ => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
+        }
+    }
+
+    /// `"...${expr}..."` desugars to concatenation: literal chunks and
+    /// `to_string()` of each interpolated expression, appended with
+    /// `StrPushStr` in source order (DESIGN §3).
+    fn lower_interpolated_string(
+        &mut self,
+        module: ModuleId,
+        builder: &mut Builder,
+        node: NodeId,
+        expected: Option<MirTy>,
+    ) -> LocalId {
+        let tree = self.tree(module);
+        let source = self.source(module);
+        let span = tree.span(node);
+        let elements: Vec<Element> = tree.children(node).to_vec();
+        let mut result: Option<LocalId> = None;
+        for element in elements {
+            match element {
+                Element::Token(token_id) => {
+                    let token = tree.token(token_id);
+                    if token.kind != TokenKind::Str {
+                        continue;
+                    }
+                    let text = decode_interp_chunk(token.text(source));
+                    let part =
+                        self.const_local(builder, Constant::Str(text), MirTy::String, token.span);
+                    result = Some(match result {
+                        None => part,
+                        Some(acc) => builder.assign_new(
+                            MirTy::String,
+                            Rvalue::StrPushStr {
+                                string: Place::Local(acc),
+                                src: part,
+                            },
+                            token.span,
+                        ),
+                    });
+                }
+                Element::Node(child) => {
+                    let local = self.lower_expr(module, builder, child, None);
+                    let ty = builder.local_ty(local).clone();
+                    let part = match &ty {
+                        MirTy::String | MirTy::Str => local,
+                        MirTy::Ref { inner, .. } if matches!(&**inner, MirTy::Str) => local,
+                        MirTy::Ref { inner, .. } if matches!(&**inner, MirTy::String) => {
+                            let ref_str = MirTy::Ref {
+                                mutable: false,
+                                inner: Box::new(MirTy::Str),
+                            };
+                            builder.assign_new(
+                                ref_str,
+                                Rvalue::StrAsStr {
+                                    string: Place::Local(local),
+                                },
+                                span,
+                            )
+                        }
+                        _ => builder.assign_new(
+                            MirTy::String,
+                            Rvalue::ToString { value: local },
+                            span,
+                        ),
+                    };
+                    let acc = match result {
+                        Some(acc) => acc,
+                        None => self.const_local(
+                            builder,
+                            Constant::Str(String::new()),
+                            MirTy::String,
+                            span,
+                        ),
+                    };
+                    result = Some(builder.assign_new(
+                        MirTy::String,
+                        Rvalue::StrPushStr {
+                            string: Place::Local(acc),
+                            src: part,
+                        },
+                        span,
+                    ));
+                }
+            }
+        }
+        let result = match result {
+            Some(local) => local,
+            None => {
+                return self.const_local(
+                    builder,
+                    Constant::Str(String::new()),
+                    MirTy::String,
+                    span,
+                );
+            }
+        };
+        // A `&str` context takes the fat view of the owned result.
+        match &expected {
+            Some(MirTy::Ref { inner, .. }) if matches!(&**inner, MirTy::Str) => {
+                let ty = expected.clone().unwrap();
+                builder.assign_new(
+                    ty,
+                    Rvalue::StrAsStr {
+                        string: Place::Local(result),
+                    },
+                    span,
+                )
+            }
+            Some(MirTy::Ref { mutable, .. }) => {
+                let ty = expected.clone().unwrap();
+                builder.assign_new(
+                    ty,
+                    Rvalue::Ref {
+                        place: Place::Local(result),
+                        mutable: *mutable,
+                    },
+                    span,
+                )
+            }
+            _ => result,
         }
     }
 
@@ -9002,6 +9135,7 @@ impl<'g> Lowerer<'g> {
             header,
             break_block: merge,
             result: Some(result),
+            arena_depth: self.arenas.len(),
         });
         if let Some(block) = block_child(tree, node) {
             self.lower_block(module, builder, block, None);
@@ -9063,6 +9197,7 @@ impl<'g> Lowerer<'g> {
             header,
             break_block: exit,
             result: None,
+            arena_depth: self.arenas.len(),
         });
         if let Some(block) = block_child(tree, node) {
             self.lower_block(module, builder, block, None);
@@ -9183,6 +9318,7 @@ impl<'g> Lowerer<'g> {
             header,
             break_block: exit,
             result: None,
+            arena_depth: self.arenas.len(),
         });
         if let Some(block) = block_child(tree, node) {
             self.lower_block(module, builder, block, None);
@@ -9217,9 +9353,9 @@ impl<'g> Lowerer<'g> {
         let span = tree.span(node);
         let label = label_token(tree, source, node);
         let value_node = syntax::child_nodes(tree, node).first().copied();
-        let frame =
-            find_loop(builder, label.as_deref()).map(|frame| (frame.break_block, frame.result));
-        let Some((break_block, result)) = frame else {
+        let frame = find_loop(builder, label.as_deref())
+            .map(|frame| (frame.break_block, frame.result, frame.arena_depth));
+        let Some((break_block, result, arena_depth)) = frame else {
             return self.unit_local(builder, span);
         };
         if let Some(value_node) = value_node {
@@ -9233,9 +9369,25 @@ impl<'g> Lowerer<'g> {
             }
         }
         if !builder.terminated() {
+            // Leaving the loop body past an `arena` block frees it, the
+            // same as falling out of the block.
+            self.free_arenas_since(builder, arena_depth, span);
             builder.terminate(Terminator::Goto(break_block));
         }
         self.unit_local(builder, span)
+    }
+
+    /// Emit `FreeArena` for every arena opened after `depth`, innermost
+    /// last (order is irrelevant: each frees its own chunk chain).
+    fn free_arenas_since(&self, builder: &mut Builder, depth: usize, span: Span) {
+        for (_, handle) in &self.arenas[depth..] {
+            builder.blocks[builder.current.0 as usize]
+                .stmts
+                .push(Stmt::FreeArena {
+                    local: *handle,
+                    span,
+                });
+        }
     }
 }
 
@@ -9297,10 +9449,26 @@ fn literal_pattern_constant(
     None
 }
 
-fn decode_escapes(body: &str) -> String {
-    if body.contains("${") {
-        return String::new();
+/// Decode one chunk token of an interpolated string: strip the leading
+/// `"` (first chunk) or `}` (later chunks) and the trailing `${`
+/// (more expressions follow) or closing `"` (last chunk), then decode
+/// escapes in what remains.
+fn decode_interp_chunk(text: &str) -> String {
+    let mut body = text;
+    if let Some(rest) = body.strip_prefix('"') {
+        body = rest;
+    } else if let Some(rest) = body.strip_prefix('}') {
+        body = rest;
     }
+    if let Some(rest) = body.strip_suffix("${") {
+        body = rest;
+    } else if let Some(rest) = body.strip_suffix('"') {
+        body = rest;
+    }
+    decode_escapes(body)
+}
+
+fn decode_escapes(body: &str) -> String {
     let mut out = String::new();
     let mut chars = body.chars();
     while let Some(ch) = chars.next() {

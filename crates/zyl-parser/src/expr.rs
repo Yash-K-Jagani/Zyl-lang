@@ -6,7 +6,8 @@
 //! the `if` block. Callers that know a block follows pass
 //! `allow_struct_literal = false` for the condition/scrutinee.
 
-use zyl_lexer::{Keyword, TokenKind};
+use zyl_common::Span;
+use zyl_lexer::{Keyword, Token, TokenKind};
 
 use crate::node::NodeKind;
 use crate::parser::Parser;
@@ -251,6 +252,9 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.parse_expr_bp(6, allow_struct_literal);
                 self.builder.finish_node();
+            }
+            TokenKind::Str if self.peek_has_interp() => {
+                self.parse_interpolated_string(allow_struct_literal);
             }
             TokenKind::Int
             | TokenKind::Float
@@ -575,6 +579,61 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether the `Str` token at the cursor contains an interpolation
+    /// section (`${ ... }`, not escaped as `\${`).
+    fn peek_has_interp(&self) -> bool {
+        let token = self.peek();
+        token.kind == TokenKind::Str
+            && split_interp(token.text(self.source))
+                .iter()
+                .any(|segment| segment.2)
+    }
+
+    /// Parse an interpolated string: the single `Str` token is replaced
+    /// in the token stream by alternating chunk tokens (`Str` kind,
+    /// spanning `"...${` and `}..."`) and the re-lexed tokens of each
+    /// `${...}` expression (spans rebased to the original offsets).
+    /// The replacement pieces partition the original token span, so the
+    /// tree stays lossless: every byte is still emitted exactly once.
+    fn parse_interpolated_string(&mut self, allow_struct_literal: bool) {
+        self.bump_trivia();
+        let Some(token) = self.tokens.get(self.pos).copied() else {
+            return;
+        };
+        let text = token.text(self.source).to_string();
+        let segments = split_interp(&text);
+        let base = token.span.start;
+        let mut replacement: Vec<Token> = Vec::new();
+        for (start, end, is_expr) in &segments {
+            if *is_expr {
+                let (inner, _) = zyl_lexer::lex(&text[*start..*end], token.span.file);
+                for mut inner_token in inner {
+                    if inner_token.kind == TokenKind::Eof {
+                        break;
+                    }
+                    inner_token.span.start += base + *start as u32;
+                    inner_token.span.end += base + *start as u32;
+                    replacement.push(inner_token);
+                }
+            } else {
+                replacement.push(Token::new(
+                    TokenKind::Str,
+                    Span::new(token.span.file, base + *start as u32, base + *end as u32),
+                ));
+            }
+        }
+        self.tokens.splice(self.pos..self.pos + 1, replacement);
+        self.builder.start_node(NodeKind::InterpolatedString);
+        for (_, _, is_expr) in &segments {
+            if *is_expr {
+                self.parse_expr_bp(0, allow_struct_literal);
+            } else {
+                self.bump();
+            }
+        }
+        self.builder.finish_node();
+    }
+
     /// After a path, `{` opens a struct literal only when what follows looks
     /// like fields (`name`, `name:`, `..`, or `}`).
     fn struct_literal_ahead(&self) -> bool {
@@ -587,5 +646,156 @@ impl<'a> Parser<'a> {
             ),
             _ => false,
         }
+    }
+}
+
+/// Split a string token's text into `(start, end, is_expr)` segments:
+/// literal chunks (the first starts with the opening quote and each
+/// interpolation chunk ends with `${`; later chunks start with the
+/// closing `}`) alternating with the expression interiors of `${...}`.
+/// An escaped `\${` stays part of the surrounding chunk.
+fn split_interp(text: &str) -> Vec<(usize, usize, bool)> {
+    let bytes = text.as_bytes();
+    let mut segments = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                segments.push((chunk_start, i + 2, false));
+                let close = interp_close(text, i + 2);
+                segments.push((i + 2, close, true));
+                chunk_start = close;
+                i = close;
+            }
+            _ => i += 1,
+        }
+    }
+    segments.push((chunk_start, bytes.len(), false));
+    segments
+}
+
+/// Index of the `}` matching the `${` whose interior starts at `from`.
+/// Returns `text.len()` for an unterminated interpolation (the lexer has
+/// already reported that). Braces inside strings, chars, raw strings
+/// and comments do not count.
+fn interp_close(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 1usize;
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i = skip_quoted(text, i),
+            b'r' => match skip_raw_string(text, i) {
+                Some(end) => i = end,
+                None => i += 1,
+            },
+            b'\'' => match skip_char_literal(text, i) {
+                Some(end) => i = end,
+                None => i += 1,
+            },
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let mut nested = 1usize;
+                i += 2;
+                while i < bytes.len() && nested > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        nested += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        nested -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    text.len()
+}
+
+/// Index just past the quoted string starting at `from` (the opening
+/// quote). Interpolations inside the string are skipped structurally.
+fn skip_quoted(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = from + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return i + 1,
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i = interp_close(text, i + 2) + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    text.len()
+}
+
+/// If a raw string starts at `from` (`r"..."`, `r#"..."#`, ...), return
+/// the index just past its closing quote.
+fn skip_raw_string(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = from + 1;
+    let mut hashes = 0usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' && bytes[i + 1..].iter().take(hashes).all(|b| *b == b'#') {
+            return Some(i + 1 + hashes);
+        }
+        i += 1;
+    }
+    Some(text.len())
+}
+
+/// If a char literal starts at `from`, return the index just past its
+/// closing quote. Returns `None` for labels (`'outer:`) and lifetimes,
+/// so their braces stay visible to the caller.
+fn skip_char_literal(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = from + 1;
+    match bytes.get(i) {
+        Some(b'\\') => {
+            i += 2;
+            if bytes.get(from + 2) == Some(&b'u') && bytes.get(i) == Some(&b'{') {
+                while i < bytes.len() && bytes[i] != b'}' {
+                    i += 1;
+                }
+                i += 1;
+            }
+        }
+        Some(b'\'') | None => return None,
+        Some(_) => i += 1,
+    }
+    if bytes.get(i) == Some(&b'\'') {
+        Some(i + 1)
+    } else {
+        None
     }
 }

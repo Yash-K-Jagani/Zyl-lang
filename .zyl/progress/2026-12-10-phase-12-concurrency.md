@@ -1,6 +1,7 @@
 # Phase 12 progress — concurrency
 
 **Started:** 2026-12-10 (after Phase 11)
+**Status:** complete — commit `a764786` plus user `Drop` (`2b5135b`); Windows + Linux gates green 2026-12-12.
 
 ## Done — threads, locks, channels, atomics, Send checking
 
@@ -31,20 +32,19 @@
   nursery, channel, rwlock, nursery+channel pipeline) byte-identical
   across engines; driver test asserts `E4011` for the `Rc` race.
 
-## Exceptions (recorded)
+## Exceptions (final status 2026-12-12)
 
-- No user `Drop` trait exists yet, so guards unlock by consuming
-  `self` (not scope-exit RAII), nurseries join via explicit
-  `join_all`/`cancel`, and channel endpoints/Rc releases are
-  explicit. Forgetting is a leak/deadlock, never UB.
-- Cancellation is cooperative: `cancel()` sets the nursery's flag
-  (children may poll `is_cancelled()` via a shared atomic) and
-  joins; there is no preemption.
-- No `--workers` scheduler flag: the interpreter is cooperative and
-  deterministic, and native nursery results are index-ordered by
-  construction (`join_all` returns spawn order), so traces match
-  across engines on the corpus.
-- Atomics cover load/store/fetch_add; compare-exchange is deferred.
-- Panics inside spawned threads terminate the process natively
-  (runtime panic path), matching the unwind-then-terminate model
-  at process granularity.
+- **User `Drop` — closed** (`2b5135b`). Guards carry an `active` flag
+  and release on scope exit; `Nursery::drop` joins; endpoints and `Rc`
+  refcount down. Pinned by `tests/std/sync.zyl` (identical trace on
+  both engines) and `panic_runs_drop_innermost_first_on_all_engines`.
+- **Deterministic scheduler — closed**: `zyl run|test --engine=interp
+  --workers=N` runs spawn-order batches; `--workers=1` and `--workers=4`
+  produce identical traces (pinned).
+- **Compare-exchange — closed**: `AtomicInt`/`AtomicBool`
+  `compare_exchange` → `(old, swapped)`, both engines.
+- Cancellation is cooperative — **by design** (`cancel()` sets the
+  flag, children may poll `is_cancelled()`; no preemption).
+- Panics in spawned threads terminate the process natively — **by
+  design** and matching the unwind-then-terminate model at process
+  granularity.

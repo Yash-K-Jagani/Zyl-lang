@@ -77,7 +77,8 @@ The gate passes when the corpus is green, no message suggests an annotation, eve
 
 ## Status
 
-Implementation complete locally; gate pending CI. The checker is a
+Implementation complete; Windows and Linux gates green on this tree
+2026-12-12. The checker is a
 conservative approximation: loans are linearized over MIR blocks (sound
 for the slice, not a full CFG region analysis). Two-phase borrows,
 closure-capture loans, and borrowed struct fields are implemented and

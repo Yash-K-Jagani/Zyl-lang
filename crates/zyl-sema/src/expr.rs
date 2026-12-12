@@ -998,6 +998,9 @@ impl<'g> Checker<'g> {
         let tree = self.tree_of(module);
         match tree.kind(node) {
             NodeKind::Literal => self.infer_literal(module, node, expected),
+            NodeKind::InterpolatedString => {
+                self.infer_interpolated_string(module, node, env, expected)
+            }
             NodeKind::PathExpr => self.infer_path_value(module, node, env, expected),
             NodeKind::Block => self.check_block(module, node, env, expected),
             NodeKind::Paren => {
@@ -1412,6 +1415,57 @@ fn ident_tokens(checker: &Checker, module: ModuleId, node: NodeId) -> Vec<(Strin
 }
 
 impl<'g> Checker<'g> {
+    /// `"...${expr}..."`: desugars to concatenation with `to_string()`
+    /// (DESIGN §3). Each interpolated expression must be a primitive
+    /// or a string/`str`; the result is a `string` (or the expected
+    /// `&str`/`str` context type, like a plain literal).
+    fn infer_interpolated_string(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        env: &mut Env,
+        expected: Option<TyId>,
+    ) -> TyId {
+        let args: Vec<NodeId> = syntax::child_nodes(self.tree_of(module), node);
+        for arg in args {
+            let span = self.tree_of(module).span(arg);
+            let ty = self.infer_expr(module, arg, env, None);
+            let inner = match self.interner.get(ty).clone() {
+                Ty::Ref { inner, .. } => inner,
+                _ => ty,
+            };
+            let formattable = match self.interner.get(inner) {
+                Ty::Bool | Ty::Char | Ty::String | Ty::Str | Ty::Error => true,
+                other => other.is_integral_no_char() || other.is_float(),
+            };
+            if !formattable {
+                self.diag(
+                    "E2009",
+                    format!(
+                        "cannot interpolate a value of type `{}` (expected int, float, bool, char, string or str)",
+                        self.ty_name(ty)
+                    ),
+                    span,
+                );
+            }
+        }
+        let string_ty = self.interner.prim(Ty::String);
+        let str_ty = self.interner.prim(Ty::Str);
+        match expected {
+            Some(exp) if matches!(self.interner.get(exp), Ty::Ref { inner, .. } if *inner == str_ty) => {
+                exp
+            }
+            Some(exp) if exp == str_ty || exp == string_ty => exp,
+            Some(exp) if self.is_error_ty(exp) => self.error_ty(),
+            Some(exp) => {
+                let span = self.tree_of(module).span(node);
+                self.expect_ty(span, string_ty, exp);
+                self.error_ty()
+            }
+            None => string_ty,
+        }
+    }
+
     fn infer_literal(&mut self, module: ModuleId, node: NodeId, expected: Option<TyId>) -> TyId {
         let tree = self.tree_of(module);
         let source = self.source_of(module);

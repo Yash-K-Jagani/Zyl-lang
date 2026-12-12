@@ -1,8 +1,11 @@
 # Phase 5 progress
 
 **Started:** 2026-12-09
-**Status:** implementation complete locally; gate pending CI.
-**Measurement:** pending final gate run.
+**Status:** complete. Windows and Linux gates green on this tree
+2026-12-12; `zyl-borrow` 22 tests green (moves, loans, two-phase
+borrows, closure captures, borrowed fields, Drop insertion).
+**Measurement:** `cargo test -p zyl-borrow` 22/22; the forbidden-word
+meta-test (`no_message_suggests_annotations`) is part of the gate.
 
 ## Done — moves and initialization (`zyl-borrow`)
 
@@ -31,13 +34,20 @@
   parameter is allowed. Every message proposes a restructuring and never
   an annotation (meta-tested for the forbidden words).
 
-## Deferred / fallback (recorded 2026-12-09)
+## Deferred / fallback (recorded 2026-12-09) — all closed 2026-12-11/12
 
-- Implicit borrowed struct fields: fallback taken (accepted by sema,
-  not soundly borrow-checked yet).
-- Two-phase borrows and closure-capture loans: deferred (no such calls
-  in the slice; closures do not execute yet).
-- Panic-time `Drop` for the panicking frame: panics exit via the runtime.
+- Implicit borrowed struct fields: **closed** — borrowed-field loans are
+  checked (`borrowed_field_loan_blocks_mutation_while_struct_alive`,
+  `borrowed_field_from_parameter_is_fine`).
+- Two-phase borrows and closure-capture loans: **closed** —
+  `two_phase_borrow_push_len_is_fine`,
+  `closure_capture_loan_blocks_mutation_until_last_use`,
+  `closure_capture_loan_ends_after_last_call`; closures execute.
+- Panic-time `Drop` for the panicking frame: **closed** — cleanup frames
+  run destructors innermost first on panic
+  (`panic_runs_drop_innermost_first_on_all_engines`).
+- Gate: `.zyl/progress/2026-12-10-post-1.0-exceptions.md` (2026-12-11
+  sweep). Windows + Linux gates green on this tree 2026-12-12.
 
 ## Next
 

@@ -84,8 +84,9 @@
 
 ## Known limits
 
-- Associated-type projection (`T::Item`) not yet supported; declarations
-  and impl definitions are validated and stored.
+- Associated-type projection (`T::Item`) — **supported** since the
+  2026-12-11 sweep (`Ty::Projection` with impl lookup, `E3020` when
+  unresolvable; `associated_type_projections_resolve`).
 - Bound dispatch on type parameters is scope-index based; exotic
   cross-scope generic trait-method calls may be loose in sema (MIR
   always resolves concretely).
@@ -126,9 +127,10 @@
   to the heap via `zyl_alloc`); `&value as Box<dyn Trait>` is refused
   (it would clone). Method calls on `Box<dyn>` dispatch through the
   same vtable path as `&dyn`.
-- Known limits: box storage is not freed on drop yet (consistent with
-  `string` today; needs Box drop glue), and method autoderef on
-  `Box<Concrete>` is not supported (only `Box<dyn>` dispatch).
+- Known limits: box storage is not freed on drop (accepted limit;
+  needs Box drop glue), and method autoderef on `Box<Concrete>` is
+  not supported (only `Box<dyn>` dispatch). See "Recorded exceptions"
+  at the top of this file.
 
 ## Tests (box slice)
 
@@ -158,7 +160,8 @@
 - Interp references are copies: writing through `IndexMut` to a
   primitive element does not propagate back in the interpreter
   (native is correct). Differential fixtures avoid that pattern.
-- Associated-type projection (`T::Item`) still pending (Task 2 note).
+- Associated-type projection (`T::Item`): **supported** since the
+  2026-12-11 sweep (`associated_type_projections_resolve`).
 
 ## Tests (operator slice)
 
@@ -181,16 +184,22 @@
   workspace tests). One flaky test-step failure observed and not
   reproduced on rerun (no failing test identified; watch).
 
-## Recorded exceptions / known limits
+## Recorded exceptions / known limits (status 2026-12-12)
 
-1. Associated-type *projection* (`T::Item`) not implemented;
-   declarations, definitions and defaults are validated (Task 2
-   item 1 remains partially open in the plan).
-2. `Box<dyn>` storage is not freed on drop yet (consistent with
-   `string` today); needs Box drop glue.
-3. No method autoderef on `Box<Concrete>` (only `Box<dyn>` dispatch).
-4. Interp references are copies: writes through `IndexMut` to a
-   primitive element do not propagate in the interpreter (native OK).
+1. ~~Associated-type *projection* (`T::Item`)~~ — **closed 2026-12-11**:
+   projections resolve through trait impls (`Ty::Projection`, `E3020`),
+   `associated_type_projections_resolve`.
+2. `Box<dyn>` storage is not freed on drop — **accepted limit**. A leak
+   bounded by the box's lifetime, never a use-after-free: concrete
+   boxes need field-drop glue, and `Box<dyn>` needs a leading vtable
+   header (`drop`/`size`/`align`); the vtable is currently a bare
+   `[N x ptr]` of method slots.
+3. No method autoderef on `Box<Concrete>` — **accepted limit**: write
+   `(*b).m()`; `Box<dyn>` dispatches normally.
+4. Interp references are copies: a write through `IndexMut` to a
+   primitive element of a by-value receiver does not propagate in the
+   interpreter (native is correct). `&mut` parameters of `Vec`/arrays
+   do propagate. **Accepted limit**, documented in the ledger.
 
 ## Next
 

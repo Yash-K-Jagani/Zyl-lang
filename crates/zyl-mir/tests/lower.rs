@@ -40,6 +40,39 @@ fn lowers_loops_and_match() {
 }
 
 #[test]
+fn arena_break_and_continue_free_before_jumping() {
+    // `break`/`continue` leaving an `arena` block used to leak every
+    // chunk until process exit. Each exit path must free the arena
+    // first: the normal block exit, the `continue` jump and the
+    // `break` jump — hence three `free_arena` statements here.
+    let program = lower(
+        "fn f(n: int) -> int {\n    let mut total = 0;\n    let mut i = 0;\n    while i < n {\n        arena a {\n            let p = new_in(&a, i);\n            total += *p;\n            if *p == 2 { continue; }\n            if *p > 5 { break; }\n        }\n        i += 1;\n    }\n    total\n}",
+    );
+    let text = program.to_text();
+    let frees = text.matches("free_arena").count();
+    assert!(
+        frees >= 3,
+        "break/continue paths must free the arena (found {frees}):\n{text}"
+    );
+}
+
+#[test]
+fn interpolated_strings_lower_to_concatenation() {
+    // `"...${expr}..."` must not collapse to "" (the old stub): the
+    // lowering concatenates literal chunks with `to_string()` parts.
+    let program = lower("fn f(x: int) -> string {\n    \"x=${x + 1}!\"\n}");
+    let text = program.to_text();
+    assert!(
+        text.contains("to_string") && text.contains("str_push_str"),
+        "interpolation must lower to to_string + concatenation:\\n{text}"
+    );
+    assert!(
+        !text.contains("const \"\""),
+        "interpolation must not lower to an empty string:\\n{text}"
+    );
+}
+
+#[test]
 fn lowering_refuses_error_programs() {
     let (graph, _) = ModuleGraph::from_single("t.zyl", "fn f() -> int { missing }");
     let result = lower_graph(&graph);

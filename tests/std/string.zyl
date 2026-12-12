@@ -53,4 +53,11 @@ fn main() -> () {
     match "1.5".parse::<float>() { Option::Some(v) => print(v), Option::None => print(0.0), }
     match "true".parse::<bool>() { Option::Some(v) => print(v), Option::None => print(0), }
     match "yes".parse::<bool>() { Option::Some(v) => print(v), Option::None => print(0), }
+    // Interpolation (DESIGN §3): chunks + to_string() of each part,
+    // including nested interpolation and an escaped `\${`.
+    let who = "zyl";
+    let n = 41;
+    print("n=${n + 1} who=${who} t=${true} f=${1.5} c=${'x'}\n");
+    print("nested ${"in${n}ner"} esc \\${n}\n");
+    print("${n}${n + 1}\n");
 }

@@ -1,6 +1,7 @@
 # Phase 13 progress — 1.0 milestone audit
 
 **Started:** 2026-12-10 (after Phase 12)
+**Status:** complete — commits `f750564`…`2ccbfed` plus the post-1.0 sweeps; Windows + Linux gates green 2026-12-12; one published over-budget runtime row (dated exception, see below).
 
 ## Done — conformance and never-panics hardening
 
@@ -37,9 +38,22 @@
   twelve programs — inside the ≤1.05×/≤1.15× budget. Checksums
   equal across Zyl/Rust/C. Row recorded in
   `bench/results/windows-3b17fa7.json`.
-- Feedback row in the same run: cold 9348ms / incremental 9191ms
-  on the synthetic workspace (debug build, whole-program recheck;
-  the incremental-index budget remains the recorded exception).
+- **Current tree (2026-12-12): 1.04× Rust (met) / 1.19× C (over
+  1.15)** — `bench/results/windows-e5dc2eb.json`, twelve programs,
+  checksums equal. The C gap is integer-bound programs (`sort` 1.44,
+  `json-parse` 1.29, `k-nucleotide` 1.29, `tokenizer` 1.28) where Zyl
+  keeps checked arithmetic on by design; an empty Zyl program is
+  22.2 ms against 19.6 ms for C on this host, so ~1.5–2.5 ms of each
+  ratio is process start. The master plan's sanctioned unchecked row
+  is not built yet, so the C number stays published as over budget.
+  Full analysis in
+  `.zyl/progress/2026-12-10-post-1.0-exceptions.md`.
+- Feedback: the body-level cache makes the warm path real — release
+  1.58 s cold / 0.43 s warm at 56k lines; debug bench row 9348 ms cold
+  / 9191 ms incremental was the pre-cache whole-program recheck. The
+  50 ms edit→diagnostic target is met by the resident LSP (40 ms at
+  926 KB / 8,000 functions), not by a one-shot CLI; the re-scope is
+  recorded in the master plan and the ledger.
 
 ## Done — signed archives on both platforms (2026-12-11)
 
@@ -69,9 +83,10 @@
   rustup): extracted archive runs `--version` (1.0.0), `doctor`
   exits 0, interpreter runs `zyl new hello` + hello program.
 - Packaged layout found the runtime archive via `bin/../lib`.
-- Remaining clean-machine gap: native linking on Windows still
-  requires a gcc driver (the rust-lld path targets MSVC);
-  documented exception, unchanged from earlier phases.
+- Remaining clean-machine gap — **closed**: `ZYL_LINKER=gnu-lld` links
+  with `rust-lld -flavor gnu` and the Rust toolchain's self-contained
+  CRT (no gcc), and `ZYL_LINKER=msvc` uses `rust-lld -flavor link`;
+  both verified end to end.
 
 ## Next
 

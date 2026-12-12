@@ -64,11 +64,12 @@ pub struct Token { pub kind: TokenKind, pub span: Span }
 - [x] **Step 5:** Property test: for random ASCII, `lex` never panics and every token span is within the source.
 - [x] **Step 6:** Commit.
 
-**Status 2026-12-09:** landed. One deliberate simplification: an interpolated
-string is one `Str` token. The lexer scans `${...}` with nested braces, strings,
-characters and comments to find the string's true end, and keeps the bytes
-intact; the parser re-lexes the expression parts with a span-rebasing helper
-(Task 3). This keeps the tree lossless and the token stream small. Tests:
+**Status 2026-12-09:** landed. The lexer emits an interpolated string as
+one `Str` token, scanning `${...}` with nested braces, strings, characters
+and comments to find the string's true end. The parser decomposes it into
+an `InterpolatedString` node (Task 3, completed 2026-12-12): the token is
+spliced in place into chunk tokens and re-lexed expression tokens with
+rebased spans, partitioning the original span. Tests:
 15, including 100-file losslessness, every prefix of every corpus file, and
 3000 random ASCII/Unicode inputs span-checked.
 
@@ -149,9 +150,9 @@ jobs, Windows and Linux). Reference grammar: [`../GRAMMAR.md`](../GRAMMAR.md).
 A local WSL run over the `/mnt/d` 9P mount matched every corpus byte but took
 10.9 s for the 100-case timing gate; CI on native filesystems passes it, so
 the authoritative number is CI's.
-Two recorded simplifications: an interpolated string stays one `Str` token
-(decomposition is Phase 3 semantics work), and `zyl check` still runs the
-Phase 1 spine — wiring it to the parser is Phase 3, so the Phase 1 corpus
+A former simplification — an interpolated string stayed one `Str` token —
+was closed 2026-12-12: the parser decomposes it (see Task 1 status), and
+`zyl check` runs the real parser+semantics (Phase 3), so the Phase 1 corpus
 contract is untouched.
 
 ## Demo

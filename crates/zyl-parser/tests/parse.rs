@@ -259,11 +259,12 @@ fn parses_if_let_and_while_let() {
 }
 
 #[test]
-fn interpolated_strings_are_one_lossless_literal() {
-    let source = "fn f() -> () { print(\"sum = ${a + b}\"); }";
+fn interpolated_strings_decompose_losslessly() {
+    let source = "fn f() -> () { print(\"sum = ${a + b}!\"); }";
     let tree = parse_ok(source);
     let f = first_child(&tree, tree.root(), "fn");
-    assert!(has_kind(&tree, f, NodeKind::Literal));
+    assert!(has_kind(&tree, f, NodeKind::InterpolatedString));
+    assert_eq!(tree.node_text(tree.root(), source), source);
 }
 
 // -- Step 4: patterns ------------------------------------------------------------

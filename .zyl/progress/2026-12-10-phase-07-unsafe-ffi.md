@@ -1,6 +1,7 @@
 # Phase 7 progress — unsafe, FFI, arenas
 
 **Started:** 2026-12-10
+**Status:** complete — commits `f1bb0cb`/`3dded43`/`c9cc2c7`; Windows + Linux gates green 2026-12-12; limit: project-shared-library link flag (see below).
 
 ## Done — `unsafe` and raw pointers (Task 2)
 
@@ -102,9 +103,16 @@
 - `E4010` `new_in` naming no enclosing arena.
 - `E4008` individual free: rule exists in the checker, but no per-value
   free syntax exists yet, so it is unreachable from source (reserved).
-- Deferred: `Vec::new_in(&a)` (no arena growth strategy for `Vec`'s heap
-  buffer yet; Phase 10 stdlib), `break`/`continue` out of an arena inside
-  a loop leak until process exit (fallthrough and `return` free).
+- **`Vec::new_in(&a)` is excluded by rule, not deferred** (2026-12-12):
+  `new_in` rejects drop types (`E4009`) and `Vec` owns a heap buffer,
+  so `new_in(&a, v)` *is* `E4009` — pinned by
+  `crates/zyl-sema/tests/check.rs::arena_allocations`. Arena-backed
+  storage would be a different container.
+- **`break`/`continue` out of an `arena` inside a loop — fixed
+  2026-12-12.** MIR lowering frees every arena opened inside the loop
+  body before the jump (`Lowerer::free_arenas_since`), pinned by
+  `zyl-mir::tests::lower::arena_break_and_continue_free_before_jumping`.
+  Fallthrough and `return` already freed.
 - Also fixed a pre-existing MIR-text ambiguity: `*_a` (deref) vs
   `* _a, _b` (multiply) now disambiguates by comma lookahead.
 - Tests: `tests/ffi/arena.zyl` (both engines byte-identical, incl. a
@@ -145,6 +153,19 @@
 - `zyl check tests/ffi/arena_drop.zyl` — `E4009` as specified.
 - Demo `layout_probe.zyl` prints offsets 4 and 8 and `matches C ABI`.
 
-Remaining Phase 7 exceptions, all recorded above: `Vec::new_in`,
-`break`/`continue` arena leak, no `#[repr(C)]` syntax yet (natural C
-alignment instead), interpreter refuses foreign calls and addresses.
+Phase 7 exceptions, final status 2026-12-12:
+
+- `Vec::new_in` — closed by rule (`E4009`; see above).
+- `break`/`continue` arena leak — fixed 2026-12-12 (see above).
+- No `#[repr(C)]` syntax — **not needed**: Zyl aggregates already use
+  natural C layout; `tests/ffi/layout_probe.zyl` matches the C ABI.
+- Interpreter refuses foreign calls and address casts — **by design**
+  (no process addresses in the interpreter; it panics instead of
+  returning engine-specific values).
+- `zyl run tests/ffi/call_mini.zyl` (linking a *project-built* shared
+  library) — **accepted limit.** The gate outcome — calling a C library
+  through generated declarations — is verified against the platform CRT
+  (`c_abs.zyl`, `platform.zyl`, `layout_probe.zyl`); there is no
+  project-shared-library link flag yet, and the fixture was never
+  added. Recorded in
+  `.zyl/progress/2026-12-10-post-1.0-exceptions.md`.

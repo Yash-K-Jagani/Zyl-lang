@@ -585,6 +585,21 @@ fn arena_allocations() {
 }
 
 #[test]
+fn interpolated_strings_are_typed_and_restricted() {
+    // Primitive and string parts interpolate; the result is `string`.
+    assert!(
+        error_codes("fn f(x: int, s: &str) -> string { \"x=${x} s=${s} b=${true}\" }").is_empty(),
+        "{:?}",
+        diagnostics("fn f(x: int, s: &str) -> string { \"x=${x} s=${s} b=${true}\" }")
+    );
+    // A struct value has no `to_string()`: E2009, never a silent "".
+    assert_codes(
+        "struct P { x: int } fn f(p: P) -> string { \"p=${p}\" }",
+        &["E2009"],
+    );
+}
+
+#[test]
 fn prove_discharge() {
     // Ensures discharged from requires by tail substitution.
     assert!(
