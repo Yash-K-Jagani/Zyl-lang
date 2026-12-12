@@ -1,6 +1,6 @@
-// std::hash functions: FNV-1a values are deterministic across
-// engines (the HashMap container itself is blocked — see the note
-// in crates/zyl-stdlib/src/hash.zyl).
+// std::hash: FNV-1a values and the HashMap container. Both engines
+// must agree byte-for-byte; iteration order is never printed (it is
+// unspecified), only counts and lookups.
 fn main() -> () {
     print(std::hash::hash_int(&42));
     print("\n");
@@ -16,5 +16,116 @@ fn main() -> () {
     print(std::hash::hash_bool(&false));
     print("\n");
     print(std::hash::hash_char(&'a'));
+    print("\n");
+
+    // string keys: insert, lookup, replace, remove.
+    let mut counts: std::hash::HashMap<string, int> = std::hash::HashMap::new();
+    let apple = "apple".to_string();
+    let banana = "banana".to_string();
+    counts.insert(apple, 3);
+    counts.insert(banana, 5);
+    print(counts.len());
+    print("\n");
+    let apple2 = "apple".to_string();
+    match counts.get(&apple2) {
+        Option::Some(v) => print(*v),
+        Option::None => print(-1),
+    }
+    print("\n");
+    let apple3 = "apple".to_string();
+    let old = counts.insert(apple3, 9);
+    match old {
+        Option::Some(v) => print(v),
+        Option::None => print(-1),
+    }
+    print("\n");
+    let apple4 = "apple".to_string();
+    match counts.get(&apple4) {
+        Option::Some(v) => print(*v),
+        Option::None => print(-1),
+    }
+    print("\n");
+    print(counts.len());
+    print("\n");
+    let banana2 = "banana".to_string();
+    let gone = counts.remove(&banana2);
+    match gone {
+        Option::Some(v) => print(v),
+        Option::None => print(-1),
+    }
+    print("\n");
+    let banana3 = "banana".to_string();
+    print(counts.contains_key(&banana3));
+    print("\n");
+    print(counts.len());
+    print("\n");
+
+    // int keys: growth past the initial bucket count, get_mut, remove.
+    let mut squares: std::hash::HashMap<int, int> = std::hash::HashMap::new();
+    let mut i = 0;
+    while i < 40 {
+        squares.insert(i, i * i);
+        i = i + 1;
+    }
+    print(squares.len());
+    print("\n");
+    let mut total = 0;
+    let mut k = 0;
+    while k < 40 {
+        match squares.get(&k) {
+            Option::Some(v) => total = total + *v,
+            Option::None => total = total - 1000,
+        }
+        k = k + 1;
+    }
+    print(total);
+    print("\n");
+    match squares.get_mut(&5) {
+        Option::Some(v) => {
+            *v = 0;
+        }
+        Option::None => {}
+    }
+    match squares.get(&5) {
+        Option::Some(v) => print(*v),
+        Option::None => print(-1),
+    }
+    print("\n");
+    let gone7 = squares.remove(&7);
+    match gone7 {
+        Option::Some(v) => print(v),
+        Option::None => print(-1),
+    }
+    print("\n");
+    print(squares.contains_key(&7));
+    print("\n");
+    print(squares.len());
+    print("\n");
+
+    // char keys and an explicit capacity hint.
+    let mut flags: std::hash::HashMap<char, bool> = std::hash::HashMap::with_capacity(1);
+    flags.insert('a', true);
+    flags.insert('b', false);
+    match flags.get(&'a') {
+        Option::Some(v) => print(*v),
+        Option::None => print(false),
+    }
+    print("\n");
+    print(flags.contains_key(&'c'));
+    print("\n");
+    flags.clear();
+    print(flags.is_empty());
+    print("\n");
+    print(flags.len());
+    print("\n");
+
+    // A failed immutable borrow must not turn the local into a
+    // reference: a later move has to compare by value, not identity.
+    let base = "x".to_string();
+    print(std::hash::hash_string(&base) == std::hash::hash_str("x"));
+    print("\n");
+    let moved = base;
+    let same = "x".to_string();
+    print(moved == same);
     print("\n");
 }
