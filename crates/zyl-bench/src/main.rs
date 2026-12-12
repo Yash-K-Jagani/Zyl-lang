@@ -69,27 +69,37 @@ fn median_ms(times: &mut [f64]) -> f64 {
     times[times.len() / 2]
 }
 
-fn time_runs(exe: &Path, runs: usize) -> Result<(f64, String), String> {
-    let mut times = Vec::new();
-    let mut stdout = String::new();
+/// Time several executables round-robin: one run of each per round.
+/// Timing each binary in a block of consecutive runs lets machine load
+/// drift (thermals, background jobs) bias entire programs; interleaving
+/// spreads that drift evenly across the compared binaries.
+fn time_runs_interleaved(exes: &[&Path], runs: usize) -> Result<Vec<(f64, String)>, String> {
+    let mut times: Vec<Vec<f64>> = exes.iter().map(|_| Vec::new()).collect();
+    let mut stdout: Vec<String> = exes.iter().map(|_| String::new()).collect();
     for _ in 0..runs {
-        let started = Instant::now();
-        let output = Command::new(exe)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("cannot run `{}`: {error}", exe.display()))?;
-        times.push(started.elapsed().as_secs_f64() * 1000.0);
-        if !output.status.success() {
-            return Err(format!(
-                "`{}` exited with {:?}: {}",
-                exe.display(),
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
-            ));
+        for (index, exe) in exes.iter().enumerate() {
+            let started = Instant::now();
+            let output = Command::new(exe)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|error| format!("cannot run `{}`: {error}", exe.display()))?;
+            times[index].push(started.elapsed().as_secs_f64() * 1000.0);
+            if !output.status.success() {
+                return Err(format!(
+                    "`{}` exited with {:?}: {}",
+                    exe.display(),
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            stdout[index] = String::from_utf8_lossy(&output.stdout).trim().to_string();
         }
-        stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     }
-    Ok((median_ms(&mut times), stdout))
+    Ok(times
+        .iter_mut()
+        .zip(stdout)
+        .map(|(times, stdout)| (median_ms(times), stdout))
+        .collect())
 }
 
 fn build_zyl(program: &str, out_dir: &Path, unchecked: bool) -> Result<PathBuf, String> {
@@ -282,9 +292,13 @@ fn main() {
             let zyl_exe = build_zyl(&program, &out_dir, unchecked)?;
             let rust_exe = build_rust(&program, &out_dir)?;
             let c_exe = build_c(&program, &out_dir)?;
-            let (zyl_ms, zyl_out) = time_runs(&zyl_exe, runs)?;
-            let (rust_ms, rust_out) = time_runs(&rust_exe, runs)?;
-            let (c_ms, c_out) = time_runs(&c_exe, runs)?;
+            let timed = time_runs_interleaved(
+                &[zyl_exe.as_path(), rust_exe.as_path(), c_exe.as_path()],
+                runs,
+            )?;
+            let (zyl_ms, zyl_out) = timed[0].clone();
+            let (rust_ms, rust_out) = timed[1].clone();
+            let (c_ms, c_out) = timed[2].clone();
             if zyl_out != rust_out || zyl_out != c_out {
                 return Err(format!(
                     "checksum mismatch: zyl={zyl_out:?} rust={rust_out:?} c={c_out:?}"
