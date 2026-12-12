@@ -46,10 +46,12 @@
   `zyl-sema` reads the manifest and loads path/vendor/registry
   dependencies as top-level modules (`crate::<dep>::item`, vendor →
   path → registry order); `crate::text::shout() + 41 == 42` verified.
-- **Transitive path dependencies — accepted limit.** `zyl.lock` pins
-  every direct dependency; `zyl tree`/`zyl why` show transitive path
-  edges. A path dependency is the user's own source tree, so there is
-  no registry version to pin separately.
+- **Transitive dependencies — closed 2026-12-12.** `zyl.lock` pins
+  transitive path dependencies (walked recursively from path deps,
+  content-hashed) and transitive registry dependencies (from the root
+  registry); `lock_check` compares by `(name, source)` and names
+  drift. Pinned by
+  `project::tests::transitive_path_dependencies_are_locked_and_drift_checked`.
 - **Registry signing/hosting — closed 2026-12-11.** `zyl registry
   publish/serve/yank/list/rotate` signs per-version indexes and serves
   them over std-only HTTP/1.1 with Bearer auth, mirror fallback, and
