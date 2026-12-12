@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use zyl_common::Span;
 use zyl_mir::{
@@ -35,6 +35,18 @@ enum Flow {
 /// Shared element storage of an aggregate value (struct fields, array
 /// elements, …), for slot write-back aliasing.
 type SlotContainer = Rc<RefCell<Vec<Value>>>;
+
+/// One write-back mapping: the borrow cell, plus the aggregate slot the
+/// snapshot was taken from. The address is the map key, but it is only
+/// trusted while the `Weak` still upgrades to that same cell — a freed
+/// cell's address can be reused by an unrelated later allocation, and a
+/// stale entry then makes an ordinary reference look like a raw pointer
+/// into the wrong container (flaky interpreter panics/aliasing).
+struct SlotWriteback {
+    cell: Weak<RefCell<Value>>,
+    container: SlotContainer,
+    slot: usize,
+}
 
 pub struct Interpreter<'p> {
     program: &'p Program,
@@ -71,7 +83,7 @@ pub struct Interpreter<'p> {
     /// Writes through the cell mirror into the container, matching
     /// native aliasing; without this the write lands in a snapshot
     /// cell nobody reads again.
-    slot_writebacks: RefCell<HashMap<usize, (SlotContainer, usize)>>,
+    slot_writebacks: RefCell<HashMap<usize, SlotWriteback>>,
 }
 
 struct TaskState {
@@ -732,7 +744,13 @@ impl<'p> Interpreter<'p> {
                 // `string` locals become their borrow cell so writes
                 // through `&mut string` params reach the caller (other
                 // aggregates already share storage via `Rc` fields).
-                if let Place::Local(id) = place
+                // Immutable borrows must *not* rewrite the local: the
+                // value would stay a `Ref` after the borrow ends, and a
+                // later move/compare would see pointer identity instead
+                // of the string (`let c = a; c == d` diverged from
+                // native).
+                if *mutable
+                    && let Place::Local(id) = place
                     && matches!(locals[id.0 as usize], Value::Str(_))
                 {
                     let cell = Rc::new(RefCell::new(locals[id.0 as usize].clone()));
@@ -770,9 +788,7 @@ impl<'p> Interpreter<'p> {
                     match current {
                         Some(current) => {
                             let cell = Rc::new(RefCell::new(current));
-                            self.slot_writebacks
-                                .borrow_mut()
-                                .insert(Rc::as_ptr(&cell) as usize, (container, slot));
+                            self.register_slot(&cell, container, slot);
                             return Ok(Value::Ref(cell));
                         }
                         None => {
@@ -2246,10 +2262,7 @@ impl<'p> Interpreter<'p> {
         // locals, forged integers) refuse, like ptr→int casts.
         let slot_of = |v: &Value| -> Option<(SlotContainer, i128)> {
             if let Value::Ref(cell) = v {
-                self.slot_writebacks
-                    .borrow()
-                    .get(&(Rc::as_ptr(cell) as usize))
-                    .map(|(c, s)| (c.clone(), *s as i128))
+                self.slot_target(cell).map(|(c, s)| (c, s as i128))
             } else {
                 None
             }
@@ -2299,9 +2312,7 @@ impl<'p> Interpreter<'p> {
                         });
                     }
                     let cell = Rc::new(RefCell::new(container.borrow()[target as usize].clone()));
-                    self.slot_writebacks
-                        .borrow_mut()
-                        .insert(Rc::as_ptr(&cell) as usize, (container, target as usize));
+                    self.register_slot(&cell, container, target as usize);
                     return Ok(Value::Ref(cell));
                 }
                 None => return Err(refuse(span)),
@@ -2516,6 +2527,44 @@ impl<'p> Interpreter<'p> {
 
     /// The (container, slot) a mutable borrow of `place` aliases, when
     /// the place is a field/index of a shared aggregate.
+    /// Register a snapshot cell as a view of `(container, slot)`.
+    fn register_slot(&self, cell: &Rc<RefCell<Value>>, container: SlotContainer, slot: usize) {
+        let mut map = self.slot_writebacks.borrow_mut();
+        // Bound the registry: dead cells can never be looked up again,
+        // so pruning them is always safe.
+        if map.len() >= 4096 {
+            map.retain(|_, entry| entry.cell.strong_count() > 0);
+        }
+        map.insert(
+            Rc::as_ptr(cell) as usize,
+            SlotWriteback {
+                cell: Rc::downgrade(cell),
+                container,
+                slot,
+            },
+        );
+    }
+
+    /// The aggregate slot a reference cell was taken from, if any. A
+    /// mapping whose cell has been freed (address reused by a later
+    /// allocation) is dropped instead of being trusted.
+    fn slot_target(&self, cell: &Rc<RefCell<Value>>) -> Option<(SlotContainer, usize)> {
+        let key = Rc::as_ptr(cell) as usize;
+        let mut map = self.slot_writebacks.borrow_mut();
+        let found = match map.get(&key) {
+            Some(entry) => entry
+                .cell
+                .upgrade()
+                .filter(|live| Rc::ptr_eq(live, cell))
+                .map(|_| (entry.container.clone(), entry.slot)),
+            None => None,
+        };
+        if found.is_none() {
+            map.remove(&key);
+        }
+        found
+    }
+
     fn ref_slot_target(
         &self,
         func: &zyl_mir::Function,
@@ -2564,11 +2613,7 @@ impl<'p> Interpreter<'p> {
                 // Raw-pointer base with a registered container slot:
                 // index relative to the slot (see `slot_writebacks`).
                 if let Value::Ref(cell) = &value
-                    && let Some((container, slot)) = self
-                        .slot_writebacks
-                        .borrow()
-                        .get(&(Rc::as_ptr(cell) as usize))
-                        .cloned()
+                    && let Some((container, slot)) = self.slot_target(cell)
                 {
                     let idx = int_bits(&at) as i64 as i128;
                     let pos = slot as i128 + idx;
@@ -2619,12 +2664,7 @@ impl<'p> Interpreter<'p> {
                         *cell.borrow_mut() = value.clone();
                         // Mirror into the aliased aggregate slot, if this
                         // snapshot cell was taken from one.
-                        if let Some((container, slot)) = self
-                            .slot_writebacks
-                            .borrow()
-                            .get(&(Rc::as_ptr(&cell) as usize))
-                            .cloned()
-                        {
+                        if let Some((container, slot)) = self.slot_target(&cell) {
                             let mut container = container.borrow_mut();
                             if slot < container.len() {
                                 container[slot] = value;
@@ -2650,11 +2690,7 @@ impl<'p> Interpreter<'p> {
                 let target = self.get_place(func, locals, base, span)?;
                 let at = locals[index.0 as usize].clone();
                 if let Value::Ref(cell) = &target
-                    && let Some((container, slot)) = self
-                        .slot_writebacks
-                        .borrow()
-                        .get(&(Rc::as_ptr(cell) as usize))
-                        .cloned()
+                    && let Some((container, slot)) = self.slot_target(cell)
                 {
                     let idx = int_bits(&at) as i64 as i128;
                     let pos = slot as i128 + idx;

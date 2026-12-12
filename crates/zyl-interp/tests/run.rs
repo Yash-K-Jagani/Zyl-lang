@@ -68,6 +68,40 @@ fn main() -> () {
     assert_eq!(stdout, "10\n");
 }
 
+/// Snapshot borrow cells are keyed by address in the slot write-back
+/// registry. A freed cell's address is routinely reused by the next
+/// borrow of the same shape, so a stale mapping used to make an
+/// ordinary `&field`/`&index` read from an unrelated (still alive)
+/// container — the nondeterministic `std/json` failures. Rebuilding a
+/// container per iteration reuses those addresses immediately.
+#[test]
+fn repeated_field_borrows_see_fresh_containers() {
+    let source = "\
+struct Bag { pairs: Vec<(string, int)> }
+impl Bag {
+    fn at(&self, i: int) -> &int { &self.pairs[i].1 }
+}
+fn main() -> () {
+    let mut round = 0;
+    while round < 40 {
+        let mut pairs: Vec<(string, int)> = Vec::new();
+        pairs.push((\"a\", round * 10));
+        pairs.push((\"b\", round * 10 + 7));
+        let bag = Bag { pairs: pairs };
+        print(*bag.at(1));
+        print(\"\\n\");
+        round = round + 1;
+    }
+}
+";
+    let (stdout, exit, panic) = run(source, "");
+    assert_eq!(exit, 0, "{panic:?}");
+    let expected: String = (0..40)
+        .map(|round| format!("{}\n", round * 10 + 7))
+        .collect();
+    assert_eq!(stdout, expected);
+}
+
 #[test]
 fn evaluator_program_runs() {
     let source = std::fs::read_to_string("tests/check/good/evaluator.zyl").unwrap_or_else(|_| {
