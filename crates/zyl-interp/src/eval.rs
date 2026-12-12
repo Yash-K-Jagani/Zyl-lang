@@ -333,22 +333,36 @@ impl<'p> Interpreter<'p> {
             }
             Stmt::Drop { place, span } => {
                 let value = self.get_place(func, locals, place, *span)?;
-                let adt = match &value {
-                    Value::Struct { adt, .. } | Value::Enum { adt, .. } => Some(*adt),
-                    Value::Ref(cell) => match &*cell.borrow() {
-                        Value::Struct { adt, .. } | Value::Enum { adt, .. } => Some(*adt),
-                        _ => None,
-                    },
+                // Trait objects drop through the vtable header's drop
+                // slot (the concrete `Drop` instance), mirroring native.
+                let dyn_drop = match &value {
+                    Value::Dyn { data, vtable } => Some((*vtable, data.borrow().clone())),
                     _ => None,
                 };
-                if let Some(adt) = adt
-                    && let Some(drop_fn) = self
-                        .program
-                        .functions
-                        .iter()
-                        .position(|f| f.self_adt == Some(adt) && f.name == "drop")
-                {
-                    self.call_function(drop_fn, vec![value], *span)?;
+                if let Some((vtable, data_value)) = dyn_drop {
+                    if let Some(drop_fn) =
+                        self.program.vtables.get(vtable).and_then(|def| def.drop_fn)
+                    {
+                        self.call_function(drop_fn, vec![data_value], *span)?;
+                    }
+                } else {
+                    let adt = match &value {
+                        Value::Struct { adt, .. } | Value::Enum { adt, .. } => Some(*adt),
+                        Value::Ref(cell) => match &*cell.borrow() {
+                            Value::Struct { adt, .. } | Value::Enum { adt, .. } => Some(*adt),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(adt) = adt
+                        && let Some(drop_fn) = self
+                            .program
+                            .functions
+                            .iter()
+                            .position(|f| f.self_adt == Some(adt) && f.name == "drop")
+                    {
+                        self.call_function(drop_fn, vec![value], *span)?;
+                    }
                 }
                 self.set_place(func, locals, place, Value::Unit, *span)?;
                 Ok(Flow::Continue)
@@ -2124,6 +2138,7 @@ impl<'p> Interpreter<'p> {
             Place::Local(id) => Ok(locals[id.0 as usize].clone()),
             Place::Deref(base) => match self.get_place(_func, locals, base, span)? {
                 Value::Ref(cell) => Ok(cell.borrow().clone()),
+                Value::Dyn { data, .. } => Ok(data.borrow().clone()),
                 other => Ok(other),
             },
             Place::Field(base, index) => {
@@ -2165,6 +2180,10 @@ impl<'p> Interpreter<'p> {
                 match target {
                     Value::Ref(cell) => {
                         *cell.borrow_mut() = value;
+                        Ok(())
+                    }
+                    Value::Dyn { data, .. } => {
+                        *data.borrow_mut() = value;
                         Ok(())
                     }
                     _ => Err(Panic {

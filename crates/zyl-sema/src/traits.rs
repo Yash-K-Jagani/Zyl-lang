@@ -272,8 +272,20 @@ impl<'g> Checker<'g> {
     /// Resolve a method call by receiver type and name.
     pub fn lookup_method(&mut self, recv_ty: TyId, name: &str) -> MethodLookup {
         let mut recv = recv_ty;
-        if let Ty::Ref { inner, .. } = self.interner.get(recv).clone() {
-            recv = inner;
+        // Autoderef: peel `&T` and `Box<Concrete>` (not `Box<dyn>`,
+        // which dispatches through the vtable before reaching here).
+        loop {
+            match self.interner.get(recv).clone() {
+                Ty::Ref { inner, .. } => recv = inner,
+                Ty::Adt(id, args)
+                    if Some(id) == self.prelude.get("Box").copied()
+                        && args.len() == 1
+                        && !matches!(self.interner.get(args[0]), Ty::Dyn(..)) =>
+                {
+                    recv = args[0];
+                }
+                _ => break,
+            }
         }
         // Inherent methods always win; there is no overloading between
         // them and trait methods.

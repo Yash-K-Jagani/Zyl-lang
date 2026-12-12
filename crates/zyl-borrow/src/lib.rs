@@ -420,7 +420,16 @@ impl<'p> FunctionChecker<'p> {
     fn place_ty(&self, place: &Place) -> MirTy {
         match place {
             Place::Local(id) => self.func.local_ty(*id),
-            Place::Deref(base) => self.place_ty(base).deref_ref().clone(),
+            Place::Deref(base) => {
+                let base_ty = self.place_ty(base);
+                match &base_ty {
+                    // `Place::Deref` over a `Box<Concrete>` reads the pointee.
+                    MirTy::Adt { name, args, .. } if name == "Box" && args.len() == 1 => {
+                        args[0].clone()
+                    }
+                    _ => base_ty.deref_ref().clone(),
+                }
+            }
             Place::Field(base, index) => {
                 let base_ty = self.place_ty(base);
                 match base_ty.deref_ref() {

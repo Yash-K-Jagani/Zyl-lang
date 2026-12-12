@@ -1065,6 +1065,62 @@ impl<'p> Codegen<'p> {
 
     fn gen_drop(&mut self, state: &mut FnState, place: &Place, span: Span) -> Result<(), String> {
         let ty = self.place_ty_of(state, place);
+        // `Box<T>` drop: run the pointee's drop (if any), then free the
+        // allocation at the same align `gen_box_cast` allocated with.
+        // `Box<dyn Trait>` additionally reads the vtable header
+        // (drop/size/align) so the concrete type is never named here.
+        if let MirTy::Adt { name, args, .. } = ty.deref_ref()
+            && name == "Box"
+        {
+            let inner = args.first().cloned().unwrap_or(MirTy::Error);
+            let addr = self.gen_place_addr(state, place, span)?;
+            let agg_ty = self.ty(&ty.deref_ref().clone());
+            let loaded = self.builder.load(agg_ty, addr, "boxdrop");
+            let data = self.builder.extract_value(loaded, 0, "boxptr");
+            let i64t = self.ctx.int64();
+            match &inner {
+                MirTy::Dyn { .. } => {
+                    let vtable = self.builder.extract_value(loaded, 1, "boxvt");
+                    self.gen_dyn_drop(state, data, vtable, span)?;
+                }
+                _ => {
+                    self.gen_drop_typed(state, &inner, place, Some(data), span)?;
+                    let size = size_of_type(self.tm.data, self.ty(&inner));
+                    let (callee, fn_ty) = self.runtime.free;
+                    self.builder.call(
+                        fn_ty,
+                        callee,
+                        &[
+                            data,
+                            self.ctx.const_int(i64t, size as u128, false),
+                            self.ctx.const_int(i64t, 16, false),
+                        ],
+                        "boxfree",
+                    );
+                }
+            }
+            return Ok(());
+        }
+        self.gen_drop_typed(state, &ty, place, None, span)
+    }
+
+    /// Drop logic for a value of `ty` whose address is `known_addr` when
+    /// given (a box's heap pointer), otherwise the address of `place`
+    /// (computed lazily, only in the branches that need it).
+    fn gen_drop_typed(
+        &mut self,
+        state: &mut FnState,
+        ty: &MirTy,
+        place: &Place,
+        known_addr: Option<Value>,
+        span: Span,
+    ) -> Result<(), String> {
+        let addr_of = |this: &mut Self, state: &mut FnState| -> Result<Value, String> {
+            match known_addr {
+                Some(addr) => Ok(addr),
+                None => this.gen_place_addr(state, place, span),
+            }
+        };
         // Large arrays are heap-allocated (see generate_function);
         // freeing them is the whole drop. Small arrays are stack
         // slots: nothing to do.
@@ -1072,7 +1128,7 @@ impl<'p> Codegen<'p> {
             let elem_llvm = self.ty(elem);
             let size = size_of_type(self.tm.data, elem_llvm) * *count;
             if size > LARGE_ARRAY_BYTES {
-                let addr = self.gen_place_addr(state, place, span)?;
+                let addr = addr_of(self, state)?;
                 let align = align_of_type(self.tm.data, elem_llvm) as u64;
                 let i64t = self.ctx.int64();
                 let (callee, fn_ty) = self.runtime.free;
@@ -1093,7 +1149,7 @@ impl<'p> Codegen<'p> {
         if let MirTy::Adt { name, args, .. } = ty.deref_ref()
             && name == "Vec"
         {
-            let addr = self.gen_place_addr(state, place, span)?;
+            let addr = addr_of(self, state)?;
             let agg_ty = self.ty(&ty.deref_ref().clone());
             let loaded = self.builder.load(agg_ty, addr, "vecdrop");
             let ptr = self.builder.extract_value(loaded, 0, "vecptr");
@@ -1129,7 +1185,7 @@ impl<'p> Codegen<'p> {
         else {
             return Ok(());
         };
-        let addr = self.gen_place_addr(state, place, span)?;
+        let addr = addr_of(self, state)?;
         let self_param_ty = self.program.functions[drop_index]
             .params
             .first()
@@ -1138,11 +1194,52 @@ impl<'p> Codegen<'p> {
         let value = if matches!(self_param_ty, MirTy::Ref { .. }) {
             addr
         } else {
-            let llvm_ty = self.ty(&ty);
+            let llvm_ty = self.ty(ty);
             self.builder.load(llvm_ty, addr, "dropval")
         };
         let (func, fn_ty) = (self.functions[drop_index].0, self.functions[drop_index].1);
         self.builder.call(fn_ty, func, &[value], "dropcall");
+        Ok(())
+    }
+
+    /// Drop a trait-object allocation through its vtable header:
+    /// slot 0 is the concrete `Drop::drop(&mut self)` instance (null
+    /// when the concrete type has none), slots 1/2 are the allocation
+    /// size/align recorded at vtable creation.
+    fn gen_dyn_drop(
+        &mut self,
+        state: &mut FnState,
+        data: Value,
+        vtable: Value,
+        span: Span,
+    ) -> Result<(), String> {
+        let _ = span;
+        let ptr = self.ctx.ptr_ty();
+        let i64t = self.ctx.int64();
+        let slot = |this: &mut Self, index: u128| -> Value {
+            let idx = this.ctx.const_int(i64t, index, false);
+            let addr = this.builder.gep(ptr, vtable, &[idx], "drop_hdr");
+            this.builder.load(ptr, addr, "drop_hdr_v")
+        };
+        let drop_fn = slot(self, 0);
+        let size_bits = slot(self, 1);
+        let size = self.builder.ptrtoint(size_bits, i64t, "dynsize");
+        let align_bits = slot(self, 2);
+        let align = self.builder.ptrtoint(align_bits, i64t, "dynalign");
+        let null = self.ctx.null_ptr(ptr);
+        let has_drop = self.builder.icmp(ICMP_NE, drop_fn, null, "dynhasdrop");
+        let call_block = self.ctx.append_block(state.llvm_fn, "dyndrop.call");
+        let join_block = self.ctx.append_block(state.llvm_fn, "dyndrop.join");
+        self.builder.cond_br(has_drop, call_block, join_block);
+        self.set_builder(state, call_block);
+        let fn_ty = self.ctx.fn_ty(self.ctx.void_ty(), &[ptr]);
+        self.builder
+            .call_value(fn_ty, drop_fn, &[data], "dyndropcall");
+        self.builder.br(join_block);
+        self.set_builder(state, join_block);
+        let (callee, free_ty) = self.runtime.free;
+        self.builder
+            .call(free_ty, callee, &[data, size, align], "dynfree");
         Ok(())
     }
 
@@ -3954,7 +4051,16 @@ impl<'p> Codegen<'p> {
     fn place_ty_of(&self, state: &FnState, place: &Place) -> MirTy {
         match place {
             Place::Local(id) => state.func.local_ty(*id),
-            Place::Deref(base) => self.place_ty_of(state, base).deref_ref().clone(),
+            Place::Deref(base) => {
+                let base_ty = self.place_ty_of(state, base);
+                match &base_ty {
+                    // `Place::Deref` over a `Box<Concrete>` reads the pointee.
+                    MirTy::Adt { name, args, .. } if name == "Box" && args.len() == 1 => {
+                        args[0].clone()
+                    }
+                    _ => base_ty.deref_ref().clone(),
+                }
+            }
             Place::Field(base, index) => {
                 let base_ty = self.place_ty_of(state, base);
                 self.field_ty_of(&base_ty, *index)
@@ -4494,14 +4600,28 @@ impl<'p> Codegen<'p> {
         }
         let def = &self.program.vtables[index];
         let ptr = self.ctx.ptr_ty();
-        let arr_ty = self.ctx.array_ty(ptr, def.slots.len() as u64);
+        // Header first: [drop_fn|null, size, align, methods...]. The
+        // drop site reads slots 0..=2 through the fat pointer's vtable
+        // without knowing the concrete type; method slots shift by 3.
+        let arr_ty = self.ctx.array_ty(ptr, (def.slots.len() + 3) as u64);
         let name = format!("zytv{}", sanitize(&def.self_ty.to_string()));
         let global = self.module.declare_global(arr_ty, &name);
-        let values: Vec<Value> = def
-            .slots
-            .iter()
-            .map(|fn_index| const_bitcast(self.functions[*fn_index].0.as_value(), ptr))
-            .collect();
+        let self_llvm = self.ty(&def.self_ty);
+        let self_size = size_of_type(self.tm.data, self_llvm);
+        let self_align = align_of_type(self.tm.data, self_llvm);
+        let mut values: Vec<Value> = vec![
+            match def.drop_fn {
+                Some(fn_index) => const_bitcast(self.functions[fn_index].0.as_value(), ptr),
+                None => self.ctx.null_ptr(ptr),
+            },
+            self.ctx.const_int_to_ptr(ptr, self_size as u128),
+            self.ctx.const_int_to_ptr(ptr, self_align as u128),
+        ];
+        values.extend(
+            def.slots
+                .iter()
+                .map(|fn_index| const_bitcast(self.functions[*fn_index].0.as_value(), ptr)),
+        );
         let init = self.ctx.const_array(ptr, &values);
         self.module.set_initializer(global, init);
         self.vtable_globals.insert(index, global);
@@ -4890,7 +5010,10 @@ impl<'p> Codegen<'p> {
         let data = self.builder.extract_value(fat, 0, "dyndata");
         let vtable = self.builder.extract_value(fat, 1, "dynvt");
         let ptr = self.ctx.ptr_ty();
-        let slot_index = self.ctx.const_int(self.ctx.int64(), slot as u128, false);
+        // Method slots follow the 3-word header (drop, size, align).
+        let slot_index = self
+            .ctx
+            .const_int(self.ctx.int64(), slot as u128 + 3, false);
         let slot_addr = self.builder.gep(ptr, vtable, &[slot_index], "dynslotaddr");
         let fn_ptr = self.builder.load(ptr, slot_addr, "dynfn");
         let ret_ty = self.ty(ty);

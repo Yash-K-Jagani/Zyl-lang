@@ -2726,13 +2726,29 @@ impl<'g> Checker<'g> {
             Ty::Ref { inner, .. } => {
                 // Re-dispatch on the inner type via a fresh recv type.
                 match self.interner.get(inner).clone() {
+                    Ty::Adt(id, args)
+                        if Some(id) == self.prelude.get("Box").copied()
+                            && args.len() == 1
+                            && let Ty::Adt(inner_id, _) = self.interner.get(args[0]).clone() =>
+                    {
+                        self.adt_field_ty(module, inner_id, &field_name, field_span, args[0])
+                    }
                     Ty::Adt(id, _) => {
                         self.adt_field_ty(module, id, &field_name, field_span, recv_ty)
                     }
                     _ => self.unknown_field(field_span, &field_name, recv_ty),
                 }
             }
-            Ty::Adt(id, _) => self.adt_field_ty(module, id, &field_name, field_span, recv_ty),
+            Ty::Adt(id, args) => {
+                // `Box<Concrete>` field access autoderefs to the pointee.
+                if Some(id) == self.prelude.get("Box").copied()
+                    && args.len() == 1
+                    && let Ty::Adt(inner_id, _) = self.interner.get(args[0]).clone()
+                {
+                    return self.adt_field_ty(module, inner_id, &field_name, field_span, args[0]);
+                }
+                self.adt_field_ty(module, id, &field_name, field_span, recv_ty)
+            }
             Ty::Error => self.error_ty(),
             other => {
                 let _ = other;
@@ -3751,6 +3767,12 @@ impl<'g> Checker<'g> {
             TokenKind::Star => {
                 let ty = self.infer_expr(module, operand, env, None);
                 match self.interner.get(ty).clone() {
+                    // `*Box<Concrete>` derefs to the pointee type.
+                    Ty::Adt(id, args)
+                        if Some(id) == self.prelude.get("Box").copied() && args.len() == 1 =>
+                    {
+                        args[0]
+                    }
                     Ty::Ref { inner, .. } => inner,
                     Ty::RawPtr { inner, .. } => {
                         if env.unsafe_depth == 0 {

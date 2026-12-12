@@ -194,13 +194,19 @@ impl AdtDef {
 
 /// One vtable: the method table of a trait for one concrete self type.
 /// `slots[i]` is the function implementing the i-th object-safe trait
-/// method (declaration order) for `self_ty`.
+/// method (declaration order) for `self_ty`. `drop_fn` is the instance
+/// slot of the concrete type's `Drop` implementation (prelude trait,
+/// `&mut self`), when it has one; it is emitted ahead of the method
+/// slots in the codegen global (header: drop, size, align) so dropping
+/// a trait object can run the destructor and free the allocation
+/// without knowing the concrete type statically.
 #[derive(Clone, PartialEq, Debug)]
 pub struct VTableDef {
     pub trait_id: zyl_sema::ty::TraitId,
     pub trait_name: String,
     pub self_ty: MirTy,
     pub slots: Vec<usize>,
+    pub drop_fn: Option<usize>,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]

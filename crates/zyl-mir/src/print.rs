@@ -142,7 +142,10 @@ impl Program {
                 }
                 write!(f, "{slot}")?;
             }
-            writeln!(f, "]")?;
+            match vtable.drop_fn {
+                Some(drop_fn) => writeln!(f, "] drop {drop_fn}")?,
+                None => writeln!(f, "] drop none")?,
+            }
         }
         Ok(())
     }
@@ -494,11 +497,25 @@ impl Parser {
                     }
                     self.expect_sym("]")?;
                 }
+                let drop_fn = if self.eat_ident("drop") {
+                    if self.eat_ident("none") {
+                        None
+                    } else {
+                        Some(
+                            self.expect_num()?
+                                .parse()
+                                .map_err(|_| "bad vtable drop slot")?,
+                        )
+                    }
+                } else {
+                    None
+                };
                 program.vtables.push(crate::block::VTableDef {
                     trait_id: zyl_sema::ty::TraitId(trait_id),
                     trait_name,
                     self_ty,
                     slots,
+                    drop_fn,
                 });
             } else {
                 return Err(format!("expected `adt` or `fn`, found {:?}", self.peek()));

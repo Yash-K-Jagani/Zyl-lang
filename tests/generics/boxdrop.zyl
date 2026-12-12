@@ -1,0 +1,49 @@
+trait Shape {
+    fn area(&self) -> float;
+}
+
+struct Guard { c: char }
+impl Drop for Guard {
+    fn drop(&mut self) -> () { print(self.c); }
+}
+impl Guard {
+    fn get(&self) -> char { self.c }
+    fn set(&mut self, c: char) -> () { self.c = c; }
+}
+
+struct Circle { r: float }
+impl Shape for Circle {
+    fn area(&self) -> float { 3.14159 * self.r * self.r }
+}
+impl Drop for Circle {
+    fn drop(&mut self) -> () { print("D"); }
+}
+
+fn early() -> int {
+    let g = Guard { c: 'x' };
+    print(g.c);
+    return 1
+}
+
+fn main() -> () {
+    {
+        let g = Guard { c: 'a' };
+        let mut b = g as Box<Guard>;
+        print((*b).c);
+        print(b.c);
+        print(b.get());
+        b.set('z');
+        print(b.get());
+        print("\n");
+    }
+    print("mid\n");
+    print(early());
+    print("\n");
+    {
+        let c = Circle { r: 2.0 };
+        let s = c as Box<dyn Shape>;
+        print(s.area());
+        print("\n");
+    }
+    print("end\n");
+}

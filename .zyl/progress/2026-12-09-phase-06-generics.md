@@ -127,10 +127,9 @@
   to the heap via `zyl_alloc`); `&value as Box<dyn Trait>` is refused
   (it would clone). Method calls on `Box<dyn>` dispatch through the
   same vtable path as `&dyn`.
-- Known limits: box storage is not freed on drop (accepted limit;
-  needs Box drop glue), and method autoderef on `Box<Concrete>` is
-  not supported (only `Box<dyn>` dispatch). See "Recorded exceptions"
-  at the top of this file.
+- Known limits (both **closed 2026-12-12**): box storage freed on drop
+  (concrete glue + vtable header), and method autoderef on
+  `Box<Concrete>` supported. See "Recorded exceptions" at the top.
 
 ## Tests (box slice)
 
@@ -189,13 +188,14 @@
 1. ~~Associated-type *projection* (`T::Item`)~~ — **closed 2026-12-11**:
    projections resolve through trait impls (`Ty::Projection`, `E3020`),
    `associated_type_projections_resolve`.
-2. `Box<dyn>` storage is not freed on drop — **accepted limit**. A leak
-   bounded by the box's lifetime, never a use-after-free: concrete
-   boxes need field-drop glue, and `Box<dyn>` needs a leading vtable
-   header (`drop`/`size`/`align`); the vtable is currently a bare
-   `[N x ptr]` of method slots.
-3. No method autoderef on `Box<Concrete>` — **accepted limit**: write
-   `(*b).m()`; `Box<dyn>` dispatches normally.
+2. ~~`Box<T>`/`Box<dyn>` storage is not freed on drop~~ — **closed
+   2026-12-12**: concrete boxes run the pointee drop then free;
+   trait-object vtables carry a `[drop, size, align]` header so dyn
+   boxes drop through the concrete `Drop` instance and free.
+   `tests/generics/boxdrop.zyl` pins exactly-once drops on both engines.
+3. ~~No method autoderef on `Box<Concrete>`~~ — **closed 2026-12-12**:
+   `b.m()`, `b.field` and `*b` all autoderef the pointee (sema peeling +
+   MIR `Deref` receiver places), same fixture.
 4. Interp references are copies: a write through `IndexMut` to a
    primitive element of a by-value receiver does not propagate in the
    interpreter (native is correct). `&mut` parameters of `Vec`/arrays

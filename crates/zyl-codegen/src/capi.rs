@@ -551,6 +551,13 @@ impl Context {
     pub fn const_real(&self, ty: Type, value: f64) -> Value {
         Value(unsafe { ffi::LLVMConstReal(ty.0, value) })
     }
+    /// `LLVMConstIntToPtr`: an integer constant reinterpreted as a
+    /// pointer (vtable header slots carry sizes that way; a bitcast
+    /// between differing widths is invalid IR).
+    pub fn const_int_to_ptr(&self, ty: Type, value: u128) -> Value {
+        let int = self.const_int(self.int64(), value, false);
+        Value(unsafe { ffi::LLVMConstIntToPtr(int.0, ty.0) })
+    }
     pub fn const_array(&self, elem_ty: Type, values: &[Value]) -> Value {
         let raw: Vec<*mut c_void> = values.iter().map(|value| value.0).collect();
         Value(unsafe {
@@ -1203,6 +1210,7 @@ mod ffi {
             words: *const u64,
         ) -> *mut c_void;
         pub fn LLVMConstReal(ty: *mut c_void, val: f64) -> *mut c_void;
+        pub fn LLVMConstIntToPtr(val: *mut c_void, ty: *mut c_void) -> *mut c_void;
         pub fn LLVMConstPointerNull(ty: *mut c_void) -> *mut c_void;
         pub fn LLVMConstStringInContext(
             ctx: *mut c_void,

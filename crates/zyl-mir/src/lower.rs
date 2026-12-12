@@ -497,6 +497,31 @@ impl Builder {
         self.blocks[self.current.0 as usize].terminator.is_some()
     }
 
+    /// Whether `target` is reachable from the entry block following
+    /// terminator edges. Dead blocks started after a `return`
+    /// terminator have no incoming edges and are unreachable.
+    fn reachable_from_entry(&self, target: BlockId) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![BlockId(0)];
+        while let Some(block_id) = stack.pop() {
+            if block_id == target {
+                return true;
+            }
+            if !seen.insert(block_id) {
+                continue;
+            }
+            match &self.blocks[block_id.0 as usize].terminator {
+                Some(Terminator::Goto(next)) => stack.push(*next),
+                Some(Terminator::Switch { cases, default, .. }) => {
+                    stack.push(*default);
+                    stack.extend(cases.iter().map(|(_, case_block)| *case_block));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn ensure_live(&mut self) {
         if self.terminated() {
             let block = self.new_block();
@@ -550,19 +575,44 @@ impl Builder {
         };
         let locals: Vec<LocalId> = scope.iter().rev().copied().collect();
         for local in locals {
-            if self.moved.contains(&local) {
-                continue;
-            }
-            let def = &self.locals[local.0 as usize];
-            if mir_is_copy(&def.ty) {
-                continue;
-            }
-            let span = def.span;
-            self.blocks[self.current.0 as usize].stmts.push(Stmt::Drop {
-                place: Place::Local(local),
-                span,
-            });
+            self.emit_drop_if_live(local);
         }
+    }
+
+    /// Emit drops for every enclosing scope, innermost first. Used on
+    /// the `return` path, which exits all scopes at once; the normal
+    /// block-exit path drops scope by scope and must not run again
+    /// afterwards (the builder is terminated by then).
+    fn emit_all_scope_drops(&mut self) {
+        if self.terminated() {
+            return;
+        }
+        let scopes: Vec<Vec<LocalId>> = self
+            .scope_locals
+            .iter()
+            .rev()
+            .map(|scope| scope.iter().rev().copied().collect())
+            .collect();
+        for scope in scopes {
+            for local in scope {
+                self.emit_drop_if_live(local);
+            }
+        }
+    }
+
+    fn emit_drop_if_live(&mut self, local: LocalId) {
+        if self.moved.contains(&local) {
+            return;
+        }
+        let def = &self.locals[local.0 as usize];
+        if mir_is_copy(&def.ty) {
+            return;
+        }
+        let span = def.span;
+        self.blocks[self.current.0 as usize].stmts.push(Stmt::Drop {
+            place: Place::Local(local),
+            span,
+        });
     }
 
     fn lookup(&self, name: &str) -> Option<LocalBinding> {
@@ -586,6 +636,17 @@ impl Builder {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.to_string(), LocalBinding { local, ty, mutable });
         }
+        if let Some(declared) = self.scope_locals.last_mut()
+            && !declared.contains(&local)
+        {
+            declared.push(local);
+        }
+    }
+
+    /// Track an owned temporary (a receiver copy) for scope-exit drops.
+    /// The source binding was already marked moved when the copy was
+    /// taken, so the temp is the sole owner and drops exactly once.
+    fn track_owned_temp(&mut self, local: LocalId) {
         if let Some(declared) = self.scope_locals.last_mut()
             && !declared.contains(&local)
         {
@@ -1124,12 +1185,32 @@ impl<'g> Lowerer<'g> {
                 .unwrap_or(0);
             slots.push(slot);
         }
+        let drop_fn = self
+            .resolve_call_method(concrete, "drop")
+            .and_then(|(fn_id, trait_impl)| {
+                // Only the prelude `Drop::drop(&mut self)` shape can be
+                // called through a header slot with just the data
+                // pointer; an inherent by-value `drop(self)` keeps the
+                // plain-value path only.
+                let self_mut = self.checker.fns[fn_id]
+                    .sig
+                    .params
+                    .first()
+                    .map(|param| param.kind == zyl_sema::check::ParamKind::SelfMutRef)
+                    .unwrap_or(false);
+                if self_mut {
+                    self.slot_for_method(fn_id, trait_impl, concrete, "drop")
+                } else {
+                    None
+                }
+            });
         let index = self.vtables.len();
         self.vtables.push(VTableDef {
             trait_id,
             trait_name: self.checker.trait_name(trait_id).to_string(),
             self_ty: concrete.clone(),
             slots,
+            drop_fn,
         });
         self.vtable_keys.insert(key, index);
         index
@@ -1789,7 +1870,13 @@ impl<'g> Lowerer<'g> {
         // statically — both later slices).
         self.emit_contract_checks(module, &mut builder, node, false, None, &ret);
         let tail = self.lower_block(module, &mut builder, body, Some(ret.clone()));
-        if !builder.terminated() {
+        // The fallthrough return is only for a reachable body-end block.
+        // When the body ends in an explicit `return`, the current block
+        // is the dead block started after that terminator (holding a
+        // unit placeholder); returning it from a non-unit function is
+        // invalid MIR. Reachable merge blocks (early return on one
+        // branch only) still get their typed fallthrough return.
+        if !builder.terminated() && builder.reachable_from_entry(builder.current) {
             self.emit_contract_checks(module, &mut builder, node, true, Some(tail), &ret);
             builder.terminate(Terminator::Return(Some(tail)));
         }
@@ -2175,7 +2262,16 @@ impl<'g> Lowerer<'g> {
     fn place_ty(&self, builder: &Builder, place: &Place) -> MirTy {
         match place {
             Place::Local(id) => builder.local_ty(*id),
-            Place::Deref(base) => self.place_ty(builder, base).deref_ref().clone(),
+            Place::Deref(base) => {
+                let base_ty = self.place_ty(builder, base);
+                match &base_ty {
+                    // `Place::Deref` over a `Box<Concrete>` reads the pointee.
+                    MirTy::Adt { name, args, .. } if name == "Box" && args.len() == 1 => {
+                        args[0].clone()
+                    }
+                    _ => base_ty.deref_ref().clone(),
+                }
+            }
             Place::Index(base, _) => {
                 let base_ty = self.place_ty(builder, base);
                 match base_ty.deref_ref() {
@@ -2793,6 +2889,35 @@ impl<'g> Lowerer<'g> {
         }
     }
 
+    /// Wrap a place in `Deref` when it holds a `Box<Concrete>`, so field,
+    /// index and method access autoderef to the pointee (codegen reads
+    /// the box's single pointer field, exactly like a reference deref).
+    fn unboxed_place(&self, builder: &Builder, place: Place) -> Place {
+        match self.place_ty(builder, &place) {
+            MirTy::Adt { name, args, .. }
+                if name == "Box"
+                    && matches!(args.first(), Some(inner) if !matches!(inner, MirTy::Dyn { .. })) =>
+            {
+                Place::Deref(Box::new(place))
+            }
+            _ => place,
+        }
+    }
+
+    /// The autoderef target of a receiver type: peel one `&` layer
+    /// (via `deref_ref`) and one `Box<Concrete>` layer.
+    fn peel_box_ty(ty: &MirTy) -> MirTy {
+        match ty.deref_ref() {
+            MirTy::Adt { name, args, .. }
+                if name == "Box"
+                    && matches!(args.first(), Some(inner) if !matches!(inner, MirTy::Dyn { .. })) =>
+            {
+                args[0].clone()
+            }
+            other => other.clone(),
+        }
+    }
+
     fn lower_place(
         &mut self,
         module: ModuleId,
@@ -2828,6 +2953,8 @@ impl<'g> Lowerer<'g> {
                         Place::Local(local)
                     }
                 };
+                // `Box<Concrete>` receivers autoderef to the pointee.
+                let base_place = self.unboxed_place(builder, base_place);
                 let base_ty = self.place_ty(builder, &base_place);
                 let (field_name, _) = field_token(tree, source, node)?;
                 let index = match base_ty.deref_ref().clone() {
@@ -2852,6 +2979,8 @@ impl<'g> Lowerer<'g> {
                     let local = self.lower_expr(module, builder, base_node, None);
                     Some(Place::Local(local))
                 })?;
+                // `Box<Concrete>` receivers autoderef to the pointee.
+                let base_place = self.unboxed_place(builder, base_place);
                 // Trait indexing on ADT bases: call `Index` (or `IndexMut`
                 // when only that exists); the place is the dereference of
                 // the returned reference.
@@ -3277,6 +3406,10 @@ impl<'g> Lowerer<'g> {
                 // `ensures` checks run on the return value, before the
                 // enclosing arenas are freed below.
                 self.emit_contract_checks(module, builder, node, true, Some(local), &ret);
+                // Scope-exit drops for every enclosing scope (locals
+                // still live at the return), innermost first — they
+                // must run while arena values they may read are alive.
+                builder.emit_all_scope_drops();
                 // Free enclosing arenas on the return path too; returning
                 // an arena value itself is E4007 in the borrow checker.
                 for (_, handle) in self.arenas.clone() {
@@ -3569,7 +3702,8 @@ impl<'g> Lowerer<'g> {
                         *name_span,
                     );
                 }
-                if !mir_is_copy(&binding.ty) {
+                let is_copy = mir_is_copy(&binding.ty);
+                if !is_copy {
                     builder.moved.insert(local);
                 }
                 return self.copy_place(builder, &Place::Local(local), binding.ty, *name_span);
@@ -7000,7 +7134,9 @@ impl<'g> Lowerer<'g> {
             return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
         };
         let _ = adt;
-        let recv_deref = recv_ty.deref_ref().clone();
+        // `Box<Concrete>` receivers autoderef to the pointee type for
+        // resolution; the receiver place is unboxed below.
+        let recv_deref = Self::peel_box_ty(&recv_ty);
         let Some((method_id, trait_impl)) = self.resolve_call_method(&recv_deref, &field_name)
         else {
             for arg in args {
@@ -7018,6 +7154,7 @@ impl<'g> Lowerer<'g> {
                     let local = self.lower_expr(module, builder, recv_node, None);
                     Place::Local(local)
                 });
+            let place = self.unboxed_place(builder, place);
             let vec_ty = self.place_ty(builder, &place);
             let recv_adt_name = recv_deref
                 .adt()
@@ -7836,7 +7973,20 @@ impl<'g> Lowerer<'g> {
         let mut recv_root: Option<LocalId> = None;
         let recv_local = match self_kind {
             Some(zyl_sema::check::ParamKind::SelfValue) => {
-                self.lower_expr(module, builder, recv_node, None)
+                // A `Box<Concrete>` receiver by value copies the pointee.
+                match self.lower_place(module, builder, recv_node) {
+                    Some(place)
+                        if matches!(
+                            self.place_ty(builder, &place),
+                            MirTy::Adt { ref name, .. } if name == "Box"
+                        ) =>
+                    {
+                        let place = self.unboxed_place(builder, place);
+                        let ty = self.place_ty(builder, &place);
+                        self.copy_place(builder, &place, ty, span)
+                    }
+                    _ => self.lower_expr(module, builder, recv_node, None),
+                }
             }
             Some(zyl_sema::check::ParamKind::SelfRef)
             | Some(zyl_sema::check::ParamKind::SelfMutRef) => {
@@ -7844,6 +7994,8 @@ impl<'g> Lowerer<'g> {
                 match self.lower_place(module, builder, recv_node) {
                     Some(place) => {
                         recv_root = Some(place.root());
+                        // `Box<Concrete>` receivers autoderef: borrow the pointee.
+                        let place = self.unboxed_place(builder, place);
                         let inner = self.place_ty(builder, &place);
                         if matches!(inner, MirTy::Ref { .. }) {
                             // The receiver is already a reference (`self`
@@ -8054,6 +8206,7 @@ impl<'g> Lowerer<'g> {
             .collect();
         let ret_ty = self.resolve_mir_projection(&self.mir_ty_template(sig.ret).substitute(&seed));
         let recv_local = self.lower_expr(module, builder, recv_node, None);
+        builder.track_owned_temp(recv_local);
         let arg_locals = lower_arg_locals(self, module, builder, args, &param_tys);
         builder.assign_new(
             ret_ty.clone(),
