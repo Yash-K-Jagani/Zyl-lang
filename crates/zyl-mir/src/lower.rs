@@ -1215,8 +1215,11 @@ impl<'g> Lowerer<'g> {
         recv_ty: &MirTy,
         name: &str,
     ) -> Option<(usize, Option<usize>)> {
-        let (adt, _) = recv_ty.deref_ref().adt()?;
-        if let Some(methods) = self.checker.inherent_methods.get(&adt).cloned() {
+        // Inherent methods exist only on ADTs; trait impls can target
+        // anything (including primitives: `impl Hash for int`).
+        if let Some((adt, _)) = recv_ty.deref_ref().adt()
+            && let Some(methods) = self.checker.inherent_methods.get(&adt).cloned()
+        {
             for fn_id in methods {
                 if self.checker.fns[fn_id].name == name {
                     return Some((fn_id, None));
@@ -1579,6 +1582,26 @@ impl<'g> Lowerer<'g> {
         }
     }
 
+    /// Resolve a type annotation that appears inside the body of the
+    /// function currently being lowered. [`resolve_ty`] looks type
+    /// parameter names up in `checker.type_param_scope`, which sema
+    /// leaves at whatever it last checked; resolving `let x:
+    /// Option<Entry<K, V>>` in a generic impl method would otherwise
+    /// turn `K`/`V` into `Error` (MIR carries `Option<Entry<_, _>>`
+    /// into codegen while the signature is concrete). Set the
+    /// enclosing function's scope (owner impl params then its own)
+    /// for the call and restore it afterwards.
+    fn resolve_body_ty(&mut self, module: ModuleId, node: NodeId) -> TyId {
+        let scope = self
+            .current_fn
+            .map(|fn_id| self.checker.fn_scope_names(fn_id))
+            .unwrap_or_default();
+        let saved = std::mem::replace(&mut self.checker.type_param_scope, scope);
+        let ty = self.checker.resolve_ty(module, node, false);
+        self.checker.type_param_scope = saved;
+        ty
+    }
+
     fn symbol_for(&self, fn_id: usize) -> String {
         let def = &self.checker.fns[fn_id];
         // A foreign declaration links under its plain C name.
@@ -1723,7 +1746,7 @@ impl<'g> Lowerer<'g> {
                         Element::Node(child) => {
                             if after_colon && zyl_sema::check::is_type_kind(tree.kind(child)) {
                                 self.checker.current_module = module;
-                                let ty_id = self.checker.resolve_ty(module, child, false);
+                                let ty_id = self.resolve_body_ty(module, child);
                                 self.checker.current_module = self.graph.root;
                                 annotation = Some(self.mir_ty(ty_id));
                             } else if pattern.is_none() {
@@ -2400,8 +2423,16 @@ impl<'g> Lowerer<'g> {
             }
             Place::Index(base, _) => {
                 let base_ty = self.place_ty(builder, base);
+                // `deref_ref` unwraps raw pointers, so test that first:
+                // `ptr[i]` has the pointee type, not `Error` (an
+                // `Error` element type would type `ptr[i] = 0` as
+                // `int` and store 8 bytes into a byte slot).
+                if let MirTy::RawPtr { inner, .. } = &base_ty {
+                    return (**inner).clone();
+                }
                 match base_ty.deref_ref() {
                     MirTy::Slice(elem) => (**elem).clone(),
+                    MirTy::RawPtr { inner, .. } => (**inner).clone(),
                     MirTy::Array(elem, _) => (**elem).clone(),
                     MirTy::String => MirTy::U8,
                     MirTy::Adt { name, args, .. } if name == "Vec" => {
@@ -2670,7 +2701,7 @@ impl<'g> Lowerer<'g> {
                         && zyl_sema::check::is_type_kind(tree.kind(child))
                     {
                         self.checker.current_module = module;
-                        let ty_id = self.checker.resolve_ty(module, child, false);
+                        let ty_id = self.resolve_body_ty(module, child);
                         annotation = Some(self.mir_ty(ty_id));
                     } else if after_eq && init.is_none() {
                         init = Some(child);
@@ -4505,7 +4536,7 @@ impl<'g> Lowerer<'g> {
         if op_token.kind == TokenKind::Keyword(Keyword::As) {
             let from = self.lower_expr(module, builder, lhs_node, None);
             self.checker.current_module = module;
-            let ty_id = self.checker.resolve_ty(module, rhs_node, false);
+            let ty_id = self.resolve_body_ty(module, rhs_node);
             self.checker.current_module = self.graph.root;
             let ty = self.mir_ty(ty_id);
             // Boxing cast: heap-allocate the concrete value.
@@ -5169,7 +5200,7 @@ impl<'g> Lowerer<'g> {
                     && let Some(type_node) = syntax::child_nodes(tree, ga).first().copied()
                 {
                     self.checker.current_module = module;
-                    let ty_id = self.checker.resolve_ty(module, type_node, false);
+                    let ty_id = self.resolve_body_ty(module, type_node);
                     self.checker.current_module = self.graph.root;
                     let ty = self.mir_ty(ty_id);
                     return if mem_name == Some("size_of") {
@@ -5271,8 +5302,7 @@ impl<'g> Lowerer<'g> {
                                     .iter()
                                     .map(|type_node| {
                                         self.checker.current_module = module;
-                                        let ty_id =
-                                            self.checker.resolve_ty(module, *type_node, false);
+                                        let ty_id = self.resolve_body_ty(module, *type_node);
                                         self.checker.current_module = self.graph.root;
                                         self.mir_ty(ty_id)
                                     })
@@ -7278,7 +7308,7 @@ impl<'g> Lowerer<'g> {
                         .and_then(|ga| syntax::child_nodes(tree, ga).first().copied())
                         .map(|type_node| {
                             self.checker.current_module = module;
-                            let ty_id = self.checker.resolve_ty(module, type_node, false);
+                            let ty_id = self.resolve_body_ty(module, type_node);
                             self.checker.current_module = self.graph.root;
                             self.mir_ty(ty_id)
                         })
@@ -7456,13 +7486,6 @@ impl<'g> Lowerer<'g> {
                 span,
             );
         }
-        let Some((adt, _)) = recv_ty.deref_ref().adt() else {
-            for arg in args {
-                self.lower_expr(module, builder, *arg, None);
-            }
-            return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
-        };
-        let _ = adt;
         // `Box<Concrete>` receivers autoderef to the pointee type for
         // resolution; the receiver place is unboxed below.
         let recv_deref = Self::peel_box_ty(&recv_ty);
