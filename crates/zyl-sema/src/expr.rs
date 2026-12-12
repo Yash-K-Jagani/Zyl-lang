@@ -2731,6 +2731,41 @@ impl<'g> Checker<'g> {
                 return self.interner.prim(Ty::String);
             }
         }
+        // Intrinsic wrapping/saturating arithmetic on integral
+        // receivers: `x.wrapping_add(y)`, `x.saturating_neg()`, ...
+        // Lowered to unchecked/saturating binary ops in MIR.
+        if matches!(
+            field_name.as_str(),
+            "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "wrapping_neg"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul"
+                | "saturating_neg"
+        ) {
+            let derefed = match self.interner.get(recv_ty).clone() {
+                Ty::Ref { inner, .. } => inner,
+                _ => recv_ty,
+            };
+            if self.interner.get(derefed).is_integral_no_char() {
+                let binary = !field_name.ends_with("neg");
+                let expected_args = if binary { 1 } else { 0 };
+                if args.len() != expected_args {
+                    self.diag(
+                        "E2006",
+                        format!("expected {} arguments, found {}", expected_args, args.len()),
+                        field_span,
+                    );
+                    self.infer_args_discarded(module, args, env);
+                } else if binary {
+                    let ty = self.infer_expr(module, args[0], env, Some(derefed));
+                    self.expect_ty(tree.span(args[0]), ty, derefed);
+                }
+                return derefed;
+            }
+        }
         // Intrinsic `string` methods (std::string surface): typed here,
         // lowered to string rvalues in MIR.
         {

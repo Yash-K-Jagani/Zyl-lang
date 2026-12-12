@@ -31,6 +31,7 @@ fn std_agrees_across_engines() {
     assert_agrees("consts");
     assert_agrees("pointer");
     assert_agrees("fnptr");
+    assert_agrees("wrap");
 }
 
 /// `std::io` file wrappers are native-only (extern C calls); the

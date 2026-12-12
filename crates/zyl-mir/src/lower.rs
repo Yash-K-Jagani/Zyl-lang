@@ -7159,6 +7159,55 @@ impl<'g> Lowerer<'g> {
                 return builder.assign_new(MirTy::String, Rvalue::ToString { value: local }, span);
             }
         }
+        // Wrapping/saturating arithmetic on integral receivers
+        // (mirrors sema): wrapping is an unchecked binary op,
+        // saturating its `Sat*` counterpart; negation is `0 - x`.
+        if matches!(
+            field_name.as_str(),
+            "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "wrapping_neg"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul"
+                | "saturating_neg"
+        ) {
+            let derefed = recv_ty.deref_ref().clone();
+            if derefed.is_integral_no_char() {
+                let neg = field_name.ends_with("neg");
+                let op = match field_name.as_str() {
+                    "wrapping_add" => BinOp::Add,
+                    "wrapping_sub" | "wrapping_neg" => BinOp::Sub,
+                    "wrapping_mul" => BinOp::Mul,
+                    "saturating_add" => BinOp::SatAdd,
+                    "saturating_sub" | "saturating_neg" => BinOp::SatSub,
+                    _ => BinOp::SatMul,
+                };
+                let recv_local = self.lower_expr(module, builder, recv_node, None);
+                let zero = self.int_const(builder, 0, derefed.clone(), span);
+                let (lhs, rhs) = if neg {
+                    (zero, recv_local)
+                } else {
+                    let arg_local = match args.first() {
+                        Some(arg) => self.lower_expr(module, builder, *arg, Some(derefed.clone())),
+                        None => self.unit_local(builder, span),
+                    };
+                    (recv_local, arg_local)
+                };
+                return builder.assign_new(
+                    derefed.clone(),
+                    Rvalue::Binary {
+                        op,
+                        lhs,
+                        rhs,
+                        checked: false,
+                        ty: derefed,
+                    },
+                    span,
+                );
+            }
+        }
         // Intrinsic `string` methods: lowered to string rvalues on the
         // receiver place (mirrors the sema branch).
         if matches!(recv_ty.deref_ref(), MirTy::String | MirTy::Str)

@@ -1,0 +1,36 @@
+// Wrapping/saturating integral arithmetic (all engines agree).
+fn main() -> () {
+    let a: u8 = 200;
+    print(a.wrapping_add(100));
+    print("\n");
+    print(a.saturating_add(100));
+    print("\n");
+    print(a.wrapping_sub(210));
+    print("\n");
+    print(a.saturating_sub(210));
+    print("\n");
+    let b: i8 = -100;
+    print(b.wrapping_mul(3));
+    print("\n");
+    print(b.saturating_mul(3));
+    print("\n");
+    print(b.wrapping_neg());
+    print("\n");
+    print(b.saturating_neg());
+    print("\n");
+    let c: i8 = (0 - 127 - 1) as i8;
+    print(c.wrapping_neg());
+    print("\n");
+    print(c.saturating_neg());
+    print("\n");
+    let m: u8 = 255;
+    print(m.wrapping_add(1));
+    print("\n");
+    print(m.saturating_mul(2));
+    print("\n");
+    let big: int = 9223372036854775807;
+    print(big.saturating_add(1));
+    print("\n");
+    print(big.wrapping_add(1));
+    print("\n");
+}

@@ -1743,6 +1743,12 @@ impl Parser {
 
     fn parse_binop(&mut self) -> Result<BinOp, String> {
         match self.next()? {
+            Tok::Ident(value) => Ok(match value.as_str() {
+                "sat_add" => BinOp::SatAdd,
+                "sat_sub" => BinOp::SatSub,
+                "sat_mul" => BinOp::SatMul,
+                other => return Err(format!("unknown operator `{other}`")),
+            }),
             Tok::Sym(value) => Ok(match value.as_str() {
                 "+" => BinOp::Add,
                 "-" => BinOp::Sub,

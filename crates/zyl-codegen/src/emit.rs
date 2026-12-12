@@ -5054,6 +5054,14 @@ impl<'p> Codegen<'p> {
             return Ok(self.builder.icmp(pred, lhs, rhs, "icmp"));
         }
         match op {
+            BinOp::SatAdd | BinOp::SatSub | BinOp::SatMul => {
+                let name = match op {
+                    BinOp::SatAdd => "add",
+                    BinOp::SatSub => "sub",
+                    _ => "mul",
+                };
+                self.gen_saturating_arith(state, name, lhs, rhs, ty, span)
+            }
             BinOp::Add | BinOp::Sub | BinOp::Mul => {
                 if checked {
                     let name = match op {
@@ -5179,6 +5187,78 @@ impl<'p> Codegen<'p> {
         self.builder.cond_br(overflow, panic_block, merge);
         self.set_builder(state, merge);
         Ok(value)
+    }
+
+    /// Saturating arithmetic: compute through the corresponding
+    /// `llvm.*.with.overflow` intrinsic, then select the clamp on
+    /// overflow (unsigned sub underflows to 0; signed results clamp
+    /// by operand signs).
+    fn gen_saturating_arith(
+        &mut self,
+        _state: &mut FnState,
+        op: &str,
+        lhs: Value,
+        rhs: Value,
+        ty: &MirTy,
+        _span: Span,
+    ) -> Result<Value, String> {
+        let signed = ty.is_signed();
+        let intrinsic_name = match (signed, op) {
+            (true, "add") => "llvm.sadd.with.overflow",
+            (true, "sub") => "llvm.ssub.with.overflow",
+            (true, "mul") => "llvm.smul.with.overflow",
+            (false, "add") => "llvm.uadd.with.overflow",
+            (false, "sub") => "llvm.usub.with.overflow",
+            (false, "mul") => "llvm.umul.with.overflow",
+            _ => "llvm.sadd.with.overflow",
+        };
+        let ty_llvm = self.ty(ty);
+        let key = format!("{intrinsic_name}|{ty}");
+        let (func, fn_ty) = if let Some(entry) = self.intrinsics.get(&key) {
+            *entry
+        } else {
+            let result_ty = self.ctx.struct_ty(&[ty_llvm, self.ctx.int1()]);
+            let func = self.module.intrinsic(intrinsic_name, &[ty_llvm])?;
+            let declared_ty = self.ctx.fn_ty(result_ty, &[ty_llvm, ty_llvm]);
+            self.intrinsics.insert(key.clone(), (func, declared_ty));
+            (func, declared_ty)
+        };
+        let result = self.builder.call(fn_ty, func, &[lhs, rhs], "satchecked");
+        let value = self.builder.extract_value(result, 0, "satres");
+        let overflow = self.builder.extract_value(result, 1, "satovf");
+        let bits = ty.bits().max(1);
+        let (min_v, max_v): (u128, u128) = if signed {
+            if bits >= 128 {
+                (i128::MIN as u128, i128::MAX as u128)
+            } else {
+                (
+                    (-(1i128 << (bits - 1))) as u128,
+                    ((1i128 << (bits - 1)) - 1) as u128,
+                )
+            }
+        } else if bits >= 128 {
+            (0, u128::MAX)
+        } else {
+            (0, (1u128 << bits) - 1)
+        };
+        let min_c = self.const_like(ty, min_v);
+        let max_c = self.const_like(ty, max_v);
+        let zero = self.const_like(ty, 0);
+        let clamped = match (signed, op) {
+            (false, "sub") => min_c,
+            (false, _) => max_c,
+            (true, "mul") => {
+                let lneg = self.builder.icmp(ICMP_SLT, lhs, zero, "sat.lneg");
+                let rneg = self.builder.icmp(ICMP_SLT, rhs, zero, "sat.rneg");
+                let differ = self.builder.xor(lneg, rneg, "sat.signs");
+                self.builder.select(differ, min_c, max_c, "sat.clamp")
+            }
+            (true, _) => {
+                let nonneg = self.builder.icmp(ICMP_SGE, lhs, zero, "sat.nonneg");
+                self.builder.select(nonneg, max_c, min_c, "sat.clamp")
+            }
+        };
+        Ok(self.builder.select(overflow, clamped, value, "sat"))
     }
 
     fn gen_cast(&mut self, value: Value, from: &MirTy, to: &MirTy) -> Result<Value, String> {

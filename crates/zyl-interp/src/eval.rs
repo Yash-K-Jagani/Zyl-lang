@@ -2362,6 +2362,27 @@ impl<'p> Interpreter<'p> {
                 BinOp::Add => check(a + b, "+")?,
                 BinOp::Sub => check(a - b, "-")?,
                 BinOp::Mul => check(a.wrapping_mul(b), "*")?,
+                BinOp::SatAdd => Value::Int(
+                    a.checked_add(b)
+                        .map(|v| v.clamp(min, max as i128))
+                        .unwrap_or(if a >= 0 { max as i128 } else { min })
+                        as u128
+                        & mask,
+                ),
+                BinOp::SatSub => Value::Int(
+                    a.checked_sub(b)
+                        .map(|v| v.clamp(min, max as i128))
+                        .unwrap_or(if a >= 0 { max as i128 } else { min })
+                        as u128
+                        & mask,
+                ),
+                BinOp::SatMul => Value::Int(
+                    a.checked_mul(b)
+                        .map(|v| v.clamp(min, max as i128))
+                        .unwrap_or(if (a < 0) != (b < 0) { min } else { max as i128 })
+                        as u128
+                        & mask,
+                ),
                 BinOp::Div => {
                     if b == 0 {
                         return Err(zero_panic(span, "/"));
@@ -2414,6 +2435,9 @@ impl<'p> Interpreter<'p> {
         };
         Ok(match op {
             BinOp::Add => check(a_bits.wrapping_add(b_bits) & mask, "+")?,
+            BinOp::SatAdd => Value::Int(a_bits.saturating_add(b_bits).min(max) & mask),
+            BinOp::SatSub => Value::Int(a_bits.saturating_sub(b_bits) & mask),
+            BinOp::SatMul => Value::Int(a_bits.saturating_mul(b_bits).min(max) & mask),
             BinOp::Sub => {
                 if checked && a_bits < b_bits {
                     return Err(overflow("-"));
