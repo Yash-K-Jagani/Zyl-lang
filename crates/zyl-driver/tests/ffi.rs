@@ -205,29 +205,60 @@ fn shared_library_calls_native() {
         "libmini-test.so"
     };
     let lib = ffi_dir().join(lib_name);
-    let mut build_lib = Command::new(&cc);
-    build_lib
-        .args(["-shared", "-o"])
-        .arg(&lib)
-        .arg(ffi_dir().join("mini.c"));
-    if !cfg!(windows) {
-        build_lib.arg("-fPIC");
-    }
-    let built_lib = build_lib
-        .output()
-        .unwrap_or_else(|error| panic!("run {cc} for shared lib: {error}"));
+    // Windows linkers differ: GNU ld accepts the .dll itself, lld-link
+    // (MSVC flavor) needs the import library. Ask for an implib
+    // explicitly and use whichever import library the compiler made.
+    let implib = ffi_dir().join("mini-test.lib");
+    let build_shared = |extra: &[String]| {
+        let mut cmd = Command::new(&cc);
+        cmd.args(["-shared", "-o"])
+            .arg(&lib)
+            .arg(ffi_dir().join("mini.c"));
+        for arg in extra {
+            cmd.arg(arg);
+        }
+        if !cfg!(windows) {
+            cmd.arg("-fPIC");
+        }
+        cmd.output()
+            .unwrap_or_else(|error| panic!("run {cc} for shared lib: {error}"))
+    };
+    let mut built_lib = if cfg!(windows) {
+        let with_implib = build_shared(&[format!("-Wl,--out-implib,{}", implib.display())]);
+        if with_implib.status.success() {
+            with_implib
+        } else {
+            build_shared(&[])
+        }
+    } else {
+        build_shared(&[])
+    };
     assert!(
         built_lib.status.success(),
         "shared lib build failed: {}",
         String::from_utf8_lossy(&built_lib.stderr)
     );
+    let link_input = if cfg!(windows) {
+        let candidates = [
+            implib.clone(),
+            ffi_dir().join("libmini-test.a"),
+            ffi_dir().join("mini-test.dll.a"),
+            lib.clone(),
+        ];
+        candidates
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| lib.clone())
+    } else {
+        lib.clone()
+    };
 
     let program = ffi_dir().join("call_mini.zyl");
     let exe = ffi_dir().join("call_mini-test.exe");
     // SAFETY: restored below before any other test in this process can
     // observe it meaningfully (other links would simply also link the
     // mini library, which is harmless while it exists).
-    unsafe { std::env::set_var("ZYL_LINK_LIBS", &lib) };
+    unsafe { std::env::set_var("ZYL_LINK_LIBS", &link_input) };
     let built = zyl_driver::run::build_path(
         &program,
         zyl_driver::run::EmitMode::Binary,
@@ -252,6 +283,8 @@ fn shared_library_calls_native() {
     assert_eq!(output.status.code(), Some(0), "call_mini native exit");
     assert_eq!(output.stdout, b"425", "call_mini native output");
     let _ = std::fs::remove_file(&exe);
+    let _ = std::fs::remove_file(&implib);
+    let _ = std::fs::remove_file(ffi_dir().join("libmini-test.a"));
     let _ = std::fs::remove_file(&lib);
 }
 
