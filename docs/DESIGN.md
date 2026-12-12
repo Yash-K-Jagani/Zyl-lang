@@ -455,10 +455,16 @@ Contracts default to **runtime checks**, the way Rust's `debug_assert!` does. Th
 The **decidable fragment** the verifier accepts is deliberately small:
 
 - boolean logic: `&&`, `||`, `!`
-- integer and float comparisons
-- linear arithmetic over parameters and `result`
-- `min`, `max`, `abs`, and range membership
-- pure calls to functions already marked `pure`
+- linear integer comparisons over parameters and `result`
+  (nonlinear terms, calls and field accesses are opaque atoms:
+  identical texts share one, different ones are unrelated)
+- float *comparisons* over variables/atoms and literals that are
+  exactly representable as `f64` (dyadic rationals such as `0.5`);
+  float arithmetic and non-dyadic literals stay outside — rounding
+  can never manufacture a proof
+- branch-sensitive `ensures`: an `if`/`else` tail is proved per arm
+  under the branch condition
+- call-site discharge for generic callees as well as monomorphic ones
 
 Anything outside the fragment is a runtime check, never an error at `check` or `strict`. At `prove`, a clause the hypotheses refute is `E6004` naming the obligation and remedy (strengthen `requires`, add an `invariant`, or drop to `strict`); a clause outside the fragment or beyond solver fuel stays runtime-checked and is reported as the `E6005` warning, visible as `severity: "warning"` in `--json`.
 

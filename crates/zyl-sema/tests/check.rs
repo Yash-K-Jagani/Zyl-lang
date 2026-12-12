@@ -643,6 +643,52 @@ fn prove_discharge() {
         )
         .is_empty()
     );
+    // Branch-sensitive ensures: each arm proves under its condition.
+    assert!(
+        error_codes(
+            "@level(prove)\nfn f(x: int) -> int requires x >= 0 ensures result >= 0 { if x > 0 { x } else { 0 } }"
+        )
+        .is_empty(),
+        "{:?}",
+        diagnostics("@level(prove)\nfn f(x: int) -> int requires x >= 0 ensures result >= 0 { if x > 0 { x } else { 0 } }")
+    );
+    // A branch that violates the ensures refutes the clause.
+    assert_codes(
+        "@level(prove)\nfn f(x: int) -> int requires x >= 0 ensures result >= 0 { if x > 0 { x } else { 0 - 1 } }",
+        &["E6004"],
+    );
+    // Float comparisons over exactly-representable (dyadic) literals
+    // discharge; merely-decimal literals (0.1 is not the f64 it names)
+    // stay runtime-checked rather than risk an unsound proof.
+    assert!(
+        error_codes(
+            "@level(prove)\nfn f(x: float) -> float requires x >= 0.5 ensures result >= 0.5 { x }"
+        )
+        .is_empty(),
+        "{:?}",
+        diagnostics(
+            "@level(prove)\nfn f(x: float) -> float requires x >= 0.5 ensures result >= 0.5 { x }"
+        )
+    );
+    let fuzzy =
+        "@level(prove)\nfn f(x: float) -> float requires x >= 0.1 ensures result >= 0.1 { x }";
+    assert!(error_codes(fuzzy).is_empty(), "{:?}", diagnostics(fuzzy));
+    assert!(
+        diagnostics(fuzzy)
+            .iter()
+            .any(|d| d.code.0 == "E6005" && !d.is_error()),
+        "{:?}",
+        diagnostics(fuzzy)
+    );
+    // Generic callees discharge at call sites like monomorphic ones.
+    assert!(
+        error_codes(
+            "fn pick<T>(x: int, _t: T) -> int requires x >= 0 { x }\n@level(prove)\nfn g(y: int) -> int requires y >= 0 { pick(y, 0) }"
+        )
+        .is_empty(),
+        "{:?}",
+        diagnostics("fn pick<T>(x: int, _t: T) -> int requires x >= 0 { x }\n@level(prove)\nfn g(y: int) -> int requires y >= 0 { pick(y, 0) }")
+    );
 }
 
 #[test]

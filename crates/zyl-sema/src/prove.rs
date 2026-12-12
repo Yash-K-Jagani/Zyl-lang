@@ -77,8 +77,18 @@ pub fn translate_bool(
                 | TokenKind::LtEq
                 | TokenKind::Gt
                 | TokenKind::GtEq => {
-                    let l = translate_lin(checker, module, lhs, subst)?;
-                    let r = translate_lin(checker, module, rhs, subst)?;
+                    // Float comparisons take a restricted path (below);
+                    // everything else is the integer fragment.
+                    let (l, r) = if contains_float_literal(checker, module, lhs)
+                        || contains_float_literal(checker, module, rhs)
+                    {
+                        translate_float_cmp(checker, module, lhs, rhs, subst)?
+                    } else {
+                        (
+                            translate_lin(checker, module, lhs, subst)?,
+                            translate_lin(checker, module, rhs, subst)?,
+                        )
+                    };
                     Some(match op {
                         TokenKind::EqEq => Prop::Cmp(l, CmpOp::Eq, r),
                         TokenKind::BangEq => Prop::Cmp(l, CmpOp::Ne, r),
@@ -201,7 +211,221 @@ fn first_int_text(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> Option
     None
 }
 
-/// A function's contract clauses as `(clause index, word, expr node)`,
+/// Whether the subtree contains a float literal token.
+fn contains_float_literal(checker: &Checker, module: ModuleId, node: NodeId) -> bool {
+    let tree = checker.tree_of(module);
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if tree.kind(current) == NodeKind::Literal
+            && syntax::sig_children(tree, current).into_iter().any(|element| {
+                matches!(element, Element::Token(t) if tree.token(t).kind == TokenKind::Float)
+            })
+        {
+            return true;
+        }
+        stack.extend(syntax::child_nodes(tree, current));
+    }
+    false
+}
+
+/// Float comparison operands, scaled to integers by the common
+/// denominator. Sound subset only: operands are variables, opaque
+/// atoms (calls/fields as whole operands), unary minus, parentheses,
+/// and literals that are *exactly* representable as `f64` dyadic
+/// rationals (`exact_dyadic`). No float arithmetic is modelled, so
+/// rounding can never manufacture a proof: `f64` values embed in the
+/// rationals and the comparison consequences proved here hold of the
+/// embedded values, hence of the floats.
+fn translate_float_cmp(
+    checker: &Checker,
+    module: ModuleId,
+    lhs: NodeId,
+    rhs: NodeId,
+    subst: &Subst,
+) -> Option<(Lin, Lin)> {
+    let (l, l_den) = translate_float_lin(checker, module, lhs, subst)?;
+    let (r, r_den) = translate_float_lin(checker, module, rhs, subst)?;
+    let common = lcm(l_den, r_den)?;
+    let l = l.scale(common.checked_div(l_den)?)?;
+    let r = r.scale(common.checked_div(r_den)?)?;
+    Some((l, r))
+}
+
+fn translate_float_lin(
+    checker: &Checker,
+    module: ModuleId,
+    node: NodeId,
+    subst: &Subst,
+) -> Option<(Lin, i128)> {
+    let tree = checker.tree_of(module);
+    let source = checker.source_of(module);
+    match tree.kind(node) {
+        NodeKind::Literal => {
+            for element in syntax::sig_children(tree, node) {
+                if let Element::Token(t) = element {
+                    let token = tree.token(t);
+                    match token.kind {
+                        TokenKind::Float => {
+                            let (num, den) = exact_dyadic(token.text(source))?;
+                            return Some((Lin::constant(num), den));
+                        }
+                        TokenKind::Int => {
+                            let value = zyl_lexer::literal::parse_int(token.text(source))?;
+                            return Some((Lin::constant(i128::try_from(value).ok()?), 1));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None
+        }
+        NodeKind::PathExpr => {
+            let segments = syntax::path_segments(tree, source, node);
+            if segments.len() == 1 {
+                let name = &segments[0].0;
+                if let Some(lin) = subst.get(name) {
+                    return Some((lin.clone(), 1));
+                }
+                Some((Lin::var(name.clone()), 1))
+            } else {
+                Some((atom(checker, module, node), 1))
+            }
+        }
+        NodeKind::Unary => {
+            let inner = syntax::child_nodes(tree, node).first().copied()?;
+            let is_neg = syntax::sig_children(tree, node).into_iter().any(|element| {
+                matches!(element, Element::Token(t) if tree.token(t).kind == TokenKind::Minus)
+            });
+            if is_neg {
+                let (lin, den) = translate_float_lin(checker, module, inner, subst)?;
+                Some((lin.neg()?, den))
+            } else {
+                Some((atom(checker, module, node), 1))
+            }
+        }
+        NodeKind::Paren => {
+            let inner = syntax::child_nodes(tree, node).first().copied()?;
+            translate_float_lin(checker, module, inner, subst)
+        }
+        // Any other whole operand (call, field, arithmetic) is opaque:
+        // identical texts share an atom, different ones are unrelated.
+        _ => Some((atom(checker, module, node), 1)),
+    }
+}
+
+fn gcd128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn lcm(a: i128, b: i128) -> Option<i128> {
+    if a <= 0 || b <= 0 {
+        return None;
+    }
+    let g = gcd128(a as u128, b as u128) as i128;
+    a.checked_div(g)?.checked_mul(b)
+}
+
+/// The exact rational value of a float literal's text, but only when
+/// the text denotes exactly the `f64` it parses to (dyadic rational
+/// with a 53-bit mantissa). Returns the reduced `(numerator,
+/// denominator)` with `denominator > 0`; `None` otherwise (the caller
+/// then leaves the clause runtime-checked).
+fn exact_dyadic(text: &str) -> Option<(i128, i128)> {
+    let cleaned: String = text.chars().filter(|c| *c != '_').collect();
+    let value: f64 = cleaned.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    if value == 0.0 {
+        return if decimal_rational(&cleaned).map(|(n, _)| n) == Some(0) {
+            Some((0, 1))
+        } else {
+            None
+        };
+    }
+    // Exact fraction of the f64: mantissa * 2^exp2.
+    let bits = value.to_bits();
+    let sign: i128 = if bits >> 63 == 1 { -1 } else { 1 };
+    let exp_field = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mantissa, exp2): (u128, i32) = if exp_field == 0 {
+        (frac as u128, -1074)
+    } else {
+        ((frac | (1u64 << 52)) as u128, exp_field - 1023 - 52)
+    };
+    let (mut num, mut den): (i128, i128) = if exp2 >= 0 {
+        if exp2 >= 127 {
+            return None;
+        }
+        (i128::try_from(mantissa).ok()?.checked_shl(exp2 as u32)?, 1)
+    } else {
+        if exp2 <= -127 {
+            return None;
+        }
+        (
+            i128::try_from(mantissa).ok()?,
+            1i128.checked_shl((-exp2) as u32)?,
+        )
+    };
+    num *= sign;
+    let g = gcd128(num.unsigned_abs(), den as u128) as i128;
+    if g > 1 {
+        num /= g;
+        den /= g;
+    }
+    // The decimal text must denote exactly this fraction.
+    let (dec_num, dec_den) = decimal_rational(&cleaned)?;
+    if dec_num.checked_mul(den)? == num.checked_mul(dec_den)? {
+        Some((num, den))
+    } else {
+        None
+    }
+}
+
+/// Exact rational value of a decimal float literal's text
+/// (`123.45e-2` etc.), reduced. `None` on overflow.
+fn decimal_rational(text: &str) -> Option<(i128, i128)> {
+    let (mantissa, exp10) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.chars().all(|c| c.is_ascii_digit())
+        || !frac_part.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{int_part}{frac_part}");
+    let digits = digits.trim_start_matches('0');
+    let mut num: i128 = if digits.is_empty() {
+        0
+    } else {
+        digits.parse().ok()?
+    };
+    let scale10 = frac_part.len() as i32 - exp10;
+    let mut den: i128 = 1;
+    if scale10 >= 0 {
+        den = 10i128.checked_pow(scale10 as u32)?;
+    } else {
+        num = num.checked_mul(10i128.checked_pow((-scale10) as u32)?)?;
+    }
+    if num == 0 {
+        return Some((0, 1));
+    }
+    let g = gcd128(num.unsigned_abs(), den as u128) as i128;
+    Some((num / g, den / g))
+}
 /// in declaration order. Clause indices match MIR's emission order.
 pub fn fn_clauses(checker: &Checker, fn_id: usize) -> Vec<(usize, String, NodeId, ModuleId)> {
     let def = &checker.fns[fn_id];

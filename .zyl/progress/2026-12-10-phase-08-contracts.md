@@ -83,11 +83,16 @@
     runtime-checked (`severity: "warning"` in `--json`); refutations
     stay `E6004` errors.
   - Float clauses, branch-sensitive `ensures`, generic call-site
-    discharge — **fragment boundary, by design**: the solver decides an
-    integer/straight-line/monomorphic fragment; anything else is
-    `E6005` + runtime check, so an obligation is never silently
-    dropped. `prove_discharge` and the `E6005` warning test pin both
-    sides.
+    discharge — **expanded 2026-12-12** (all three): `ensures` over an
+    `if`/`else` tail proves per branch under the branch condition;
+    float comparisons discharge when every literal is exactly
+    representable (dyadic, e.g. `0.5` — `0.1` stays `E6005` because the
+    decimal text is not the `f64` it names, and no float arithmetic is
+    modelled); generic callees discharge at call sites like
+    monomorphic ones. Still outside by design: float arithmetic,
+    nonlinear terms, and calls/fields beyond identical-text atoms —
+    those stay `E6005` + runtime check, never silently dropped.
+    `prove_discharge` pins both sides.
 
 ## Next
 

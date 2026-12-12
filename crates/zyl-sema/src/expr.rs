@@ -216,7 +216,10 @@ impl<'g> Checker<'g> {
     /// `@level(prove)`: discharge this function's `ensures` clauses.
     /// `result` substitutes the tail expression when it translates
     /// linearly (atoms for `a / b` and friends); hypotheses are the
-    /// function's own `requires`. Failures are `E6004`.
+    /// function's own `requires`. A tail `if`/`else` is discharged
+    /// branch-sensitively: each arm is proved under the branch
+    /// condition (or its negation) added to the hypotheses.
+    /// Failures are `E6004`.
     fn discharge_ensures(&mut self, fn_id: usize, module: ModuleId, node: NodeId) {
         if self.fns[fn_id].level < 2 {
             return;
@@ -227,31 +230,30 @@ impl<'g> Checker<'g> {
         if !clauses.iter().any(|(_, word, _, _)| word == "ensures") {
             return;
         }
-        // Tail expression of the body block, if it is a plain final expr.
-        let tail_lin = syntax::first_child_of_kind(tree, node, NodeKind::Block)
-            .and_then(|block| syntax::child_nodes(tree, block).last().copied())
-            .and_then(|stmt| {
-                if tree.kind(stmt) == NodeKind::ExprStmt
-                    && !syntax::has_direct_token(tree, stmt, TokenKind::Semi)
-                {
-                    syntax::child_nodes(tree, stmt).first().copied()
-                } else {
-                    None
-                }
-            })
-            .and_then(|tail| crate::prove::translate_lin(self, module, tail, &Default::default()));
-        let mut subst = crate::prove::Subst::new();
-        if let Some(lin) = tail_lin {
-            subst.insert("result".to_string(), lin);
-        }
         let hyps = self.requires_hypotheses(fn_id);
         let name = self.fns[fn_id].name.clone();
+        let body = syntax::first_child_of_kind(tree, node, NodeKind::Block).unwrap_or(node);
+        let variants = self.ensures_variants(module, body, &hyps);
         for (index, word, expr, clause_module) in clauses {
             if word != "ensures" {
                 continue;
             }
-            let goal = crate::prove::translate_bool(self, clause_module, expr, &subst);
-            match contract_verdict(&hyps, goal.as_ref()) {
+            // Every branch must prove; one disproved branch disproves
+            // (its condition hypothesis is satisfiable by construction
+            // of the branch), anything else stays runtime-checked.
+            let mut combined = ContractVerdict::Proved;
+            for (branch_hyps, subst) in &variants {
+                let goal = crate::prove::translate_bool(self, clause_module, expr, subst);
+                match contract_verdict(branch_hyps, goal.as_ref()) {
+                    ContractVerdict::Proved => {}
+                    ContractVerdict::Disproved => {
+                        combined = ContractVerdict::Disproved;
+                        break;
+                    }
+                    ContractVerdict::Outside => combined = ContractVerdict::Outside,
+                }
+            }
+            match combined {
                 ContractVerdict::Proved => {
                     self.proved_clauses.insert((fn_id, index));
                 }
@@ -264,6 +266,86 @@ impl<'g> Checker<'g> {
                     );
                 }
             }
+        }
+    }
+
+    /// `(branch hypotheses, result substitution)` variants for a tail
+    /// expression: plain expressions give one variant, `if`/`else`
+    /// splits on the (translatable) condition, blocks recurse into
+    /// their tail expression.
+    fn ensures_variants(
+        &self,
+        module: ModuleId,
+        expr: NodeId,
+        hyps: &[zyl_verify::Prop],
+    ) -> Vec<(Vec<zyl_verify::Prop>, crate::prove::Subst)> {
+        let tree = self.tree_of(module);
+        match tree.kind(expr) {
+            NodeKind::Paren => match syntax::child_nodes(tree, expr).first().copied() {
+                Some(inner) => self.ensures_variants(module, inner, hyps),
+                None => vec![(hyps.to_vec(), crate::prove::Subst::new())],
+            },
+            NodeKind::Block => match self.tail_expr_of_block(module, expr) {
+                Some(tail) => self.ensures_variants(module, tail, hyps),
+                None => vec![(hyps.to_vec(), crate::prove::Subst::new())],
+            },
+            NodeKind::If => {
+                let children = syntax::child_nodes(tree, expr);
+                let branched = (|| {
+                    let cond = *children.first()?;
+                    let then_block = *children.get(1)?;
+                    if tree.kind(then_block) != NodeKind::Block {
+                        return None;
+                    }
+                    let cond_prop =
+                        crate::prove::translate_bool(self, module, cond, &Default::default())?;
+                    let then_tail = self.tail_expr_of_block(module, then_block)?;
+                    let mut then_hyps = hyps.to_vec();
+                    then_hyps.push(cond_prop.clone());
+                    let mut out = self.ensures_variants(module, then_tail, &then_hyps);
+                    match children.get(2).copied() {
+                        Some(else_node) => {
+                            let mut else_hyps = hyps.to_vec();
+                            else_hyps.push(zyl_verify::Prop::Not(Box::new(cond_prop)));
+                            out.extend(self.ensures_variants(module, else_node, &else_hyps));
+                        }
+                        None => return None,
+                    }
+                    Some(out)
+                })();
+                match branched {
+                    Some(variants) => variants,
+                    None => self.ensures_variants_plain(module, expr, hyps),
+                }
+            }
+            _ => self.ensures_variants_plain(module, expr, hyps),
+        }
+    }
+
+    fn ensures_variants_plain(
+        &self,
+        module: ModuleId,
+        expr: NodeId,
+        hyps: &[zyl_verify::Prop],
+    ) -> Vec<(Vec<zyl_verify::Prop>, crate::prove::Subst)> {
+        let mut subst = crate::prove::Subst::new();
+        if let Some(lin) = crate::prove::translate_lin(self, module, expr, &Default::default()) {
+            subst.insert("result".to_string(), lin);
+        }
+        vec![(hyps.to_vec(), subst)]
+    }
+
+    /// The tail expression node of a block (final expression statement
+    /// without `;`), if any.
+    fn tail_expr_of_block(&self, module: ModuleId, block: NodeId) -> Option<NodeId> {
+        let tree = self.tree_of(module);
+        let last = syntax::child_nodes(tree, block).last().copied()?;
+        if tree.kind(last) == NodeKind::ExprStmt
+            && !syntax::has_direct_token(tree, last, TokenKind::Semi)
+        {
+            syntax::child_nodes(tree, last).first().copied()
+        } else {
+            None
         }
     }
 
@@ -670,26 +752,6 @@ impl<'g> Checker<'g> {
             .into_iter()
             .filter(|(_, word, _, _)| word == "requires")
             .collect();
-        if self.fn_is_generic(callee_id) {
-            // Generic callees keep entry checks (documented slice limit);
-            // say so as runtime-checked rather than silently assuming.
-            for (_, _, expr, clause_module) in &requires {
-                let text = syntax::node_text_owned(
-                    self.tree_of(*clause_module),
-                    self.source_of(*clause_module),
-                    *expr,
-                );
-                self.undischarged(
-                    tree.span(call),
-                    &format!(
-                        "`requires {text}` of `{}` (generic callee)",
-                        self.fns[callee_id].name
-                    ),
-                    ContractVerdict::Outside,
-                );
-            }
-            return;
-        }
         if requires.is_empty() {
             return;
         }
