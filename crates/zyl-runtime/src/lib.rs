@@ -8,6 +8,8 @@
 //! tools, and no network.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+#[cfg(not(windows))]
+use std::os::unix::ffi::OsStringExt;
 use std::io::{Read, Write};
 use std::sync::Mutex;
 
@@ -65,6 +67,7 @@ static ENV_ARGV: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Record `argc`/`argv` for [`zyl_env_argc`]/[`zyl_env_argv`].
 #[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: CRT/driver passes a valid argc/argv.
 pub extern "C" fn zyl_set_args(argc: c_int, argv: *const *const c_char) {
     if let Ok(mut slot) = ENV_ARGV.lock() {
         slot.clear();
@@ -99,6 +102,7 @@ pub extern "C" fn zyl_env_argv(i: i64) -> *const u8 {
 /// Environment variable lookup by (ptr, len) name: a NUL-terminated
 /// value (leaked for the process lifetime), or null when unset.
 #[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: generated code passes a valid name view.
 pub extern "C" fn zyl_env_var(name_ptr: *const u8, name_len: usize) -> *const u8 {
     if name_ptr.is_null() {
         return std::ptr::null();
@@ -207,6 +211,7 @@ fn fs_path(ptr: *const u8, len: usize) -> std::path::PathBuf {
 /// through `out_ptr`/`out_len`. Returns 0 on success, 1 on error
 /// (including unopenable directory). Entry names are lossy UTF-8.
 #[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: path view + out-params come from generated code.
 pub extern "C" fn zyl_fs_read_dir(
     ptr: *const u8,
     len: usize,
@@ -290,6 +295,7 @@ pub extern "C" fn zyl_process_exit(code: i64) -> ! {
 /// (ptr, len) views (Zyl strings are not NUL-terminated); a null
 /// pointer or non-positive length means "".
 #[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: argv/lens arrays come from `std::process::run` generated code.
 pub extern "C" fn zyl_process_run(argc: i64, argv: *const *const u8, lens: *const i64) -> i64 {
     if argc <= 0 || argv.is_null() || lens.is_null() {
         return -1;
@@ -330,6 +336,9 @@ pub extern "C" fn zyl_mem_alloc(size: usize, align: usize) -> *mut c_void {
     zyl_alloc(size, align)
 }
 
+/// # Safety
+/// `ptr` must come from [`zyl_mem_alloc`] with the same size/align,
+/// or be null (mirrors [`zyl_free`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zyl_mem_free(ptr: *mut c_void, size: usize, align: usize) {
     // SAFETY: forwarded from the caller contract (matches `zyl_free`).

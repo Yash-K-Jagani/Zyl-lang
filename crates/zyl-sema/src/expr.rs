@@ -1855,13 +1855,9 @@ impl<'g> Checker<'g> {
             "env_var" => self.interner.intern(Ty::Fn(vec![error], error)),
             "env_args" => {
                 let string_ty = self.interner.prim(Ty::String);
-                match self.prelude.get("Vec").copied() {
-                    Some(id) => {
-                        let vec_ty = self.interner.intern(Ty::Adt(id, vec![string_ty]));
-                        self.interner.intern(Ty::Fn(vec![], vec_ty))
-                    }
-                    None => return None,
-                }
+                let id = self.prelude.get("Vec").copied()?;
+                let vec_ty = self.interner.intern(Ty::Adt(id, vec![string_ty]));
+                self.interner.intern(Ty::Fn(vec![], vec_ty))
             }
             "read_line_raw" => self.interner.intern(Ty::Fn(vec![], error)),
             // `new_in(&arena, value) -> &mut T`; types are checked in
