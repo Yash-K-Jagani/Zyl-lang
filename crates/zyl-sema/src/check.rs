@@ -3673,6 +3673,32 @@ impl<'g> Checker<'g> {
                     None => self.error_ty(),
                 }
             }
+            NodeKind::FnType => {
+                // `fn(A, B) -> R`: type children in order, last is ret.
+                let parts: Vec<NodeId> = syntax::child_nodes(tree, node)
+                    .into_iter()
+                    .filter(|child| is_type_kind(tree.kind(*child)))
+                    .collect();
+                if parts.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E2009",
+                            "expected a return type after `->`".to_string(),
+                            tree.span(node),
+                        )
+                        .with_primary_label("missing return type")
+                        .with_help("write `fn(A) -> R`"),
+                    );
+                    return self.error_ty();
+                }
+                let (param_nodes, ret_node) = parts.split_at(parts.len() - 1);
+                let params: Vec<TyId> = param_nodes
+                    .iter()
+                    .map(|child| self.resolve_ty(module, *child, false))
+                    .collect();
+                let ret = self.resolve_ty(module, ret_node[0], false);
+                self.interner.intern(Ty::Fn(params, ret))
+            }
             NodeKind::RefType => {
                 let raw = syntax::has_direct_token(tree, node, TokenKind::Star);
                 let mutable = syntax::has_direct_kw(tree, node, zyl_lexer::Keyword::Mut);
@@ -4398,6 +4424,7 @@ pub fn is_type_kind(kind: NodeKind) -> bool {
             | NodeKind::TupleType
             | NodeKind::UnitType
             | NodeKind::DynType
+            | NodeKind::FnType
             | NodeKind::Type
     )
 }

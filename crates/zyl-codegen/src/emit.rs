@@ -3935,9 +3935,12 @@ impl<'p> Codegen<'p> {
                     let out_len = self.builder.alloca(i64t0, "tostrlenout");
                     let out_cap = self.builder.alloca(i64t0, "tostrcapout");
                     let (callee, ty) = self.runtime.str_from_bytes;
-                    let new_ptr =
-                        self.builder
-                            .call(ty, callee, &[src_ptr, src_len, out_len, out_cap], "tostr");
+                    let new_ptr = self.builder.call(
+                        ty,
+                        callee,
+                        &[src_ptr, src_len, out_len, out_cap],
+                        "tostr",
+                    );
                     let new_len = self.builder.load(i64t0, out_len, "tostrnewlen");
                     let new_cap = self.builder.load(i64t0, out_cap, "tostrnewcap");
                     return self.build_aggregate(
@@ -4930,9 +4933,11 @@ impl<'p> Codegen<'p> {
                 let ri = self.builder.ptrtoint(rhs, i64t, "ptrdiff.r");
                 let d = self.builder.sub(li, ri, "ptrdiff");
                 let size = size_of_type(self.tm.data, elem_llvm).max(1);
-                return Ok(self
-                    .builder
-                    .sdiv(d, self.ctx.const_int(i64t, size as u128, false), "ptrdiff.n"));
+                return Ok(self.builder.sdiv(
+                    d,
+                    self.ctx.const_int(i64t, size as u128, false),
+                    "ptrdiff.n",
+                ));
             }
             let idx = self.as_i64(state, rhs, &rhs_ty);
             let idx = if matches!(op, BinOp::Sub) {

@@ -41,6 +41,7 @@ pub enum NodeKind {
     TupleType,
     UnitType,
     DynType,
+    FnType,
     GenericArgs,
     GenericParams,
     GenericParam,

@@ -2298,13 +2298,10 @@ impl<'p> Interpreter<'p> {
                             span,
                         });
                     }
-                    let cell = Rc::new(RefCell::new(
-                        container.borrow()[target as usize].clone(),
-                    ));
-                    self.slot_writebacks.borrow_mut().insert(
-                        Rc::as_ptr(&cell) as usize,
-                        (container, target as usize),
-                    );
+                    let cell = Rc::new(RefCell::new(container.borrow()[target as usize].clone()));
+                    self.slot_writebacks
+                        .borrow_mut()
+                        .insert(Rc::as_ptr(&cell) as usize, (container, target as usize));
                     return Ok(Value::Ref(cell));
                 }
                 None => return Err(refuse(span)),

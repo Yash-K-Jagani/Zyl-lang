@@ -290,11 +290,7 @@ pub extern "C" fn zyl_process_exit(code: i64) -> ! {
 /// (ptr, len) views (Zyl strings are not NUL-terminated); a null
 /// pointer or non-positive length means "".
 #[unsafe(no_mangle)]
-pub extern "C" fn zyl_process_run(
-    argc: i64,
-    argv: *const *const u8,
-    lens: *const i64,
-) -> i64 {
+pub extern "C" fn zyl_process_run(argc: i64, argv: *const *const u8, lens: *const i64) -> i64 {
     if argc <= 0 || argv.is_null() || lens.is_null() {
         return -1;
     }

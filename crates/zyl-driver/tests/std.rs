@@ -30,6 +30,7 @@ fn std_agrees_across_engines() {
     assert_agrees("vec_drop");
     assert_agrees("consts");
     assert_agrees("pointer");
+    assert_agrees("fnptr");
 }
 
 /// `std::io` file wrappers are native-only (extern C calls); the
@@ -161,7 +162,10 @@ fn fs_native_roundtrip() {
 
     let interp = zyl_driver::run::run_path(&program, zyl_driver::run::Engine::Interp, Some(&[]))
         .unwrap_or_else(|_| panic!("fs must check in the interpreter"));
-    assert_ne!(interp.exit_code, 0, "the interpreter must refuse extern calls");
+    assert_ne!(
+        interp.exit_code, 0,
+        "the interpreter must refuse extern calls"
+    );
     assert!(
         interp.stderr.contains("external function"),
         "unexpected interpreter stderr: {}",

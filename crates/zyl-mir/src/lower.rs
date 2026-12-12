@@ -168,6 +168,9 @@ struct Instance {
     subst: Vec<MirTy>,
     /// Set for lambda-lifted closures (`fn_id` is then unused).
     closure: Option<ClosureInfo>,
+    /// Set for fn-item thunks: forwards `($closure, args...)` to the
+    /// plain function at this slot (which takes no hidden argument).
+    thunk: Option<usize>,
 }
 
 /// A lambda-lifted closure literal: synthetic function whose leading
@@ -687,6 +690,7 @@ impl<'g> Lowerer<'g> {
                 fn_id: index,
                 subst: Vec::new(),
                 closure: None,
+                thunk: None,
             });
         }
         // `main -> Result<(), E>`: force-instantiate `E`'s
@@ -698,6 +702,9 @@ impl<'g> Lowerer<'g> {
                 let instance = self.instances[cursor].clone();
                 let func = match &instance.closure {
                     Some(info) => self.lower_closure_instance(info),
+                    None if instance.thunk.is_some() => {
+                        self.lower_thunk_instance(instance.thunk.unwrap())
+                    }
                     None if self.is_cached_body(instance.fn_id) => {
                         self.lower_cached_stub(instance.fn_id, &instance.subst)
                     }
@@ -792,8 +799,103 @@ impl<'g> Lowerer<'g> {
             fn_id,
             subst,
             closure: None,
+            thunk: None,
         });
         slot
+    }
+
+    /// Reserve a slot for a fn-item thunk instance forwarding to
+    /// the plain function at `target`.
+    fn instance_for_thunk(&mut self, target: usize) -> usize {
+        let key = format!("thunk|{target}");
+        if let Some(slot) = self.instance_keys.get(&key) {
+            return *slot;
+        }
+        let slot = self.functions.len();
+        self.instance_keys.insert(key, slot);
+        self.functions.push(None);
+        self.instances.push(Instance {
+            fn_id: usize::MAX,
+            subst: Vec::new(),
+            closure: None,
+            thunk: Some(target),
+        });
+        slot
+    }
+
+    /// Build the thunk body: `($closure, args...) -> target(args...)`.
+    /// The target was instantiated (and thus lowered) before this
+    /// slot because `instance_for` ran first.
+    fn lower_thunk_instance(&mut self, target: usize) -> Function {
+        let target_fn = self.functions[target]
+            .clone()
+            .expect("thunk target lowered before thunk");
+        let span = target_fn.span;
+        let mut params = vec![Param {
+            local: LocalId(0),
+            name: "$closure".to_string(),
+            ty: MirTy::RawPtr {
+                mutable: false,
+                inner: Box::new(MirTy::Unit),
+            },
+            kind: ParamKind::Normal,
+        }];
+        for (index, param) in target_fn.params.iter().enumerate() {
+            params.push(Param {
+                local: LocalId(index as u32 + 1),
+                name: param.name.clone(),
+                ty: param.ty.clone(),
+                kind: param.kind.clone(),
+            });
+        }
+        let mut locals: Vec<LocalDef> = params
+            .iter()
+            .map(|param| LocalDef {
+                id: param.local,
+                name: param.name.clone(),
+                ty: param.ty.clone(),
+                mutable: false,
+                span,
+            })
+            .collect();
+        let ret_local = LocalId(locals.len() as u32);
+        locals.push(LocalDef {
+            id: ret_local,
+            name: String::new(),
+            ty: target_fn.ret.clone(),
+            mutable: false,
+            span,
+        });
+        let arg_locals: Vec<LocalId> = target_fn
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, _)| LocalId(index as u32 + 1))
+            .collect();
+        Function {
+            name: format!("{}$fnthunk{}", target_fn.name, target),
+            symbol: format!("{}$fnthunk{}", target_fn.symbol, target),
+            params,
+            ret: target_fn.ret.clone(),
+            locals,
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                stmts: vec![Stmt::Assign {
+                    place: Place::Local(ret_local),
+                    value: Rvalue::Call {
+                        callee: Callee::Fn(target),
+                        args: arg_locals,
+                        ty: target_fn.ret.clone(),
+                    },
+                    span,
+                }],
+                terminator: Some(Terminator::Return(Some(ret_local))),
+            }],
+            entry: BlockId(0),
+            self_adt: None,
+            span,
+            is_extern: false,
+        }
     }
 
     /// Reserve a slot for a lambda-lifted closure instance.
@@ -804,6 +906,7 @@ impl<'g> Lowerer<'g> {
             fn_id: usize::MAX,
             subst: Vec::new(),
             closure: Some(info),
+            thunk: None,
         });
         slot
     }
@@ -889,6 +992,7 @@ impl<'g> Lowerer<'g> {
                     fn_id,
                     subst: Vec::new(),
                     closure: None,
+                    thunk: None,
                 });
             }
             added |= self.functions.len() > before;
@@ -3668,6 +3772,62 @@ impl<'g> Lowerer<'g> {
         }
     }
 
+    /// A free function used as a value (`let g = inc;`,
+    /// `apply(inc, x)`): materialize it as a zero-capture closure
+    /// object so `Callee::Local` calls work uniformly. Generic
+    /// parameters bind from the expected `fn(...)` type when
+    /// present (the `Vec::new()` annotation convention); extern
+    /// and intrinsic items keep the old unit fallback (they have
+    /// no synthetic body to call through an object).
+    fn make_fn_value(
+        &mut self,
+        builder: &mut Builder,
+        fn_id: usize,
+        expected: Option<MirTy>,
+        span: Span,
+    ) -> Option<LocalId> {
+        let def = &self.checker.fns[fn_id];
+        if def.is_extern || def.intrinsic || def.is_method {
+            return None;
+        }
+        let sig = def.sig.clone();
+        let mut bindings: HashMap<u32, MirTy> = HashMap::new();
+        if let Some(MirTy::Fn(exp_params, exp_ret)) = &expected {
+            for (param, actual) in sig.params.iter().zip(exp_params.iter()) {
+                let formal = self.mir_ty_template(param.ty);
+                unify_mir(&formal, actual, &mut bindings);
+            }
+            let formal_ret = self.mir_ty_template(sig.ret);
+            unify_mir(&formal_ret, exp_ret, &mut bindings);
+        }
+        let count = self.checker.fn_scope_names(fn_id).len();
+        let subst: Vec<MirTy> = (0..count)
+            .map(|index| {
+                bindings
+                    .get(&(index as u32))
+                    .cloned()
+                    .unwrap_or(MirTy::Error)
+            })
+            .collect();
+        let target_slot = self.instance_for(fn_id, subst.clone());
+        let slot = self.instance_for_thunk(target_slot);
+        let fn_ty = MirTy::Fn(
+            sig.params
+                .iter()
+                .map(|param| self.mir_ty_template(param.ty).substitute(&subst))
+                .collect(),
+            Box::new(self.mir_ty_template(sig.ret).substitute(&subst)),
+        );
+        Some(builder.assign_new(
+            fn_ty,
+            Rvalue::MakeClosure {
+                func: slot,
+                captures: Vec::new(),
+            },
+            span,
+        ))
+    }
+
     fn lower_path_value(
         &mut self,
         module: ModuleId,
@@ -3720,6 +3880,14 @@ impl<'g> Lowerer<'g> {
             if let Some((adt, index)) = self.checker.resolve_bare_variant(module, name) {
                 return self.variant_no_payload(module, builder, adt, index, expected, span);
             }
+            self.checker.current_module = module;
+            let resolved = self.checker.resolve_path(module, &segments, false);
+            self.checker.current_module = self.graph.root;
+            if let Some(Resolved::Fn(fn_id)) = resolved
+                && let Some(local) = self.make_fn_value(builder, fn_id, expected, span)
+            {
+                return local;
+            }
             return builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span);
         }
         if segments[0].0 == "Self"
@@ -3750,6 +3918,10 @@ impl<'g> Lowerer<'g> {
                         builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span)
                     })
             }
+            Some(Resolved::Fn(fn_id)) => match self.make_fn_value(builder, fn_id, expected, span) {
+                Some(local) => local,
+                None => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
+            },
             _ => builder.assign_new(MirTy::Error, Rvalue::Const(Constant::Unit), span),
         }
     }

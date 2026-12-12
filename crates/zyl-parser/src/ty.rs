@@ -114,6 +114,28 @@ impl<'a> Parser<'a> {
                     );
                 }
             }
+            TokenKind::Keyword(Keyword::Fn) => {
+                // Function-pointer type: `fn(A, B) -> R`.
+                self.builder.start_node(NodeKind::FnType);
+                self.bump();
+                self.expect(TokenKind::LParen, "`(`");
+                loop {
+                    if self.at(TokenKind::RParen) || self.at_eof() {
+                        break;
+                    }
+                    self.parse_ty();
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                    if self.at(TokenKind::RParen) {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RParen, "`)`");
+                self.expect(TokenKind::Arrow, "`->`");
+                self.parse_ty();
+                self.builder.finish_node();
+            }
             TokenKind::Ident
             | TokenKind::Keyword(Keyword::Crate | Keyword::SelfValue | Keyword::SelfType) => {
                 self.builder.start_node(NodeKind::PathType);

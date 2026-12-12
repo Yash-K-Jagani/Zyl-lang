@@ -1,0 +1,23 @@
+// Function-pointer types: fn items and closures as values passed
+// to user functions typed `fn(int) -> int` (fn items materialize
+// through a forwarding thunk; closures are lambda-lifted objects).
+fn inc(x: int) -> int {
+    x + 1
+}
+
+fn apply(f: fn(int) -> int, x: int) -> int {
+    f(x)
+}
+
+fn main() -> () {
+    print(apply(inc, 41));
+    print("\n");
+    print(apply(|v: int| v * 2, 21));
+    print("\n");
+    let g: fn(int) -> int = inc;
+    print(g(1));
+    print("\n");
+    let base = 100;
+    print(apply(|v: int| v + base, 1));
+    print("\n");
+}
