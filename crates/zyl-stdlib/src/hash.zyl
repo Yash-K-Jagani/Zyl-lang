@@ -1,0 +1,64 @@
+// std::hash — FNV-1a hashing helpers.
+//
+// NOTE (2026-12-12): a `HashMap`/`HashSet` container built on these
+// hashes is blocked by a MIR generic-substitution bug with nested
+// generic types (`Vec<Option<Entry<K, V>>>` returns and generic
+// helpers called from generic impls lose their substitution —
+// `Option<E<K, V>>` returns type as `Option<E<_, _>>` in codegen
+// while MIR signatures are correct). Minimal repro and analysis in
+// `.zyl/progress/2026-12-10-post-1.0-exceptions.md`. The hash
+// functions below are plain functions and work on all engines;
+// `std::set`/`std::deque` remain the insertion-ordered containers.
+
+/// FNV-1a (64-bit) over a byte slice, returned as `int` bits.
+fn fnv1a(bytes: &[u8]) -> int {
+    let mut h: u64 = 14695981039346656037;
+    let mut i = 0;
+    while i < bytes.len() {
+        h = h ^ bytes[i] as u64;
+        h = h.wrapping_mul(1099511628211);
+        i = i + 1;
+    }
+    h as int
+}
+
+/// Hash an `int` (all 8 bytes, little-endian).
+pub fn hash_int(v: &int) -> int {
+    let x = (*v) as u64;
+    let mut buf: [u8; 8] = [0; 8];
+    let mut i = 0;
+    while i < 8 {
+        buf[i] = (x >> ((i * 8) as u64)) as u8;
+        i = i + 1;
+    }
+    fnv1a(&buf)
+}
+
+/// Hash a `string` by its bytes.
+pub fn hash_string(v: &string) -> int {
+    fnv1a(v.bytes())
+}
+
+/// Hash a `&str` by its bytes.
+pub fn hash_str(v: &str) -> int {
+    fnv1a(v.bytes())
+}
+
+/// Hash a `bool`.
+pub fn hash_bool(v: &bool) -> int {
+    let b: u8 = if *v { 1 } else { 0 };
+    let buf: [u8; 1] = [b];
+    fnv1a(&buf)
+}
+
+/// Hash a `char` (4 bytes, little-endian).
+pub fn hash_char(v: &char) -> int {
+    let x = (*v) as u32;
+    let mut buf: [u8; 4] = [0; 4];
+    let mut i = 0;
+    while i < 4 {
+        buf[i] = (x >> ((i * 8) as u32)) as u8;
+        i = i + 1;
+    }
+    fnv1a(&buf)
+}

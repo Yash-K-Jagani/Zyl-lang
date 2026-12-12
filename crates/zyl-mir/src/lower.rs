@@ -1067,6 +1067,28 @@ impl<'g> Lowerer<'g> {
         if arity != arg_tys.len() + usize::from(skip_self) {
             return None;
         }
+        // Actuals from a generic caller instance can still carry
+        // the caller's `Param` types (arg temps are typed from
+        // unsubstituted templates); resolve them through the
+        // caller's substitution first so nested generic calls bind
+        // concrete types instead of leaking `Param` into instances.
+        let subst_arg_tys: Vec<MirTy> = if self.subst.is_empty() {
+            arg_tys.to_vec()
+        } else {
+            arg_tys
+                .iter()
+                .map(|ty| ty.substitute(&self.subst))
+                .collect()
+        };
+        let arg_tys: &[MirTy] = &subst_arg_tys;
+        let subst_recv: Option<MirTy> = recv.map(|ty| {
+            if self.subst.is_empty() {
+                ty.clone()
+            } else {
+                ty.substitute(&self.subst)
+            }
+        });
+        let recv = subst_recv.as_ref();
         let mut bindings: HashMap<u32, MirTy> = HashMap::new();
         if skip_self {
             let (_, self_ty) = params.first()?;

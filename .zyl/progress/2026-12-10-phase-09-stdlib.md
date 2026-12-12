@@ -193,6 +193,19 @@ in the language, and the interpreter has no modeled raw heap
 containers would break interp agreement for every Zyl-over-Vec
 module. Details in the exceptions ledger.
 
+## Bootstrap prerequisites (2026-12-12)
+
+Landed for self-hosting, one slice per commit: `std::env`
+(argv/env), `std::fs` + byte I/O, raw-pointer arithmetic and
+indexing, `std::mem` raw allocation/copy, `std::process`
+(exit + spawn), fn-pointer types with fn-item thunks, and
+wrapping/saturating arithmetic (see the exceptions ledger for
+pins). `std::hash` ships the FNV hash functions;
+`HashMap`/`HashSet` are blocked on a MIR nested-generic
+substitution bug documented there. Also fixed en route:
+`to_string()` on `str`/`string` operands (and fat-reference
+loads) produced garbage strings in codegen.
+
 ## Phase 9 gate evaluation (2026-12-10)
 
 Gate commands all pass:

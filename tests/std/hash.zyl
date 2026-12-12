@@ -1,0 +1,20 @@
+// std::hash functions: FNV-1a values are deterministic across
+// engines (the HashMap container itself is blocked — see the note
+// in crates/zyl-stdlib/src/hash.zyl).
+fn main() -> () {
+    print(std::hash::hash_int(&42));
+    print("\n");
+    print(std::hash::hash_int(&0));
+    print("\n");
+    let s = "pear".to_string();
+    print(std::hash::hash_string(&s));
+    print("\n");
+    print(std::hash::hash_str("pear"));
+    print("\n");
+    print(std::hash::hash_bool(&true));
+    print("\n");
+    print(std::hash::hash_bool(&false));
+    print("\n");
+    print(std::hash::hash_char(&'a'));
+    print("\n");
+}

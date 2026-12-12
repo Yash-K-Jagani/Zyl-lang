@@ -52,5 +52,9 @@ pub fn sources() -> Vec<(Vec<String>, &'static str)> {
             vec!["std".to_string(), "process".to_string()],
             include_str!("process.zyl"),
         ),
+        (
+            vec!["std".to_string(), "hash".to_string()],
+            include_str!("hash.zyl"),
+        ),
     ]
 }
