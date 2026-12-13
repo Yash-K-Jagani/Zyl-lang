@@ -1,0 +1,46 @@
+// Async (stage 1): `async fn` bodies run as nursery-style spawned
+// closures; the call returns a join handle and `.await` joins it.
+// Covers free fns, methods, nested awaits, and awaiting a bound
+// handle. Dropping un-awaited handles is not exercised (their tasks
+// still run to completion under spawn semantics; ordering against
+// later prints is engine scheduling, not language semantics).
+// Stage 1 limitation: the program must reference `std::thread`
+// (the nursery below) so the handle type is in scope.
+struct D { id: int }
+
+impl Drop for D { fn drop(&mut self) -> () { print("D"); print(self.id); print(" "); } }
+
+struct S { v: int }
+
+impl S { async fn get(&self) -> int { self.v } async fn plus(&self, extra: int) -> int { self.v + extra } }
+
+async fn inner(x: int) -> int {
+    x * 2
+}
+
+async fn outer(x: int) -> int {
+    let h = inner(x);
+    h.await + 1
+}
+
+async fn use_drop(d: D) -> int {
+    print("in-task ");
+    d.id
+}
+
+fn main() -> () {
+    let _n: std::thread::Nursery<int> = std::thread::Nursery::new();
+    let s = S { v: 10 };
+    print(s.get().await);
+    print("\n");
+    print(s.plus(5).await);
+    print("\n");
+    let h = outer(20);
+    print(h.await);
+    print("\n");
+    // The D parameter moves into the task's closure environment;
+    // environment captures are not dropped by spawn machinery yet
+    // (pre-existing closure semantics, all engines agree).
+    print(use_drop(D { id: 7 }).await);
+    print("\n");
+}

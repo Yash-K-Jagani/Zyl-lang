@@ -1,6 +1,8 @@
 # 1.1 — Async and effects (design)
 
-**Status:** design (2026-12-13). No code yet. Builds on Phase 12
+**Status:** stage 1 implemented 2026-12-13 (thread-backed futures via
+free-spawn handles; `nursery.spawn_async` and the poll executor are
+later stages). Builds on Phase 12
 (threads, nurseries, channels, `Send`/`Share` auto traits) and the
 master plan's constraints for this slice: the ownership and
 concurrency models are settled, and there is **no `Pin`** — lifetimes
@@ -68,6 +70,13 @@ opt-in only if a real workload needs it.
    machinery — the deterministic scheduler already batches spawned
    work. This ships the typing, ownership, cancellation, and
    determinism rules with zero new runtime.
+   *As landed:* handles come from the existing free-spawn machinery
+   (`ThreadSpawn`/`ThreadJoin`); `nursery.spawn_async` ownership is
+   deferred (open question 1 below applies to stage 1b). Async trait
+   methods are diagnosed `E2009`. Known limitation: closure
+   environment captures are not dropped by spawn machinery (all
+   engines, pre-existing) — a `D` parameter moved into a task leaks
+   its drop until env-drop glue exists.
 2. **Poll executor (v2).** When async I/O surface grows (timers,
    async file/network reads), futures lower to MIR state machines:
    suspend points at await expressions, live locals across a suspend

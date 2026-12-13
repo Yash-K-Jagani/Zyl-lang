@@ -40,6 +40,7 @@ fn std_agrees_across_engines() {
     assert_agrees("enum_drop");
     assert_agrees("assign_drop");
     assert_agrees("param_drop");
+    assert_agrees("async");
     assert_agrees("method_chains");
 }
 
