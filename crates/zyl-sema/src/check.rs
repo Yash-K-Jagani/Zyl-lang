@@ -3414,6 +3414,19 @@ impl<'g> Checker<'g> {
                 _ => {}
             }
         }
+        // `self: &T` / `self: &mut T` spell the receiver's type instead of
+        // using the `&self` shorthand. The kind must follow the resolved
+        // type: leaving it `SelfValue` made call sites pass the pointee by
+        // value where the signature (and LLVM) expects a pointer.
+        if name == "self"
+            && let Ty::Ref { mutable, .. } = self.interner.get(ty).clone()
+        {
+            kind = if mutable {
+                ParamKind::SelfMutRef
+            } else {
+                ParamKind::SelfRef
+            };
+        }
         ParamDef {
             name,
             ty,
