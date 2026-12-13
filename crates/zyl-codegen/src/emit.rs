@@ -1106,8 +1106,27 @@ impl<'p> Codegen<'p> {
     /// (scalars, `string`, small arrays, drop-less structs).
     fn ty_needs_drop_action(&mut self, ty: &MirTy) -> bool {
         match ty.deref_ref() {
-            MirTy::Adt { id, name, .. } => {
+            MirTy::Adt { id, name, args } => {
+                // Enums are transparent like tuples: a payload field's
+                // drop is the enum's (dispatch happens in gen_drop_typed).
+                let enum_needs = {
+                    let variant_tys: Vec<Vec<MirTy>> = self
+                        .program
+                        .adt(*id)
+                        .filter(|def| def.kind == zyl_mir::AdtKind::Enum)
+                        .map(|def| {
+                            def.variants
+                                .iter()
+                                .map(|variant| Program::instantiate(&variant.fields, args))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    variant_tys
+                        .iter()
+                        .any(|tys| tys.iter().any(|elem| self.ty_needs_drop_action(elem)))
+                };
                 matches!(name.as_str(), "Vec" | "Map" | "ArenaVec" | "Box")
+                    || enum_needs
                     || self
                         .program
                         .functions
@@ -1423,6 +1442,76 @@ impl<'p> Codegen<'p> {
                 place,
                 span,
             )?;
+            return Ok(());
+        }
+        // Enum payloads: dispatch on the tag and drop the live variant's
+        // payload fields front to back. An enum with its own `drop` fn
+        // keeps the user-responsible path below (rule 6).
+        if let MirTy::Adt { id, args, .. } = ty.deref_ref().clone()
+            && self
+                .program
+                .adt(id)
+                .is_some_and(|def| def.kind == zyl_mir::AdtKind::Enum)
+            && !self
+                .program
+                .functions
+                .iter()
+                .any(|func| func.self_adt == Some(id) && func.name == "drop")
+        {
+            let variant_tys: Vec<Vec<MirTy>> = self
+                .program
+                .adt(id)
+                .map(|def| {
+                    def.variants
+                        .iter()
+                        .map(|variant| Program::instantiate(&variant.fields, &args))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if variant_tys
+                .iter()
+                .any(|tys| tys.iter().any(|elem| self.ty_needs_drop_action(elem)))
+            {
+                let addr = addr_of(self, state)?;
+                let enum_ty = self.ty(ty.deref_ref());
+                let tag = self.builder.load(self.ctx.int8(), addr, "enumdrop.tag");
+                let exit = self.ctx.append_block(state.llvm_fn, "enumdrop.exit");
+                let switch = self.builder.switch(tag, exit);
+                let i32t = self.ctx.int32();
+                let zero = self.ctx.const_int(i32t, 0, false);
+                let one = self.ctx.const_int(i32t, 1, false);
+                for (variant, tys) in variant_tys.iter().enumerate() {
+                    if !tys.iter().any(|elem| self.ty_needs_drop_action(elem)) {
+                        continue;
+                    }
+                    let body = self.ctx.append_block(state.llvm_fn, "enumdrop.body");
+                    self.builder.add_case(
+                        switch,
+                        self.ctx.const_int(self.ctx.int8(), variant as u128, false),
+                        body,
+                    );
+                    self.set_builder(state, body);
+                    let payload_ptr =
+                        self.builder
+                            .gep(enum_ty, addr, &[zero, one], "enumdrop.payload");
+                    let payload_ty = self.ty(&MirTy::Tuple(tys.clone()));
+                    for (index, elem) in tys.iter().enumerate() {
+                        if !self.ty_needs_drop_action(elem) {
+                            continue;
+                        }
+                        let idx = self.ctx.const_int(i32t, index as u128, false);
+                        let field_addr = self.builder.gep(
+                            payload_ty,
+                            payload_ptr,
+                            &[zero, idx],
+                            "enumdrop.field",
+                        );
+                        self.gen_drop_elem_at(state, elem, field_addr, place, span)?;
+                    }
+                    self.builder.br(exit);
+                }
+                self.set_builder(state, exit);
+            }
             return Ok(());
         }
         let Some((adt, _)) = ty.deref_ref().adt() else {

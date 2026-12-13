@@ -297,6 +297,14 @@ impl<'p> Interpreter<'p> {
                 // Secondary panics during unwinding are ignored: the
                 // original panic wins.
                 let _ = self.call_function(drop_fn, vec![value], span);
+            } else if matches!(&value, Value::Enum { .. })
+                && self.program.adts[adt.unwrap().0 as usize].kind == zyl_mir::AdtKind::Enum
+            {
+                // Enum payloads drop on unwind too (mirrors codegen's
+                // cleanup glue); secondary panics are ignored as above.
+                locals[local.id.0 as usize] = Value::Unit;
+                let value_ty = func.local_ty(local.id);
+                let _ = self.drop_value_typed(&value, &value_ty, span);
             }
         }
     }
@@ -391,7 +399,13 @@ impl<'p> Interpreter<'p> {
                     place_ty.deref_ref(),
                     MirTy::Adt { name, .. }
                         if matches!(name.as_str(), "Vec" | "Map" | "ArenaVec")
-                ) || matches!(place_ty.deref_ref(), MirTy::Tuple(_));
+                ) || matches!(place_ty.deref_ref(), MirTy::Tuple(_))
+                    || matches!(
+                        place_ty.deref_ref(),
+                        MirTy::Adt { id, .. }
+                            if self.program.adts[id.0 as usize].kind
+                                == zyl_mir::AdtKind::Enum
+                    );
                 if is_container {
                     self.drop_value_typed(&value, &place_ty, *span)?;
                 } else if let Some((vtable, data_value)) = dyn_drop {
@@ -599,6 +613,22 @@ impl<'p> Interpreter<'p> {
                         .position(|f| f.self_adt == Some(id) && f.name == "drop")
                     {
                         self.call_function(drop_fn, vec![value.clone()], span)?;
+                    } else if self.program.adts[id.0 as usize].kind == zyl_mir::AdtKind::Enum
+                        && let Value::Enum {
+                            variant, fields, ..
+                        } = value
+                    {
+                        // No user `drop` fn: the live variant's payload
+                        // fields drop front to back (mirrors codegen).
+                        let variant_tys = self.program.adts[id.0 as usize]
+                            .variants
+                            .get(*variant)
+                            .map(|def| Program::instantiate(&def.fields, &args))
+                            .unwrap_or_default();
+                        let fields = fields.borrow().clone();
+                        for (field, field_ty) in fields.iter().zip(variant_tys.iter()) {
+                            self.drop_value_typed(field, field_ty, span)?;
+                        }
                     }
                 }
             },
