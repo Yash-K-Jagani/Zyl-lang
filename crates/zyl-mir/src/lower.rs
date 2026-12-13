@@ -405,6 +405,71 @@ impl<'g> Lowerer<'g> {
             self.check_send(&capture_ty, span, "spawned closure capture");
         }
     }
+
+    /// `JoinHandle<ret>` in MIR types, when the thread module is loaded.
+    fn join_handle_ty(&self, ret: MirTy) -> MirTy {
+        match self
+            .checker
+            .adts
+            .iter()
+            .position(|def| def.name == "JoinHandle")
+        {
+            Some(index) => MirTy::Adt {
+                id: zyl_sema::ty::AdtId(index as u32),
+                name: "JoinHandle".to_string(),
+                args: vec![ret],
+            },
+            None => MirTy::Error,
+        }
+    }
+
+    /// Stage-1 async call lowering: spawn a synthetic closure whose
+    /// body is the async fn's body and whose captures are the call's
+    /// arguments (parameters become captures). Returns the spawned
+    /// `JoinHandle<ret>` local.
+    fn spawn_async_call(
+        &mut self,
+        builder: &mut Builder,
+        fn_id: usize,
+        ret_ty: MirTy,
+        capture_locals: Vec<LocalId>,
+        span: Span,
+    ) -> LocalId {
+        let def = &self.checker.fns[fn_id];
+        let (node, module) = (def.node, def.module);
+        let sig = def.sig.clone();
+        let mut captures: Vec<(String, MirTy)> = Vec::new();
+        for (param, local) in sig.params.iter().zip(capture_locals.iter()) {
+            let ty = builder.local_ty(*local);
+            self.check_send(&ty, span, "async call argument");
+            captures.push((param.name.clone(), ty));
+        }
+        let parent_symbol = self
+            .current_fn
+            .map(|id| self.symbol_for(id))
+            .unwrap_or_else(|| "crate".to_string());
+        let slot_hint = self.functions.len();
+        let info = ClosureInfo {
+            node,
+            module,
+            name: format!("async{slot_hint}"),
+            symbol: format!("{parent_symbol}.$async{slot_hint}"),
+            captures,
+            params: Vec::new(),
+            ret: ret_ty.clone(),
+        };
+        let slot = self.instance_for_closure(info);
+        let closure = builder.assign_new(
+            MirTy::Fn(Vec::new(), Box::new(ret_ty.clone())),
+            Rvalue::MakeClosure {
+                func: slot,
+                captures: capture_locals,
+            },
+            span,
+        );
+        let handle_ty = self.join_handle_ty(ret_ty);
+        builder.assign_new(handle_ty, Rvalue::ThreadSpawn { closure }, span)
+    }
 }
 
 fn mir_is_copy(ty: &MirTy) -> bool {
@@ -3347,6 +3412,12 @@ impl<'g> Lowerer<'g> {
             {
                 let base_ty = self.place_ty_of_expr(module, builder, base_node);
                 return match base_ty.deref_ref().clone() {
+                    // `.await` on a join handle yields the task result.
+                    MirTy::Adt { name, args, .. }
+                        if field_name == "await" && name == "JoinHandle" =>
+                    {
+                        args.first().cloned().unwrap_or(MirTy::Error)
+                    }
                     MirTy::Tuple(elems) => field_name
                         .parse::<usize>()
                         .ok()
@@ -3463,6 +3534,11 @@ impl<'g> Lowerer<'g> {
                                 }
                             }
                         };
+                        if self.checker.is_async_fn(fn_id)
+                            && self.checker.fns[fn_id].trait_id.is_none()
+                        {
+                            return self.join_handle_ty(ret);
+                        }
                         return ret;
                     }
                 }
@@ -3476,7 +3552,11 @@ impl<'g> Lowerer<'g> {
                     let resolved = self.checker.resolve_path(module, &segments, false);
                     self.checker.current_module = self.graph.root;
                     if let Some(zyl_sema::resolve::Resolved::Fn(id)) = resolved {
-                        return self.mir_ty_template(self.checker.fns[id].sig.ret);
+                        let ret = self.mir_ty_template(self.checker.fns[id].sig.ret);
+                        if self.checker.is_async_fn(id) && self.checker.fns[id].trait_id.is_none() {
+                            return self.join_handle_ty(ret);
+                        }
+                        return ret;
                     }
                 }
             }
@@ -3641,6 +3721,26 @@ impl<'g> Lowerer<'g> {
             NodeKind::StructLiteral => self.lower_struct_literal(module, builder, node, expected),
             NodeKind::Call => self.lower_call(module, builder, node, expected),
             NodeKind::FieldExpr | NodeKind::Index => {
+                // `.await` on a join handle joins the task. The base
+                // may be a call result (`f(x).await`), not a place:
+                // materialize it into a temp first.
+                if tree.kind(node) == NodeKind::FieldExpr
+                    && let Some(base_node) = syntax::child_nodes(tree, node).first().copied()
+                    && let Some((field_name, _)) = field_token(tree, self.source(module), node)
+                    && field_name == "await"
+                    && let Some(place) =
+                        self.lower_place(module, builder, base_node).or_else(|| {
+                            let local = self.lower_expr(module, builder, base_node, None);
+                            Some(Place::Local(local))
+                        })
+                    && matches!(self.place_ty(builder, &place).deref_ref(), MirTy::Adt { name, .. } if name == "JoinHandle")
+                {
+                    let elem_ty = match self.place_ty(builder, &place).deref_ref().clone() {
+                        MirTy::Adt { args, .. } => args.first().cloned().unwrap_or(MirTy::Error),
+                        _ => MirTy::Error,
+                    };
+                    return builder.assign_new(elem_ty, Rvalue::ThreadJoin { handle: place }, span);
+                }
                 match self.lower_place(module, builder, node) {
                     Some(place) => {
                         let ty = self.place_ty(builder, &place);
@@ -5707,6 +5807,19 @@ impl<'g> Lowerer<'g> {
                     } else {
                         self.fn_map.get(&id).copied()
                     };
+                    // Async call (stage 1): spawn the body as a closure
+                    // instance capturing the arguments; the result is a
+                    // join handle `.await` collects.
+                    if self.checker.is_async_fn(id) && self.checker.fns[id].trait_id.is_none() {
+                        self.emit_caller_requires(builder, id, &arg_locals, span);
+                        return self.spawn_async_call(
+                            builder,
+                            id,
+                            ret_ty.clone(),
+                            arg_locals,
+                            span,
+                        );
+                    }
                     if mir_index.is_some() {
                         self.emit_caller_requires(builder, id, &arg_locals, span);
                     }
@@ -8714,6 +8827,9 @@ impl<'g> Lowerer<'g> {
         };
         if method_slot.is_some() {
             self.emit_caller_requires(builder, method_id, &arg_locals, span);
+        }
+        if self.checker.is_async_fn(method_id) && self.checker.fns[method_id].trait_id.is_none() {
+            return self.spawn_async_call(builder, method_id, ret_ty.clone(), arg_locals, span);
         }
         match method_slot {
             Some(index) => builder.assign_new(
