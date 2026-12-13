@@ -1,0 +1,58 @@
+// Drop-on-assign, phase 1 (whole locals): assigning to a live local
+// drops the value it replaces, before the store. Self-assignment and
+// assignment after a move do not drop (the value lives elsewhere).
+// Field/index places are phase 2 and still leak — pinned here so the
+// phase-2 change is a deliberate diff. See DESIGN "Assignment:
+// overwriting a binding".
+struct D { id: int }
+
+impl Drop for D { fn drop(&mut self) -> () { print("D"); print(self.id); print(" "); } }
+
+struct Holder { item: D }
+
+fn take(d: D) -> D {
+    d
+}
+
+fn main() -> () {
+    // Local overwrite drops the old value.
+    let mut x = D { id: 1 };
+    x = D { id: 2 };
+    print("overwrite ");
+    // Self-assignment: no drop, value intact.
+    x = x;
+    print("self ");
+    print(x.id);
+    print("\n");
+    // Vec local overwrite drops the old elements.
+    let mut v: Vec<D> = Vec::new();
+    v.push(D { id: 3 });
+    v = Vec::new();
+    print("vec overwrite\n");
+    // Loop accumulator: each overwrite drops the previous payload.
+    let mut acc: Option<D> = Option::None;
+    let mut i = 0;
+    while i < 3 {
+        acc = Option::Some(D { id: 10 + i });
+        i = i + 1;
+    }
+    print("loop\n");
+    // Move-then-reassign through a call: the moved-from local is not
+    // dropped on assignment (its value is what the call returns), and
+    // the flow-insensitive moved set also skips its scope-exit drop.
+    let mut z = D { id: 4 };
+    z = take(z);
+    print("take ");
+    print(z.id);
+    print("\n");
+    // Phase 2 surfaces (still leaking, pinned): field and index
+    // overwrites do not drop the replaced value yet. The field case
+    // is doubly silent: Holder has no Drop impl (rule 6).
+    let mut h = Holder { item: D { id: 5 } };
+    h.item = D { id: 6 };
+    print("field\n");
+    let mut w: Vec<D> = Vec::new();
+    w.push(D { id: 7 });
+    w[0] = D { id: 8 };
+    print("index\n");
+}
