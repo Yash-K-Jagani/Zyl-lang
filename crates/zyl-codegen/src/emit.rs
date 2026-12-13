@@ -1120,6 +1120,8 @@ impl<'p> Codegen<'p> {
                 let elem_llvm = self.ty(&elem);
                 size_of_type(self.tm.data, elem_llvm) * count > LARGE_ARRAY_BYTES
             }
+            // Tuples are transparent: an element's drop is the tuple's.
+            MirTy::Tuple(elems) => elems.iter().any(|elem| self.ty_needs_drop_action(elem)),
             _ => false,
         }
     }
@@ -1270,6 +1272,27 @@ impl<'p> Codegen<'p> {
                     ],
                     "arrayfree",
                 );
+            }
+            return Ok(());
+        }
+        // Tuple fields are dropped front to back, each at its struct
+        // offset; this is what lets `Vec<(K, V)>` (and so `HashMap`)
+        // drop owned values inside their pair.
+        if let MirTy::Tuple(elems) = ty.deref_ref() {
+            let elems = elems.clone();
+            let addr = addr_of(self, state)?;
+            let tuple_llvm = self.ty(&MirTy::Tuple(elems.clone()));
+            let i32t = self.ctx.int32();
+            let zero = self.ctx.const_int(i32t, 0, false);
+            for (index, elem) in elems.iter().enumerate() {
+                if !self.ty_needs_drop_action(elem) {
+                    continue;
+                }
+                let idx = self.ctx.const_int(i32t, index as u128, false);
+                let field_addr =
+                    self.builder
+                        .gep(tuple_llvm, addr, &[zero, idx], "tupledrop.field");
+                self.gen_drop_elem_at(state, elem, field_addr, place, span)?;
             }
             return Ok(());
         }

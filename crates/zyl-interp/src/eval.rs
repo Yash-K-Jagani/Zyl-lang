@@ -391,7 +391,7 @@ impl<'p> Interpreter<'p> {
                     place_ty.deref_ref(),
                     MirTy::Adt { name, .. }
                         if matches!(name.as_str(), "Vec" | "Map" | "ArenaVec")
-                );
+                ) || matches!(place_ty.deref_ref(), MirTy::Tuple(_));
                 if is_container {
                     self.drop_value_typed(&value, &place_ty, *span)?;
                 } else if let Some((vtable, data_value)) = dyn_drop {
@@ -466,11 +466,19 @@ impl<'p> Interpreter<'p> {
                 match base_ty.deref_ref() {
                     MirTy::Adt { id, args, .. } => {
                         let def = &self.program.adts[id.0 as usize];
-                        let fields = def
-                            .variants
-                            .first()
-                            .map(|variant| variant.fields.clone())
-                            .unwrap_or_default();
+                        // Struct fields live in `fields`; `variants` is
+                        // empty for them. Reading `variants` here typed
+                        // every struct field as `Error`, which silently
+                        // skipped element drops inside a field-typed
+                        // container (`HashMap::clear` over `Vec<Vec<(K,V)>>`).
+                        let fields = match def.kind {
+                            zyl_mir::AdtKind::Enum => def
+                                .variants
+                                .first()
+                                .map(|variant| variant.fields.clone())
+                                .unwrap_or_default(),
+                            _ => def.fields.clone(),
+                        };
                         Program::instantiate(&fields, args)
                             .get(*index)
                             .cloned()
@@ -538,6 +546,14 @@ impl<'p> Interpreter<'p> {
             return self.drop_value_typed(&inner, &next_ty, span);
         }
         match ty.deref_ref().clone() {
+            MirTy::Tuple(elems) => {
+                if let Value::Tuple(fields) = value {
+                    let fields = fields.borrow().clone();
+                    for (field, elem_ty) in fields.iter().zip(elems.iter()) {
+                        self.drop_value_typed(field, elem_ty, span)?;
+                    }
+                }
+            }
             MirTy::Adt { id, name, args } => match name.as_str() {
                 "Vec" | "ArenaVec" => {
                     if let (Value::Array(data), Some(elem_ty)) = (value, args.first()) {
