@@ -2552,7 +2552,26 @@ impl<'p> Codegen<'p> {
                 let from_ty = state.func.local_ty(*operand);
                 self.gen_cast(value, &from_ty, ty)?
             }
-            Rvalue::Ref { place, .. } => self.gen_place_addr(state, place, span)?,
+            Rvalue::Ref { place, .. } => {
+                // A reference to a fat value (`str`, `[T]`) can escape
+                // the frame: `fn f() -> &str { "x" }` lowers the
+                // literal to a `str` local and returns `&local`. A
+                // stack pair would dangle (and -O2 proves the store
+                // dead, returning garbage), so copy the pair to a heap
+                // fat slot — the same lifetime policy `StrAsStr` and
+                // `StrTrim` already use (documented interim leak).
+                let pointee = self.place_ty_of(state, place);
+                if matches!(pointee, MirTy::Str | MirTy::Slice(_)) {
+                    let addr = self.gen_place_addr(state, place, span)?;
+                    let fat_ty = self.ty(&pointee);
+                    let fat = self.builder.load(fat_ty, addr, "fatcopy");
+                    let slot = self.fat_slot(fat_ty);
+                    self.builder.store(fat, slot);
+                    slot
+                } else {
+                    self.gen_place_addr(state, place, span)?
+                }
+            }
             Rvalue::Deref(place) => {
                 // `place` holds the reference; load through it.
                 let deref_place = Place::Deref(Box::new(place.clone()));

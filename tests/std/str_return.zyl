@@ -1,0 +1,37 @@
+// Returning a borrowed `str` must keep its fat (ptr,len) pair alive
+// past the callee frame. The bootstrap lexer found this: a literal in
+// return position lowered to a `str` stack local plus `&local`, and
+// -O2 dropped the store (callee returned garbage). The pair now lives
+// in a heap fat slot, like `as_str()`/`trim()` results.
+fn greet() -> &str {
+    "hello"
+}
+
+fn choose(n: int) -> &str {
+    if n == 0 {
+        "zero"
+    } else {
+        "other"
+    }
+}
+
+fn id(s: &str) -> &str {
+    s
+}
+
+fn main() -> () {
+    print(greet());
+    print("\n");
+    print(choose(0));
+    print(" ");
+    print(choose(1));
+    print("\n");
+    print(id("through"));
+    print("\n");
+    let held = greet();
+    print(held);
+    print("\n");
+    let picked = choose(0);
+    print(picked);
+    print("\n");
+}

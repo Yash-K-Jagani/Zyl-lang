@@ -47,6 +47,7 @@ fn std_agrees_across_engines() {
     assert_agrees("async_many");
     assert_agrees("spawn_env_drop");
     assert_agrees("method_chains");
+    assert_agrees("str_return");
 }
 
 /// `Nursery::spawn_async` owns the spawn, so its argument must be a
