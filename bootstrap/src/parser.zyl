@@ -1,0 +1,2306 @@
+// The Zyl parser, written in Zyl — stage 1b of the self-hosting bootstrap
+// (see docs/plans/2026-12-13-self-hosting-bootstrap.md).
+//
+// This is a faithful port of `crates/zyl-parser` over *valid* source: it
+// rebuilds the same lossless syntax tree (node kinds, spans and ordered
+// children, trivia included) that stage 0 produces. Diagnostics are not
+// produced yet (stage 1f); error-recovery paths exist only to keep the port
+// shaped like the original and never run on the corpus the gate uses.
+//
+// Token kinds and node kinds are the integer tags generated into
+// `tokens.zyl` and `nodes.zyl`; the tags must agree with the Debug
+// spellings the differential gate prints.
+// `item_ahead` results.
+const ITEM_FN: int = 0;
+
+const ITEM_STRUCT: int = 1;
+
+const ITEM_ENUM: int = 2;
+
+const ITEM_TRAIT: int = 3;
+
+const ITEM_IMPL: int = 4;
+
+const ITEM_TYPE_ALIAS: int = 5;
+
+const ITEM_MOD: int = 6;
+
+const ITEM_IMPORT: int = 7;
+
+const ITEM_CONST: int = 8;
+
+const ITEM_EXTERN_BLOCK: int = 9;
+
+// `parse_fn_like` body forms.
+const BODY_REQUIRED: int = 0;
+
+const BODY_OPTIONAL: int = 1;
+
+const BODY_EXTERNAL: int = 2;
+
+// `paren_type_shape` results.
+const SHAPE_UNIT: int = 0;
+
+const SHAPE_TUPLE: int = 1;
+
+const SHAPE_PAREN: int = 2;
+
+/// A tree element: a token id when non-negative, `-node_id - 1` otherwise.
+struct GreenNode { kind: int, start: int, end: int, children: Vec<int> }
+
+struct Pending { kind: int, start: int, children: Vec<int> }
+
+struct Builder { nodes: Vec<GreenNode>, stack: Vec<Pending>, root: int, end: int, has_root: bool }
+
+impl Builder {
+    fn new() -> Builder {
+        Builder { nodes: Vec::new(), stack: Vec::new(), root: 0, end: 0, has_root: false }
+    }
+    fn start_node(&mut self, kind: int) -> () {
+        self.stack.push(Pending { kind: kind, start: self.end, children: Vec::new() });
+    }
+    fn checkpoint(&self) -> int {
+        let mut len = 0;
+        if self.stack.len() > 0 {
+            let top = self.stack.len() - 1;
+            len = self.stack[top].children.len();
+        }
+        len * 4294967296 + self.end
+    }
+    fn start_node_at(&mut self, kind: int, cp: int) -> () {
+        let children_len = cp / 4294967296;
+        let cp_start = cp % 4294967296;
+        let parent = self.stack.len() - 1;
+        let have = self.stack[parent].children.len();
+        let mut moved: Vec<int> = Vec::new();
+        let mut i = children_len;
+        while i < have {
+            let element = self.stack[parent].children[i];
+            moved.push(element);
+            i = i + 1;
+        }
+        while self.stack[parent].children.len() > children_len {
+            match self.stack[parent].children.pop() {
+                Option::Some(_) => {},
+                Option::None => {},
+            }
+        }
+        self.stack.push(Pending { kind: kind, start: cp_start, children: moved });
+    }
+    fn token(&mut self, id: int, end: int) -> () {
+        if end > self.end {
+            self.end = end;
+        }
+        if self.stack.len() > 0 {
+            let top = self.stack.len() - 1;
+            self.stack[top].children.push(id);
+        }
+    }
+    fn finish_node(&mut self) -> int {
+        let mut pending = Pending { kind: 0, start: 0, children: Vec::new() };
+        match self.stack.pop() {
+            Option::Some(p) => {
+                pending = p;
+            },
+            Option::None => {},
+        }
+        let kind = pending.kind;
+        let start = pending.start;
+        let end = self.end;
+        let mut children: Vec<int> = Vec::new();
+        children = pending.children;
+        let id = self.nodes.len();
+        self.nodes.push(GreenNode { kind: kind, start: start, end: end, children: children });
+        if self.stack.len() > 0 {
+            let parent = self.stack.len() - 1;
+            self.stack[parent].children.push(-id - 1);
+        } else {
+            self.root = id;
+            self.has_root = true;
+        }
+        id
+    }
+    fn finish(&mut self) -> () {
+        while self.stack.len() > 0 {
+            self.finish_node();
+        }
+        if !self.has_root {
+            let id = self.nodes.len();
+            self.nodes.push(
+                GreenNode {
+                    kind: crate::nodes::N_SOURCE_FILE,
+                    start: self.end,
+                    end: self.end,
+                    children: Vec::new(),
+                },
+            );
+            self.root = id;
+            self.has_root = true;
+        }
+    }
+    fn node_kind(&self, id: int) -> int {
+        self.nodes[id].kind
+    }
+    fn node_start(&self, id: int) -> int {
+        self.nodes[id].start
+    }
+    fn node_end(&self, id: int) -> int {
+        self.nodes[id].end
+    }
+    fn child_count(&self, id: int) -> int {
+        self.nodes[id].children.len()
+    }
+    fn child(&self, id: int, at: int) -> int {
+        self.nodes[id].children[at]
+    }
+}
+
+struct Seg { start: int, end: int, is_expr: bool }
+
+struct Parser {
+    src: Vec<u8>,
+    toks: crate::tokens::Tokens,
+    pos: int,
+    builder: Builder,
+    depth: int,
+    eof_emitted: bool,
+}
+
+/// Packed binding powers: `left * 256 + right`, or `-1` for a non-operator.
+fn binding(kind: int) -> int {
+    if kind == crate::tokens::T_EQ || kind == crate::tokens::T_PLUS_EQ || kind == crate::tokens::T_MINUS_EQ || kind == crate::tokens::T_STAR_EQ || kind == crate::tokens::T_SLASH_EQ || kind == crate::tokens::T_PERCENT_EQ || kind == crate::tokens::T_AMP_EQ || kind == crate::tokens::T_PIPE_EQ || kind == crate::tokens::T_CARET_EQ || kind == crate::tokens::T_SHL_EQ || kind == crate::tokens::T_SHR_EQ {
+        return 2 * 256 + 1;
+    }
+    if kind == crate::tokens::T_DOT_DOT || kind == crate::tokens::T_DOT_DOT_EQ {
+        return 4 * 256 + 3;
+    }
+    if kind == crate::tokens::T_PIPE_PIPE {
+        return 5 * 256 + 6;
+    }
+    if kind == crate::tokens::T_AMP_AMP {
+        return 7 * 256 + 8;
+    }
+    if kind == crate::tokens::T_PIPE {
+        return 9 * 256 + 10;
+    }
+    if kind == crate::tokens::T_CARET {
+        return 11 * 256 + 12;
+    }
+    if kind == crate::tokens::T_AMP {
+        return 13 * 256 + 14;
+    }
+    if kind == crate::tokens::T_EQ_EQ || kind == crate::tokens::T_BANG_EQ {
+        return 15 * 256 + 16;
+    }
+    if kind == crate::tokens::T_LT || kind == crate::tokens::T_LT_EQ || kind == crate::tokens::T_GT || kind == crate::tokens::T_GT_EQ {
+        return 17 * 256 + 18;
+    }
+    if kind == crate::tokens::T_SHL || kind == crate::tokens::T_SHR {
+        return 19 * 256 + 20;
+    }
+    if kind == crate::tokens::T_PLUS || kind == crate::tokens::T_MINUS {
+        return 21 * 256 + 22;
+    }
+    if kind == crate::tokens::T_STAR || kind == crate::tokens::T_SLASH || kind == crate::tokens::T_PERCENT {
+        return 23 * 256 + 24;
+    }
+    if kind == crate::tokens::T_KW_AS {
+        25 * 256 + 26
+    } else {
+        -1
+    }
+}
+
+const UNARY_BP: int = 27;
+
+fn is_primitive(kind: int) -> bool {
+    kind >= crate::tokens::T_P_INT && kind <= crate::tokens::T_P_F64
+}
+
+fn is_item_kw(kind: int) -> bool {
+    kind == crate::tokens::T_KW_FN || kind == crate::tokens::T_KW_STRUCT || kind == crate::tokens::T_KW_ENUM || kind == crate::tokens::T_KW_TRAIT || kind == crate::tokens::T_KW_IMPL || kind == crate::tokens::T_KW_TYPE || kind == crate::tokens::T_KW_MOD || kind == crate::tokens::T_KW_IMPORT || kind == crate::tokens::T_KW_CONST || kind == crate::tokens::T_KW_PUB
+}
+
+impl Parser {
+    pub fn from_bytes(src: Vec<u8>) -> Parser {
+        let toks = crate::tokens::lex_slice(&src);
+        Parser {
+            src: src,
+            toks: toks,
+            pos: 0,
+            builder: Builder::new(),
+            depth: 0,
+            eof_emitted: false,
+        }
+    }
+    fn peek_nth(&self, n: int) -> int {
+        let mut seen = 0;
+        let mut index = self.pos;
+        loop {
+            if index >= self.toks.len() {
+                return self.toks.len() - 1;
+            }
+            let kind = self.toks.kind(index);
+            if !crate::tokens::is_trivia(kind) {
+                if seen == n {
+                    return index;
+                }
+                seen = seen + 1;
+            }
+            index = index + 1;
+        }
+    }
+    fn peek_index(&self) -> int {
+        self.peek_nth(0)
+    }
+    fn peek_kind(&self) -> int {
+        self.toks.kind(self.peek_nth(0))
+    }
+    fn peek2_kind(&self) -> int {
+        self.toks.kind(self.peek_nth(1))
+    }
+    fn peek3_kind(&self) -> int {
+        self.toks.kind(self.peek_nth(2))
+    }
+    fn peek_nth_kind(&self, n: int) -> int {
+        self.toks.kind(self.peek_nth(n))
+    }
+    fn at(&self, kind: int) -> bool {
+        self.peek_kind() == kind
+    }
+    fn at_eof(&self) -> bool {
+        if self.eof_emitted {
+            return true;
+        }
+        self.at(crate::tokens::T_EOF)
+    }
+    fn at_ident(&self) -> bool {
+        self.at(crate::tokens::T_IDENT)
+    }
+    fn text_at(&self, index: int, word: &str) -> bool {
+        let start = self.toks.start(index);
+        let end = self.toks.end(index);
+        let want = word.bytes();
+        if end - start != want.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < want.len() {
+            if(self.src[start + i] as int) != (want[i] as int) {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+    fn at_word(&self, word: &str) -> bool {
+        self.at(crate::tokens::T_IDENT) && self.text_at(self.peek_index(), word)
+    }
+    fn first_upper(&self, index: int) -> bool {
+        let start = self.toks.start(index);
+        let b = self.src[start] as int;
+        b >= 65 && b <= 90
+    }
+    fn bump_trivia(&mut self) -> () {
+        loop {
+            if self.pos >= self.toks.len() {
+                break;
+            }
+            let kind = self.toks.kind(self.pos);
+            if crate::tokens::is_trivia(kind) {
+                let end = self.toks.end(self.pos);
+                let id = self.pos;
+                self.builder.token(id, end);
+                self.pos = self.pos + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    fn eof_kind(&self) -> int {
+        if self.toks.len() > 0 {
+            let last = self.toks.len() - 1;
+            if self.toks.kind(last) == crate::tokens::T_EOF {
+                return self.toks.kind(last);
+            }
+        }
+        crate::tokens::T_EOF
+    }
+    fn bump(&mut self) -> int {
+        if self.eof_emitted {
+            return crate::tokens::T_EOF;
+        }
+        self.bump_trivia();
+        if self.pos >= self.toks.len() {
+            self.eof_emitted = true;
+            return crate::tokens::T_EOF;
+        }
+        let id = self.pos;
+        let kind = self.toks.kind(id);
+        let end = self.toks.end(id);
+        self.builder.token(id, end);
+        self.pos = self.pos + 1;
+        if kind == crate::tokens::T_EOF {
+            self.eof_emitted = true;
+        }
+        kind
+    }
+    fn eat(&mut self, kind: int) -> bool {
+        if self.at(kind) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, kind: int) -> bool {
+        if self.eat(kind) {
+            return true;
+        }
+        self.err();
+        false
+    }
+    fn expect_kw(&mut self, kind: int) -> bool {
+        self.expect(kind)
+    }
+    fn split_shr(&mut self) -> bool {
+        self.bump_trivia();
+        if self.pos >= self.toks.len() {
+            return false;
+        }
+        let kind = self.toks.kind(self.pos);
+        let mut second = -1;
+        let mut second_len = 0;
+        if kind == crate::tokens::T_SHR {
+            second = crate::tokens::T_GT;
+            second_len = 1;
+        } else if kind == crate::tokens::T_SHR_EQ {
+            second = crate::tokens::T_GT_EQ;
+            second_len = 2;
+        } else {
+            return false;
+        }
+        let start = self.toks.start(self.pos);
+        let mut kinds: Vec<int> = Vec::new();
+        let mut starts: Vec<int> = Vec::new();
+        let mut ends: Vec<int> = Vec::new();
+        kinds.push(crate::tokens::T_GT);
+        starts.push(start);
+        ends.push(start + 1);
+        kinds.push(second);
+        starts.push(start + 1);
+        ends.push(start + 1 + second_len);
+        self.toks.splice(self.pos, 1, &kinds, &starts, &ends);
+        true
+    }
+    fn checkpoint(&self) -> int {
+        self.builder.checkpoint()
+    }
+    fn err(&mut self) -> bool {
+        true
+    }
+    fn enter(&mut self) -> bool {
+        self.depth = self.depth + 1;
+        if self.depth > 200 {
+            self.err();
+            false
+        } else {
+            true
+        }
+    }
+    fn leave(&mut self) -> () {
+        if self.depth > 0 {
+            self.depth = self.depth - 1;
+        }
+    }
+    pub fn parse_file(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_SOURCE_FILE);
+        while !self.at_eof() {
+            let before = self.pos;
+            self.parse_item();
+            if self.pos == before && !self.at_eof() {
+                self.skip_one_into_error();
+            }
+        }
+        while !self.eof_emitted {
+            let before = self.pos;
+            self.bump();
+            if self.pos == before {
+                break;
+            }
+        }
+        self.builder.finish_node();
+        self.builder.finish();
+    }
+    fn skip_one_into_error(&mut self) -> () {
+        if self.at_eof() {
+            return;
+        }
+        self.builder.start_node(crate::nodes::N_ERROR);
+        self.bump();
+        self.builder.finish_node();
+    }
+    fn sync_standard(&mut self) -> () {
+        if self.at_eof() {
+            return;
+        }
+        self.builder.start_node(crate::nodes::N_ERROR);
+        loop {
+            if self.at_eof() {
+                break;
+            }
+            let kind = self.peek_kind();
+            if kind == crate::tokens::T_SEMI {
+                self.bump();
+                break;
+            }
+            if kind != crate::tokens::T_UNKNOWN && (kind == crate::tokens::T_SEMI || kind == crate::tokens::T_RBRACE || is_item_kw(kind)) {
+                break;
+            }
+            let bumped = self.bump();
+            if bumped == crate::tokens::T_SEMI {
+                break;
+            }
+            if kind == crate::tokens::T_RBRACE {
+                break;
+            }
+        }
+        self.builder.finish_node();
+    }
+    fn parse_item(&mut self) -> () {
+        while self.at(crate::tokens::T_AT) {
+            self.parse_attribute();
+        }
+        let ahead = self.item_ahead();
+        if ahead == ITEM_FN {
+            self.parse_fn_item();
+        } else if ahead == ITEM_STRUCT {
+            self.parse_struct_item();
+        } else if ahead == ITEM_ENUM {
+            self.parse_enum_item();
+        } else if ahead == ITEM_TRAIT {
+            self.parse_trait_item();
+        } else if ahead == ITEM_IMPL {
+            self.parse_impl_item();
+        } else if ahead == ITEM_TYPE_ALIAS {
+            self.parse_type_alias_item(false);
+        } else if ahead == ITEM_MOD {
+            self.parse_mod_item();
+        } else if ahead == ITEM_IMPORT {
+            self.parse_import_item();
+        } else if ahead == ITEM_CONST {
+            self.parse_const_item();
+        } else if ahead == ITEM_EXTERN_BLOCK {
+            self.parse_extern_block();
+        } else {
+            self.err();
+            self.sync_standard();
+        }
+    }
+    fn item_ahead(&self) -> int {
+        let mut offset = 0;
+        let mut saw_extern = false;
+        loop {
+            let kind = self.peek_nth_kind(offset);
+            if kind == crate::tokens::T_KW_PUB || kind == crate::tokens::T_KW_UNSAFE {
+                offset = offset + 1;
+            } else if kind == crate::tokens::T_KW_EXTERN {
+                saw_extern = true;
+                offset = offset + 1;
+                let after = self.peek_nth_kind(offset);
+                if after == crate::tokens::T_STR || after == crate::tokens::T_RAW_STR {
+                    offset = offset + 1;
+                }
+            } else if kind == crate::tokens::T_LBRACE && saw_extern {
+                return ITEM_EXTERN_BLOCK;
+            } else if kind == crate::tokens::T_KW_FN {
+                return ITEM_FN;
+            } else if kind == crate::tokens::T_IDENT && self.text_at(self.peek_nth(offset), "async") && self.peek_nth_kind(offset + 1) == crate::tokens::T_KW_FN {
+                offset = offset + 1;
+            } else if kind == crate::tokens::T_KW_STRUCT {
+                return ITEM_STRUCT;
+            } else if kind == crate::tokens::T_KW_ENUM {
+                return ITEM_ENUM;
+            } else if kind == crate::tokens::T_KW_TRAIT {
+                return ITEM_TRAIT;
+            } else if kind == crate::tokens::T_KW_IMPL {
+                return ITEM_IMPL;
+            } else if kind == crate::tokens::T_KW_TYPE {
+                return ITEM_TYPE_ALIAS;
+            } else if kind == crate::tokens::T_KW_MOD {
+                return ITEM_MOD;
+            } else if kind == crate::tokens::T_KW_IMPORT {
+                return ITEM_IMPORT;
+            } else if kind == crate::tokens::T_KW_CONST {
+                return ITEM_CONST;
+            } else {
+                return -1;
+            }
+        }
+    }
+    fn eat_item_prefixes(&mut self) -> bool {
+        let mut saw_extern = false;
+        loop {
+            if self.at_word("async") && self.peek2_kind() == crate::tokens::T_KW_FN {
+                self.bump();
+                continue;
+            }
+            if self.eat(crate::tokens::T_KW_PUB) || self.eat(crate::tokens::T_KW_UNSAFE) {
+                continue;
+            }
+            if self.eat(crate::tokens::T_KW_EXTERN) {
+                saw_extern = true;
+                let kind = self.peek_kind();
+                if kind == crate::tokens::T_STR || kind == crate::tokens::T_RAW_STR {
+                    self.bump();
+                }
+                continue;
+            }
+            break;
+        }
+        saw_extern
+    }
+    fn parse_attribute(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_ATTRIBUTE);
+        self.bump();
+        if self.at_ident() || self.at(crate::tokens::T_KW_CRATE) {
+            self.bump();
+            while self.at(crate::tokens::T_COLON_COLON) && self.peek_nth_kind(1) == crate::tokens::T_IDENT {
+                self.bump();
+                self.bump();
+            }
+        } else {
+            self.err();
+        }
+        if self.eat(crate::tokens::T_LPAREN) {
+            loop {
+                if self.at(crate::tokens::T_RPAREN) || self.at_eof() {
+                    break;
+                }
+                if self.can_start_expr() {
+                    self.parse_expr_bp(0, true);
+                } else {
+                    self.bump();
+                }
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RPAREN);
+        }
+        self.builder.finish_node();
+    }
+    pub fn parse_fn_item(&mut self) -> () {
+        self.parse_fn_like(BODY_REQUIRED);
+    }
+    fn parse_fn_like(&mut self, body: int) -> () {
+        self.builder.start_node(crate::nodes::N_FN);
+        let is_extern = self.eat_item_prefixes();
+        self.expect_kw(crate::tokens::T_KW_FN);
+        if self.at_ident() {
+            self.bump();
+        } else {
+            self.err();
+        }
+        self.parse_optional_generic_params();
+        self.parse_param_list();
+        if self.eat(crate::tokens::T_ARROW) {
+            self.parse_ty();
+        }
+        self.parse_contracts();
+        if self.at(crate::tokens::T_KW_WHERE) {
+            self.parse_where_clause();
+        }
+        if body == BODY_REQUIRED {
+            if self.at(crate::tokens::T_LBRACE) {
+                self.parse_block();
+            } else if is_extern && self.eat(crate::tokens::T_SEMI) {
+                // An `extern` declaration.
+            } else {
+                self.err();
+                self.sync_standard();
+            }
+        } else if body == BODY_OPTIONAL {
+            if self.at(crate::tokens::T_LBRACE) {
+                self.parse_block();
+            } else {
+                self.expect(crate::tokens::T_SEMI);
+            }
+        } else {
+            if self.eat(crate::tokens::T_LBRACE) {
+                self.err();
+                self.parse_block();
+            } else {
+                self.expect(crate::tokens::T_SEMI);
+            }
+        }
+        self.builder.finish_node();
+    }
+    fn parse_extern_block(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_EXTERN_BLOCK);
+        self.eat_item_prefixes();
+        while !self.at(crate::tokens::T_LBRACE) && !self.at_eof() {
+            self.bump();
+        }
+        self.expect(crate::tokens::T_LBRACE);
+        while !self.at(crate::tokens::T_RBRACE) && !self.at_eof() {
+            if self.item_ahead() == ITEM_FN {
+                self.parse_fn_like(BODY_EXTERNAL);
+            } else {
+                self.err();
+                self.sync_standard();
+            }
+        }
+        self.expect(crate::tokens::T_RBRACE);
+        self.builder.finish_node();
+    }
+    fn parse_optional_generic_params(&mut self) -> () {
+        if self.at(crate::tokens::T_LT) {
+            self.parse_generic_params();
+        }
+    }
+    pub fn parse_param_list(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_PARAM_LIST);
+        if !self.eat(crate::tokens::T_LPAREN) {
+            self.err();
+            self.builder.finish_node();
+            return;
+        }
+        loop {
+            if self.at(crate::tokens::T_RPAREN) || self.at_eof() {
+                break;
+            }
+            self.parse_param();
+            if !self.eat(crate::tokens::T_COMMA) {
+                break;
+            }
+            if self.at(crate::tokens::T_RPAREN) {
+                break;
+            }
+        }
+        self.expect(crate::tokens::T_RPAREN);
+        self.builder.finish_node();
+    }
+    fn parse_param(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_PARAM);
+        let mut is_self = self.at(crate::tokens::T_KW_SELF_VALUE);
+        if self.at(crate::tokens::T_AMP) || self.at(crate::tokens::T_KW_MUT) {
+            if self.at(crate::tokens::T_AMP) {
+                self.bump();
+                self.eat(crate::tokens::T_KW_MUT);
+            } else {
+                self.bump();
+            }
+            is_self = self.at(crate::tokens::T_KW_SELF_VALUE);
+            if !is_self {
+                self.err();
+            }
+        }
+        if is_self {
+            self.bump();
+            if self.eat(crate::tokens::T_COLON) {
+                self.parse_ty();
+            }
+            self.builder.finish_node();
+            return;
+        }
+        if self.at(crate::tokens::T_KW_MUT) {
+            self.bump();
+        }
+        if self.at_ident() {
+            self.bump();
+        } else {
+            self.err();
+            self.builder.finish_node();
+            return;
+        }
+        if self.eat(crate::tokens::T_COLON) {
+            if self.at_word("borrowed") || self.at_word("owned") || self.at_word("out") {
+                self.bump();
+            }
+            self.parse_ty();
+        } else {
+            self.err();
+        }
+        self.builder.finish_node();
+    }
+    fn parse_contracts(&mut self) -> () {
+        while self.at_word("requires") || self.at_word("ensures") {
+            self.builder.start_node(crate::nodes::N_CONTRACT);
+            self.bump();
+            self.parse_expr_bp(0, false);
+            self.builder.finish_node();
+        }
+    }
+    fn parse_struct_item(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_STRUCT);
+        self.eat_item_prefixes();
+        self.expect_kw(crate::tokens::T_KW_STRUCT);
+        self.expect_name();
+        self.parse_optional_generic_params();
+        if self.at(crate::tokens::T_KW_WHERE) {
+            self.parse_where_clause();
+        }
+        self.parse_field_list_braces();
+        self.builder.finish_node();
+    }
+    fn parse_enum_item(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_ENUM);
+        self.eat_item_prefixes();
+        self.expect_kw(crate::tokens::T_KW_ENUM);
+        self.expect_name();
+        self.parse_optional_generic_params();
+        if self.at(crate::tokens::T_KW_WHERE) {
+            self.parse_where_clause();
+        }
+        if self.eat(crate::tokens::T_LBRACE) {
+            loop {
+                self.bump_trivia();
+                if self.at(crate::tokens::T_RBRACE) || self.at_eof() {
+                    break;
+                }
+                let before = self.pos;
+                self.parse_variant();
+                if self.pos == before && !self.at_eof() {
+                    self.skip_one_into_error();
+                }
+                if !self.eat(crate::tokens::T_COMMA) {
+                    if !self.at(crate::tokens::T_RBRACE) && !self.at_eof() {
+                        self.err();
+                    }
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RBRACE);
+        } else {
+            self.err();
+        }
+        self.builder.finish_node();
+    }
+    fn parse_variant(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_VARIANT);
+        self.eat_item_prefixes();
+        if self.at_ident() {
+            self.bump();
+        } else {
+            self.err();
+            self.builder.finish_node();
+            return;
+        }
+        if self.at(crate::tokens::T_LPAREN) {
+            self.builder.start_node(crate::nodes::N_FIELD_LIST);
+            self.bump();
+            loop {
+                if self.at(crate::tokens::T_RPAREN) || self.at_eof() {
+                    break;
+                }
+                self.parse_field();
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RPAREN);
+            self.builder.finish_node();
+        } else if self.at(crate::tokens::T_LBRACE) {
+            self.parse_field_list_braces_body();
+        }
+        self.builder.finish_node();
+    }
+    fn parse_field_list_braces(&mut self) -> () {
+        self.parse_field_list_braces_body();
+    }
+    fn parse_field_list_braces_body(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_FIELD_LIST);
+        if !self.eat(crate::tokens::T_LBRACE) {
+            self.err();
+            self.builder.finish_node();
+            return;
+        }
+        loop {
+            if self.at(crate::tokens::T_RBRACE) || self.at_eof() {
+                break;
+            }
+            self.parse_field();
+            if !self.eat(crate::tokens::T_COMMA) {
+                if !self.at(crate::tokens::T_RBRACE) && !self.at_eof() {
+                    self.err();
+                }
+                break;
+            }
+            if self.at(crate::tokens::T_RBRACE) {
+                break;
+            }
+        }
+        self.expect(crate::tokens::T_RBRACE);
+        self.builder.finish_node();
+    }
+    fn parse_field(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_STRUCT_FIELD);
+        self.eat_item_prefixes();
+        if self.at_ident() && self.peek2_kind() == crate::tokens::T_COLON {
+            self.bump();
+            self.bump();
+            self.parse_ty();
+        } else {
+            self.parse_ty();
+        }
+        if self.eat(crate::tokens::T_EQ) {
+            self.parse_expr_bp(0, true);
+        }
+        self.builder.finish_node();
+    }
+    fn parse_trait_item(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_TRAIT);
+        self.eat_item_prefixes();
+        self.expect_kw(crate::tokens::T_KW_TRAIT);
+        self.expect_name();
+        self.parse_optional_generic_params();
+        if self.eat(crate::tokens::T_COLON) {
+            self.parse_bound();
+            while self.eat(crate::tokens::T_PLUS) {
+                self.parse_bound();
+            }
+        }
+        if self.at(crate::tokens::T_KW_WHERE) {
+            self.parse_where_clause();
+        }
+        if self.eat(crate::tokens::T_LBRACE) {
+            loop {
+                self.bump_trivia();
+                if self.at(crate::tokens::T_RBRACE) || self.at_eof() {
+                    break;
+                }
+                let before = self.pos;
+                self.builder.start_node(crate::nodes::N_TRAIT_ITEM);
+                let ahead = self.item_ahead();
+                if ahead == ITEM_FN {
+                    self.parse_fn_like(BODY_OPTIONAL);
+                } else if ahead == ITEM_TYPE_ALIAS {
+                    self.parse_type_alias_item(true);
+                } else if ahead == ITEM_CONST {
+                    self.parse_const_item();
+                } else {
+                    self.err();
+                    self.bump();
+                }
+                self.builder.finish_node();
+                if self.pos == before && !self.at_eof() {
+                    self.skip_one_into_error();
+                }
+            }
+            self.expect(crate::tokens::T_RBRACE);
+        } else {
+            self.err();
+        }
+        self.builder.finish_node();
+    }
+    fn parse_impl_item(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_IMPL);
+        self.eat_item_prefixes();
+        self.expect_kw(crate::tokens::T_KW_IMPL);
+        self.parse_optional_generic_params();
+        self.parse_ty();
+        if self.eat(crate::tokens::T_KW_FOR) {
+            self.parse_ty();
+        }
+        if self.at(crate::tokens::T_KW_WHERE) {
+            self.parse_where_clause();
+        }
+        if self.eat(crate::tokens::T_LBRACE) {
+            loop {
+                self.bump_trivia();
+                if self.at(crate::tokens::T_RBRACE) || self.at_eof() {
+                    break;
+                }
+                let before = self.pos;
+                let ahead = self.item_ahead();
+                if ahead == ITEM_FN {
+                    self.parse_fn_like(BODY_REQUIRED);
+                } else if ahead == ITEM_TYPE_ALIAS {
+                    self.parse_type_alias_item(false);
+                } else if ahead == ITEM_CONST {
+                    self.parse_const_item();
+                } else {
+                    self.err();
+                    self.bump();
+                }
+                if self.pos == before && !self.at_eof() && !self.at(crate::tokens::T_RBRACE) {
+                    self.skip_one_into_error();
+                }
+            }
+            self.expect(crate::tokens::T_RBRACE);
+        } else {
+            self.err();
+        }
+        self.builder.finish_node();
+    }
+    fn parse_type_alias_item(&mut self, allow_bare: bool) -> () {
+        self.builder.start_node(crate::nodes::N_TYPE_ALIAS);
+        self.eat_item_prefixes();
+        self.expect_kw(crate::tokens::T_KW_TYPE);
+        self.expect_name();
+        self.parse_optional_generic_params();
+        if allow_bare && self.at(crate::tokens::T_SEMI) {
+            self.bump();
+            self.builder.finish_node();
+            return;
+        }
+        self.expect(crate::tokens::T_EQ);
+        self.parse_ty();
+        if self.at(crate::tokens::T_KW_WHERE) {
+            self.builder.start_node(crate::nodes::N_WHERE_CLAUSE);
+            self.bump();
+            self.parse_expr_bp(0, true);
+            self.builder.finish_node();
+        }
+        self.expect(crate::tokens::T_SEMI);
+        self.builder.finish_node();
+    }
+    fn parse_mod_item(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_MOD);
+        self.eat_item_prefixes();
+        self.expect_kw(crate::tokens::T_KW_MOD);
+        self.expect_name();
+        if self.eat(crate::tokens::T_SEMI) {
+            // `mod name;`
+        } else if self.eat(crate::tokens::T_LBRACE) {
+            loop {
+                self.bump_trivia();
+                if self.at(crate::tokens::T_RBRACE) || self.at_eof() {
+                    break;
+                }
+                let before = self.pos;
+                self.parse_item();
+                if self.pos == before && !self.at_eof() {
+                    self.skip_one_into_error();
+                }
+            }
+            self.expect(crate::tokens::T_RBRACE);
+        } else {
+            self.err();
+        }
+        self.builder.finish_node();
+    }
+    fn parse_import_item(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_IMPORT);
+        self.eat_item_prefixes();
+        self.expect_kw(crate::tokens::T_KW_IMPORT);
+        self.parse_path_inner(false);
+        if self.at(crate::tokens::T_COLON_COLON) && self.peek_nth_kind(1) == crate::tokens::T_LBRACE {
+            self.bump();
+            self.builder.start_node(crate::nodes::N_IMPORT_TREE);
+            self.bump();
+            loop {
+                if self.at(crate::tokens::T_RBRACE) || self.at_eof() {
+                    break;
+                }
+                if self.at_ident() || self.at(crate::tokens::T_KW_SELF_VALUE) || self.at(crate::tokens::T_KW_SELF_TYPE) {
+                    self.bump();
+                    if self.at(crate::tokens::T_COLON_COLON) && self.peek_nth_kind(1) == crate::tokens::T_LBRACE {
+                        self.bump();
+                        self.bump();
+                        loop {
+                            if self.at(crate::tokens::T_RBRACE) || self.at_eof() {
+                                break;
+                            }
+                            if !self.at_ident() {
+                                self.err();
+                            }
+                            self.bump();
+                            if !self.eat(crate::tokens::T_COMMA) {
+                                break;
+                            }
+                        }
+                        self.expect(crate::tokens::T_RBRACE);
+                    }
+                } else {
+                    self.err();
+                    self.bump();
+                }
+                if self.eat(crate::tokens::T_KW_AS) && self.at_ident() {
+                    self.bump();
+                }
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RBRACE);
+            self.builder.finish_node();
+        }
+        self.expect(crate::tokens::T_SEMI);
+        self.builder.finish_node();
+    }
+    fn parse_const_item(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_CONST_ITEM);
+        self.eat_item_prefixes();
+        self.expect_kw(crate::tokens::T_KW_CONST);
+        self.expect_name();
+        if self.eat(crate::tokens::T_COLON) {
+            self.parse_ty();
+        }
+        if self.eat(crate::tokens::T_EQ) {
+            self.parse_expr_bp(0, true);
+        } else {
+            self.err();
+        }
+        self.expect(crate::tokens::T_SEMI);
+        self.builder.finish_node();
+    }
+    fn expect_name(&mut self) -> () {
+        let kind = self.peek_kind();
+        if self.at_ident() || kind == crate::tokens::T_KW_SELF_TYPE || is_primitive(kind) {
+            self.bump();
+        } else {
+            self.err();
+        }
+    }
+    pub fn parse_ty(&mut self) -> () {
+        if !self.enter() {
+            self.builder.start_node(crate::nodes::N_PATH_TYPE);
+            self.builder.finish_node();
+            self.leave();
+            return;
+        }
+        let kind = self.peek_kind();
+        if is_primitive(kind) {
+            self.builder.start_node(crate::nodes::N_PATH_TYPE);
+            self.bump();
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_KW_DYN {
+            self.builder.start_node(crate::nodes::N_DYN_TYPE);
+            self.bump();
+            self.builder.start_node(crate::nodes::N_PATH_TYPE);
+            self.parse_path_inner(true);
+            self.builder.finish_node();
+            while self.eat(crate::tokens::T_PLUS) {
+                self.parse_bound();
+            }
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_AMP {
+            self.builder.start_node(crate::nodes::N_REF_TYPE);
+            self.bump();
+            self.eat(crate::tokens::T_KW_MUT);
+            self.parse_ty();
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_STAR {
+            self.builder.start_node(crate::nodes::N_REF_TYPE);
+            self.bump();
+            if !self.eat(crate::tokens::T_KW_CONST) {
+                self.eat(crate::tokens::T_KW_MUT);
+            }
+            self.parse_ty();
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_LBRACKET {
+            let cp = self.checkpoint();
+            self.bump();
+            self.parse_ty();
+            let is_array = self.at(crate::tokens::T_SEMI);
+            if is_array {
+                self.builder.start_node_at(crate::nodes::N_ARRAY_TYPE, cp);
+            } else {
+                self.builder.start_node_at(crate::nodes::N_SLICE_TYPE, cp);
+            }
+            if is_array {
+                self.bump();
+                self.parse_expr_bp(0, true);
+            }
+            self.expect(crate::tokens::T_RBRACKET);
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_LPAREN {
+            let shape = self.paren_type_shape();
+            if shape == SHAPE_UNIT {
+                self.builder.start_node(crate::nodes::N_UNIT_TYPE);
+                self.bump();
+                self.expect(crate::tokens::T_RPAREN);
+                self.builder.finish_node();
+            } else if shape == SHAPE_TUPLE {
+                self.builder.start_node(crate::nodes::N_TUPLE_TYPE);
+                self.bump();
+                loop {
+                    if self.at(crate::tokens::T_RPAREN) || self.at_eof() {
+                        break;
+                    }
+                    self.parse_ty();
+                    if !self.eat(crate::tokens::T_COMMA) {
+                        break;
+                    }
+                    if self.at(crate::tokens::T_RPAREN) {
+                        break;
+                    }
+                }
+                self.expect(crate::tokens::T_RPAREN);
+                self.builder.finish_node();
+            } else {
+                self.bump();
+                self.parse_ty();
+                self.expect(crate::tokens::T_RPAREN);
+                self.err();
+            }
+        } else if kind == crate::tokens::T_KW_FN {
+            self.builder.start_node(crate::nodes::N_FN_TYPE);
+            self.bump();
+            self.expect(crate::tokens::T_LPAREN);
+            loop {
+                if self.at(crate::tokens::T_RPAREN) || self.at_eof() {
+                    break;
+                }
+                self.parse_ty();
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+                if self.at(crate::tokens::T_RPAREN) {
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RPAREN);
+            self.expect(crate::tokens::T_ARROW);
+            self.parse_ty();
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_IDENT || kind == crate::tokens::T_KW_CRATE || kind == crate::tokens::T_KW_SELF_VALUE || kind == crate::tokens::T_KW_SELF_TYPE {
+            self.builder.start_node(crate::nodes::N_PATH_TYPE);
+            self.parse_path_inner(true);
+            self.builder.finish_node();
+        } else {
+            self.err();
+            self.builder.start_node(crate::nodes::N_PATH_TYPE);
+            self.builder.finish_node();
+        }
+        self.leave();
+    }
+    fn paren_type_shape(&self) -> int {
+        let mut index = self.pos;
+        let mut depth = 0;
+        let mut saw_comma_at_top = false;
+        let mut tokens_seen = 0;
+        loop {
+            if index >= self.toks.len() {
+                break;
+            }
+            let kind = self.toks.kind(index);
+            index = index + 1;
+            if crate::tokens::is_trivia(kind) || kind == crate::tokens::T_EOF {
+                if kind == crate::tokens::T_EOF {
+                    break;
+                }
+            } else {
+                tokens_seen = tokens_seen + 1;
+                if kind == crate::tokens::T_LPAREN || kind == crate::tokens::T_LBRACKET || kind == crate::tokens::T_LBRACE {
+                    depth = depth + 1;
+                } else if kind == crate::tokens::T_RPAREN {
+                    depth = depth - 1;
+                    if depth == 0 {
+                        break;
+                    }
+                } else if kind == crate::tokens::T_RBRACKET || kind == crate::tokens::T_RBRACE {
+                    depth = depth - 1;
+                } else if kind == crate::tokens::T_COMMA && depth == 1 {
+                    saw_comma_at_top = true;
+                }
+                if depth <= 0 {
+                    break;
+                }
+            }
+        }
+        if tokens_seen <= 2 {
+            SHAPE_UNIT
+        } else if saw_comma_at_top {
+            SHAPE_TUPLE
+        } else {
+            SHAPE_PAREN
+        }
+    }
+    pub fn parse_path(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_PATH_EXPR);
+        self.parse_path_inner(false);
+        self.builder.finish_node();
+    }
+    pub fn parse_path_inner(&mut self, allow_generics: bool) -> () {
+        let kind = self.peek_kind();
+        if kind == crate::tokens::T_IDENT || kind == crate::tokens::T_KW_CRATE || kind == crate::tokens::T_KW_SELF_VALUE || kind == crate::tokens::T_KW_SELF_TYPE {
+            self.bump();
+        } else {
+            self.err();
+            return;
+        }
+        loop {
+            if self.at(crate::tokens::T_COLON_COLON) && self.peek_nth_kind(1) == crate::tokens::T_LBRACE {
+                break;
+            }
+            if !allow_generics && self.at(crate::tokens::T_COLON_COLON) && self.peek_nth_kind(1) == crate::tokens::T_LT {
+                self.bump();
+                self.parse_generic_args();
+                continue;
+            }
+            if !self.at(crate::tokens::T_COLON_COLON) {
+                break;
+            }
+            self.bump();
+            let next = self.peek_kind();
+            if next == crate::tokens::T_IDENT || next == crate::tokens::T_KW_CRATE || next == crate::tokens::T_KW_SELF_VALUE || next == crate::tokens::T_KW_SELF_TYPE {
+                self.bump();
+            } else if next == crate::tokens::T_STAR {
+                self.bump();
+            } else {
+                self.err();
+                break;
+            }
+        }
+        if allow_generics && self.at(crate::tokens::T_LT) {
+            self.parse_generic_args();
+        }
+    }
+    pub fn parse_generic_args(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_GENERIC_ARGS);
+        self.bump();
+        loop {
+            if self.at(crate::tokens::T_GT) || self.at(crate::tokens::T_SHR) || self.at_eof() {
+                break;
+            }
+            self.parse_ty();
+            if self.at(crate::tokens::T_LT) {
+                self.err();
+                break;
+            }
+            if !self.eat(crate::tokens::T_COMMA) {
+                break;
+            }
+            if self.at(crate::tokens::T_GT) || self.at(crate::tokens::T_SHR) || self.at(crate::tokens::T_SHR_EQ) {
+                break;
+            }
+        }
+        if self.at(crate::tokens::T_SHR) || self.at(crate::tokens::T_SHR_EQ) {
+            self.split_shr();
+        }
+        self.expect(crate::tokens::T_GT);
+        self.builder.finish_node();
+    }
+    pub fn parse_generic_params(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_GENERIC_PARAMS);
+        self.bump();
+        loop {
+            if self.at(crate::tokens::T_GT) || self.at(crate::tokens::T_SHR) || self.at_eof() {
+                break;
+            }
+            self.parse_generic_param();
+            if !self.eat(crate::tokens::T_COMMA) {
+                break;
+            }
+            if self.at(crate::tokens::T_GT) || self.at(crate::tokens::T_SHR) {
+                break;
+            }
+        }
+        if self.at(crate::tokens::T_SHR) || self.at(crate::tokens::T_SHR_EQ) {
+            self.split_shr();
+        }
+        self.expect(crate::tokens::T_GT);
+        self.builder.finish_node();
+    }
+    pub fn parse_generic_param(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_GENERIC_PARAM);
+        if self.at_ident() {
+            self.bump();
+        } else {
+            self.err();
+        }
+        if self.eat(crate::tokens::T_COLON) {
+            self.parse_bound();
+            while self.eat(crate::tokens::T_PLUS) {
+                self.parse_bound();
+            }
+        }
+        self.builder.finish_node();
+    }
+    pub fn parse_bound(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_BOUND);
+        self.builder.start_node(crate::nodes::N_PATH_TYPE);
+        self.parse_path_inner(true);
+        self.builder.finish_node();
+        self.builder.finish_node();
+    }
+    pub fn parse_where_clause(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_WHERE_CLAUSE);
+        self.bump();
+        loop {
+            self.builder.start_node(crate::nodes::N_WHERE_PREDICATE);
+            self.parse_ty();
+            if self.eat(crate::tokens::T_COLON) {
+                self.parse_bound();
+                while self.eat(crate::tokens::T_PLUS) {
+                    self.parse_bound();
+                }
+            } else {
+                self.err();
+            }
+            self.builder.finish_node();
+            if !self.eat(crate::tokens::T_COMMA) {
+                break;
+            }
+            let kind = self.peek_kind();
+            if kind == crate::tokens::T_LBRACE || kind == crate::tokens::T_EQ || kind == crate::tokens::T_SEMI || kind == crate::tokens::T_KW_FN {
+                break;
+            }
+            if self.at_eof() {
+                break;
+            }
+        }
+        self.builder.finish_node();
+    }
+    pub fn parse_block(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_BLOCK);
+        self.parse_block_body();
+        self.builder.finish_node();
+    }
+    pub fn parse_block_body(&mut self) -> () {
+        if !self.eat(crate::tokens::T_LBRACE) {
+            self.err();
+            return;
+        }
+        loop {
+            self.bump_trivia();
+            if self.at(crate::tokens::T_RBRACE) || self.at_eof() {
+                break;
+            }
+            let before = self.pos;
+            self.parse_stmt();
+            if self.pos == before && !self.at(crate::tokens::T_RBRACE) && !self.at_eof() {
+                self.skip_one_into_error();
+            }
+        }
+        self.expect(crate::tokens::T_RBRACE);
+    }
+    fn parse_stmt(&mut self) -> () {
+        if self.at(crate::tokens::T_KW_LET) || self.at(crate::tokens::T_KW_CONST) {
+            self.parse_let_stmt();
+            return;
+        }
+        if self.at_word("invariant") {
+            self.builder.start_node(crate::nodes::N_CONTRACT);
+            self.bump();
+            self.parse_expr_bp(0, true);
+            self.eat(crate::tokens::T_SEMI);
+            self.builder.finish_node();
+            return;
+        }
+        if self.at_item_start() {
+            self.parse_item();
+            return;
+        }
+        self.parse_expr_stmt();
+    }
+    pub fn parse_let_stmt(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_LET_STMT);
+        self.bump();
+        if self.at(crate::tokens::T_KW_MUT) {
+            self.bump();
+        }
+        self.parse_pattern();
+        if self.eat(crate::tokens::T_COLON) {
+            self.parse_ty();
+        }
+        if self.eat(crate::tokens::T_EQ) {
+            self.parse_expr_bp(0, true);
+        } else {
+            self.err();
+            if self.can_start_expr() {
+                self.parse_expr_bp(0, true);
+            }
+        }
+        if !self.eat(crate::tokens::T_SEMI) {
+            self.err();
+        }
+        self.builder.finish_node();
+    }
+    fn parse_expr_stmt(&mut self) -> () {
+        let cp = self.checkpoint();
+        self.parse_expr_bp(0, true);
+        let semi = self.eat(crate::tokens::T_SEMI);
+        let block_like = self.last_expr_was_block_like();
+        self.builder.start_node_at(crate::nodes::N_EXPR_STMT, cp);
+        self.builder.finish_node();
+        if !semi && !block_like && !self.at(crate::tokens::T_RBRACE) && !self.at_eof() {
+            self.err();
+        }
+    }
+    fn last_expr_was_block_like(&self) -> bool {
+        let mut index = self.pos;
+        while index > 0 {
+            index = index - 1;
+            let kind = self.toks.kind(index);
+            if crate::tokens::is_trivia(kind) {
+                continue;
+            }
+            return kind == crate::tokens::T_RBRACE;
+        }
+        false
+    }
+    pub fn at_item_start(&self) -> bool {
+        if is_item_kw(self.peek_kind()) {
+            return true;
+        }
+        if self.at(crate::tokens::T_KW_UNSAFE) {
+            return self.peek2_kind() == crate::tokens::T_KW_FN;
+        }
+        if self.at_word("async") {
+            return self.peek2_kind() == crate::tokens::T_KW_FN;
+        }
+        if self.at(crate::tokens::T_KW_EXTERN) {
+            let second = self.peek2_kind();
+            if second == crate::tokens::T_KW_FN {
+                return true;
+            }
+            if second == crate::tokens::T_STR || second == crate::tokens::T_RAW_STR {
+                return self.peek3_kind() == crate::tokens::T_KW_FN;
+            }
+            return false;
+        }
+        self.at(crate::tokens::T_AT)
+    }
+    pub fn parse_pattern(&mut self) -> () {
+        if !self.enter() {
+            self.builder.start_node(crate::nodes::N_PATTERN);
+            self.builder.finish_node();
+            self.leave();
+            return;
+        }
+        let cp = self.checkpoint();
+        self.parse_single_pattern();
+        if self.at(crate::tokens::T_PIPE) {
+            self.builder.start_node_at(crate::nodes::N_OR_PATTERN, cp);
+            while self.eat(crate::tokens::T_PIPE) {
+                self.parse_single_pattern();
+            }
+            self.builder.finish_node();
+        }
+        self.leave();
+    }
+    pub fn parse_single_pattern(&mut self) -> () {
+        let kind = self.peek_kind();
+        if kind == crate::tokens::T_IDENT {
+            let index = self.peek_index();
+            let underscore = self.text_at(index, "_");
+            if underscore && !self.path_pattern_ahead() {
+                self.builder.start_node(crate::nodes::N_WILDCARD_PATTERN);
+                self.bump();
+                self.builder.finish_node();
+                return;
+            }
+            if self.path_pattern_ahead() {
+                self.parse_path_pattern();
+                return;
+            }
+            self.builder.start_node(crate::nodes::N_BINDING_PATTERN);
+            self.bump();
+            if self.eat(crate::tokens::T_AT) {
+                self.parse_single_pattern();
+            }
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_KW_SELF_VALUE || kind == crate::tokens::T_KW_SELF_TYPE || kind == crate::tokens::T_KW_CRATE {
+            self.parse_path_pattern();
+        } else if kind == crate::tokens::T_INT || kind == crate::tokens::T_FLOAT || kind == crate::tokens::T_CHAR || kind == crate::tokens::T_STR || kind == crate::tokens::T_RAW_STR || kind == crate::tokens::T_BYTE_STR || kind == crate::tokens::T_KW_TRUE || kind == crate::tokens::T_KW_FALSE {
+            let cp = self.checkpoint();
+            self.builder.start_node(crate::nodes::N_LITERAL_PATTERN);
+            self.bump();
+            self.builder.finish_node();
+            self.maybe_range_tail(cp);
+        } else if kind == crate::tokens::T_MINUS {
+            self.builder.start_node(crate::nodes::N_LITERAL_PATTERN);
+            self.bump();
+            if self.at(crate::tokens::T_INT) || self.at(crate::tokens::T_FLOAT) {
+                self.bump();
+            } else {
+                self.err();
+            }
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_LPAREN {
+            self.builder.start_node(crate::nodes::N_TUPLE_PATTERN);
+            self.bump();
+            loop {
+                if self.at(crate::tokens::T_RPAREN) || self.at_eof() {
+                    break;
+                }
+                self.parse_pattern();
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RPAREN);
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_LBRACKET {
+            self.builder.start_node(crate::nodes::N_TUPLE_PATTERN);
+            self.bump();
+            loop {
+                if self.at(crate::tokens::T_RBRACKET) || self.at_eof() {
+                    break;
+                }
+                self.parse_pattern();
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RBRACKET);
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_AMP {
+            self.builder.start_node(crate::nodes::N_PATTERN);
+            self.bump();
+            self.eat(crate::tokens::T_KW_MUT);
+            self.parse_single_pattern();
+            self.builder.finish_node();
+        } else {
+            self.err();
+            self.builder.start_node(crate::nodes::N_PATTERN);
+            let k = self.peek_kind();
+            if !(k == crate::tokens::T_RBRACE || k == crate::tokens::T_RPAREN || k == crate::tokens::T_RBRACKET || k == crate::tokens::T_COMMA || k == crate::tokens::T_FAT_ARROW || k == crate::tokens::T_EOF) {
+                self.bump();
+            }
+            self.builder.finish_node();
+        }
+    }
+    fn maybe_range_tail(&mut self, cp: int) -> () {
+        if self.at(crate::tokens::T_DOT_DOT) || self.at(crate::tokens::T_DOT_DOT_EQ) {
+            self.builder.start_node_at(crate::nodes::N_RANGE_PATTERN, cp);
+            self.bump();
+            if self.can_start_pattern() {
+                self.parse_single_pattern();
+            }
+            self.builder.finish_node();
+        }
+    }
+    fn can_start_pattern(&self) -> bool {
+        let kind = self.peek_kind();
+        kind == crate::tokens::T_IDENT || kind == crate::tokens::T_INT || kind == crate::tokens::T_FLOAT || kind == crate::tokens::T_CHAR || kind == crate::tokens::T_STR || kind == crate::tokens::T_RAW_STR || kind == crate::tokens::T_BYTE_STR || kind == crate::tokens::T_LPAREN || kind == crate::tokens::T_LBRACKET || kind == crate::tokens::T_MINUS || kind == crate::tokens::T_AMP || kind == crate::tokens::T_KW_TRUE || kind == crate::tokens::T_KW_FALSE || kind == crate::tokens::T_KW_SELF_VALUE || kind == crate::tokens::T_KW_SELF_TYPE || kind == crate::tokens::T_KW_CRATE
+    }
+    fn path_pattern_ahead(&self) -> bool {
+        if self.first_upper(self.peek_index()) {
+            return true;
+        }
+        let second = self.peek2_kind();
+        second == crate::tokens::T_COLON_COLON || second == crate::tokens::T_LPAREN || second == crate::tokens::T_LBRACE
+    }
+    fn parse_path_pattern(&mut self) -> () {
+        let cp = self.checkpoint();
+        self.parse_path();
+        if self.at(crate::tokens::T_LPAREN) {
+            self.builder.start_node_at(crate::nodes::N_PATTERN, cp);
+            self.bump();
+            loop {
+                if self.at(crate::tokens::T_RPAREN) || self.at_eof() {
+                    break;
+                }
+                self.parse_pattern();
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RPAREN);
+            self.builder.finish_node();
+        } else if self.at(crate::tokens::T_LBRACE) {
+            self.builder.start_node_at(crate::nodes::N_PATTERN, cp);
+            self.bump();
+            loop {
+                if self.at(crate::tokens::T_RBRACE) || self.at_eof() {
+                    break;
+                }
+                if self.eat(crate::tokens::T_DOT_DOT) {
+                    if !self.at(crate::tokens::T_RBRACE) {
+                        self.parse_pattern();
+                    }
+                } else if self.at_ident() {
+                    self.builder.start_node(crate::nodes::N_FIELD_INIT);
+                    self.bump();
+                    if self.eat(crate::tokens::T_COLON) {
+                        self.parse_pattern();
+                    }
+                    self.builder.finish_node();
+                } else {
+                    self.err();
+                    self.bump();
+                }
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RBRACE);
+            self.builder.finish_node();
+        }
+    }
+    pub fn parse_expr(&mut self) -> () {
+        self.parse_expr_bp(0, true);
+    }
+    pub fn parse_expr_bp(&mut self, min_bp: int, allow_struct_literal: bool) -> () {
+        if !self.enter() {
+            self.builder.start_node(crate::nodes::N_ERROR);
+            self.builder.finish_node();
+            self.leave();
+            return;
+        }
+        let cp = self.checkpoint();
+        self.parse_prefix(allow_struct_literal);
+        loop {
+            if self.try_postfix(cp) {
+                continue;
+            }
+            let kind = self.peek_kind();
+            let packed = binding(kind);
+            if packed < 0 {
+                break;
+            }
+            let left_bp = packed / 256;
+            if left_bp < min_bp {
+                break;
+            }
+            let right_bp = packed - left_bp * 256;
+            if kind == crate::tokens::T_KW_AS {
+                self.builder.start_node_at(crate::nodes::N_BINARY, cp);
+                self.bump();
+                self.parse_ty();
+                self.builder.finish_node();
+                continue;
+            }
+            let range = kind == crate::tokens::T_DOT_DOT || kind == crate::tokens::T_DOT_DOT_EQ;
+            if range {
+                self.builder.start_node_at(crate::nodes::N_RANGE, cp);
+            } else {
+                self.builder.start_node_at(crate::nodes::N_BINARY, cp);
+            }
+            self.bump();
+            if !(range && !self.can_start_expr()) {
+                self.parse_expr_bp(right_bp, allow_struct_literal);
+            }
+            self.builder.finish_node();
+        }
+        self.leave();
+    }
+    pub fn can_start_expr(&self) -> bool {
+        let kind = self.peek_kind();
+        kind == crate::tokens::T_IDENT || kind == crate::tokens::T_INT || kind == crate::tokens::T_FLOAT || kind == crate::tokens::T_CHAR || kind == crate::tokens::T_STR || kind == crate::tokens::T_RAW_STR || kind == crate::tokens::T_BYTE_STR || kind == crate::tokens::T_LPAREN || kind == crate::tokens::T_LBRACKET || kind == crate::tokens::T_LBRACE || kind == crate::tokens::T_MINUS || kind == crate::tokens::T_BANG || kind == crate::tokens::T_STAR || kind == crate::tokens::T_AMP || kind == crate::tokens::T_TILDE || kind == crate::tokens::T_PIPE || kind == crate::tokens::T_PIPE_PIPE || kind == crate::tokens::T_DOT_DOT || kind == crate::tokens::T_DOT_DOT_EQ || kind == crate::tokens::T_KW_TRUE || kind == crate::tokens::T_KW_FALSE || kind == crate::tokens::T_KW_IF || kind == crate::tokens::T_KW_MATCH || kind == crate::tokens::T_KW_LOOP || kind == crate::tokens::T_KW_WHILE || kind == crate::tokens::T_KW_FOR || kind == crate::tokens::T_KW_RETURN || kind == crate::tokens::T_KW_BREAK || kind == crate::tokens::T_KW_CONTINUE || kind == crate::tokens::T_KW_UNSAFE || kind == crate::tokens::T_KW_ARENA || kind == crate::tokens::T_KW_UNCHECKED || kind == crate::tokens::T_KW_LET || kind == crate::tokens::T_KW_CRATE || kind == crate::tokens::T_KW_SELF_VALUE || kind == crate::tokens::T_KW_SELF_TYPE
+    }
+    fn try_postfix(&mut self, cp: int) -> bool {
+        let kind = self.peek_kind();
+        if kind == crate::tokens::T_LPAREN {
+            self.builder.start_node_at(crate::nodes::N_CALL, cp);
+            self.bump();
+            loop {
+                if self.at(crate::tokens::T_RPAREN) || self.at_eof() {
+                    break;
+                }
+                self.parse_expr_bp(0, true);
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RPAREN);
+            self.builder.finish_node();
+            true
+        } else if kind == crate::tokens::T_LBRACKET {
+            self.builder.start_node_at(crate::nodes::N_INDEX, cp);
+            self.bump();
+            self.parse_expr_bp(0, true);
+            self.expect(crate::tokens::T_RBRACKET);
+            self.builder.finish_node();
+            true
+        } else if kind == crate::tokens::T_DOT {
+            self.builder.start_node_at(crate::nodes::N_FIELD_EXPR, cp);
+            self.bump();
+            if self.at_ident() || self.at(crate::tokens::T_INT) || self.at(crate::tokens::T_KW_SELF_VALUE) {
+                self.bump();
+            } else {
+                self.err();
+            }
+            if self.at(crate::tokens::T_COLON_COLON) && self.peek_nth_kind(1) == crate::tokens::T_LT {
+                self.bump();
+                self.parse_generic_args();
+            }
+            self.builder.finish_node();
+            true
+        } else if kind == crate::tokens::T_QUESTION {
+            self.builder.start_node_at(crate::nodes::N_UNARY, cp);
+            self.bump();
+            self.builder.finish_node();
+            true
+        } else {
+            false
+        }
+    }
+    fn parse_prefix(&mut self, allow_struct_literal: bool) -> () {
+        if self.at(crate::tokens::T_LABEL) && self.peek2_kind() == crate::tokens::T_COLON {
+            let third = self.peek3_kind();
+            if third == crate::tokens::T_KW_LOOP {
+                self.builder.start_node(crate::nodes::N_LOOP);
+                self.bump();
+                self.bump();
+                self.bump();
+                self.parse_block_body();
+                self.builder.finish_node();
+                return;
+            }
+            if third == crate::tokens::T_KW_WHILE {
+                self.builder.start_node(crate::nodes::N_WHILE);
+                self.bump();
+                self.bump();
+                self.bump();
+                self.parse_expr_bp(0, false);
+                self.parse_block();
+                self.builder.finish_node();
+                return;
+            }
+            if third == crate::tokens::T_KW_FOR {
+                self.builder.start_node(crate::nodes::N_FOR);
+                self.bump();
+                self.bump();
+                self.bump();
+                self.parse_pattern();
+                self.expect_kw(crate::tokens::T_KW_IN);
+                self.parse_expr_bp(0, false);
+                self.parse_block();
+                self.builder.finish_node();
+                return;
+            }
+            if third == crate::tokens::T_LBRACE {
+                self.builder.start_node(crate::nodes::N_BLOCK);
+                self.bump();
+                self.bump();
+                self.parse_block_body();
+                self.builder.finish_node();
+                return;
+            }
+        }
+        let kind = self.peek_kind();
+        if kind == crate::tokens::T_MINUS || kind == crate::tokens::T_BANG || kind == crate::tokens::T_STAR || kind == crate::tokens::T_TILDE {
+            self.builder.start_node(crate::nodes::N_UNARY);
+            self.bump();
+            self.parse_expr_bp(UNARY_BP, allow_struct_literal);
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_AMP {
+            self.builder.start_node(crate::nodes::N_UNARY);
+            self.bump();
+            self.eat(crate::tokens::T_KW_MUT);
+            self.parse_expr_bp(UNARY_BP, allow_struct_literal);
+            self.builder.finish_node();
+        } else if(kind == crate::tokens::T_DOT_DOT || kind == crate::tokens::T_DOT_DOT_EQ) && (self.peek2_kind() == crate::tokens::T_INT || self.peek2_kind() == crate::tokens::T_IDENT || self.peek2_kind() == crate::tokens::T_FLOAT || self.peek2_kind() == crate::tokens::T_KW_SELF_VALUE) {
+            self.builder.start_node(crate::nodes::N_RANGE);
+            self.bump();
+            self.parse_expr_bp(6, allow_struct_literal);
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_STR && self.peek_has_interp() {
+            self.parse_interpolated_string(allow_struct_literal);
+        } else if kind == crate::tokens::T_INT || kind == crate::tokens::T_FLOAT || kind == crate::tokens::T_CHAR || kind == crate::tokens::T_STR || kind == crate::tokens::T_RAW_STR || kind == crate::tokens::T_BYTE_STR || kind == crate::tokens::T_KW_TRUE || kind == crate::tokens::T_KW_FALSE {
+            self.builder.start_node(crate::nodes::N_LITERAL);
+            self.bump();
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_LPAREN {
+            self.parse_paren_expr();
+        } else if kind == crate::tokens::T_LBRACKET {
+            self.parse_array_expr();
+        } else if kind == crate::tokens::T_LBRACE {
+            self.parse_block();
+        } else if kind == crate::tokens::T_PIPE || kind == crate::tokens::T_PIPE_PIPE {
+            self.parse_closure();
+        } else if kind == crate::tokens::T_KW_IF {
+            self.parse_if();
+        } else if kind == crate::tokens::T_KW_MATCH {
+            self.parse_match();
+        } else if kind == crate::tokens::T_KW_LOOP {
+            self.builder.start_node(crate::nodes::N_LOOP);
+            self.bump();
+            self.parse_block();
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_KW_WHILE {
+            self.builder.start_node(crate::nodes::N_WHILE);
+            self.bump();
+            if self.at(crate::tokens::T_KW_LET) {
+                self.parse_let_pattern_head();
+            }
+            self.parse_expr_bp(0, false);
+            self.parse_block();
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_KW_FOR {
+            self.builder.start_node(crate::nodes::N_FOR);
+            self.bump();
+            self.parse_pattern();
+            self.expect_kw(crate::tokens::T_KW_IN);
+            self.parse_expr_bp(0, false);
+            self.parse_block();
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_KW_RETURN {
+            self.builder.start_node(crate::nodes::N_RETURN);
+            self.bump();
+            if self.can_start_expr() && !self.at(crate::tokens::T_LBRACE) {
+                self.parse_expr_bp(0, allow_struct_literal);
+            }
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_KW_BREAK {
+            self.builder.start_node(crate::nodes::N_BREAK);
+            self.bump();
+            if self.at(crate::tokens::T_LABEL) {
+                self.bump();
+            }
+            if self.can_start_expr() && !self.at(crate::tokens::T_LBRACE) {
+                self.parse_expr_bp(0, allow_struct_literal);
+            }
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_KW_CONTINUE {
+            self.builder.start_node(crate::nodes::N_CONTINUE);
+            self.bump();
+            if self.at(crate::tokens::T_LABEL) {
+                self.bump();
+            }
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_KW_UNSAFE {
+            self.builder.start_node(crate::nodes::N_UNSAFE_BLOCK);
+            self.bump();
+            self.parse_block();
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_KW_ARENA {
+            self.builder.start_node(crate::nodes::N_ARENA_BLOCK);
+            self.bump();
+            if self.at_ident() {
+                self.bump();
+            } else {
+                self.err();
+            }
+            self.parse_block();
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_KW_UNCHECKED {
+            self.builder.start_node(crate::nodes::N_UNCHECKED_BLOCK);
+            self.bump();
+            self.parse_block();
+            self.builder.finish_node();
+        } else if kind == crate::tokens::T_IDENT || kind == crate::tokens::T_KW_CRATE || kind == crate::tokens::T_KW_SELF_VALUE || kind == crate::tokens::T_KW_SELF_TYPE {
+            self.parse_path_expr(allow_struct_literal);
+        } else {
+            self.err();
+            self.builder.start_node(crate::nodes::N_ERROR);
+            let k = self.peek_kind();
+            if !(k == crate::tokens::T_RBRACE || k == crate::tokens::T_RPAREN || k == crate::tokens::T_RBRACKET || k == crate::tokens::T_COMMA || k == crate::tokens::T_SEMI || k == crate::tokens::T_FAT_ARROW || k == crate::tokens::T_EOF) {
+                self.bump();
+            }
+            self.builder.finish_node();
+        }
+    }
+    fn parse_let_pattern_head(&mut self) -> () {
+        self.bump();
+        self.parse_pattern();
+        self.expect(crate::tokens::T_EQ);
+    }
+    fn parse_paren_expr(&mut self) -> () {
+        if self.peek2_kind() == crate::tokens::T_RPAREN {
+            self.builder.start_node(crate::nodes::N_LITERAL);
+            self.bump();
+            self.bump();
+            self.builder.finish_node();
+            return;
+        }
+        let cp = self.checkpoint();
+        self.bump();
+        self.parse_expr_bp(0, true);
+        if self.eat(crate::tokens::T_COMMA) {
+            self.builder.start_node_at(crate::nodes::N_TUPLE, cp);
+            loop {
+                if self.at(crate::tokens::T_RPAREN) || self.at_eof() {
+                    break;
+                }
+                self.parse_expr_bp(0, true);
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RPAREN);
+            self.builder.finish_node();
+        } else {
+            self.builder.start_node_at(crate::nodes::N_PAREN, cp);
+            self.expect(crate::tokens::T_RPAREN);
+            self.builder.finish_node();
+        }
+    }
+    fn parse_array_expr(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_ARRAY);
+        self.bump();
+        loop {
+            if self.at(crate::tokens::T_RBRACKET) || self.at_eof() {
+                break;
+            }
+            self.parse_expr_bp(0, true);
+            if self.eat(crate::tokens::T_SEMI) {
+                self.parse_expr_bp(0, true);
+                break;
+            }
+            if !self.eat(crate::tokens::T_COMMA) {
+                break;
+            }
+        }
+        self.expect(crate::tokens::T_RBRACKET);
+        self.builder.finish_node();
+    }
+    fn parse_closure(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_CLOSURE);
+        if self.at(crate::tokens::T_PIPE_PIPE) {
+            self.bump();
+        } else {
+            self.bump();
+            self.builder.start_node(crate::nodes::N_PARAM_LIST);
+            loop {
+                if self.at(crate::tokens::T_PIPE) || self.at(crate::tokens::T_PIPE_PIPE) || self.at_eof() {
+                    break;
+                }
+                self.builder.start_node(crate::nodes::N_PARAM);
+                self.parse_single_pattern();
+                if self.eat(crate::tokens::T_COLON) {
+                    self.parse_ty();
+                }
+                self.builder.finish_node();
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+            }
+            self.builder.finish_node();
+            if !self.eat(crate::tokens::T_PIPE) && !self.eat(crate::tokens::T_PIPE_PIPE) {
+                self.err();
+            }
+        }
+        if self.at(crate::tokens::T_LBRACE) {
+            self.parse_block();
+        } else {
+            self.parse_expr_bp(0, true);
+        }
+        self.builder.finish_node();
+    }
+    pub fn parse_if(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_IF);
+        self.bump();
+        if self.at(crate::tokens::T_KW_LET) {
+            self.parse_let_pattern_head();
+        }
+        self.parse_expr_bp(0, false);
+        self.parse_block();
+        if self.eat(crate::tokens::T_KW_ELSE) {
+            if self.at(crate::tokens::T_KW_IF) {
+                self.parse_if();
+            } else {
+                self.parse_block();
+            }
+        }
+        self.builder.finish_node();
+    }
+    pub fn parse_match(&mut self) -> () {
+        self.builder.start_node(crate::nodes::N_MATCH);
+        self.bump();
+        self.parse_expr_bp(0, false);
+        if self.eat(crate::tokens::T_LBRACE) {
+            loop {
+                self.bump_trivia();
+                if self.at(crate::tokens::T_RBRACE) || self.at_eof() {
+                    break;
+                }
+                let before = self.pos;
+                self.builder.start_node(crate::nodes::N_MATCH_ARM);
+                self.parse_pattern();
+                if self.eat(crate::tokens::T_KW_IF) {
+                    self.parse_expr_bp(0, false);
+                }
+                if !self.eat(crate::tokens::T_FAT_ARROW) {
+                    self.err();
+                } else {
+                    self.parse_expr_bp(0, true);
+                }
+                self.eat(crate::tokens::T_COMMA);
+                self.builder.finish_node();
+                if self.pos == before {
+                    self.skip_one_into_error();
+                }
+            }
+            self.expect(crate::tokens::T_RBRACE);
+        } else {
+            self.err();
+        }
+        self.builder.finish_node();
+    }
+    fn parse_path_expr(&mut self, allow_struct_literal: bool) -> () {
+        let cp = self.checkpoint();
+        self.parse_path();
+        if allow_struct_literal && self.at(crate::tokens::T_LBRACE) && self.struct_literal_ahead() {
+            self.builder.start_node_at(crate::nodes::N_STRUCT_LITERAL, cp);
+            self.bump();
+            loop {
+                if self.at(crate::tokens::T_RBRACE) || self.at_eof() {
+                    break;
+                }
+                if self.eat(crate::tokens::T_DOT_DOT) {
+                    self.parse_expr_bp(0, true);
+                } else if self.at_ident() {
+                    self.builder.start_node(crate::nodes::N_FIELD_INIT);
+                    self.bump();
+                    if self.eat(crate::tokens::T_COLON) {
+                        self.parse_expr_bp(0, true);
+                    }
+                    self.builder.finish_node();
+                } else {
+                    self.err();
+                    self.bump();
+                }
+                if !self.eat(crate::tokens::T_COMMA) {
+                    break;
+                }
+            }
+            self.expect(crate::tokens::T_RBRACE);
+            self.builder.finish_node();
+        }
+    }
+    fn peek_has_interp(&self) -> bool {
+        let index = self.peek_index();
+        if self.toks.kind(index) != crate::tokens::T_STR {
+            return false;
+        }
+        let segs = self.split_interp(self.toks.start(index), self.toks.end(index));
+        let mut i = 0;
+        while i < segs.len() {
+            if segs[i].is_expr {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+    fn parse_interpolated_string(&mut self, allow_struct_literal: bool) -> () {
+        self.bump_trivia();
+        if self.pos >= self.toks.len() {
+            return;
+        }
+        let tok_start = self.toks.start(self.pos);
+        let tok_end = self.toks.end(self.pos);
+        let segs = self.split_interp(tok_start, tok_end);
+        let base = tok_start;
+        let mut kinds: Vec<int> = Vec::new();
+        let mut starts: Vec<int> = Vec::new();
+        let mut ends: Vec<int> = Vec::new();
+        let mut s = 0;
+        while s < segs.len() {
+            let seg = segs[s];
+            if seg.is_expr {
+                let mut inner: Vec<u8> = Vec::new();
+                let mut i = base + seg.start;
+                let stop = base + seg.end;
+                while i < stop {
+                    inner.push(self.src[i]);
+                    i = i + 1;
+                }
+                let lexed = crate::tokens::lex_bytes(inner);
+                let mut j = 0;
+                while j < lexed.len() {
+                    if lexed.kind(j) == crate::tokens::T_EOF {
+                        break;
+                    }
+                    kinds.push(lexed.kind(j));
+                    starts.push(lexed.start(j) + base + seg.start);
+                    ends.push(lexed.end(j) + base + seg.start);
+                    j = j + 1;
+                }
+            } else {
+                kinds.push(crate::tokens::T_STR);
+                starts.push(base + seg.start);
+                ends.push(base + seg.end);
+            }
+            s = s + 1;
+        }
+        self.toks.splice(self.pos, 1, &kinds, &starts, &ends);
+        self.builder.start_node(crate::nodes::N_INTERPOLATED_STRING);
+        let mut t = 0;
+        while t < segs.len() {
+            if segs[t].is_expr {
+                self.parse_expr_bp(0, allow_struct_literal);
+            } else {
+                self.bump();
+            }
+            t = t + 1;
+        }
+        self.builder.finish_node();
+    }
+    fn struct_literal_ahead(&self) -> bool {
+        let first = self.peek_nth_kind(1);
+        if first == crate::tokens::T_RBRACE || first == crate::tokens::T_DOT_DOT {
+            return true;
+        }
+        if first == crate::tokens::T_IDENT {
+            let second = self.peek_nth_kind(2);
+            return second == crate::tokens::T_COLON || second == crate::tokens::T_COMMA || second == crate::tokens::T_RBRACE;
+        }
+        false
+    }
+    fn split_interp(&self, from: int, to: int) -> Vec<Seg> {
+        let len = to - from;
+        let mut segs: Vec<Seg> = Vec::new();
+        let mut chunk_start = 0;
+        let mut i = 0;
+        while i < len {
+            let b = self.src[from + i] as int;
+            if b == 92 {
+                i = i + 2;
+            } else if b == 36 && i + 1 < len && (self.src[from + i + 1] as int) == 123 {
+                segs.push(Seg { start: chunk_start, end: i + 2, is_expr: false });
+                let close = self.interp_close_abs(from + i + 2, to) - from;
+                segs.push(Seg { start: i + 2, end: close, is_expr: true });
+                chunk_start = close;
+                i = close;
+            } else {
+                i = i + 1;
+            }
+        }
+        segs.push(Seg { start: chunk_start, end: len, is_expr: false });
+        segs
+    }
+    fn interp_close_abs(&self, from: int, to: int) -> int {
+        let mut depth = 1;
+        let mut i = from;
+        while i < to {
+            let b = self.src[i] as int;
+            if b == 34 {
+                i = self.skip_quoted_abs(i, to);
+            } else if b == 114 {
+                let end = self.skip_raw_string_abs(i, to);
+                if end >= 0 {
+                    i = end;
+                } else {
+                    i = i + 1;
+                }
+            } else if b == 39 {
+                let end = self.skip_char_literal_abs(i, to);
+                if end >= 0 {
+                    i = end;
+                } else {
+                    i = i + 1;
+                }
+            } else if b == 47 && i + 1 < to && (self.src[i + 1] as int) == 47 {
+                i = i + 2;
+                while i < to && (self.src[i] as int) != 10 {
+                    i = i + 1;
+                }
+            } else if b == 47 && i + 1 < to && (self.src[i + 1] as int) == 42 {
+                let mut nested = 1;
+                i = i + 2;
+                while i < to && nested > 0 {
+                    if(self.src[i] as int) == 47 && i + 1 < to && (self.src[i + 1] as int) == 42 {
+                        nested = nested + 1;
+                        i = i + 2;
+                    } else if(self.src[i] as int) == 42 && i + 1 < to && (self.src[i + 1] as int) == 47 {
+                        nested = nested - 1;
+                        i = i + 2;
+                    } else {
+                        i = i + 1;
+                    }
+                }
+            } else if b == 123 {
+                depth = depth + 1;
+                i = i + 1;
+            } else if b == 125 {
+                depth = depth - 1;
+                if depth == 0 {
+                    return i;
+                }
+                i = i + 1;
+            } else {
+                i = i + 1;
+            }
+        }
+        to
+    }
+    fn skip_quoted_abs(&self, from: int, to: int) -> int {
+        let mut i = from + 1;
+        while i < to {
+            let b = self.src[i] as int;
+            if b == 92 {
+                i = i + 2;
+            } else if b == 34 {
+                return i + 1;
+            } else if b == 36 && i + 1 < to && (self.src[i + 1] as int) == 123 {
+                i = self.interp_close_abs(i + 2, to) + 1;
+            } else {
+                i = i + 1;
+            }
+        }
+        to
+    }
+    fn skip_raw_string_abs(&self, from: int, to: int) -> int {
+        let mut i = from + 1;
+        let mut hashes = 0;
+        while i < to && (self.src[i] as int) == 35 {
+            hashes = hashes + 1;
+            i = i + 1;
+        }
+        if i >= to || (self.src[i] as int) != 34 {
+            return -1;
+        }
+        i = i + 1;
+        while i < to {
+            if(self.src[i] as int) == 34 {
+                let mut k = 0;
+                let mut all = true;
+                while k < hashes {
+                    if i + 1 + k >= to || (self.src[i + 1 + k] as int) != 35 {
+                        all = false;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if all {
+                    return i + 1 + hashes;
+                }
+            }
+            i = i + 1;
+        }
+        to
+    }
+    fn skip_char_literal_abs(&self, from: int, to: int) -> int {
+        let mut i = from + 1;
+        if i >= to {
+            return -1;
+        }
+        let first = self.src[i] as int;
+        if first == 92 {
+            i = i + 2;
+            if from + 2 < to && (self.src[from + 2] as int) == 117 && i < to && (self.src[i] as int) == 123 {
+                while i < to && (self.src[i] as int) != 125 {
+                    i = i + 1;
+                }
+                i = i + 1;
+            }
+        } else if first == 39 {
+            return -1;
+        } else {
+            i = i + 1;
+        }
+        if i < to && (self.src[i] as int) == 39 {
+            i + 1
+        } else {
+            -1
+        }
+    }
+    pub fn dump(&self) -> () {
+        self.dump_node(self.builder.root, 0);
+    }
+    fn dump_node(&self, id: int, depth: int) -> () {
+        print(depth);
+        print(" N ");
+        print(crate::nodes::node_name(self.builder.node_kind(id)));
+        print("\t");
+        print(self.builder.node_start(id));
+        print("\t");
+        print(self.builder.node_end(id));
+        print("\n");
+        let mut i = 0;
+        while i < self.builder.child_count(id) {
+            let element = self.builder.child(id, i);
+            if element >= 0 {
+                print(depth + 1);
+                print(" T ");
+                print(crate::tokens::token_name(self.toks.kind(element)));
+                print("\t");
+                print(self.toks.start(element));
+                print("\t");
+                print(self.toks.end(element));
+                print("\n");
+            } else {
+                self.dump_node(-element - 1, depth + 1);
+            }
+            i = i + 1;
+        }
+    }
+}

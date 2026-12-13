@@ -1,0 +1,49 @@
+// The stage-1 parser front end (stage 1b of the self-hosting bootstrap).
+//
+// For every path in argv[1..] this program lexes and parses the file and
+// prints the lossless syntax tree in pre-order:
+//
+//     @@ <path>
+//     <depth> N <NodeKind>\t<start>\t<end>
+//     <depth> T <TokenKind>\t<start>\t<end>
+//
+// The differential gate (`crates/zyl-driver/tests/bootstrap.rs`) parses the
+// same files with `zyl_parser` and requires an identical dump, so every node
+// kind, child order and span agrees with stage 0.
+//
+// Native-only by construction: `std::io::read_file` uses extern calls.
+mod tokens;
+mod nodes;
+mod parser;
+
+fn dump_file(path: &str) -> () {
+    match std::io::read_file(path) {
+        Result::Ok(text) => {
+            let mut bytes: Vec<u8> = Vec::new();
+            bytes.extend(text.bytes());
+            let mut parsed = parser::Parser::from_bytes(bytes);
+            parsed.parse_file();
+            print("@@ ");
+            print(path);
+            print("\n");
+            parsed.dump();
+        },
+        Result::Err(code) => {
+            print("@@ ");
+            print(path);
+            print("\n!read-error ");
+            print(code);
+            print("\n");
+        },
+    }
+}
+
+fn main() -> () {
+    let args = std::env::args();
+    let mut i = 1;
+    while i < args.len() {
+        let path: &str = &args[i];
+        dump_file(path);
+        i = i + 1;
+    }
+}

@@ -1,0 +1,1606 @@
+// The Zyl tokenizer, shared by the stage-1 lexer front end and the stage-1
+// parser. It is a byte-for-byte port of `crates/zyl-lexer/src/lexer.rs`
+// over valid source, with token kinds carried as integer tags from
+// `kinds.zyl` (the interpreter mishandles `&str` equality, and integer
+// comparison is what the parser wants anyway).
+//
+// Diagnostics are not produced by this stage: the bootstrap compiler only
+// has to compile the compiler. They are stage 1f.
+// Generated from crates/zyl-lexer/src/token.rs by
+// E:/Temp/opencode/gen_kinds.py; do not hand-edit.
+pub const T_WHITESPACE: int = 0;
+
+// Whitespace
+pub const T_LINE_COMMENT: int = 1;
+
+// LineComment
+pub const T_BLOCK_COMMENT: int = 2;
+
+// BlockComment
+pub const T_DOC_COMMENT: int = 3;
+
+// DocComment
+pub const T_IDENT: int = 4;
+
+// Ident
+pub const T_LABEL: int = 5;
+
+// Label
+pub const T_INT: int = 6;
+
+// Int
+pub const T_FLOAT: int = 7;
+
+// Float
+pub const T_CHAR: int = 8;
+
+// Char
+pub const T_STR: int = 9;
+
+// Str
+pub const T_RAW_STR: int = 10;
+
+// RawStr
+pub const T_BYTE_STR: int = 11;
+
+// ByteStr
+pub const T_LPAREN: int = 12;
+
+// LParen
+pub const T_RPAREN: int = 13;
+
+// RParen
+pub const T_LBRACE: int = 14;
+
+// LBrace
+pub const T_RBRACE: int = 15;
+
+// RBrace
+pub const T_LBRACKET: int = 16;
+
+// LBracket
+pub const T_RBRACKET: int = 17;
+
+// RBracket
+pub const T_COMMA: int = 18;
+
+// Comma
+pub const T_SEMI: int = 19;
+
+// Semi
+pub const T_COLON: int = 20;
+
+// Colon
+pub const T_COLON_COLON: int = 21;
+
+// ColonColon
+pub const T_DOT: int = 22;
+
+// Dot
+pub const T_DOT_DOT: int = 23;
+
+// DotDot
+pub const T_DOT_DOT_EQ: int = 24;
+
+// DotDotEq
+pub const T_ARROW: int = 25;
+
+// Arrow
+pub const T_FAT_ARROW: int = 26;
+
+// FatArrow
+pub const T_EQ: int = 27;
+
+// Eq
+pub const T_EQ_EQ: int = 28;
+
+// EqEq
+pub const T_BANG: int = 29;
+
+// Bang
+pub const T_BANG_EQ: int = 30;
+
+// BangEq
+pub const T_LT: int = 31;
+
+// Lt
+pub const T_LT_EQ: int = 32;
+
+// LtEq
+pub const T_GT: int = 33;
+
+// Gt
+pub const T_GT_EQ: int = 34;
+
+// GtEq
+pub const T_PLUS: int = 35;
+
+// Plus
+pub const T_MINUS: int = 36;
+
+// Minus
+pub const T_STAR: int = 37;
+
+// Star
+pub const T_SLASH: int = 38;
+
+// Slash
+pub const T_PERCENT: int = 39;
+
+// Percent
+pub const T_PLUS_EQ: int = 40;
+
+// PlusEq
+pub const T_MINUS_EQ: int = 41;
+
+// MinusEq
+pub const T_STAR_EQ: int = 42;
+
+// StarEq
+pub const T_SLASH_EQ: int = 43;
+
+// SlashEq
+pub const T_PERCENT_EQ: int = 44;
+
+// PercentEq
+pub const T_AMP: int = 45;
+
+// Amp
+pub const T_AMP_AMP: int = 46;
+
+// AmpAmp
+pub const T_AMP_EQ: int = 47;
+
+// AmpEq
+pub const T_PIPE: int = 48;
+
+// Pipe
+pub const T_PIPE_PIPE: int = 49;
+
+// PipePipe
+pub const T_PIPE_EQ: int = 50;
+
+// PipeEq
+pub const T_CARET: int = 51;
+
+// Caret
+pub const T_CARET_EQ: int = 52;
+
+// CaretEq
+pub const T_TILDE: int = 53;
+
+// Tilde
+pub const T_SHL: int = 54;
+
+// Shl
+pub const T_SHR: int = 55;
+
+// Shr
+pub const T_SHL_EQ: int = 56;
+
+// ShlEq
+pub const T_SHR_EQ: int = 57;
+
+// ShrEq
+pub const T_QUESTION: int = 58;
+
+// Question
+pub const T_AT: int = 59;
+
+// At
+pub const T_HASH: int = 60;
+
+// Hash
+pub const T_DOLLAR: int = 61;
+
+// Dollar
+pub const T_BACKSLASH: int = 62;
+
+// Backslash
+pub const T_UNKNOWN: int = 63;
+
+// Unknown
+pub const T_EOF: int = 64;
+
+// Eof
+pub const T_KW_ARENA: int = 65;
+
+// Keyword(Arena)
+pub const T_KW_AS: int = 66;
+
+// Keyword(As)
+pub const T_KW_BREAK: int = 67;
+
+// Keyword(Break)
+pub const T_KW_CONST: int = 68;
+
+// Keyword(Const)
+pub const T_KW_CONTINUE: int = 69;
+
+// Keyword(Continue)
+pub const T_KW_CRATE: int = 70;
+
+// Keyword(Crate)
+pub const T_KW_DYN: int = 71;
+
+// Keyword(Dyn)
+pub const T_KW_ELSE: int = 72;
+
+// Keyword(Else)
+pub const T_KW_ENUM: int = 73;
+
+// Keyword(Enum)
+pub const T_KW_EXTERN: int = 74;
+
+// Keyword(Extern)
+pub const T_KW_FALSE: int = 75;
+
+// Keyword(False)
+pub const T_KW_FN: int = 76;
+
+// Keyword(Fn)
+pub const T_KW_FOR: int = 77;
+
+// Keyword(For)
+pub const T_KW_IF: int = 78;
+
+// Keyword(If)
+pub const T_KW_IMPL: int = 79;
+
+// Keyword(Impl)
+pub const T_KW_IMPORT: int = 80;
+
+// Keyword(Import)
+pub const T_KW_IN: int = 81;
+
+// Keyword(In)
+pub const T_KW_LET: int = 82;
+
+// Keyword(Let)
+pub const T_KW_LOOP: int = 83;
+
+// Keyword(Loop)
+pub const T_KW_MATCH: int = 84;
+
+// Keyword(Match)
+pub const T_KW_MOD: int = 85;
+
+// Keyword(Mod)
+pub const T_KW_MUT: int = 86;
+
+// Keyword(Mut)
+pub const T_KW_PUB: int = 87;
+
+// Keyword(Pub)
+pub const T_KW_RETURN: int = 88;
+
+// Keyword(Return)
+pub const T_KW_SELF_VALUE: int = 89;
+
+// Keyword(SelfValue)
+pub const T_KW_SELF_TYPE: int = 90;
+
+// Keyword(SelfType)
+pub const T_KW_STATIC: int = 91;
+
+// Keyword(Static)
+pub const T_KW_STRUCT: int = 92;
+
+// Keyword(Struct)
+pub const T_KW_TRAIT: int = 93;
+
+// Keyword(Trait)
+pub const T_KW_TRUE: int = 94;
+
+// Keyword(True)
+pub const T_KW_TYPE: int = 95;
+
+// Keyword(Type)
+pub const T_KW_UNCHECKED: int = 96;
+
+// Keyword(Unchecked)
+pub const T_KW_UNSAFE: int = 97;
+
+// Keyword(Unsafe)
+pub const T_KW_WHERE: int = 98;
+
+// Keyword(Where)
+pub const T_KW_WHILE: int = 99;
+
+// Keyword(While)
+pub const T_P_INT: int = 100;
+
+// Primitive(Int)
+pub const T_P_FLOAT: int = 101;
+
+// Primitive(Float)
+pub const T_P_CHAR: int = 102;
+
+// Primitive(Char)
+pub const T_P_BOOL: int = 103;
+
+// Primitive(Bool)
+pub const T_P_STR: int = 104;
+
+// Primitive(Str)
+pub const T_P_STRING: int = 105;
+
+// Primitive(String)
+pub const T_P_I8: int = 106;
+
+// Primitive(I8)
+pub const T_P_I16: int = 107;
+
+// Primitive(I16)
+pub const T_P_I32: int = 108;
+
+// Primitive(I32)
+pub const T_P_I64: int = 109;
+
+// Primitive(I64)
+pub const T_P_I128: int = 110;
+
+// Primitive(I128)
+pub const T_P_U8: int = 111;
+
+// Primitive(U8)
+pub const T_P_U16: int = 112;
+
+// Primitive(U16)
+pub const T_P_U32: int = 113;
+
+// Primitive(U32)
+pub const T_P_U64: int = 114;
+
+// Primitive(U64)
+pub const T_P_U128: int = 115;
+
+// Primitive(U128)
+pub const T_P_F32: int = 116;
+
+// Primitive(F32)
+pub const T_P_F64: int = 117;
+
+// Primitive(F64)
+pub fn token_name(id: int) -> &str {
+    if id == T_WHITESPACE {
+        "Whitespace"
+    } else if id == T_LINE_COMMENT {
+        "LineComment"
+    } else if id == T_BLOCK_COMMENT {
+        "BlockComment"
+    } else if id == T_DOC_COMMENT {
+        "DocComment"
+    } else if id == T_IDENT {
+        "Ident"
+    } else if id == T_LABEL {
+        "Label"
+    } else if id == T_INT {
+        "Int"
+    } else if id == T_FLOAT {
+        "Float"
+    } else if id == T_CHAR {
+        "Char"
+    } else if id == T_STR {
+        "Str"
+    } else if id == T_RAW_STR {
+        "RawStr"
+    } else if id == T_BYTE_STR {
+        "ByteStr"
+    } else if id == T_LPAREN {
+        "LParen"
+    } else if id == T_RPAREN {
+        "RParen"
+    } else if id == T_LBRACE {
+        "LBrace"
+    } else if id == T_RBRACE {
+        "RBrace"
+    } else if id == T_LBRACKET {
+        "LBracket"
+    } else if id == T_RBRACKET {
+        "RBracket"
+    } else if id == T_COMMA {
+        "Comma"
+    } else if id == T_SEMI {
+        "Semi"
+    } else if id == T_COLON {
+        "Colon"
+    } else if id == T_COLON_COLON {
+        "ColonColon"
+    } else if id == T_DOT {
+        "Dot"
+    } else if id == T_DOT_DOT {
+        "DotDot"
+    } else if id == T_DOT_DOT_EQ {
+        "DotDotEq"
+    } else if id == T_ARROW {
+        "Arrow"
+    } else if id == T_FAT_ARROW {
+        "FatArrow"
+    } else if id == T_EQ {
+        "Eq"
+    } else if id == T_EQ_EQ {
+        "EqEq"
+    } else if id == T_BANG {
+        "Bang"
+    } else if id == T_BANG_EQ {
+        "BangEq"
+    } else if id == T_LT {
+        "Lt"
+    } else if id == T_LT_EQ {
+        "LtEq"
+    } else if id == T_GT {
+        "Gt"
+    } else if id == T_GT_EQ {
+        "GtEq"
+    } else if id == T_PLUS {
+        "Plus"
+    } else if id == T_MINUS {
+        "Minus"
+    } else if id == T_STAR {
+        "Star"
+    } else if id == T_SLASH {
+        "Slash"
+    } else if id == T_PERCENT {
+        "Percent"
+    } else if id == T_PLUS_EQ {
+        "PlusEq"
+    } else if id == T_MINUS_EQ {
+        "MinusEq"
+    } else if id == T_STAR_EQ {
+        "StarEq"
+    } else if id == T_SLASH_EQ {
+        "SlashEq"
+    } else if id == T_PERCENT_EQ {
+        "PercentEq"
+    } else if id == T_AMP {
+        "Amp"
+    } else if id == T_AMP_AMP {
+        "AmpAmp"
+    } else if id == T_AMP_EQ {
+        "AmpEq"
+    } else if id == T_PIPE {
+        "Pipe"
+    } else if id == T_PIPE_PIPE {
+        "PipePipe"
+    } else if id == T_PIPE_EQ {
+        "PipeEq"
+    } else if id == T_CARET {
+        "Caret"
+    } else if id == T_CARET_EQ {
+        "CaretEq"
+    } else if id == T_TILDE {
+        "Tilde"
+    } else if id == T_SHL {
+        "Shl"
+    } else if id == T_SHR {
+        "Shr"
+    } else if id == T_SHL_EQ {
+        "ShlEq"
+    } else if id == T_SHR_EQ {
+        "ShrEq"
+    } else if id == T_QUESTION {
+        "Question"
+    } else if id == T_AT {
+        "At"
+    } else if id == T_HASH {
+        "Hash"
+    } else if id == T_DOLLAR {
+        "Dollar"
+    } else if id == T_BACKSLASH {
+        "Backslash"
+    } else if id == T_UNKNOWN {
+        "Unknown"
+    } else if id == T_EOF {
+        "Eof"
+    } else if id == T_KW_ARENA {
+        "Keyword(Arena)"
+    } else if id == T_KW_AS {
+        "Keyword(As)"
+    } else if id == T_KW_BREAK {
+        "Keyword(Break)"
+    } else if id == T_KW_CONST {
+        "Keyword(Const)"
+    } else if id == T_KW_CONTINUE {
+        "Keyword(Continue)"
+    } else if id == T_KW_CRATE {
+        "Keyword(Crate)"
+    } else if id == T_KW_DYN {
+        "Keyword(Dyn)"
+    } else if id == T_KW_ELSE {
+        "Keyword(Else)"
+    } else if id == T_KW_ENUM {
+        "Keyword(Enum)"
+    } else if id == T_KW_EXTERN {
+        "Keyword(Extern)"
+    } else if id == T_KW_FALSE {
+        "Keyword(False)"
+    } else if id == T_KW_FN {
+        "Keyword(Fn)"
+    } else if id == T_KW_FOR {
+        "Keyword(For)"
+    } else if id == T_KW_IF {
+        "Keyword(If)"
+    } else if id == T_KW_IMPL {
+        "Keyword(Impl)"
+    } else if id == T_KW_IMPORT {
+        "Keyword(Import)"
+    } else if id == T_KW_IN {
+        "Keyword(In)"
+    } else if id == T_KW_LET {
+        "Keyword(Let)"
+    } else if id == T_KW_LOOP {
+        "Keyword(Loop)"
+    } else if id == T_KW_MATCH {
+        "Keyword(Match)"
+    } else if id == T_KW_MOD {
+        "Keyword(Mod)"
+    } else if id == T_KW_MUT {
+        "Keyword(Mut)"
+    } else if id == T_KW_PUB {
+        "Keyword(Pub)"
+    } else if id == T_KW_RETURN {
+        "Keyword(Return)"
+    } else if id == T_KW_SELF_VALUE {
+        "Keyword(SelfValue)"
+    } else if id == T_KW_SELF_TYPE {
+        "Keyword(SelfType)"
+    } else if id == T_KW_STATIC {
+        "Keyword(Static)"
+    } else if id == T_KW_STRUCT {
+        "Keyword(Struct)"
+    } else if id == T_KW_TRAIT {
+        "Keyword(Trait)"
+    } else if id == T_KW_TRUE {
+        "Keyword(True)"
+    } else if id == T_KW_TYPE {
+        "Keyword(Type)"
+    } else if id == T_KW_UNCHECKED {
+        "Keyword(Unchecked)"
+    } else if id == T_KW_UNSAFE {
+        "Keyword(Unsafe)"
+    } else if id == T_KW_WHERE {
+        "Keyword(Where)"
+    } else if id == T_KW_WHILE {
+        "Keyword(While)"
+    } else if id == T_P_INT {
+        "Primitive(Int)"
+    } else if id == T_P_FLOAT {
+        "Primitive(Float)"
+    } else if id == T_P_CHAR {
+        "Primitive(Char)"
+    } else if id == T_P_BOOL {
+        "Primitive(Bool)"
+    } else if id == T_P_STR {
+        "Primitive(Str)"
+    } else if id == T_P_STRING {
+        "Primitive(String)"
+    } else if id == T_P_I8 {
+        "Primitive(I8)"
+    } else if id == T_P_I16 {
+        "Primitive(I16)"
+    } else if id == T_P_I32 {
+        "Primitive(I32)"
+    } else if id == T_P_I64 {
+        "Primitive(I64)"
+    } else if id == T_P_I128 {
+        "Primitive(I128)"
+    } else if id == T_P_U8 {
+        "Primitive(U8)"
+    } else if id == T_P_U16 {
+        "Primitive(U16)"
+    } else if id == T_P_U32 {
+        "Primitive(U32)"
+    } else if id == T_P_U64 {
+        "Primitive(U64)"
+    } else if id == T_P_U128 {
+        "Primitive(U128)"
+    } else if id == T_P_F32 {
+        "Primitive(F32)"
+    } else if id == T_P_F64 {
+        "Primitive(F64)"
+    } else {
+        "Unknown"
+    }
+}
+
+pub struct Tokens { pub kinds: Vec<int>, pub starts: Vec<int>, pub ends: Vec<int> }
+
+impl Tokens {
+    pub fn new() -> Tokens {
+        Tokens { kinds: Vec::new(), starts: Vec::new(), ends: Vec::new() }
+    }
+    pub fn len(&self) -> int {
+        self.kinds.len()
+    }
+    pub fn kind(&self, at: int) -> int {
+        self.kinds[at]
+    }
+    pub fn start(&self, at: int) -> int {
+        self.starts[at]
+    }
+    pub fn end(&self, at: int) -> int {
+        self.ends[at]
+    }
+    pub fn push(&mut self, kind: int, start: int, end: int) -> () {
+        self.kinds.push(kind);
+        self.starts.push(start);
+        self.ends.push(end);
+    }
+    pub fn splice(&mut self, at: int, count: int, kinds: &Vec<int>, starts: &Vec<int>, ends: &Vec<int>) -> () {
+        let mut out = Tokens::new();
+        let mut i = 0;
+        while i < at {
+            out.push(self.kinds[i], self.starts[i], self.ends[i]);
+            i = i + 1;
+        }
+        let mut k = 0;
+        while k < kinds.len() {
+            out.push(kinds[k], starts[k], ends[k]);
+            k = k + 1;
+        }
+        let mut j = at + count;
+        while j < self.kinds.len() {
+            out.push(self.kinds[j], self.starts[j], self.ends[j]);
+            j = j + 1;
+        }
+        self.kinds.clear();
+        self.starts.clear();
+        self.ends.clear();
+        let mut m = 0;
+        while m < out.len() {
+            self.push(out.kind(m), out.start(m), out.end(m));
+            m = m + 1;
+        }
+    }
+}
+
+pub fn is_trivia(kind: int) -> bool {
+    kind == T_WHITESPACE || kind == T_LINE_COMMENT || kind == T_BLOCK_COMMENT || kind == T_DOC_COMMENT
+}
+
+/// `(byte string, hashes, prefix length)` when the current offset starts
+/// a raw string: `r"..."`, `r#"..."#`, `b"..."`, `br"..."`.
+struct RawPrefix { ok: bool, byte_string: bool, hashes: int, prefix: int }
+
+struct Lexer { bytes: Vec<u8>, pos: int, out: Tokens }
+
+fn is_ws(b: int) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10 || b == 11 || b == 12
+}
+
+fn is_alpha(b: int) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_digit(b: int) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_alnum(b: int) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+fn is_hex(b: int) -> bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn hex_value(b: int) -> int {
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else {
+        b - 87
+    }
+}
+
+fn digit_value(b: int) -> int {
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 97 && b <= 122 {
+        b - 97 + 10
+    } else if b >= 65 && b <= 90 {
+        b - 65 + 10
+    } else {
+        -1
+    }
+}
+
+impl Lexer {
+    fn b(&self, at: int) -> int {
+        if at < 0 || at >= self.bytes.len() {
+            -1
+        } else {
+            self.bytes[at] as int
+        }
+    }
+    fn peek(&self) -> int {
+        self.b(self.pos)
+    }
+    fn peek_at(&self, offset: int) -> int {
+        self.b(self.pos + offset)
+    }
+    fn bom_here(&self) -> bool {
+        self.b(self.pos) == 0xEF && self.b(self.pos + 1) == 0xBB && self.b(self.pos + 2) == 0xBF
+    }
+    fn advance_char(&mut self) -> () {
+        let b = self.peek();
+        if b < 0 {
+            return();
+        }
+        let width = if b < 0x80 {
+            1
+        } else if b < 0xE0 {
+            2
+        } else if b < 0xF0 {
+            3
+        } else {
+            4
+        };
+        self.pos = self.pos + width;
+    }
+    fn emit(&mut self, kind: int, start: int) -> () {
+        self.out.push(kind, start, self.pos);
+    }
+    fn run(&mut self) -> () {
+        while self.pos < self.bytes.len() {
+            self.next_token();
+        }
+        let at = self.pos;
+        self.out.push(T_EOF, at, at);
+    }
+    fn next_token(&mut self) -> () {
+        let b = self.peek();
+        if is_ws(b) {
+            self.whitespace();
+        } else if b == 47 && self.peek_at(1) == 47 {
+            self.line_comment();
+        } else if b == 47 && self.peek_at(1) == 42 {
+            self.block_comment();
+        } else if b == 34 {
+            self.string_tok();
+        } else if b == 39 && self.label_prefix() > 0 {
+            self.label();
+        } else if b == 39 {
+            self.char_literal();
+        } else if(b == 114 || b == 98) && self.raw_prefix().ok {
+            self.raw_string();
+        } else if b == 98 && self.peek_at(1) == 34 {
+            self.byte_string();
+        } else if is_digit(b) {
+            self.number();
+        } else if is_alpha(b) || b == 95 {
+            self.ident();
+        } else if b >= 0x80 {
+            self.non_ascii();
+        } else {
+            self.punctuation();
+        }
+    }
+    fn whitespace(&mut self) -> () {
+        let start = self.pos;
+        loop {
+            let b = self.peek();
+            if b < 0 {
+                break;
+            }
+            if is_ws(b) {
+                self.pos = self.pos + 1;
+            } else if self.pos == start && self.pos == 0 && self.bom_here() {
+                self.pos = self.pos + 3;
+            } else {
+                break;
+            }
+        }
+        self.emit(T_WHITESPACE, start);
+    }
+    fn line_comment(&mut self) -> () {
+        let start = self.pos;
+        loop {
+            let b = self.peek();
+            if b < 0 || b == 10 || b == 13 {
+                break;
+            }
+            if b >= 0x80 {
+                self.advance_char();
+            } else {
+                self.pos = self.pos + 1;
+            }
+        }
+        let length = self.pos - start;
+        let is_doc = length >= 3 && self.b(start + 2) == 47 && (length == 3 || self.b(start + 3) != 47);
+        if is_doc {
+            self.emit(T_DOC_COMMENT, start);
+        } else {
+            self.emit(T_LINE_COMMENT, start);
+        }
+    }
+    fn block_comment(&mut self) -> () {
+        let start = self.pos;
+        self.skip_block_comment_body();
+        self.emit(T_BLOCK_COMMENT, start);
+    }
+    fn skip_block_comment_body(&mut self) -> bool {
+        self.pos = self.pos + 2;
+        let mut depth = 1;
+        while self.pos < self.bytes.len() {
+            if self.peek() == 47 && self.peek_at(1) == 42 {
+                depth = depth + 1;
+                self.pos = self.pos + 2;
+            } else if self.peek() == 42 && self.peek_at(1) == 47 {
+                depth = depth - 1;
+                self.pos = self.pos + 2;
+                if depth == 0 {
+                    return true;
+                }
+            } else if self.peek() >= 0x80 {
+                self.advance_char();
+            } else {
+                self.pos = self.pos + 1;
+            }
+        }
+        false
+    }
+    fn ident(&mut self) -> () {
+        let start = self.pos;
+        loop {
+            let b = self.peek();
+            if is_alnum(b) || b == 95 {
+                self.pos = self.pos + 1;
+            } else {
+                break;
+            }
+        }
+        let kind = self.ident_kind(start);
+        self.emit(kind, start);
+    }
+    fn non_ascii(&mut self) -> () {
+        let start = self.pos;
+        self.advance_char();
+        self.emit(T_UNKNOWN, start);
+    }
+    fn word_is(&self, start: int, end: int, word: &str) -> bool {
+        let want = word.bytes();
+        if end - start != want.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < want.len() {
+            if self.b(start + i) != (want[i] as int) {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+    fn ident_kind(&self, start: int) -> int {
+        let end = self.pos;
+        if self.word_is(start, end, "arena") {
+            T_KW_ARENA
+        } else if self.word_is(start, end, "as") {
+            T_KW_AS
+        } else if self.word_is(start, end, "break") {
+            T_KW_BREAK
+        } else if self.word_is(start, end, "const") {
+            T_KW_CONST
+        } else if self.word_is(start, end, "continue") {
+            T_KW_CONTINUE
+        } else if self.word_is(start, end, "crate") {
+            T_KW_CRATE
+        } else if self.word_is(start, end, "dyn") {
+            T_KW_DYN
+        } else if self.word_is(start, end, "else") {
+            T_KW_ELSE
+        } else if self.word_is(start, end, "enum") {
+            T_KW_ENUM
+        } else if self.word_is(start, end, "extern") {
+            T_KW_EXTERN
+        } else if self.word_is(start, end, "false") {
+            T_KW_FALSE
+        } else if self.word_is(start, end, "fn") {
+            T_KW_FN
+        } else if self.word_is(start, end, "for") {
+            T_KW_FOR
+        } else if self.word_is(start, end, "if") {
+            T_KW_IF
+        } else if self.word_is(start, end, "impl") {
+            T_KW_IMPL
+        } else if self.word_is(start, end, "import") {
+            T_KW_IMPORT
+        } else if self.word_is(start, end, "in") {
+            T_KW_IN
+        } else if self.word_is(start, end, "let") {
+            T_KW_LET
+        } else if self.word_is(start, end, "loop") {
+            T_KW_LOOP
+        } else if self.word_is(start, end, "match") {
+            T_KW_MATCH
+        } else if self.word_is(start, end, "mod") {
+            T_KW_MOD
+        } else if self.word_is(start, end, "mut") {
+            T_KW_MUT
+        } else if self.word_is(start, end, "pub") {
+            T_KW_PUB
+        } else if self.word_is(start, end, "return") {
+            T_KW_RETURN
+        } else if self.word_is(start, end, "self") {
+            T_KW_SELF_VALUE
+        } else if self.word_is(start, end, "Self") {
+            T_KW_SELF_TYPE
+        } else if self.word_is(start, end, "static") {
+            T_KW_STATIC
+        } else if self.word_is(start, end, "struct") {
+            T_KW_STRUCT
+        } else if self.word_is(start, end, "trait") {
+            T_KW_TRAIT
+        } else if self.word_is(start, end, "true") {
+            T_KW_TRUE
+        } else if self.word_is(start, end, "type") {
+            T_KW_TYPE
+        } else if self.word_is(start, end, "unchecked") {
+            T_KW_UNCHECKED
+        } else if self.word_is(start, end, "unsafe") {
+            T_KW_UNSAFE
+        } else if self.word_is(start, end, "where") {
+            T_KW_WHERE
+        } else if self.word_is(start, end, "while") {
+            T_KW_WHILE
+        } else if self.word_is(start, end, "int") {
+            T_P_INT
+        } else if self.word_is(start, end, "float") {
+            T_P_FLOAT
+        } else if self.word_is(start, end, "char") {
+            T_P_CHAR
+        } else if self.word_is(start, end, "bool") {
+            T_P_BOOL
+        } else if self.word_is(start, end, "str") {
+            T_P_STR
+        } else if self.word_is(start, end, "string") {
+            T_P_STRING
+        } else if self.word_is(start, end, "i8") {
+            T_P_I8
+        } else if self.word_is(start, end, "i16") {
+            T_P_I16
+        } else if self.word_is(start, end, "i32") {
+            T_P_I32
+        } else if self.word_is(start, end, "i64") {
+            T_P_I64
+        } else if self.word_is(start, end, "i128") {
+            T_P_I128
+        } else if self.word_is(start, end, "u8") {
+            T_P_U8
+        } else if self.word_is(start, end, "u16") {
+            T_P_U16
+        } else if self.word_is(start, end, "u32") {
+            T_P_U32
+        } else if self.word_is(start, end, "u64") {
+            T_P_U64
+        } else if self.word_is(start, end, "u128") {
+            T_P_U128
+        } else if self.word_is(start, end, "f32") {
+            T_P_F32
+        } else if self.word_is(start, end, "f64") {
+            T_P_F64
+        } else {
+            T_IDENT
+        }
+    }
+    fn number(&mut self) -> () {
+        let start = self.pos;
+        let mut base = 10;
+        let mut prefixed = false;
+        if self.peek() == 48 {
+            let after = self.peek_at(1);
+            if after == 120 || after == 88 {
+                base = 16;
+                prefixed = true;
+                self.pos = self.pos + 2;
+            } else if after == 98 || after == 66 {
+                base = 2;
+                prefixed = true;
+                self.pos = self.pos + 2;
+            } else if after == 111 || after == 79 {
+                base = 8;
+                prefixed = true;
+                self.pos = self.pos + 2;
+            }
+        }
+        let any = self.scan_digits(base);
+        if !any {
+            while is_alnum(self.peek()) || self.peek() == 95 {
+                self.pos = self.pos + 1;
+            }
+            self.emit(T_INT, start);
+            return();
+        }
+        if prefixed {
+            if is_alnum(self.peek()) || self.peek() == 95 {
+                while is_alnum(self.peek()) || self.peek() == 95 {
+                    self.pos = self.pos + 1;
+                }
+            }
+            self.emit(T_INT, start);
+            return();
+        }
+        let mut is_float = false;
+        if self.peek() == 46 && is_digit(self.peek_at(1)) {
+            is_float = true;
+            self.pos = self.pos + 1;
+            self.scan_digits(10);
+        }
+        if self.peek() == 101 || self.peek() == 69 {
+            let mut sign = 0;
+            if self.peek_at(1) == 43 || self.peek_at(1) == 45 {
+                sign = 1;
+            }
+            if is_digit(self.peek_at(1 + sign)) {
+                is_float = true;
+                self.pos = self.pos + 1 + sign;
+                self.scan_digits(10);
+            }
+        }
+        if is_float {
+            self.emit(T_FLOAT, start);
+        } else {
+            self.emit(T_INT, start);
+        }
+    }
+    fn scan_digits(&mut self, base: int) -> bool {
+        let mut any = false;
+        loop {
+            let b = self.peek();
+            if b < 0 {
+                break;
+            }
+            if b == 95 {
+                self.pos = self.pos + 1;
+            } else {
+                let value = digit_value(b);
+                if value >= 0 && value < base {
+                    any = true;
+                    self.pos = self.pos + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        any
+    }
+    fn string_tok(&mut self) -> () {
+        let start = self.pos;
+        self.pos = self.pos + 1;
+        self.string_body(true);
+        self.emit(T_STR, start);
+    }
+    fn byte_string(&mut self) -> () {
+        let start = self.pos;
+        self.pos = self.pos + 2;
+        self.string_body(false);
+        self.emit(T_BYTE_STR, start);
+    }
+    fn string_body(&mut self, interpolate: bool) -> bool {
+        loop {
+            let b = self.peek();
+            if b < 0 {
+                return false;
+            }
+            if b == 34 {
+                self.pos = self.pos + 1;
+                return true;
+            }
+            if b == 10 || b == 13 {
+                return false;
+            }
+            if b == 92 {
+                self.escape();
+            } else if b == 36 && interpolate && self.peek_at(1) == 123 {
+                if !self.interpolation() {
+                    return false;
+                }
+            } else if b >= 0x80 {
+                self.advance_char();
+            } else {
+                self.pos = self.pos + 1;
+            }
+        }
+    }
+    fn raw_prefix(&self) -> RawPrefix {
+        let mut at = self.pos;
+        let mut byte_string = false;
+        if self.b(at) == 98 {
+            byte_string = true;
+            at = at + 1;
+        }
+        if self.b(at) != 114 {
+            return RawPrefix { ok: false, byte_string: false, hashes: 0, prefix: 0 };
+        }
+        at = at + 1;
+        let mut hashes = 0;
+        while self.b(at) == 35 {
+            hashes = hashes + 1;
+            at = at + 1;
+        }
+        if self.b(at) == 34 {
+            RawPrefix {
+                ok: true,
+                byte_string: byte_string,
+                hashes: hashes,
+                prefix: at + 1 - self.pos,
+            }
+        } else {
+            RawPrefix { ok: false, byte_string: false, hashes: 0, prefix: 0 }
+        }
+    }
+    fn hashes_follow(&self, at_start: int, count: int) -> bool {
+        let mut at = at_start;
+        let mut i = 0;
+        while i < count {
+            if self.b(at) != 35 {
+                return false;
+            }
+            at = at + 1;
+            i = i + 1;
+        }
+        true
+    }
+    fn raw_string(&mut self) -> () {
+        let start = self.pos;
+        let prefix = self.raw_prefix();
+        self.pos = self.pos + prefix.prefix;
+        loop {
+            let b = self.peek();
+            if b < 0 {
+                break;
+            }
+            if b == 34 && self.hashes_follow(self.pos + 1, prefix.hashes) {
+                self.pos = self.pos + 1 + prefix.hashes;
+                break;
+            }
+            if b >= 0x80 {
+                self.advance_char();
+            } else {
+                self.pos = self.pos + 1;
+            }
+        }
+        if prefix.byte_string {
+            self.emit(T_BYTE_STR, start);
+        } else {
+            self.emit(T_RAW_STR, start);
+        }
+    }
+    fn interpolation(&mut self) -> bool {
+        self.pos = self.pos + 2;
+        let mut depth = 1;
+        loop {
+            let b = self.peek();
+            if b < 0 {
+                return false;
+            }
+            if b == 123 {
+                depth = depth + 1;
+                self.pos = self.pos + 1;
+            } else if b == 125 {
+                depth = depth - 1;
+                self.pos = self.pos + 1;
+                if depth == 0 {
+                    return true;
+                }
+            } else if b == 34 {
+                self.pos = self.pos + 1;
+                if !self.string_body(true) {
+                    return false;
+                }
+            } else if b == 39 {
+                self.skip_quoted_char();
+            } else if b == 47 && self.peek_at(1) == 47 {
+                while self.peek() >= 0 {
+                    let c = self.peek();
+                    if c == 10 || c == 13 {
+                        break;
+                    }
+                    if c >= 0x80 {
+                        self.advance_char();
+                    } else {
+                        self.pos = self.pos + 1;
+                    }
+                }
+            } else if b == 47 && self.peek_at(1) == 42 {
+                self.skip_block_comment_body();
+            } else if(b == 114 || b == 98) && self.raw_prefix().ok {
+                let prefix = self.raw_prefix();
+                self.pos = self.pos + prefix.prefix;
+                let mut closed = false;
+                while self.pos < self.bytes.len() {
+                    if self.peek() == 34 && self.hashes_follow(self.pos + 1, prefix.hashes) {
+                        self.pos = self.pos + 1 + prefix.hashes;
+                        closed = true;
+                        break;
+                    }
+                    if self.peek() >= 0x80 {
+                        self.advance_char();
+                    } else {
+                        self.pos = self.pos + 1;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            } else if b >= 0x80 {
+                self.advance_char();
+            } else {
+                self.pos = self.pos + 1;
+            }
+        }
+    }
+    fn skip_quoted_char(&mut self) -> () {
+        self.pos = self.pos + 1;
+        loop {
+            let b = self.peek();
+            if b < 0 {
+                return();
+            }
+            if b == 92 {
+                self.escape();
+            } else if b == 39 {
+                self.pos = self.pos + 1;
+                return();
+            } else if b == 10 || b == 13 {
+                return();
+            } else if b >= 0x80 {
+                self.advance_char();
+            } else {
+                self.pos = self.pos + 1;
+            }
+        }
+    }
+    fn label_prefix(&self) -> int {
+        let mut at = self.pos + 1;
+        let first = self.b(at);
+        if !(is_alpha(first) || first == 95) {
+            return 0;
+        }
+        while is_alnum(self.b(at)) || self.b(at) == 95 {
+            at = at + 1;
+        }
+        if self.b(at) == 39 {
+            0
+        } else {
+            at - self.pos
+        }
+    }
+    fn label(&mut self) -> () {
+        let start = self.pos;
+        self.pos = self.pos + self.label_prefix();
+        self.emit(T_LABEL, start);
+    }
+    fn char_literal(&mut self) -> () {
+        let start = self.pos;
+        self.pos = self.pos + 1;
+        let first = self.peek();
+        if first < 0 {
+            self.emit(T_CHAR, start);
+            return();
+        }
+        if first == 39 {
+            self.pos = self.pos + 1;
+            self.emit(T_CHAR, start);
+            return();
+        }
+        if first == 10 || first == 13 {
+            self.emit(T_CHAR, start);
+            return();
+        }
+        if self.peek() == 92 {
+            self.escape();
+        } else {
+            self.advance_char();
+        }
+        let after = self.peek();
+        if after == 39 {
+            self.pos = self.pos + 1;
+        } else if after < 0 || after == 10 || after == 13 {
+            // unterminated: stop here
+        } else {
+            while self.peek() >= 0 {
+                let b = self.peek();
+                if b == 39 {
+                    self.pos = self.pos + 1;
+                    break;
+                }
+                if b == 10 || b == 13 {
+                    break;
+                }
+                if b == 92 {
+                    self.escape();
+                } else if b >= 0x80 {
+                    self.advance_char();
+                } else {
+                    self.pos = self.pos + 1;
+                }
+            }
+        }
+        self.emit(T_CHAR, start);
+    }
+    fn escape(&mut self) -> () {
+        self.pos = self.pos + 1;
+        let b = self.peek();
+        if b < 0 {
+            return();
+        }
+        if b == 110 || b == 114 || b == 116 || b == 48 || b == 92 || b == 39 || b == 34 || b == 36 {
+            self.pos = self.pos + 1;
+        } else if b == 117 {
+            self.pos = self.pos + 1;
+            self.unicode_escape();
+        } else if b == 10 || b == 13 {
+            // a line break cannot follow `\`
+        } else if b >= 0x80 {
+            self.advance_char();
+        } else {
+            self.pos = self.pos + 1;
+        }
+    }
+    fn unicode_escape(&mut self) -> () {
+        if self.peek() != 123 {
+            return();
+        }
+        self.pos = self.pos + 1;
+        let digits_start = self.pos;
+        while is_hex(self.peek()) {
+            self.pos = self.pos + 1;
+        }
+        let digits_len = self.pos - digits_start;
+        let closed = self.peek() == 125;
+        if !closed {
+            while self.peek() >= 0 {
+                let b = self.peek();
+                if b == 125 || b == 10 || b == 13 {
+                    break;
+                }
+                if b >= 0x80 {
+                    self.advance_char();
+                } else {
+                    self.pos = self.pos + 1;
+                }
+            }
+            if self.peek() == 125 {
+                self.pos = self.pos + 1;
+            }
+        }
+        let mut value = 0;
+        let mut i = 0;
+        while i < digits_len {
+            value = value * 16 + hex_value(self.b(digits_start + i));
+            i = i + 1;
+        }
+        let bad = digits_len == 0 || digits_len > 6 || !closed || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF);
+        if !bad {
+            self.pos = self.pos + 1;
+        }
+    }
+    fn punctuation(&mut self) -> () {
+        let start = self.pos;
+        let b = self.peek();
+        let next = self.peek_at(1);
+        let next2 = self.peek_at(2);
+        let mut kind = T_UNKNOWN;
+        if b == 40 {
+            kind = T_LPAREN;
+            self.pos = self.pos + 1;
+        } else if b == 41 {
+            kind = T_RPAREN;
+            self.pos = self.pos + 1;
+        } else if b == 123 {
+            kind = T_LBRACE;
+            self.pos = self.pos + 1;
+        } else if b == 125 {
+            kind = T_RBRACE;
+            self.pos = self.pos + 1;
+        } else if b == 91 {
+            kind = T_LBRACKET;
+            self.pos = self.pos + 1;
+        } else if b == 93 {
+            kind = T_RBRACKET;
+            self.pos = self.pos + 1;
+        } else if b == 44 {
+            kind = T_COMMA;
+            self.pos = self.pos + 1;
+        } else if b == 59 {
+            kind = T_SEMI;
+            self.pos = self.pos + 1;
+        } else if b == 126 {
+            kind = T_TILDE;
+            self.pos = self.pos + 1;
+        } else if b == 63 {
+            kind = T_QUESTION;
+            self.pos = self.pos + 1;
+        } else if b == 64 {
+            kind = T_AT;
+            self.pos = self.pos + 1;
+        } else if b == 35 {
+            kind = T_HASH;
+            self.pos = self.pos + 1;
+        } else if b == 36 {
+            kind = T_DOLLAR;
+            self.pos = self.pos + 1;
+        } else if b == 92 {
+            kind = T_BACKSLASH;
+            self.pos = self.pos + 1;
+        } else if b == 58 {
+            if next == 58 {
+                kind = T_COLON_COLON;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_COLON;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 46 {
+            if next == 46 && next2 == 61 {
+                kind = T_DOT_DOT_EQ;
+                self.pos = self.pos + 3;
+            } else if next == 46 {
+                kind = T_DOT_DOT;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_DOT;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 61 {
+            if next == 62 {
+                kind = T_FAT_ARROW;
+                self.pos = self.pos + 2;
+            } else if next == 61 {
+                kind = T_EQ_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_EQ;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 45 {
+            if next == 62 {
+                kind = T_ARROW;
+                self.pos = self.pos + 2;
+            } else if next == 61 {
+                kind = T_MINUS_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_MINUS;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 60 {
+            if next == 60 {
+                if next2 == 61 {
+                    kind = T_SHL_EQ;
+                    self.pos = self.pos + 3;
+                } else {
+                    kind = T_SHL;
+                    self.pos = self.pos + 2;
+                }
+            } else if next == 61 {
+                kind = T_LT_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_LT;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 62 {
+            if next == 62 {
+                if next2 == 61 {
+                    kind = T_SHR_EQ;
+                    self.pos = self.pos + 3;
+                } else {
+                    kind = T_SHR;
+                    self.pos = self.pos + 2;
+                }
+            } else if next == 61 {
+                kind = T_GT_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_GT;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 38 {
+            if next == 38 {
+                kind = T_AMP_AMP;
+                self.pos = self.pos + 2;
+            } else if next == 61 {
+                kind = T_AMP_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_AMP;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 124 {
+            if next == 124 {
+                kind = T_PIPE_PIPE;
+                self.pos = self.pos + 2;
+            } else if next == 61 {
+                kind = T_PIPE_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_PIPE;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 43 {
+            if next == 61 {
+                kind = T_PLUS_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_PLUS;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 42 {
+            if next == 61 {
+                kind = T_STAR_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_STAR;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 47 {
+            if next == 61 {
+                kind = T_SLASH_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_SLASH;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 37 {
+            if next == 61 {
+                kind = T_PERCENT_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_PERCENT;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 94 {
+            if next == 61 {
+                kind = T_CARET_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_CARET;
+                self.pos = self.pos + 1;
+            }
+        } else if b == 33 {
+            if next == 61 {
+                kind = T_BANG_EQ;
+                self.pos = self.pos + 2;
+            } else {
+                kind = T_BANG;
+                self.pos = self.pos + 1;
+            }
+        } else {
+            self.advance_char();
+        }
+        self.emit(kind, start);
+    }
+}
+
+pub fn lex_bytes(bytes: Vec<u8>) -> Tokens {
+    let mut lexer = Lexer { bytes: bytes, pos: 0, out: Tokens::new() };
+    lexer.run();
+    let mut result = Tokens::new();
+    let mut i = 0;
+    while i < lexer.out.len() {
+        result.push(lexer.out.kinds[i], lexer.out.starts[i], lexer.out.ends[i]);
+        i = i + 1;
+    }
+    result
+}
+
+pub fn lex_text(text: string) -> Tokens {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend(text.bytes());
+    lex_bytes(bytes)
+}
+
+pub fn lex_slice(bytes: &Vec<u8>) -> Tokens {
+    let mut owned: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        owned.push(bytes[i]);
+        i = i + 1;
+    }
+    lex_bytes(owned)
+}

@@ -1,0 +1,377 @@
+// Generated from crates/zyl-parser/src/node.rs by
+// E:/Temp/opencode/gen_kinds.py; do not hand-edit.
+pub const N_SOURCE_FILE: int = 0;
+
+// SourceFile
+pub const N_ERROR: int = 1;
+
+// Error
+pub const N_FN: int = 2;
+
+// Fn
+pub const N_PARAM_LIST: int = 3;
+
+// ParamList
+pub const N_PARAM: int = 4;
+
+// Param
+pub const N_CONTRACT: int = 5;
+
+// Contract
+pub const N_STRUCT: int = 6;
+
+// Struct
+pub const N_FIELD_LIST: int = 7;
+
+// FieldList
+pub const N_STRUCT_FIELD: int = 8;
+
+// StructField
+pub const N_ENUM: int = 9;
+
+// Enum
+pub const N_VARIANT: int = 10;
+
+// Variant
+pub const N_TRAIT: int = 11;
+
+// Trait
+pub const N_TRAIT_ITEM: int = 12;
+
+// TraitItem
+pub const N_IMPL: int = 13;
+
+// Impl
+pub const N_TYPE_ALIAS: int = 14;
+
+// TypeAlias
+pub const N_MOD: int = 15;
+
+// Mod
+pub const N_IMPORT: int = 16;
+
+// Import
+pub const N_IMPORT_TREE: int = 17;
+
+// ImportTree
+pub const N_CONST_ITEM: int = 18;
+
+// ConstItem
+pub const N_ATTRIBUTE: int = 19;
+
+// Attribute
+pub const N_EXTERN_BLOCK: int = 20;
+
+// ExternBlock
+pub const N_TYPE: int = 21;
+
+// Type
+pub const N_PATH_TYPE: int = 22;
+
+// PathType
+pub const N_REF_TYPE: int = 23;
+
+// RefType
+pub const N_ARRAY_TYPE: int = 24;
+
+// ArrayType
+pub const N_SLICE_TYPE: int = 25;
+
+// SliceType
+pub const N_TUPLE_TYPE: int = 26;
+
+// TupleType
+pub const N_UNIT_TYPE: int = 27;
+
+// UnitType
+pub const N_DYN_TYPE: int = 28;
+
+// DynType
+pub const N_FN_TYPE: int = 29;
+
+// FnType
+pub const N_GENERIC_ARGS: int = 30;
+
+// GenericArgs
+pub const N_GENERIC_PARAMS: int = 31;
+
+// GenericParams
+pub const N_GENERIC_PARAM: int = 32;
+
+// GenericParam
+pub const N_BOUND: int = 33;
+
+// Bound
+pub const N_WHERE_CLAUSE: int = 34;
+
+// WhereClause
+pub const N_WHERE_PREDICATE: int = 35;
+
+// WherePredicate
+pub const N_LET_STMT: int = 36;
+
+// LetStmt
+pub const N_EXPR_STMT: int = 37;
+
+// ExprStmt
+pub const N_BLOCK: int = 38;
+
+// Block
+pub const N_IF: int = 39;
+
+// If
+pub const N_MATCH: int = 40;
+
+// Match
+pub const N_MATCH_ARM: int = 41;
+
+// MatchArm
+pub const N_LOOP: int = 42;
+
+// Loop
+pub const N_WHILE: int = 43;
+
+// While
+pub const N_FOR: int = 44;
+
+// For
+pub const N_CLOSURE: int = 45;
+
+// Closure
+pub const N_RETURN: int = 46;
+
+// Return
+pub const N_BREAK: int = 47;
+
+// Break
+pub const N_CONTINUE: int = 48;
+
+// Continue
+pub const N_UNSAFE_BLOCK: int = 49;
+
+// UnsafeBlock
+pub const N_ARENA_BLOCK: int = 50;
+
+// ArenaBlock
+pub const N_UNCHECKED_BLOCK: int = 51;
+
+// UncheckedBlock
+pub const N_BINARY: int = 52;
+
+// Binary
+pub const N_UNARY: int = 53;
+
+// Unary
+pub const N_RANGE: int = 54;
+
+// Range
+pub const N_STRUCT_LITERAL: int = 55;
+
+// StructLiteral
+pub const N_FIELD_INIT: int = 56;
+
+// FieldInit
+pub const N_CALL: int = 57;
+
+// Call
+pub const N_FIELD_EXPR: int = 58;
+
+// FieldExpr
+pub const N_INDEX: int = 59;
+
+// Index
+pub const N_PAREN: int = 60;
+
+// Paren
+pub const N_TUPLE: int = 61;
+
+// Tuple
+pub const N_ARRAY: int = 62;
+
+// Array
+pub const N_PATH_EXPR: int = 63;
+
+// PathExpr
+pub const N_LITERAL: int = 64;
+
+// Literal
+pub const N_INTERPOLATED_STRING: int = 65;
+
+// InterpolatedString
+pub const N_PATTERN: int = 66;
+
+// Pattern
+pub const N_WILDCARD_PATTERN: int = 67;
+
+// WildcardPattern
+pub const N_BINDING_PATTERN: int = 68;
+
+// BindingPattern
+pub const N_TUPLE_PATTERN: int = 69;
+
+// TuplePattern
+pub const N_STRUCT_PATTERN: int = 70;
+
+// StructPattern
+pub const N_LITERAL_PATTERN: int = 71;
+
+// LiteralPattern
+pub const N_RANGE_PATTERN: int = 72;
+
+// RangePattern
+pub const N_OR_PATTERN: int = 73;
+
+// OrPattern
+pub fn node_name(id: int) -> &str {
+    if id == N_SOURCE_FILE {
+        "SourceFile"
+    } else if id == N_ERROR {
+        "Error"
+    } else if id == N_FN {
+        "Fn"
+    } else if id == N_PARAM_LIST {
+        "ParamList"
+    } else if id == N_PARAM {
+        "Param"
+    } else if id == N_CONTRACT {
+        "Contract"
+    } else if id == N_STRUCT {
+        "Struct"
+    } else if id == N_FIELD_LIST {
+        "FieldList"
+    } else if id == N_STRUCT_FIELD {
+        "StructField"
+    } else if id == N_ENUM {
+        "Enum"
+    } else if id == N_VARIANT {
+        "Variant"
+    } else if id == N_TRAIT {
+        "Trait"
+    } else if id == N_TRAIT_ITEM {
+        "TraitItem"
+    } else if id == N_IMPL {
+        "Impl"
+    } else if id == N_TYPE_ALIAS {
+        "TypeAlias"
+    } else if id == N_MOD {
+        "Mod"
+    } else if id == N_IMPORT {
+        "Import"
+    } else if id == N_IMPORT_TREE {
+        "ImportTree"
+    } else if id == N_CONST_ITEM {
+        "ConstItem"
+    } else if id == N_ATTRIBUTE {
+        "Attribute"
+    } else if id == N_EXTERN_BLOCK {
+        "ExternBlock"
+    } else if id == N_TYPE {
+        "Type"
+    } else if id == N_PATH_TYPE {
+        "PathType"
+    } else if id == N_REF_TYPE {
+        "RefType"
+    } else if id == N_ARRAY_TYPE {
+        "ArrayType"
+    } else if id == N_SLICE_TYPE {
+        "SliceType"
+    } else if id == N_TUPLE_TYPE {
+        "TupleType"
+    } else if id == N_UNIT_TYPE {
+        "UnitType"
+    } else if id == N_DYN_TYPE {
+        "DynType"
+    } else if id == N_FN_TYPE {
+        "FnType"
+    } else if id == N_GENERIC_ARGS {
+        "GenericArgs"
+    } else if id == N_GENERIC_PARAMS {
+        "GenericParams"
+    } else if id == N_GENERIC_PARAM {
+        "GenericParam"
+    } else if id == N_BOUND {
+        "Bound"
+    } else if id == N_WHERE_CLAUSE {
+        "WhereClause"
+    } else if id == N_WHERE_PREDICATE {
+        "WherePredicate"
+    } else if id == N_LET_STMT {
+        "LetStmt"
+    } else if id == N_EXPR_STMT {
+        "ExprStmt"
+    } else if id == N_BLOCK {
+        "Block"
+    } else if id == N_IF {
+        "If"
+    } else if id == N_MATCH {
+        "Match"
+    } else if id == N_MATCH_ARM {
+        "MatchArm"
+    } else if id == N_LOOP {
+        "Loop"
+    } else if id == N_WHILE {
+        "While"
+    } else if id == N_FOR {
+        "For"
+    } else if id == N_CLOSURE {
+        "Closure"
+    } else if id == N_RETURN {
+        "Return"
+    } else if id == N_BREAK {
+        "Break"
+    } else if id == N_CONTINUE {
+        "Continue"
+    } else if id == N_UNSAFE_BLOCK {
+        "UnsafeBlock"
+    } else if id == N_ARENA_BLOCK {
+        "ArenaBlock"
+    } else if id == N_UNCHECKED_BLOCK {
+        "UncheckedBlock"
+    } else if id == N_BINARY {
+        "Binary"
+    } else if id == N_UNARY {
+        "Unary"
+    } else if id == N_RANGE {
+        "Range"
+    } else if id == N_STRUCT_LITERAL {
+        "StructLiteral"
+    } else if id == N_FIELD_INIT {
+        "FieldInit"
+    } else if id == N_CALL {
+        "Call"
+    } else if id == N_FIELD_EXPR {
+        "FieldExpr"
+    } else if id == N_INDEX {
+        "Index"
+    } else if id == N_PAREN {
+        "Paren"
+    } else if id == N_TUPLE {
+        "Tuple"
+    } else if id == N_ARRAY {
+        "Array"
+    } else if id == N_PATH_EXPR {
+        "PathExpr"
+    } else if id == N_LITERAL {
+        "Literal"
+    } else if id == N_INTERPOLATED_STRING {
+        "InterpolatedString"
+    } else if id == N_PATTERN {
+        "Pattern"
+    } else if id == N_WILDCARD_PATTERN {
+        "WildcardPattern"
+    } else if id == N_BINDING_PATTERN {
+        "BindingPattern"
+    } else if id == N_TUPLE_PATTERN {
+        "TuplePattern"
+    } else if id == N_STRUCT_PATTERN {
+        "StructPattern"
+    } else if id == N_LITERAL_PATTERN {
+        "LiteralPattern"
+    } else if id == N_RANGE_PATTERN {
+        "RangePattern"
+    } else if id == N_OR_PATTERN {
+        "OrPattern"
+    } else {
+        "Error"
+    }
+}

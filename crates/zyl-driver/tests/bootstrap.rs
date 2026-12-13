@@ -86,6 +86,73 @@ fn describe_mismatch(expected: &str, actual: &str) -> String {
     }
 }
 
+/// Build a bootstrap program for the gate and return its executable path.
+fn build_bootstrap(source: &str, name: &str) -> std::path::PathBuf {
+    let program = repo_root().join(source);
+    let dir = std::env::temp_dir().join("zyl-bootstrap-gate");
+    std::fs::create_dir_all(&dir).expect("create bootstrap scratch dir");
+    let exe = dir.join(if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    });
+    match zyl_driver::run::build_path(
+        &program,
+        zyl_driver::run::EmitMode::Binary,
+        Some(exe.clone()),
+        false,
+        false,
+        None,
+        None,
+        None,
+    ) {
+        Ok(outcome) => assert_eq!(
+            outcome.exit_code, 0,
+            "bootstrap program {source} build failed:\n{}",
+            outcome.stderr
+        ),
+        Err(zyl_driver::run::Failure::Diagnostics(_, diagnostics)) => {
+            panic!("bootstrap program {source} does not check: {diagnostics:?}")
+        }
+        Err(zyl_driver::run::Failure::Internal(message)) => {
+            panic!("bootstrap program {source} build: {message}")
+        }
+    }
+    exe
+}
+
+fn run_bootstrap(exe: &Path, files: &[PathBuf]) -> String {
+    let args: Vec<String> = files
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    let output = Command::new(exe)
+        .args(&args)
+        .output()
+        .unwrap_or_else(|error| panic!("run {}: {error}", exe.display()));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "bootstrap program exited abnormally; stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("bootstrap stdout is UTF-8")
+}
+
+/// Write both sides next to each other for offline diffing, then panic with
+/// the first divergence.
+fn report_mismatch(label: &str, expected: &str, actual: &str, dir_name: &str) -> ! {
+    let dir = std::env::temp_dir().join(dir_name);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("expected.txt"), expected);
+    let _ = std::fs::write(dir.join("actual.txt"), actual);
+    panic!(
+        "bootstrap {label} diverges from stage 0:\n{}\nfull dumps: {}",
+        describe_mismatch(expected, actual),
+        dir.display()
+    );
+}
+
 #[test]
 fn bootstrap_lexer_matches_stage0() {
     if !zyl_driver::link::native_link_available() {
@@ -104,48 +171,8 @@ fn bootstrap_lexer_matches_stage0() {
         files.len()
     );
 
-    let lexer = repo_root().join("bootstrap/src/lexer.zyl");
-    let dir = std::env::temp_dir().join("zyl-bootstrap-lexer");
-    std::fs::create_dir_all(&dir).expect("create bootstrap scratch dir");
-    let exe = dir.join(if cfg!(windows) { "lexer.exe" } else { "lexer" });
-    match zyl_driver::run::build_path(
-        &lexer,
-        zyl_driver::run::EmitMode::Binary,
-        Some(exe.clone()),
-        false,
-        false,
-        None,
-        None,
-        None,
-    ) {
-        Ok(outcome) => assert_eq!(
-            outcome.exit_code, 0,
-            "bootstrap lexer build failed:\n{}",
-            outcome.stderr
-        ),
-        Err(zyl_driver::run::Failure::Diagnostics(_, diagnostics)) => {
-            panic!("bootstrap lexer does not check: {diagnostics:?}")
-        }
-        Err(zyl_driver::run::Failure::Internal(message)) => {
-            panic!("bootstrap lexer build: {message}")
-        }
-    }
-
-    let args: Vec<String> = files
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect();
-    let output = Command::new(&exe)
-        .args(&args)
-        .output()
-        .unwrap_or_else(|error| panic!("run {}: {error}", exe.display()));
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "bootstrap lexer exited abnormally; stderr:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let actual = String::from_utf8(output.stdout).expect("bootstrap lexer stdout is UTF-8");
+    let exe = build_bootstrap("bootstrap/src/lexer.zyl", "lexer");
+    let actual = run_bootstrap(&exe, &files);
 
     let mut expected = String::new();
     for path in &files {
@@ -153,11 +180,80 @@ fn bootstrap_lexer_matches_stage0() {
     }
 
     if actual != expected {
-        panic!(
-            "bootstrap lexer diverges from the stage-0 lexer:\n{}",
-            describe_mismatch(&expected, &actual)
-        );
+        report_mismatch("lexer", &expected, &actual, "zyl-bootstrap-lexer-debug");
+    }
+}
+
+fn dump_node(tree: &zyl_parser::Tree, id: zyl_parser::NodeId, depth: usize, out: &mut String) {
+    let span = tree.span(id);
+    out.push_str(&format!(
+        "{} N {:?}\t{}\t{}\n",
+        depth,
+        tree.kind(id),
+        span.start,
+        span.end
+    ));
+    for child in tree.children(id) {
+        match *child {
+            zyl_parser::Element::Node(child) => dump_node(tree, child, depth + 1, out),
+            zyl_parser::Element::Token(token) => {
+                let token = tree.token(token);
+                out.push_str(&format!(
+                    "{} T {:?}\t{}\t{}\n",
+                    depth + 1,
+                    token.kind,
+                    token.span.start,
+                    token.span.end
+                ));
+            }
+        }
+    }
+}
+
+fn expected_parsed(path: &Path) -> String {
+    let source = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let (tree, diagnostics) = zyl_parser::parse(&source, zyl_common::FileId(0));
+    assert!(
+        diagnostics.is_empty(),
+        "corpus file {} does not parse cleanly: {diagnostics:?}",
+        path.display()
+    );
+    let mut out = format!("@@ {}\n", path.display());
+    dump_node(&tree, tree.root(), 0, &mut out);
+    out
+}
+
+/// Stage 1b: the parser written in Zyl must rebuild the same lossless tree
+/// as the stage-0 Rust parser, node for node and token for token, over the
+/// whole checked-in corpus.
+#[test]
+fn bootstrap_parser_matches_stage0() {
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping bootstrap parser gate: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping bootstrap parser gate: runtime archive not built");
+        return;
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
+    let files = corpus();
+    assert!(
+        files.len() >= 40,
+        "bootstrap corpus unexpectedly small: {} files",
+        files.len()
+    );
+
+    let exe = build_bootstrap("bootstrap/src/parse_dump.zyl", "parse-dump");
+    let actual = run_bootstrap(&exe, &files);
+
+    let mut expected = String::new();
+    for path in &files {
+        expected.push_str(&expected_parsed(path));
+    }
+
+    if actual != expected {
+        report_mismatch("parser", &expected, &actual, "zyl-bootstrap-parser-debug");
+    }
 }
