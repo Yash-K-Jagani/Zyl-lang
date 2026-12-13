@@ -1,0 +1,262 @@
+// std::hash::HashMap under churn: a seeded workload checked against a
+// brute-force Vec model, the growth boundary, remove-then-reinsert, and
+// owned values dropped by replace/remove/clear. Deterministic on every
+// engine; the model is plain Zyl, so a divergence is either a map bug or
+// a model bug, never an engine quirk.
+struct Noisy { id: int }
+
+impl Drop for Noisy { fn drop(&mut self) -> () { print("D"); print(self.id); print(" "); } }
+
+/// The model's value for `key`, or -1 when absent.
+fn model_get(model: &Vec<(int, int)>, key: int) -> int {
+    let mut i = 0;
+    while i < model.len() {
+        if model[i].0 == key {
+            return model[i].1;
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+/// Set `key` in the model; returns the previous value or -1.
+fn model_set(model: &mut Vec<(int, int)>, key: int, value: int) -> int {
+    let mut kept: Vec<(int, int)> = Vec::new();
+    let mut old = 0 - 1;
+    let mut i = 0;
+    while i < model.len() {
+        let pair = model[i];
+        if pair.0 == key {
+            old = pair.1;
+            kept.push((key, value));
+        } else {
+            kept.push(pair);
+        }
+        i = i + 1;
+    }
+    if old == (0 - 1) {
+        kept.push((key, value));
+    }
+    model.clear();
+    let mut j = 0;
+    while j < kept.len() {
+        model.push(kept[j]);
+        j = j + 1;
+    }
+    old
+}
+
+/// Remove `key` from the model; returns the previous value or -1.
+fn model_remove(model: &mut Vec<(int, int)>, key: int) -> int {
+    let mut kept: Vec<(int, int)> = Vec::new();
+    let mut old = 0 - 1;
+    let mut i = 0;
+    while i < model.len() {
+        let pair = model[i];
+        if pair.0 == key {
+            old = pair.1;
+        } else {
+            kept.push(pair);
+        }
+        i = i + 1;
+    }
+    model.clear();
+    let mut j = 0;
+    while j < kept.len() {
+        model.push(kept[j]);
+        j = j + 1;
+    }
+    old
+}
+
+/// Count a divergence and report it; returns the new count.
+fn note(actual: int, expected: int, bad: int) -> int {
+    if actual == expected {
+        return bad;
+    }
+    print("mismatch: map=");
+    print(actual);
+    print(" model=");
+    print(expected);
+    print("\n");
+    bad + 1
+}
+
+fn main() -> () {
+    // Growth boundary: 16 buckets hold 12 entries at 3/4 load; the
+    // 13th insert doubles. Both sides stay valid.
+    let mut boundary: std::hash::HashMap<int, int> = std::hash::HashMap::new();
+    let mut b = 0;
+    while b < 12 {
+        boundary.insert(b, b * 3);
+        b = b + 1;
+    }
+    print(boundary.len());
+    print("\n");
+    boundary.insert(12, 36);
+    print(boundary.len());
+    print("\n");
+    print(boundary.contains_key(&0));
+    print("\n");
+    print(boundary.contains_key(&12));
+    print("\n");
+    let mut missing = 0;
+    let mut k = 0;
+    while k < 13 {
+        match boundary.get(&k) {
+            Option::Some(v) => {
+                if *v != k * 3 {
+                    missing = missing + 1;
+                }
+            },
+            Option::None => missing = missing + 1,
+        }
+        k = k + 1;
+    }
+    print(missing);
+    print("\n");
+    // Seeded churn: four op kinds over a 37-key space, so buckets
+    // collide, keys are replaced and removed, and rehashes happen.
+    let mut map: std::hash::HashMap<int, int> = std::hash::HashMap::new();
+    let mut model: Vec<(int, int)> = Vec::new();
+    let mut seed: u64 = 11400714819323198485;
+    let mut sum = 0;
+    let mut bad = 0;
+    let mut step = 0;
+    while step < 4000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let op = ((seed >> 61) % 4) as int;
+        let key = ((seed >> 17) % 37) as int;
+        let value = ((seed >> 7) % 1000) as int;
+        let mut observed = 0 - 1;
+        if op <= 1 {
+            observed = match map.insert(key, value) {
+                Option::Some(old) => old,
+                Option::None => 0 - 1,
+            };
+            let expected = model_set(&mut model, key, value);
+            bad = note(observed, expected, bad);
+        } else if op == 2 {
+            observed = match map.remove(&key) {
+                Option::Some(old) => old,
+                Option::None => 0 - 1,
+            };
+            let expected = model_remove(&mut model, key);
+            bad = note(observed, expected, bad);
+        } else {
+            observed = match map.get(&key) {
+                Option::Some(v) => *v,
+                Option::None => 0 - 1,
+            };
+            let expected = model_get(&model, key);
+            bad = note(observed, expected, bad);
+        }
+        if map.len() != model.len() {
+            print("len mismatch at ");
+            print(step);
+            print(": map=");
+            print(map.len());
+            print(" model=");
+            print(model.len());
+            print("\n");
+            bad = bad + 1;
+        }
+        sum = (sum * 31 + observed + 1000) % 1000003;
+        step = step + 1;
+    }
+    print(map.len());
+    print("\n");
+    print(model.len());
+    print("\n");
+    print(bad);
+    print("\n");
+    print(sum);
+    print("\n");
+    // Drain every key: alternating hit/miss removal must agree and
+    // leave both sides empty.
+    let mut drained = 0;
+    let mut d = 0;
+    while d < 37 {
+        let map_old = match map.remove(&d) {
+            Option::Some(v) => v,
+            Option::None => 0 - 1,
+        };
+        let model_old = model_remove(&mut model, d);
+        bad = note(map_old, model_old, bad);
+        drained = drained + map_old + model_old;
+        d = d + 1;
+    }
+    print(bad);
+    print("\n");
+    print(map.len());
+    print("\n");
+    print(model.len());
+    print("\n");
+    print(drained);
+    print("\n");
+    let mut left = 0;
+    let mut g = 0;
+    while g < 37 {
+        if map.contains_key(&g) {
+            left = left + 1;
+        }
+        g = g + 1;
+    }
+    print(left);
+    print("\n");
+    // Remove-then-reinsert the same key 500 times: no tombstones, no
+    // size creep, and the value is the last one written.
+    let mut again: std::hash::HashMap<int, int> = std::hash::HashMap::new();
+    let mut round = 0;
+    while round < 500 {
+        again.insert(5, round);
+        again.remove(&5);
+        round = round + 1;
+    }
+    print(again.len());
+    print("\n");
+    again.insert(5, 7);
+    print(again.len());
+    print("\n");
+    match again.get(&5) {
+        Option::Some(v) => print(*v),
+        Option::None => print("none"),
+    }
+    print("\n");
+    print(again.contains_key(&5));
+    print("\n");
+    again.remove(&5);
+    print(again.is_empty());
+    print("\n");
+    // Owned values: replacing a key, removing it, and clear() each drop
+    // the old value exactly once. Results are bound so the drop is
+    // observable (a discarded call result is not a temporary).
+    let mut noisy: std::hash::HashMap<int, Noisy> = std::hash::HashMap::new();
+    noisy.insert(1, Noisy { id: 1 });
+    noisy.insert(2, Noisy { id: 2 });
+    print("replace:");
+    match noisy.insert(1, Noisy { id: 3 }) {
+        Option::Some(old) => {
+            let _held = old;
+            print(" held ");
+        },
+        Option::None => print(" none "),
+    }
+    print("\n");
+    print("remove:");
+    match noisy.remove(&1) {
+        Option::Some(old) => {
+            let _held = old;
+            print(" held ");
+        },
+        Option::None => print(" none "),
+    }
+    print("\n");
+    print("clear:");
+    noisy.clear();
+    print("\n");
+    print(noisy.len());
+    print("\n");
+    print(noisy.is_empty());
+    print("\n");
+}

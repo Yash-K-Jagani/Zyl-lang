@@ -1,0 +1,8 @@
+direct 1
+chain 2
+double 3
+typed self chain 2
+mut 11
+wrap 16
+wrap lit 11
+trim len 3

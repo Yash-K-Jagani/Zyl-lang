@@ -1,0 +1,76 @@
+// Container methods through borrowed receivers: `&mut Vec<T>` mutators
+// (`push`, `pop`, `clear`, `v[i] = x`) and `&Vec<T>` readers (`len`,
+// `get`, `v[i]`). The header must be reached through the reference, not
+// copied: this used to push into a copy (interpreter) or GEP into the
+// reference pointer (codegen).
+fn fill(v: &mut Vec<int>, from: int, to: int) -> () {
+    let mut i = from;
+    while i < to {
+        v.push(i * i);
+        i = i + 1;
+    }
+}
+
+fn total(v: &Vec<int>) -> int {
+    let mut sum = 0;
+    let mut i = 0;
+    while i < v.len() {
+        match v.get(i) {
+            Option::Some(x) => sum = sum + *x,
+            Option::None => sum = sum - 1000,
+        }
+        i = i + 1;
+    }
+    sum
+}
+
+fn pop_last(v: &mut Vec<int>) -> int {
+    match v.pop() {
+        Option::Some(x) => x,
+        Option::None => 0 - 1,
+    }
+}
+
+fn set_at(v: &mut Vec<int>, index: int, value: int) -> () {
+    v[index] = value;
+}
+
+fn clear_all(v: &mut Vec<int>) -> () {
+    v.clear();
+}
+
+fn push_pair(v: &mut Vec<(int, int)>, key: int, value: int) -> () {
+    v.push((key, value));
+}
+
+fn main() -> () {
+    let mut v: Vec<int> = Vec::new();
+    fill(&mut v, 0, 5);
+    print(v.len());
+    print("\n");
+    print(total(&v));
+    print("\n");
+    print(v[3]);
+    print("\n");
+    print(pop_last(&mut v));
+    print("\n");
+    print(v.len());
+    print("\n");
+    set_at(&mut v, 1, 42);
+    print(v[1]);
+    print("\n");
+    print(total(&v));
+    print("\n");
+    clear_all(&mut v);
+    print(v.len());
+    print("\n");
+    print(v.is_empty());
+    print("\n");
+    let mut pairs: Vec<(int, int)> = Vec::new();
+    push_pair(&mut pairs, 3, 4);
+    push_pair(&mut pairs, 5, 6);
+    print(pairs.len());
+    print("\n");
+    print(pairs[1].0 + pairs[1].1);
+    print("\n");
+}

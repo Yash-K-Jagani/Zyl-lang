@@ -1,0 +1,40 @@
+// Tuples are transparent aggregates: dropping a tuple drops each field
+// that owns something. `Vec<(K, V)>` is the shape `HashMap` stores, so
+// this is what releases owned keys and values on `clear()`.
+struct D { id: int }
+
+impl Drop for D { fn drop(&mut self) -> () { print("D"); print(self.id); print(" "); } }
+
+fn clear_pairs() -> () {
+    let mut v: Vec<(int, D)> = Vec::new();
+    v.push((1, D { id: 1 }));
+    v.push((2, D { id: 2 }));
+    print("pairs built\n");
+    v.clear();
+    print("pairs cleared\n");
+}
+
+fn scope_pairs() -> () {
+    let mut v: Vec<(D, int)> = Vec::new();
+    v.push((D { id: 3 }, 0));
+    print("pairs scoped\n");
+}
+
+fn nested_pair() -> () {
+    let mut v: Vec<(D, (int, D))> = Vec::new();
+    v.push((D { id: 4 }, (5, D { id: 6 })));
+    print("nested built\n");
+}
+
+fn plain_tuple() -> () {
+    let pair = (D { id: 7 }, 8);
+    print("tuple bound\n");
+}
+
+fn main() -> () {
+    clear_pairs();
+    scope_pairs();
+    nested_pair();
+    plain_tuple();
+    print("done\n");
+}

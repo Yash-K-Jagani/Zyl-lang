@@ -1,0 +1,62 @@
+// Method chains on temporaries and intrinsic receivers.
+//
+// - `p.bump().get()`: a `&self` method on a call result. The temporary
+//   must be materialized and borrowed; passing it by value failed LLVM
+//   verification on JIT/native and read as `()` in the interpreter for
+//   intrinsic chains.
+// - `self: &P` / `self: &mut P`: the typed-receiver spelling must set
+//   the same ParamKind as the `&self` shorthand, or call sites pass the
+//   pointee by value where the signature expects a pointer.
+// - `x.wrapping_mul(a).wrapping_add(b)`: the second step's receiver
+//   type was `()` in MIR lowering (only the first call typed), which
+//   silently zeroed a seeded LCG on every engine.
+// - `s.trim().len()`: intrinsic string method chained into `len`.
+struct P { v: int }
+
+impl P {
+    fn bump(self: &P) -> P {
+        P { v: self.v + 1 }
+    }
+    fn get(self: &P) -> int {
+        self.v
+    }
+    fn add_one(&mut self) -> () {
+        self.v = self.v + 1;
+    }
+    fn bumped(self: &P) -> P {
+        self.bump()
+    }
+}
+
+fn main() -> () {
+    let p = P { v: 1 };
+    print("direct ");
+    print(p.get());
+    print("\n");
+    print("chain ");
+    print(p.bump().get());
+    print("\n");
+    print("double ");
+    print(p.bump().bump().get());
+    print("\n");
+    print("typed self chain ");
+    print(p.bumped().get());
+    print("\n");
+    let mut m = P { v: 10 };
+    m.add_one();
+    print("mut ");
+    print(m.get());
+    print("\n");
+    let mut seed: u64 = 5;
+    seed = seed.wrapping_mul(3).wrapping_add(1);
+    print("wrap ");
+    print(seed);
+    print("\n");
+    print("wrap lit ");
+    print(5.wrapping_mul(2).wrapping_add(1));
+    print("\n");
+    let s = " abc ";
+    print("trim len ");
+    print(s.trim().len());
+    print("\n");
+}

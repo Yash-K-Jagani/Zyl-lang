@@ -33,6 +33,10 @@ fn std_agrees_across_engines() {
     assert_agrees("fnptr");
     assert_agrees("wrap");
     assert_agrees("hash");
+    assert_agrees("hash_stress");
+    assert_agrees("ref_containers");
+    assert_agrees("tuple_drop");
+    assert_agrees("method_chains");
 }
 
 /// `std::io` file wrappers are native-only (extern C calls); the
