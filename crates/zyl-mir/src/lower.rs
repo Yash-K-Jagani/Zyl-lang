@@ -567,14 +567,63 @@ fn mir_is_copy(ty: &MirTy) -> bool {
 /// index expression mints fresh locals, so `v[i]` places from two
 /// statements differ in their index local even for the same element.
 /// Drop-on-assign matching is deliberately conservative across them.
-fn place_shape_eq(a: &Place, b: &Place) -> bool {
+/// The constant value of a local assigned `const` everywhere in
+/// this function, if it has exactly one such value (index temps
+/// qualify; reassigned variables do not).
+fn const_local_value(builder: &Builder, local: LocalId) -> Option<i128> {
+    let mut found: Option<i128> = None;
+    for block in &builder.blocks {
+        for stmt in &block.stmts {
+            if let Stmt::Assign {
+                place: Place::Local(id),
+                value: Rvalue::Const(Constant::Int { value, ty }),
+                ..
+            } = stmt
+                && *id == local
+            {
+                let bits = ty.bits().max(1);
+                let masked = if bits >= 128 {
+                    *value
+                } else {
+                    value & ((1u128 << bits) - 1)
+                };
+                let v = if ty.is_signed() && bits < 128 && (masked >> (bits - 1)) & 1 == 1 {
+                    masked as i128 - (1i128 << bits)
+                } else {
+                    masked as i128
+                };
+                match found {
+                    None => found = Some(v),
+                    Some(prev) if prev == v => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+    }
+    found
+}
+
+fn place_shape_eq(builder: &Builder, a: &Place, b: &Place) -> bool {
     match (a, b) {
         (Place::Local(x), Place::Local(y)) => x == y,
-        (Place::Field(ab, i), Place::Field(bb, j)) => i == j && place_shape_eq(ab, bb),
-        (Place::Index(ab, _), Place::Index(bb, _)) => place_shape_eq(ab, bb),
-        (Place::Deref(ab), Place::Deref(bb)) => place_shape_eq(ab, bb),
+        (Place::Field(ab, i), Place::Field(bb, j)) => i == j && place_shape_eq(builder, ab, bb),
+        (Place::Index(ab, ia), Place::Index(bb, ib)) => {
+            // Precision (drop-on-assign phase 3): index places match
+            // only on the same temp or provably equal constants;
+            // variable indices stay conservative matches.
+            let same_index = ia == ib
+                || match (
+                    const_local_value(builder, *ia),
+                    const_local_value(builder, *ib),
+                ) {
+                    (Some(x), Some(y)) => x == y,
+                    _ => true,
+                };
+            same_index && place_shape_eq(builder, ab, bb)
+        }
+        (Place::Deref(ab), Place::Deref(bb)) => place_shape_eq(builder, ab, bb),
         (Place::EnumPayload(ab, v, i), Place::EnumPayload(bb, w, j)) => {
-            v == w && i == j && place_shape_eq(ab, bb)
+            v == w && i == j && place_shape_eq(builder, ab, bb)
         }
         _ => false,
     }
@@ -589,10 +638,10 @@ fn place_parent(place: &Place) -> Option<&Place> {
 }
 
 /// Whether `anc` is `place` itself or one of its ancestors (shape-wise).
-fn place_is_prefix(anc: &Place, place: &Place) -> bool {
+fn place_is_prefix(builder: &Builder, anc: &Place, place: &Place) -> bool {
     let mut cur = place;
     loop {
-        if place_shape_eq(anc, cur) {
+        if place_shape_eq(builder, anc, cur) {
             return true;
         }
         match place_parent(cur) {
@@ -801,15 +850,24 @@ impl Builder {
         }
         self.moved_places
             .iter()
-            .any(|entry| place_is_prefix(entry, place) || place_is_prefix(place, entry))
+            .any(|entry| place_is_prefix(self, entry, place) || place_is_prefix(self, place, entry))
     }
 
     /// Assignment to `place` re-initializes it: forget move records at
     /// or under it (records for ancestors stay — siblings may still be
     /// moved out).
     fn clear_moved_under(&mut self, place: &Place) {
-        self.moved_places
-            .retain(|entry| !place_is_prefix(place, entry));
+        let keep: Vec<bool> = self
+            .moved_places
+            .iter()
+            .map(|entry| !place_is_prefix(self, place, entry))
+            .collect();
+        let mut index = 0;
+        self.moved_places.retain(|_| {
+            let kept = keep[index];
+            index += 1;
+            kept
+        });
     }
 
     fn lookup(&self, name: &str) -> Option<LocalBinding> {
@@ -2877,14 +2935,21 @@ impl<'g> Lowerer<'g> {
                             .checker
                             .proved_sites
                             .contains(&zyl_sema::prove::span_key(span));
-                        if !builder.terminated() && !discharged {
-                            builder.blocks[builder.current.0 as usize].stmts.push(
+                        if !builder.terminated() {
+                            // Discharged clauses emit `Assume` instead
+                            // of nothing: no runtime check, but the
+                            // range analysis still refines from the
+                            // proved fact.
+                            let stmt = if discharged {
+                                Stmt::Assume { cond, span }
+                            } else {
                                 Stmt::ContractCheck {
                                     cond,
                                     message,
                                     span,
-                                },
-                            );
+                                }
+                            };
+                            builder.blocks[builder.current.0 as usize].stmts.push(stmt);
                         }
                     }
                 }
@@ -5929,14 +5994,14 @@ impl<'g> Lowerer<'g> {
                             None => self.unit_local(builder, span),
                         };
                         // Refinement constructor: range-check the inner
-                        // value (literals were checked in sema; at `prove`
-                        // a discharged site emits nothing).
-                        if let Some((lo, hi)) = self.checker.refinements.get(&adt_id).copied()
-                            && !self
-                                .checker
-                                .proved_sites
-                                .contains(&zyl_sema::prove::span_key(span))
-                        {
+                        // value (literals were checked in sema; at
+                        // `prove` a discharged site emits `Assume`
+                        // bounds instead of runtime checks).
+                        let refinement_discharged = self
+                            .checker
+                            .proved_sites
+                            .contains(&zyl_sema::prove::span_key(span));
+                        if let Some((lo, hi)) = self.checker.refinements.get(&adt_id).copied() {
                             let name = self
                                 .checker
                                 .adts
@@ -5972,13 +6037,18 @@ impl<'g> Lowerer<'g> {
                                 },
                                 span,
                             );
-                            builder.blocks[builder.current.0 as usize].stmts.push(
+                            let lo_stmt = if refinement_discharged {
+                                Stmt::Assume { cond: lo_ok, span }
+                            } else {
                                 Stmt::ContractCheck {
                                     cond: lo_ok,
                                     message: message.clone(),
                                     span,
-                                },
-                            );
+                                }
+                            };
+                            builder.blocks[builder.current.0 as usize]
+                                .stmts
+                                .push(lo_stmt);
                             let hi_local = self.int_const(
                                 builder,
                                 hi.clamp(i64::MIN as i128, i64::MAX as i128) as u128,
@@ -5996,13 +6066,18 @@ impl<'g> Lowerer<'g> {
                                 },
                                 span,
                             );
-                            builder.blocks[builder.current.0 as usize].stmts.push(
+                            let hi_stmt = if refinement_discharged {
+                                Stmt::Assume { cond: hi_ok, span }
+                            } else {
                                 Stmt::ContractCheck {
                                     cond: hi_ok,
                                     message,
                                     span,
-                                },
-                            );
+                                }
+                            };
+                            builder.blocks[builder.current.0 as usize]
+                                .stmts
+                                .push(hi_stmt);
                         }
                         let kind = self
                             .checker
@@ -6074,17 +6149,11 @@ impl<'g> Lowerer<'g> {
         let Some(caller_id) = self.current_fn else {
             return;
         };
-        if self.checker.fns[caller_id].level == 2
+        let discharged = self.checker.fns[caller_id].level == 2
             && self
                 .checker
                 .proved_sites
-                .contains(&zyl_sema::prove::span_key(call_span))
-        {
-            return;
-        }
-        let Some(caller_id) = self.current_fn else {
-            return;
-        };
+                .contains(&zyl_sema::prove::span_key(call_span));
         if self.checker.fns[caller_id].level < 1 || self.checker.fn_is_generic(callee_id) {
             return;
         }
@@ -6137,13 +6206,16 @@ impl<'g> Lowerer<'g> {
             let span = tree.span(expr);
             let cond = self.lower_expr(callee_module, builder, expr, Some(MirTy::Bool));
             if !builder.terminated() {
-                builder.blocks[builder.current.0 as usize]
-                    .stmts
-                    .push(Stmt::ContractCheck {
+                let stmt = if discharged {
+                    Stmt::Assume { cond, span }
+                } else {
+                    Stmt::ContractCheck {
                         cond,
                         message,
                         span,
-                    });
+                    }
+                };
+                builder.blocks[builder.current.0 as usize].stmts.push(stmt);
             }
         }
         builder.pop_scope();
@@ -6195,9 +6267,7 @@ impl<'g> Lowerer<'g> {
             if is_ensures != ensures {
                 continue;
             }
-            if self.checker.proved_clauses.contains(&(fn_id, index)) {
-                continue;
-            }
+            let discharged = self.checker.proved_clauses.contains(&(fn_id, index));
             let clause_text = syntax::node_text_owned(tree, source, expr);
             let message = format!("contract violated: {word} {clause_text} in `{fn_name}`");
             let span = tree.span(expr);
@@ -6223,13 +6293,19 @@ impl<'g> Lowerer<'g> {
                 builder.pop_scope();
             }
             if !builder.terminated() {
-                builder.blocks[builder.current.0 as usize]
-                    .stmts
-                    .push(Stmt::ContractCheck {
+                // Proved clauses still emit `Assume` so the range
+                // analysis refines from them (entry `requires`
+                // bounds flow through the whole body).
+                let stmt = if discharged {
+                    Stmt::Assume { cond, span }
+                } else {
+                    Stmt::ContractCheck {
                         cond,
                         message,
                         span,
-                    });
+                    }
+                };
+                builder.blocks[builder.current.0 as usize].stmts.push(stmt);
             }
         }
     }

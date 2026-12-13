@@ -122,9 +122,14 @@ assumes opportunistically once A exists.
    `i`'s guard interval, and the conditional counter increments
    then elide (`loop_invariant_refines_the_counter_so_its_increment_elides`);
    an invariant that does not bound the counter changes nothing.
-   Prover-discharged clauses emit no check and are not consumed —
-   they are already proven, and feeding `proved_sites` into the
-   analysis is future plumbing, not correctness.
+   *Discharged form landed 2026-12-13 (continue session):* clauses
+   the prover discharges at lowering now emit `Stmt::Assume { cond }`
+   instead of nothing (all four sites: loop invariants, fn-boundary
+   requires/ensures, caller requires, refinement constructors).
+   `Assume` is a no-op in interp/codegen/borrow-execution and
+   refines in ranges exactly like a passed check
+   (`discharged_invariant_emits_assume_and_refines`). MIR text
+   round-trips as `assume _n`.
 
 ## Non-goals
 

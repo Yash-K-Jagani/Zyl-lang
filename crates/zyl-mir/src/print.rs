@@ -831,6 +831,13 @@ impl Parser {
                 span: Span::default(),
             });
         }
+        if self.eat_ident("assume") {
+            let cond = self.parse_local_id()?;
+            return Ok(Stmt::Assume {
+                cond,
+                span: Span::default(),
+            });
+        }
         if self.eat_ident("free_arena") {
             let local = self.parse_local_id()?;
             return Ok(Stmt::FreeArena {

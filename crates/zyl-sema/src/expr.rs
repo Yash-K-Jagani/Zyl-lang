@@ -35,6 +35,33 @@ fn contract_verdict(hyps: &[zyl_verify::Prop], goal: Option<&zyl_verify::Prop>) 
     }
 }
 
+/// Binding names introduced by patterns anywhere under `node`
+/// (single-segment path names inside `Pattern` subtrees).
+fn collect_pattern_names(
+    tree: &zyl_parser::Tree,
+    source: &str,
+    node: NodeId,
+    out: &mut std::collections::HashSet<String>,
+) {
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if tree.kind(current) == NodeKind::Pattern {
+            let mut inner = vec![current];
+            while let Some(p) = inner.pop() {
+                if tree.kind(p) == NodeKind::PathExpr
+                    && let Some((name, _, _)) = syntax::path_segments(tree, source, p).first()
+                    && syntax::path_segments(tree, source, p).len() == 1
+                {
+                    out.insert(name.clone());
+                }
+                inner.extend(syntax::child_nodes(tree, p));
+            }
+            continue;
+        }
+        stack.extend(syntax::child_nodes(tree, current));
+    }
+}
+
 /// Root name of a place expression (`*p`, `p[i]`, `p.field` → `p`).
 fn pure_root_name(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> Option<String> {
     let mut current = node;
@@ -51,6 +78,40 @@ fn pure_root_name(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> Option
             _ => return None,
         }
     }
+}
+
+/// Variable names a proposition mentions (atoms `@text` also
+/// contribute their leading identifier, so assigning `s` invalidates
+/// a hypothesis over the atom `s.len()`).
+fn prop_vars(prop: &zyl_verify::Prop) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    fn lin_vars(lin: &zyl_verify::Lin, out: &mut std::collections::HashSet<String>) {
+        for name in lin.terms.keys() {
+            out.insert(name.clone());
+            if let Some(rest) = name.strip_prefix('@') {
+                let leading: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !leading.is_empty() {
+                    out.insert(leading);
+                }
+            }
+        }
+    }
+    match prop {
+        zyl_verify::Prop::Const(_) => {}
+        zyl_verify::Prop::And(a, b) | zyl_verify::Prop::Or(a, b) => {
+            out.extend(prop_vars(a));
+            out.extend(prop_vars(b));
+        }
+        zyl_verify::Prop::Not(inner) => out.extend(prop_vars(inner)),
+        zyl_verify::Prop::Cmp(l, _, r) => {
+            lin_vars(l, &mut out);
+            lin_vars(r, &mut out);
+        }
+    }
+    out
 }
 
 fn int_literal_value(tree: &zyl_parser::Tree, source: &str, node: NodeId) -> Option<i128> {
@@ -749,28 +810,198 @@ impl<'g> Checker<'g> {
     }
 
     /// `@level(prove)`: walk the body and discharge every free-function
-    /// call's `requires` obligations. Closure bodies and invariant
-    /// clauses are separate obligations (invariants discharge where
-    /// they are checked).
+    /// call's `requires` obligations. Closure bodies are separate
+    /// obligations. Hypotheses start as the function's `requires`
+    /// and grow with `invariant` clauses as the walk passes them:
+    /// an invariant only supports calls *after* its statement point
+    /// (where its runtime check has run this iteration), and any
+    /// assignment or `&mut` call argument mentioning a hypothesis
+    /// variable invalidates that hypothesis (loop-carried facts).
+    /// Block scoping restores the hypothesis set on exit.
     fn discharge_call_sites(&mut self, caller_id: usize, module: ModuleId, block: NodeId) {
         if self.fns[caller_id].level < 2 {
             return;
         }
-        let hyps = self.requires_hypotheses(caller_id);
-        let mut stack = vec![block];
-        while let Some(node) = stack.pop() {
-            let tree = self.tree_of(module);
-            for child in syntax::child_nodes(tree, node) {
-                match tree.kind(child) {
-                    NodeKind::Closure | NodeKind::Contract => {}
-                    NodeKind::Call => {
-                        self.discharge_one_call(caller_id, module, child, &hyps);
-                        stack.push(child);
+        let mut hyps = self.requires_hypotheses(caller_id);
+        self.discharge_walk(caller_id, module, block, &mut hyps);
+    }
+
+    fn discharge_walk(
+        &mut self,
+        caller_id: usize,
+        module: ModuleId,
+        node: NodeId,
+        hyps: &mut Vec<zyl_verify::Prop>,
+    ) {
+        let tree = self.tree_of(module);
+        let scoped = tree.kind(node) == NodeKind::Block;
+        let saved = hyps.len();
+        for child in syntax::child_nodes(tree, node) {
+            match tree.kind(child) {
+                NodeKind::Closure => {}
+                NodeKind::Contract => {
+                    if let Some(prop) = self.invariant_hypothesis(module, child) {
+                        hyps.push(prop);
                     }
-                    _ => stack.push(child),
+                }
+                NodeKind::Call => {
+                    self.discharge_one_call(caller_id, module, child, hyps);
+                    self.discharge_walk(caller_id, module, child, hyps);
+                    self.invalidate_after_call(module, child, hyps);
+                }
+                NodeKind::Block => {
+                    self.discharge_walk(caller_id, module, child, hyps);
+                }
+                NodeKind::For => {
+                    // The loop variable shadows any outer binding of
+                    // the same name: hypotheses over it do not carry
+                    // into the body (atoms are name-based).
+                    let mut names = std::collections::HashSet::new();
+                    collect_pattern_names(tree, self.source_of(module), child, &mut names);
+                    let saved_hyps = hyps.clone();
+                    Self::invalidate_named(hyps, &names);
+                    // The iterable expression still sees outer facts.
+                    self.discharge_walk(caller_id, module, child, hyps);
+                    *hyps = saved_hyps;
+                }
+                _ => {
+                    self.discharge_walk(caller_id, module, child, hyps);
+                    self.invalidate_after_stmt(module, child, hyps);
                 }
             }
         }
+        if scoped {
+            hyps.truncate(saved);
+        }
+    }
+
+    /// The proposition of an `invariant` clause statement, or `None`
+    /// for other clauses / clauses outside the fragment.
+    fn invariant_hypothesis(&mut self, module: ModuleId, node: NodeId) -> Option<zyl_verify::Prop> {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let mut word: Option<String> = None;
+        let mut expr: Option<NodeId> = None;
+        for element in syntax::sig_children(tree, node) {
+            match element {
+                Element::Token(t) if word.is_none() => {
+                    word = Some(tree.token(t).text(source).to_string());
+                }
+                Element::Node(inner) if expr.is_none() => expr = Some(inner),
+                _ => {}
+            }
+        }
+        if word.as_deref() != Some("invariant") {
+            return None;
+        }
+        crate::prove::translate_bool(self, module, expr?, &Default::default())
+    }
+
+    /// Drop hypotheses mentioning any of `names` (they may no longer
+    /// hold after an assignment or a mutating call).
+    fn invalidate_named(
+        hyps: &mut Vec<zyl_verify::Prop>,
+        names: &std::collections::HashSet<String>,
+    ) {
+        if names.is_empty() {
+            return;
+        }
+        hyps.retain(|prop| prop_vars(prop).is_disjoint(names));
+    }
+
+    /// After a statement subtree: assignments (`x = ...`, `x += ...`)
+    /// and `let` bindings invalidate hypotheses over the names they
+    /// (re)bind. Runs after the subtree's calls were discharged, so
+    /// right-hand sides still saw the pre-assignment facts.
+    fn invalidate_after_stmt(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        hyps: &mut Vec<zyl_verify::Prop>,
+    ) {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let mut names = std::collections::HashSet::new();
+        match tree.kind(node) {
+            NodeKind::LetStmt => {
+                collect_pattern_names(tree, source, node, &mut names);
+            }
+            NodeKind::Binary => {
+                let is_assign = syntax::sig_children(tree, node).iter().any(|element| {
+                    matches!(element, Element::Token(t) if zyl_parser::prec::is_assignment(tree.token(*t).kind))
+                });
+                if is_assign
+                    && let Some(lhs) = syntax::child_nodes(tree, node).first().copied()
+                    && let Some(root) = pure_root_name(tree, source, lhs)
+                {
+                    names.insert(root);
+                }
+            }
+            _ => return,
+        }
+        Self::invalidate_named(hyps, &names);
+    }
+
+    /// After a call: arguments passed `&mut` (by resolved signature)
+    /// may have been mutated; unresolvable calls conservatively
+    /// invalidate every argument/receiver root name.
+    fn invalidate_after_call(
+        &mut self,
+        module: ModuleId,
+        call: NodeId,
+        hyps: &mut Vec<zyl_verify::Prop>,
+    ) {
+        let tree = self.tree_of(module);
+        let source = self.source_of(module);
+        let children = syntax::child_nodes(tree, call);
+        let (Some(callee), args) = (children.first().copied(), &children[1..]) else {
+            return;
+        };
+        let mut names = std::collections::HashSet::new();
+        let mut resolved_params: Option<Vec<ParamKind>> = None;
+        if tree.kind(callee) == NodeKind::PathExpr {
+            let segments: Vec<(String, Span)> = syntax::path_segments(tree, source, callee)
+                .into_iter()
+                .map(|(text, span, _)| (text, span))
+                .collect();
+            if segments.len() == 1
+                && let Some(Resolved::Fn(id)) = self.resolve_path(module, &segments, false)
+            {
+                resolved_params = Some(
+                    self.fns[id]
+                        .sig
+                        .params
+                        .iter()
+                        .map(|param| param.kind)
+                        .collect(),
+                );
+            }
+        }
+        match &resolved_params {
+            Some(kinds) => {
+                for (arg, kind) in args.iter().zip(kinds.iter()) {
+                    if *kind == ParamKind::SelfMutRef
+                        && let Some(root) =
+                            pure_root_name(self.tree_of(module), self.source_of(module), *arg)
+                    {
+                        names.insert(root);
+                    }
+                }
+            }
+            None => {
+                let tree = self.tree_of(module);
+                let source = self.source_of(module);
+                if let Some(root) = pure_root_name(tree, source, callee) {
+                    names.insert(root);
+                }
+                for arg in args {
+                    if let Some(root) = pure_root_name(tree, source, *arg) {
+                        names.insert(root);
+                    }
+                }
+            }
+        }
+        Self::invalidate_named(hyps, &names);
     }
 
     fn discharge_one_call(

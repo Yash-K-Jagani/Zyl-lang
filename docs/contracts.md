@@ -23,11 +23,19 @@ Discharge sites:
 
 - **Call sites**: a callee's `requires`, with parameters replaced by
   the argument expressions, from the caller's own `requires` hypotheses.
-  Constants count: `f(1)` discharges `requires x > 0`.
+  Constants count: `f(1)` discharges `requires x > 0`. Generic callees
+  discharge too.
 - **`ensures`** (callee side): from the function's `requires`, with
   `result` replaced by the linear translation of the body's tail
-  expression.
-- **`invariant`**: from the enclosing function's `requires`.
+  expression. A tail `if`/`else` or `match` discharges
+  branch-sensitively: each arm is proved under its branch condition
+  (or negation) added to the hypotheses.
+- **`invariant`**: from the enclosing function's `requires`. Inside
+  a loop body it also hypothesizes later call sites: after the
+  invariant statement (where its runtime check has run this
+  iteration), the clause is added to the call-site hypotheses until
+  an assignment or `&mut` call mentioning its variables invalidates
+  it, or the block exits.
 
 ## Accepted forms
 
@@ -46,16 +54,22 @@ different atoms are unrelated. `result == a / b` therefore discharges
 when the tail is `a / b`, and `result >= 0` does not — sign facts about
 division are outside the fragment.
 
+Float comparisons join the fragment under exactness rules: literals
+must be dyadic (exactly representable, like `0.5`; `0.1` is not the
+`f64` it names and stays outside). Affine float arithmetic (`+`, `−`,
+`×`/`÷` by dyadic constants) is admitted for non-strict goals
+(`<=`, `>=`) only; strict or equality goals over float arithmetic stay
+runtime-checked because rounding can flip them.
+
 ## Rejected forms (runtime-checked below `prove`; `E6005` warning at `prove`, `E6004` only when refuted)
 
-- Float comparisons (not yet in the fragment).
 - Nonlinear terms (`x * y` with both sides variable) — atom.
-- Facts about locals assigned in the body (only `requires` hypotheses
-  and constants feed call-site proofs today; loop-carried facts need an
-  `invariant` the solver can use, a later slice).
-- Branch-sensitive ensures (the tail must translate linearly; an
-  `if` tail is not linearly translatable yet).
-- Generic callees at call sites (entry checks still run).
+- Non-dyadic float literals, and strict/equality float goals over
+  arithmetic (rounding can flip them).
+- Facts about locals assigned in the body beyond what `invariant`
+  clauses state: call-site proofs see `requires`, constants, and
+  in-scope invariants after their statement point (invalidated by
+  assignments). Other body-local facts remain runtime-checked.
 
 ## Solver notes
 

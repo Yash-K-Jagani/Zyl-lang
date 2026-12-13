@@ -791,6 +791,48 @@ fn prove_discharge() {
 }
 
 #[test]
+fn loop_invariants_hypothesize_call_site_proofs() {
+    let g = "fn g(x: int, n: int) -> int requires x <= n { x }\n";
+    let names_g_requires = |source: &str| {
+        diagnostics(source)
+            .iter()
+            .any(|d| d.message.contains("`requires x <= n` of `g`"))
+    };
+    // After the invariant (checked this iteration), `i` is a valid
+    // hypothesis: the call's requires discharges. The invariant
+    // itself stays runtime-checked (locals are not in `requires`),
+    // so exactly its own E6005 remains — not `g`'s.
+    let ok = format!(
+        "{g}@level(prove)\nfn f(n: int) -> int requires n >= 0 {{\n    let mut i = 0;\n    while i < n {{\n        invariant i <= n;\n        i = g(i, n) + 1;\n    }}\n    i\n}}"
+    );
+    assert!(error_codes(&ok).is_empty(), "{:?}", diagnostics(&ok));
+    assert!(!names_g_requires(&ok), "{:?}", diagnostics(&ok));
+    assert!(
+        diagnostics(&ok)
+            .iter()
+            .any(|d| d.code.0 == "E6005" && d.message.contains("invariant")),
+        "invariant itself remains runtime-checked: {:?}",
+        diagnostics(&ok)
+    );
+    // Before the invariant statement, the fact is not established
+    // this iteration: the call must not discharge from it.
+    let early = format!(
+        "{g}@level(prove)\nfn f(n: int) -> int requires n >= 0 {{\n    let mut i = 0;\n    while i < n {{\n        i = g(i, n) + 1;\n        invariant i <= n;\n    }}\n    i\n}}"
+    );
+    assert!(names_g_requires(&early), "{:?}", diagnostics(&early));
+    // An assignment to `i` between invariant and call invalidates it.
+    let mutated = format!(
+        "{g}@level(prove)\nfn f(n: int) -> int requires n >= 0 {{\n    let mut i = 0;\n    while i < n {{\n        invariant i <= n;\n        i = i + 1;\n        i = g(i, n);\n    }}\n    i\n}}"
+    );
+    assert!(names_g_requires(&mutated), "{:?}", diagnostics(&mutated));
+    // Outside the loop body, the invariant hypothesis does not leak.
+    let leaked = format!(
+        "{g}@level(prove)\nfn f(n: int) -> int requires n >= 0 {{\n    let mut i = 0;\n    while i < n {{\n        invariant i <= n;\n        i = i + 1;\n    }}\n    g(i, n)\n}}"
+    );
+    assert!(names_g_requires(&leaked), "{:?}", diagnostics(&leaked));
+}
+
+#[test]
 fn pure_functions_are_checked() {
     let has_e6006 = |source: &str| {
         diagnostics(source)

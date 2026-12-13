@@ -36,6 +36,14 @@ pub enum Stmt {
         message: String,
         span: Span,
     },
+    /// A contract clause the prover discharged at lowering: `cond`
+    /// is known true. No runtime check runs; the range analysis
+    /// refines state from it exactly like a passed `ContractCheck`
+    /// (loop invariants feed elision even when proved).
+    Assume {
+        cond: LocalId,
+        span: Span,
+    },
     Nop {
         span: Span,
     },
@@ -50,6 +58,7 @@ impl fmt::Display for Stmt {
             Stmt::ContractCheck { cond, message, .. } => {
                 write!(f, "contract_check _{cond} {message:?}", cond = cond.0)
             }
+            Stmt::Assume { cond, .. } => write!(f, "assume _{}", cond.0),
             Stmt::Nop { .. } => write!(f, "nop"),
         }
     }

@@ -59,4 +59,16 @@ fn main() -> () {
     w.push(D { id: 7 });
     w[0] = D { id: 8 };
     print("index\n");
+    // Index precision: moving `u[0]` out blocks only the same-index
+    // overwrite (the value lives in `taken`); the sibling `u[1]`
+    // overwrite still drops the replaced element.
+    let mut u: Vec<D> = Vec::new();
+    u.push(D { id: 20 });
+    u.push(D { id: 21 });
+    let taken = u[0];
+    u[1] = D { id: 23 };
+    u[0] = D { id: 22 };
+    print("idxprecise ");
+    print(taken.id);
+    print("\n");
 }

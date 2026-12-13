@@ -479,15 +479,15 @@ fn transfer(
                     }
                 }
             }
-            Stmt::ContractCheck { cond, .. } => {
+            Stmt::ContractCheck { cond, .. } | Stmt::Assume { cond, .. } => {
                 // Stage 4 (invariants): a contract check that reaches
                 // this point held — executions where it failed panicked
-                // or exited. Refine the state with its comparison, so
-                // loop invariants (`invariant s <= i;`) bound locals in
-                // the body, including relational facts whose other side
-                // is bounded at this point. Only checks actually emitted
-                // as statements participate; prover-discharged clauses
-                // emit none (and need no runtime fact).
+                // or exited; an `Assume` is a clause the prover
+                // discharged, true by proof. Refine the state with its
+                // comparison either way, so loop invariants
+                // (`invariant s <= i;`) bound locals in the body,
+                // including relational facts whose other side is
+                // bounded at this point.
                 if let Some((op, lhs, rhs)) = defs.get(cond).copied() {
                     fn resolve(mut local: LocalId, copies: &HashMap<LocalId, LocalId>) -> LocalId {
                         let mut seen = HashSet::new();

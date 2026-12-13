@@ -999,7 +999,8 @@ impl<'p> Codegen<'p> {
                     Stmt::Assign { span, .. }
                     | Stmt::Drop { span, .. }
                     | Stmt::FreeArena { span, .. }
-                    | Stmt::ContractCheck { span, .. } => *span,
+                    | Stmt::ContractCheck { span, .. }
+                    | Stmt::Assume { span, .. } => *span,
                     Stmt::Nop { .. } => func.span,
                 };
                 self.di_set_location(stmt_span);
@@ -1052,6 +1053,8 @@ impl<'p> Codegen<'p> {
                         self.builder.cond_br(is_false, panic_block, ok_block);
                         self.set_builder(&mut state, ok_block);
                     }
+                    // Proved at lowering: no runtime check to emit.
+                    Stmt::Assume { .. } => {}
                     Stmt::Nop { .. } => {}
                 }
             }

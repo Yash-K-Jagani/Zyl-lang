@@ -363,7 +363,7 @@ impl<'p> Interpreter<'p> {
         stmt: &Stmt,
     ) -> Result<Flow, Panic> {
         match stmt {
-            Stmt::Nop { .. } => Ok(Flow::Continue),
+            Stmt::Nop { .. } | Stmt::Assume { .. } => Ok(Flow::Continue),
             Stmt::ContractCheck {
                 cond,
                 message,
@@ -2818,6 +2818,7 @@ fn stmt_span(stmt: &Stmt) -> Span {
         | Stmt::Drop { span, .. }
         | Stmt::FreeArena { span, .. }
         | Stmt::ContractCheck { span, .. }
+        | Stmt::Assume { span, .. }
         | Stmt::Nop { span } => *span,
     }
 }

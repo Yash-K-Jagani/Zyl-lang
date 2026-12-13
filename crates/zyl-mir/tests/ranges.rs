@@ -295,6 +295,35 @@ fn loop_invariant_refines_the_counter_so_its_increment_elides() {
 }
 
 #[test]
+fn discharged_invariant_emits_assume_and_refines() {
+    // The compound `requires` entry check is an `&&` temp the edge
+    // refinement cannot decompose, so without the invariant `x + 1`
+    // would stay checked. The invariant discharges from `requires`
+    // at `@level(prove)`, lowering emits `Assume` (no runtime
+    // check), and ranges refines `x <= 100` from it in the body.
+    let program = lower(
+        "@level(prove)\nfn f(x: int) -> int requires x >= 0 && x <= 100 {\n    let mut s = 0;\n    while s < 3 {\n        invariant x <= 100;\n        s = x + 1;\n    }\n    s\n}",
+    );
+    let assumes = program.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|b| b.stmts.iter())
+        .filter(|s| matches!(s, Stmt::Assume { .. }))
+        .count();
+    assert!(assumes >= 1, "discharged invariant must emit Assume");
+    let sites = binary_sites(&program, 0);
+    let adds: Vec<bool> = sites
+        .iter()
+        .filter(|(op, _)| *op == BinOp::Add)
+        .map(|(_, checked)| *checked)
+        .collect();
+    assert!(
+        adds.iter().all(|c| !c),
+        "x + 1 under the assumed bound should elide: {sites:?}"
+    );
+}
+
+#[test]
 fn intrinsic_stub_functions_do_not_panic_the_analysis() {
     // Extern/intrinsic stubs have no blocks; elision runs inside
     // lowering, so merely lowering this program exercises the guard.
