@@ -44,6 +44,7 @@ fn std_agrees_across_engines() {
     assert_agrees("async_nursery");
     assert_agrees("sleep");
     assert_agrees("async_poll");
+    assert_agrees("async_many");
     assert_agrees("spawn_env_drop");
     assert_agrees("method_chains");
 }

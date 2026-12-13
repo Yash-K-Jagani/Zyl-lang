@@ -1505,7 +1505,6 @@ struct ThreadHandle {
     tag: u64,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
     plain: Option<std::thread::JoinHandle<SendPtr>>,
-    poll_thread: Option<std::thread::JoinHandle<()>>,
     result_slot: *mut c_void,
 }
 
@@ -1534,16 +1533,147 @@ pub extern "C" fn zyl_thread_spawn(
         tag: 1,
         done,
         plain: Some(handle),
-        poll_thread: None,
         result_slot: std::ptr::null_mut(),
     })) as *mut c_void
 }
 
-/// Spawn a poll-transformed task on its own thread (2b-i: poll
-/// loop with 1ms backoff; the shared queue is 2b-ii). `poll_fn`
-/// returns 1 when Ready; then the result at `result_ptr` is copied
-/// to `result_slot` and `drop_fn` (if non-null) runs on the state
-/// before the done flag is set, so drops precede any join return.
+/// One poll-transformed task in the shared executor (2b-ii).
+struct PollTask {
+    poll_fn: usize,
+    state: *mut c_void,
+    result_ptr: *const c_void,
+    result_slot: *mut c_void,
+    result_size: usize,
+    drop_fn: usize,
+    deadline_ptr: *const i64,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+// SAFETY: state/result slots are owned by the task; generated code
+// guarantees the poll contract (single-threaded steps, result
+// written before Ready). The executor's mutex discipline ensures
+// a task is checked out by at most one worker at a time.
+unsafe impl Send for PollTask {}
+unsafe impl Sync for PollTask {}
+
+struct ExecInner {
+    queue: std::collections::VecDeque<std::sync::Arc<PollTask>>,
+    sleeping: Vec<(u64, std::sync::Arc<PollTask>)>,
+}
+
+struct Executor {
+    inner: std::sync::Mutex<ExecInner>,
+    cond: std::sync::Condvar,
+}
+
+static EXECUTOR: std::sync::OnceLock<std::sync::Arc<Executor>> = std::sync::OnceLock::new();
+
+fn executor() -> std::sync::Arc<Executor> {
+    EXECUTOR
+        .get_or_init(|| {
+            let exec = std::sync::Arc::new(Executor {
+                inner: std::sync::Mutex::new(ExecInner {
+                    queue: std::collections::VecDeque::new(),
+                    sleeping: Vec::new(),
+                }),
+                cond: std::sync::Condvar::new(),
+            });
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(4)
+                .max(1);
+            for _ in 0..workers {
+                let worker_exec = exec.clone();
+                std::thread::spawn(move || executor_worker(worker_exec));
+            }
+            exec
+        })
+        .clone()
+}
+
+fn executor_worker(exec: std::sync::Arc<Executor>) {
+    use std::sync::atomic::Ordering;
+    loop {
+        let task = {
+            let mut guard = exec.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let now = zyl_now_ms() as u64;
+                let mut i = 0;
+                while i < guard.sleeping.len() {
+                    if guard.sleeping[i].0 <= now {
+                        let (_, task) = guard.sleeping.remove(i);
+                        guard.queue.push_back(task);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if let Some(task) = guard.queue.pop_front() {
+                    break task;
+                }
+                let timeout_ms = guard
+                    .sleeping
+                    .iter()
+                    .map(|(wake, _)| *wake)
+                    .min()
+                    .map(|wake| wake.saturating_sub(now).max(1))
+                    .unwrap_or(50);
+                guard = exec
+                    .cond
+                    .wait_timeout(guard, std::time::Duration::from_millis(timeout_ms))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        };
+        // Step the task once.
+        // SAFETY: poll_fn/state are the generated adapter contract.
+        let poll_fn: unsafe extern "C" fn(*mut c_void) -> i64 =
+            unsafe { std::mem::transmute(task.poll_fn) };
+        let ready = unsafe { poll_fn(task.state) } == 1;
+        if ready {
+            // SAFETY: result_ptr points at the state's result field
+            // and result_slot is a caller allocation of result_size.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    task.result_ptr as *const u8,
+                    task.result_slot as *mut u8,
+                    task.result_size,
+                );
+            }
+            if task.drop_fn != 0 {
+                // SAFETY: drop_fn is the generated env-drop glue.
+                let glue: unsafe extern "C" fn(*mut c_void) =
+                    unsafe { std::mem::transmute(task.drop_fn) };
+                unsafe { glue(task.state) };
+            }
+            task.done.store(true, Ordering::SeqCst);
+        } else {
+            let now = zyl_now_ms() as u64;
+            let deadline = if task.deadline_ptr.is_null() {
+                0
+            } else {
+                // SAFETY: deadline_ptr points at the state's i64
+                // deadline field (aligned, task-owned).
+                unsafe { *task.deadline_ptr }
+            };
+            let wake = if deadline > 0 {
+                (deadline as u64).max(now + 1)
+            } else {
+                now + 1
+            };
+            let mut guard = exec.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.sleeping.push((wake, task));
+            exec.cond.notify_all();
+        }
+    }
+}
+
+/// Enqueue a poll-transformed task on the shared executor (2b-ii:
+/// worker pool + deadline timer; sleeping tasks hold no thread).
+/// `poll_fn` returns 1 when Ready; then the result at `result_ptr`
+/// is copied to `result_slot` and `drop_fn` (if non-null) runs on
+/// the state before the done flag is set, so drops precede any
+/// join return. `deadline_ptr` points at the state's i64 deadline
+/// field (0 = unset) so the executor can time wakeups.
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn zyl_poll_spawn(
@@ -1553,47 +1683,30 @@ pub extern "C" fn zyl_poll_spawn(
     result_slot: *mut c_void,
     result_size: usize,
     drop_fn: unsafe extern "C" fn(*mut c_void),
+    deadline_ptr: *const i64,
 ) -> *mut c_void {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     let done = std::sync::Arc::new(AtomicBool::new(false));
-    let done_thread = done.clone();
-    let state_send = SendPtr(state);
-    let result_send = SendPtr(result_ptr as *mut c_void);
-    let slot_send = SendPtr(result_slot);
-    let drop_ptr = drop_fn as usize;
-    let thread = std::thread::spawn(move || {
-        let state = state_send;
-        let result_ptr = result_send;
-        let result_slot = slot_send;
-        loop {
-            // SAFETY: poll_fn/state are the generated adapter contract.
-            if unsafe { poll_fn(state.0) } == 1 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        // SAFETY: result_ptr points at the state's result field and
-        // result_slot is a caller allocation of result_size bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                result_ptr.0 as *const u8,
-                result_slot.0 as *mut u8,
-                result_size,
-            );
-        }
-        if drop_ptr != 0 {
-            // SAFETY: drop_fn is the generated env-drop glue for
-            // this state (or null-checked above).
-            let glue: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(drop_ptr) };
-            unsafe { glue(state.0) };
-        }
-        done_thread.store(true, Ordering::SeqCst);
+    let task = std::sync::Arc::new(PollTask {
+        poll_fn: poll_fn as usize,
+        state,
+        result_ptr,
+        result_slot,
+        result_size,
+        drop_fn: drop_fn as usize,
+        deadline_ptr,
+        done: done.clone(),
     });
+    let exec = executor();
+    {
+        let mut guard = exec.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.queue.push_back(task);
+    }
+    exec.cond.notify_one();
     Box::into_raw(Box::new(ThreadHandle {
         tag: 2,
         done,
         plain: None,
-        poll_thread: Some(thread),
         result_slot,
     })) as *mut c_void
 }
@@ -1609,8 +1722,10 @@ pub extern "C" fn zyl_thread_join(handle: *mut c_void) -> *mut c_void {
     // SAFETY: handle came from a spawn fn and is consumed once.
     let mut boxed = unsafe { Box::from_raw(handle as *mut ThreadHandle) };
     if boxed.tag == 2 {
-        if let Some(thread) = boxed.poll_thread.take() {
-            let _ = thread.join();
+        // Executor tasks signal completion via the done flag (set
+        // after result copy + drop glue); wait on it.
+        while !boxed.done.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         return boxed.result_slot;
     }

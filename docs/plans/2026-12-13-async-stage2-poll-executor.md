@@ -155,6 +155,16 @@ change yet.
 
 ### 2b — Codegen poll + runtime queue
 
+*Increment 2b-ii landed 2026-12-13 (continue session): shared
+runtime poll queue.* `zyl_poll_spawn` now enqueues onto a
+process-wide executor (worker pool `min(8, parallelism)`, deadline
+timer heap fed by each state's deadline field, 1ms floor cadence
+for channel waits). Sleeping tasks hold no thread; 32 concurrent
+sleepers complete via `tests/std/async_many.zyl` on all engines.
+Thread handles are tagged boxes with done flags (join waits on
+the flag for poll tasks). Remaining: 2c (`select`, channel waker
+wakeups replacing the 1ms scan cadence).
+
 *Increment 2b-i landed 2026-12-13 (continue session): native/JIT
 poll execution.* The transform now applies in `load_and_lower`
 for every engine. Codegen spawns poll tasks via `zyl_poll_spawn`

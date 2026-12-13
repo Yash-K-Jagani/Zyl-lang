@@ -385,7 +385,7 @@ impl<'p> Codegen<'p> {
                 cleanup_pop_frame: declare("zyl_cleanup_pop_frame", void, &[ptr])?,
                 cleanup_unwind: declare("zyl_cleanup_unwind", void, &[])?,
                 sleep_ms: declare("zyl_sleep_ms", void, &[i64t])?,
-                poll_spawn: declare("zyl_poll_spawn", ptr, &[ptr, ptr, ptr, ptr, i64t, ptr])?,
+                poll_spawn: declare("zyl_poll_spawn", ptr, &[ptr, ptr, ptr, ptr, i64t, ptr, ptr])?,
                 try_join: declare("zyl_try_join", i32t, &[ptr])?,
                 chan_ready: declare("zyl_chan_ready", i32t, &[ptr])?,
                 now_ms: declare("zyl_now_ms", i64t, &[])?,
@@ -2253,6 +2253,12 @@ impl<'p> Codegen<'p> {
         let glue_caps: Option<Vec<(LocalId, MirTy)>> =
             if env_drop { Some(caps.to_vec()) } else { None };
         let (glue, _glue_ty) = self.poll_drop_glue(state, info, glue_caps.as_deref(), span)?;
+        let deadline_idx = self
+            .ctx
+            .const_int(self.ctx.int32(), info.deadline_field as u128, false);
+        let deadline_ptr =
+            self.builder
+                .gep(state_ty, state_ptr, &[zero, deadline_idx], "polldeadline");
         let (spawn_fn, spawn_ty) = self.runtime.poll_spawn;
         Ok(self.builder.call(
             spawn_ty,
@@ -2264,6 +2270,7 @@ impl<'p> Codegen<'p> {
                 result_slot,
                 self.ctx.const_int(i64t, result_size as u128, false),
                 glue.as_value(),
+                deadline_ptr,
             ],
             "pollspawn",
         ))
