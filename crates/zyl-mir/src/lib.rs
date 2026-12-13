@@ -11,6 +11,7 @@ pub mod place;
 pub mod print;
 pub mod ranges;
 pub mod rvalue;
+pub mod suspend;
 pub mod ty;
 
 pub use block::{
@@ -23,4 +24,5 @@ pub use lower::{
 pub use place::{LocalDef, LocalId, Place};
 pub use ranges::{Interval, RangeFacts, analyze_ranges};
 pub use rvalue::{BinOp, Callee, Constant, Rvalue, UnOp};
+pub use suspend::{AsyncSuspends, SuspendKind, SuspendSite, analyze_suspends};
 pub use ty::{MirTy, PayloadTy, layout_of};

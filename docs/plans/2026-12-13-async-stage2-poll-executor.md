@@ -98,6 +98,15 @@ order; simultaneous completions resolve by spawn order at join).
 
 ### 2a — MIR transform + interp poll (no native change)
 
+*Step 0 landed 2026-12-13 (continue session): analysis only.*
+`zyl_mir::analyze_suspends` (`crates/zyl-mir/src/suspend.rs`)
+finds suspend sites (`ThreadJoin`/`SleepMs`/`ChanRecv`) in
+synthetic async closures (symbols containing `.$async`), the
+locals live across each (backward liveness, live-in at the site),
+and the `ClosureCap` slots read. Pinned by
+`crates/zyl-mir/tests/suspend.rs`. No transform, no execution
+change yet.
+
 - State-machine pass rewrites async closures; interp executes
   poll functions via the existing batch scheduler (tasks step
   once per round instead of running to completion).

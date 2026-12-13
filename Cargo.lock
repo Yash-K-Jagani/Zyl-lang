@@ -344,6 +344,7 @@ dependencies = [
  "zyl-lexer",
  "zyl-parser",
  "zyl-sema",
+ "zyl-stdlib",
 ]
 
 [[package]]
