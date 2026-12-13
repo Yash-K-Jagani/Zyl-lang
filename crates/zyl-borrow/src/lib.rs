@@ -345,7 +345,7 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
         }
         Rvalue::SyncNew { value }
         | Rvalue::AtomicNew { value }
-        | Rvalue::ThreadSpawn { closure: value }
+        | Rvalue::ThreadSpawn { closure: value, .. }
         | Rvalue::RcNew { value } => out.push(*value),
         Rvalue::SyncLock { place, .. }
         | Rvalue::GuardData { place }
@@ -394,7 +394,9 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*value);
         }
         Rvalue::NurseryNew { .. } => {}
-        Rvalue::NurserySpawn { nursery, closure } => {
+        Rvalue::NurserySpawn {
+            nursery, closure, ..
+        } => {
             place_locals(nursery, &mut out);
             out.push(*closure);
         }
@@ -1246,7 +1248,7 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
         }
         Rvalue::SyncNew { value }
         | Rvalue::AtomicNew { value }
-        | Rvalue::ThreadSpawn { closure: value }
+        | Rvalue::ThreadSpawn { closure: value, .. }
         | Rvalue::RcNew { value } => out.push(Place::Local(*value)),
         Rvalue::SyncLock { place, .. }
         | Rvalue::GuardData { place }
@@ -1295,7 +1297,9 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push(Place::Local(*value));
         }
         Rvalue::NurseryNew { .. } => {}
-        Rvalue::NurserySpawn { nursery, closure } => {
+        Rvalue::NurserySpawn {
+            nursery, closure, ..
+        } => {
             out.push((*nursery).clone());
             out.push(Place::Local(*closure));
         }

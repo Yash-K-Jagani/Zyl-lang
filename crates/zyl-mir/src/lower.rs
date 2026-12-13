@@ -423,6 +423,53 @@ impl<'g> Lowerer<'g> {
         }
     }
 
+    /// If `closure` was built by a `MakeClosure` in this function
+    /// and every owned capture is a temporary (or already moved),
+    /// the spawned env can own its captures: mark them moved (which
+    /// suppresses their creator-frame scope drops — the flow-
+    /// insensitive `moved` set makes this hold wherever the scope
+    /// exits) and report that the spawn adapter should drop the env
+    /// when the task finishes. The temporary restriction is the
+    /// soundness boundary: a named creator binding may be read
+    /// after the spawn, and env-drop would free its payload under
+    /// those reads. Closures arriving from elsewhere (parameters,
+    /// fields) and named-capture spawns keep the previous behavior:
+    /// creator drops only, env leaked.
+    fn claim_spawn_env(&self, builder: &mut Builder, closure: LocalId) -> bool {
+        for block in &builder.blocks {
+            for stmt in &block.stmts {
+                if let Stmt::Assign {
+                    place: Place::Local(id),
+                    value: Rvalue::MakeClosure { captures, .. },
+                    ..
+                } = stmt
+                    && *id == closure
+                {
+                    // Reference captures stay owned by the creator
+                    // frame (the env holds the loan) and never block
+                    // the claim.
+                    let owned: Vec<LocalId> = captures
+                        .iter()
+                        .copied()
+                        .filter(|cap| !matches!(builder.local_ty(*cap), MirTy::Ref { .. }))
+                        .collect();
+                    let claimable = owned.iter().all(|cap| {
+                        builder.moved.contains(cap)
+                            || builder.locals[cap.0 as usize].name.is_empty()
+                    });
+                    if claimable {
+                        for cap in owned {
+                            builder.moved.insert(cap);
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
     /// Stage-1 async call lowering: spawn a synthetic closure whose
     /// body is the async fn's body and whose captures are the call's
     /// arguments (parameters become captures). Returns the spawned
@@ -437,8 +484,9 @@ impl<'g> Lowerer<'g> {
     ) -> LocalId {
         let closure =
             self.async_closure_local(builder, fn_id, ret_ty.clone(), capture_locals, span);
+        let env_drop = self.claim_spawn_env(builder, closure);
         let handle_ty = self.join_handle_ty(ret_ty);
-        builder.assign_new(handle_ty, Rvalue::ThreadSpawn { closure }, span)
+        builder.assign_new(handle_ty, Rvalue::ThreadSpawn { closure, env_drop }, span)
     }
 
     /// Build the synthetic closure instance for an async call:
@@ -5700,9 +5748,10 @@ impl<'g> Lowerer<'g> {
                             let ret_ty = expected
                                 .clone()
                                 .unwrap_or_else(|| instantiate(&ret_ty, &elem));
+                            let env_drop = self.claim_spawn_env(builder, closure);
                             return builder.assign_new(
                                 ret_ty,
-                                Rvalue::ThreadSpawn { closure },
+                                Rvalue::ThreadSpawn { closure, env_drop },
                                 span,
                             );
                         }
@@ -8556,11 +8605,13 @@ impl<'g> Lowerer<'g> {
                         }
                         None => self.unit_local(builder, span),
                     };
+                    let env_drop = self.claim_spawn_env(builder, closure);
                     builder.assign_new(
                         MirTy::Unit,
                         Rvalue::NurserySpawn {
                             nursery: place.clone(),
                             closure,
+                            env_drop,
                         },
                         span,
                     );
@@ -8615,11 +8666,13 @@ impl<'g> Lowerer<'g> {
                                 capture_locals,
                                 span,
                             );
+                            let env_drop = self.claim_spawn_env(builder, closure);
                             builder.assign_new(
                                 MirTy::Unit,
                                 Rvalue::NurserySpawn {
                                     nursery: place.clone(),
                                     closure,
+                                    env_drop,
                                 },
                                 span,
                             );

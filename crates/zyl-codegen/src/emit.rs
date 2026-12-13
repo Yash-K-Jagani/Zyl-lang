@@ -1863,8 +1863,19 @@ impl<'p> Codegen<'p> {
         &mut self,
         state: &mut FnState,
         closure_ty: &MirTy,
+        captures: Option<&[(LocalId, MirTy)]>,
+        span: Span,
     ) -> Result<(Function, Type), String> {
-        let key = format!("spawn|{closure_ty}");
+        // `env_drop` adapters drop the env captures and free the env
+        // after the task function returns; they are keyed by the
+        // capture types (locals only matter for drop generation).
+        let key = match captures {
+            Some(caps) => {
+                let tys: Vec<String> = caps.iter().map(|(_, ty)| ty.to_string()).collect();
+                format!("spawn|{closure_ty}|envdrop:{}", tys.join(","))
+            }
+            None => format!("spawn|{closure_ty}"),
+        };
         if let Some(found) = self.map_cmps.get(&key) {
             return Ok(*found);
         }
@@ -1912,6 +1923,56 @@ impl<'p> Codegen<'p> {
             .builder
             .call_value(call_ty, fn_ptr, &call_args, "spawncall");
         self.builder.store(result, slot);
+        if let Some(caps) = captures {
+            // The env owns its captures (lowering suppressed the
+            // creator frame's drops): drop each field, then free
+            // the env allocation at its MakeClosure size/align.
+            let mut cap_llvms = vec![ptr];
+            for (_, ty) in caps {
+                cap_llvms.push(self.ty(ty));
+            }
+            let env_ty = self.ctx.struct_ty(&cap_llvms);
+            let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+            let mut ast = FnState {
+                func: state.func,
+                llvm_fn: func,
+                allocas: state.allocas,
+                current: entry,
+            };
+            for (index, (cap_local, cap_ty)) in caps.iter().enumerate() {
+                // `&`/`&mut` captures: the env owns the reference,
+                // not the pointee — the creator frame owns that drop.
+                if matches!(cap_ty, MirTy::Ref { .. }) {
+                    continue;
+                }
+                let idx = self
+                    .ctx
+                    .const_int(self.ctx.int32(), (index + 1) as u128, false);
+                let field_addr = self
+                    .builder
+                    .gep(env_ty, params[0], &[zero, idx], "envdrop.field");
+                self.gen_drop_typed(
+                    &mut ast,
+                    cap_ty,
+                    &Place::Local(*cap_local),
+                    Some(field_addr),
+                    span,
+                )?;
+            }
+            let env_size = size_of_type(self.tm.data, env_ty);
+            let env_align = align_of_type(self.tm.data, env_ty) as u64;
+            let (free_fn, free_ty) = self.runtime.free;
+            self.builder.call(
+                free_ty,
+                free_fn,
+                &[
+                    params[0],
+                    self.ctx.const_int(i64t, env_size as u128, false),
+                    self.ctx.const_int(i64t, env_align as u128, false),
+                ],
+                "envdrop.free",
+            );
+        }
         self.builder.ret(slot);
         self.builder.position_at_end(saved);
         self.map_cmps.insert(key, (func, fn_ty));
@@ -1923,11 +1984,41 @@ impl<'p> Codegen<'p> {
         &mut self,
         state: &mut FnState,
         closure: LocalId,
+        env_drop: bool,
         span: Span,
     ) -> Result<Value, String> {
         let closure_ty = state.func.local_ty(closure);
         let obj = self.gen_use(state, closure, span)?;
-        let (adapter, _adapter_ty) = self.spawn_adapter(state, &closure_ty)?;
+        // With `env_drop`, the capture types come from the
+        // MakeClosure that built this closure in the same function
+        // (lowering only sets the flag when it found that site).
+        let captures: Option<Vec<(LocalId, MirTy)>> = if env_drop {
+            let mut found = None;
+            'outer: for block in &state.func.blocks {
+                for stmt in &block.stmts {
+                    if let Stmt::Assign {
+                        place: Place::Local(id),
+                        value: Rvalue::MakeClosure { captures, .. },
+                        ..
+                    } = stmt
+                        && *id == closure
+                    {
+                        found = Some(
+                            captures
+                                .iter()
+                                .map(|cap| (*cap, state.func.local_ty(*cap)))
+                                .collect(),
+                        );
+                        break 'outer;
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        };
+        let (adapter, _adapter_ty) =
+            self.spawn_adapter(state, &closure_ty, captures.as_deref(), span)?;
         let (spawn_fn, spawn_ty) = self.runtime.thread_spawn;
         Ok(self.builder.call(
             spawn_ty,
@@ -2639,9 +2730,9 @@ impl<'p> Codegen<'p> {
                 self.builder.call(close_ty, close_fn, &[raw], "");
                 self.ctx.undef(self.ctx.struct_ty(&[]))
             }
-            Rvalue::ThreadSpawn { closure } => {
+            Rvalue::ThreadSpawn { closure, env_drop } => {
                 let dest = dest_ty.cloned().unwrap_or(MirTy::Error);
-                let handle = self.gen_thread_spawn(state, *closure, span)?;
+                let handle = self.gen_thread_spawn(state, *closure, *env_drop, span)?;
                 self.build_aggregate(
                     state,
                     &dest,
@@ -2712,8 +2803,12 @@ impl<'p> Codegen<'p> {
                 );
                 self.ctx.undef(self.ctx.struct_ty(&[]))
             }
-            Rvalue::NurserySpawn { nursery, closure } => {
-                let handle = self.gen_thread_spawn(state, *closure, span)?;
+            Rvalue::NurserySpawn {
+                nursery,
+                closure,
+                env_drop,
+            } => {
+                let handle = self.gen_thread_spawn(state, *closure, *env_drop, span)?;
                 let nursery_ty = self.place_ty_of(state, nursery).deref_ref().clone();
                 let nursery_addr = self.deref_place_addr(state, nursery, span)?;
                 let elem_ty = match &nursery_ty {

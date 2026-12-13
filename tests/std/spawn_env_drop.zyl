@@ -1,0 +1,64 @@
+// Spawned-task env drops: when a spawn's closure was built in the
+// same function, the env owns its (non-reference) captures and the
+// adapter drops them — elements front to back — when the task
+// finishes, before `join`/`join_all` hands back the result.
+// `&mut` captures stay creator-owned (the env holds the loan), and
+// closures arriving through a parameter keep creator-frame drops.
+// Every drop below prints exactly once, on all engines.
+struct D { id: int }
+
+impl Drop for D { fn drop(&mut self) -> () { print("D"); print(self.id); print(" "); } }
+
+async fn take_vec(v: Vec<D>) -> int {
+    print("task ");
+    v.len()
+}
+
+async fn take_one(d: D) -> int {
+    print("A ");
+    d.id
+}
+
+fn spawn_via_param(f: fn() -> int) -> int {
+    let h = std::thread::spawn(f);
+    h.join()
+}
+
+fn main() -> () {
+    // Async nursery task with a Vec<D> parameter (temp captures):
+    // elements drop at task end, before the joined result prints.
+    let mut v: Vec<D> = Vec::new();
+    v.push(D { id: 1 });
+    v.push(D { id: 2 });
+    let mut n: std::thread::Nursery<int> = std::thread::Nursery::new();
+    n.spawn_async(take_vec(v));
+    print(n.join_all()[0]);
+    print("B ");
+
+    // Async free task with a by-variable D parameter.
+    let _n: std::thread::Nursery<int> = std::thread::Nursery::new();
+    let d = D { id: 7 };
+    print(take_one(d).await);
+    print("C ");
+
+    // `&mut` capture: creator frame owns the drop (block exit).
+    {
+        let mut w: Vec<D> = Vec::new();
+        w.push(D { id: 3 });
+        let mut n2: std::thread::Nursery<int> = std::thread::Nursery::new();
+        n2.spawn(|| { w.len() });
+        print(n2.join_all()[0]);
+        print("D ");
+    }
+    print("E ");
+
+    // Closure through a parameter: env_drop does not apply (no
+    // MakeClosure site in the spawning function); the creator
+    // local drops at block exit.
+    {
+        let d2 = D { id: 4 };
+        print(spawn_via_param(|| { d2.id }));
+        print("F ");
+    }
+    print("end\n");
+}

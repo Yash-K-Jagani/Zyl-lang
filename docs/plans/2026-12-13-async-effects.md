@@ -93,10 +93,16 @@ opt-in only if a real workload needs it.
    the interpreter models it as virtual time (no-op); inside a
    stage-1 task it blocks the task's thread
    (`tests/std/sleep.zyl`, all engines). Open question 2 decided:
-   millisecond integers, no `Duration` type. Closure-env drops stay
-   open with a named blocker (see exceptions ledger): `MirTy::Fn`
-   carries no capture types, so a spawn adapter cannot know what an
-   env holds for closures arriving through parameters.
+   millisecond integers, no `Duration` type. Closure-env drops
+   landed 2026-12-13 (continue session): `ThreadSpawn`/`NurserySpawn`
+   carry `env_drop`, set at lowering when the closure was built in
+   the same function from temporaries/already-moved captures; those
+   captures are marked moved (creator drops suppressed) and the
+   spawn adapter drops them and frees the env at task completion
+   (interp mirrors in `run_task`). Reference captures stay
+   creator-owned; closures through parameters keep creator drops.
+   `tests/std/spawn_env_drop.zyl` pins exactly one drop per capture
+   on all engines.
 2. **Poll executor (v2).** When async I/O surface grows (timers,
    async file/network reads), futures lower to MIR state machines:
    suspend points at await expressions, live locals across a suspend

@@ -1195,8 +1195,16 @@ impl Parser {
         if self.eat_ident("thread_spawn") {
             self.expect_sym("(")?;
             let closure = self.parse_local_id()?;
+            let env_drop = if self.eat_sym(",") {
+                if !self.eat_ident("env_drop") {
+                    return Err(format!("expected `env_drop`, found {:?}", self.peek()));
+                }
+                true
+            } else {
+                false
+            };
             self.expect_sym(")")?;
-            return Ok(Rvalue::ThreadSpawn { closure });
+            return Ok(Rvalue::ThreadSpawn { closure, env_drop });
         }
         if self.eat_ident("thread_join") {
             self.expect_sym("(")?;
@@ -1215,8 +1223,20 @@ impl Parser {
             let nursery = self.parse_place()?;
             self.expect_sym(",")?;
             let closure = self.parse_local_id()?;
+            let env_drop = if self.eat_sym(",") {
+                if !self.eat_ident("env_drop") {
+                    return Err(format!("expected `env_drop`, found {:?}", self.peek()));
+                }
+                true
+            } else {
+                false
+            };
             self.expect_sym(")")?;
-            return Ok(Rvalue::NurserySpawn { nursery, closure });
+            return Ok(Rvalue::NurserySpawn {
+                nursery,
+                closure,
+                env_drop,
+            });
         }
         if self.eat_ident("nursery_join_all") {
             self.expect_sym("(")?;

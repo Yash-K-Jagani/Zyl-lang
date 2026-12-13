@@ -39,8 +39,8 @@ fn main() -> () {
     print(h.await);
     print("\n");
     // The D parameter moves into the task's closure environment;
-    // environment captures are not dropped by spawn machinery yet
-    // (pre-existing closure semantics, all engines agree).
+    // the spawn adapter drops env captures when the task finishes
+    // (before `.await` yields), so D7 prints before the result.
     print(use_drop(D { id: 7 }).await);
     print("\n");
 }

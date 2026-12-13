@@ -90,6 +90,11 @@ struct TaskState {
     closure: Value,
     done: bool,
     result: Value,
+    /// MIR `env_drop`: the env owns its captures (creator-frame
+    /// drops were suppressed at lowering), so drop them when the
+    /// task finishes — success path only; on panic the creator
+    /// frame's unwind drops its locals as usual.
+    env_drop: bool,
 }
 
 #[derive(Clone)]
@@ -696,13 +701,30 @@ impl<'p> Interpreter<'p> {
             return Ok(self.tasks[task_id].result.clone());
         }
         let closure = self.tasks[task_id].closure.clone();
+        let env_drop = self.tasks[task_id].env_drop;
         self.task_depth += 1;
         let result = match &closure {
-            Value::Closure { func, .. } => self.call_function(*func, vec![closure], span),
+            Value::Closure { func, .. } => self.call_function(*func, vec![closure.clone()], span),
             _ => Ok(Value::Unit),
         };
         self.task_depth -= 1;
         let result = result?;
+        if env_drop
+            && let Value::Closure {
+                captures,
+                capture_tys,
+                ..
+            } = &closure
+        {
+            for (capture, ty) in captures.iter().zip(capture_tys.iter()) {
+                // `&`/`&mut` captures: the env owns the reference,
+                // not the pointee — the creator frame owns that drop.
+                if matches!(ty, MirTy::Ref { .. }) {
+                    continue;
+                }
+                self.drop_value_typed(capture, ty, span)?;
+            }
+        }
         self.tasks[task_id].done = true;
         self.tasks[task_id].result = result.clone();
         Ok(result)
@@ -739,11 +761,12 @@ impl<'p> Interpreter<'p> {
         Ok(())
     }
 
-    fn spawn_task(&mut self, closure: Value) -> usize {
+    fn spawn_task(&mut self, closure: Value, env_drop: bool) -> usize {
         self.tasks.push(TaskState {
             closure,
             done: false,
             result: Value::Unit,
+            env_drop,
         });
         self.tasks.len() - 1
     }
@@ -942,12 +965,16 @@ impl<'p> Interpreter<'p> {
                 }
                 other => other.clone(),
             },
-            Rvalue::MakeClosure { func, captures } => Value::Closure {
-                func: *func,
+            Rvalue::MakeClosure {
+                func: slot,
+                captures,
+            } => Value::Closure {
+                func: *slot,
                 captures: captures
                     .iter()
                     .map(|cap| locals[cap.0 as usize].clone())
                     .collect(),
+                capture_tys: captures.iter().map(|cap| func.local_ty(*cap)).collect(),
             },
             Rvalue::ToString { value } => {
                 let ty = func.local_ty(*value);
@@ -1694,8 +1721,8 @@ impl<'p> Interpreter<'p> {
                 }
                 Value::Unit
             }
-            Rvalue::ThreadSpawn { closure } => {
-                let task_id = self.spawn_task(locals[closure.0 as usize].clone());
+            Rvalue::ThreadSpawn { closure, env_drop } => {
+                let task_id = self.spawn_task(locals[closure.0 as usize].clone(), *env_drop);
                 self.struct_named("JoinHandle", vec![Value::Int(task_id as i128 as u128)])
             }
             Rvalue::ThreadJoin { handle } => {
@@ -1719,8 +1746,12 @@ impl<'p> Interpreter<'p> {
             // `zyl_sleep_ms`). Programs must not depend on elapsed
             // wall time — there is no clock read to depend on.
             Rvalue::SleepMs { .. } => Value::Unit,
-            Rvalue::NurserySpawn { nursery, closure } => {
-                let task_id = self.spawn_task(locals[closure.0 as usize].clone());
+            Rvalue::NurserySpawn {
+                nursery,
+                closure,
+                env_drop,
+            } => {
+                let task_id = self.spawn_task(locals[closure.0 as usize].clone(), *env_drop);
                 let handle =
                     self.struct_named("JoinHandle", vec![Value::Int(task_id as i128 as u128)]);
                 let handles = self.place_field(func, locals, nursery, 0, span)?;

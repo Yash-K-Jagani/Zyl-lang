@@ -18,10 +18,14 @@ pub enum Value {
     Str(String),
     Ref(Rc<RefCell<Value>>),
     /// Lambda-lifted closure object: synthetic function plus captures
-    /// (by value; `&mut` captures share their cells).
+    /// (by value; `&mut` captures share their cells). `capture_tys`
+    /// parallels `captures` (recorded at `MakeClosure`, where the
+    /// creator function's locals are typed) so a spawned task can
+    /// drop its env captures when it finishes.
     Closure {
         func: usize,
         captures: Vec<Value>,
+        capture_tys: Vec<MirTy>,
     },
     /// A bump arena's contents; allocations are `Ref` cells also kept here
     /// so the block can free them wholesale at exit.

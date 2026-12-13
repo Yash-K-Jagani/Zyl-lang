@@ -454,6 +454,14 @@ pub enum Rvalue {
     /// `std::thread::spawn(f)`: detached-into-handle thread.
     ThreadSpawn {
         closure: LocalId,
+        /// The closure env owns its captures: the spawn adapter
+        /// drops them (and frees the env) when the task finishes,
+        /// and lowering suppressed the creator frame's own drops
+        /// for those captures. Set only when the closure was built
+        /// in the same function (capture types known to codegen);
+        /// otherwise the creator frame's drops remain the only ones
+        /// and the env itself leaks, as before.
+        env_drop: bool,
     },
     /// `JoinHandle::join(self)`: result value.
     ThreadJoin {
@@ -467,6 +475,8 @@ pub enum Rvalue {
     NurserySpawn {
         nursery: Place,
         closure: LocalId,
+        /// See `ThreadSpawn::env_drop`.
+        env_drop: bool,
     },
     /// `Nursery::join_all(&mut self) -> Vec<R>`.
     NurseryJoinAll {
@@ -788,13 +798,25 @@ impl fmt::Display for Rvalue {
             }
             Rvalue::ChanRecv { receiver } => write!(f, "chan_recv({receiver})"),
             Rvalue::ChanClose { place } => write!(f, "chan_close({place})"),
-            Rvalue::ThreadSpawn { closure } => {
-                write!(f, "thread_spawn(_{})", closure.0)
+            Rvalue::ThreadSpawn { closure, env_drop } => {
+                if *env_drop {
+                    write!(f, "thread_spawn(_{}, env_drop)", closure.0)
+                } else {
+                    write!(f, "thread_spawn(_{})", closure.0)
+                }
             }
             Rvalue::ThreadJoin { handle } => write!(f, "thread_join({handle})"),
             Rvalue::NurseryNew { elem } => write!(f, "nursery_new({elem})"),
-            Rvalue::NurserySpawn { nursery, closure } => {
-                write!(f, "nursery_spawn({nursery}, _{})", closure.0)
+            Rvalue::NurserySpawn {
+                nursery,
+                closure,
+                env_drop,
+            } => {
+                if *env_drop {
+                    write!(f, "nursery_spawn({nursery}, _{}, env_drop)", closure.0)
+                } else {
+                    write!(f, "nursery_spawn({nursery}, _{})", closure.0)
+                }
             }
             Rvalue::NurseryJoinAll { nursery } => write!(f, "nursery_join_all({nursery})"),
             Rvalue::NurseryCancel { nursery } => write!(f, "nursery_cancel({nursery})"),
