@@ -84,6 +84,11 @@ assumes opportunistically once A exists.
    must refuse (unbounded counters, havoc through `&mut` calls),
    asserting the panic survives. Re-measure `json-parse` IR
    (target: zero in-loop overflow calls) and refresh the bench row.
+   *Landed 2026-12-13 for induction increments:* recording pass over
+   converged states + `checked=false` flip at lowering end. IR
+   counts on current probes are unchanged — LLVM already folds those
+   sites; the remaining in-loop calls are the relational counters
+   step 3 must address first.
 3. **Generalize** to sub/mul/div paths as transfer functions grow;
    reuse the same facts for bounds checks on slices/`Vec` indexing
    under proven guards.

@@ -1,6 +1,21 @@
 use zyl_mir::{
-    BlockId, Constant, LocalId, Place, Program, Rvalue, Stmt, analyze_ranges, lower_graph,
+    BinOp, BlockId, Constant, LocalId, Place, Program, Rvalue, Stmt, analyze_ranges, lower_graph,
 };
+
+fn binary_sites(program: &Program, func: usize) -> Vec<(BinOp, bool)> {
+    program.functions[func]
+        .blocks
+        .iter()
+        .flat_map(|block| block.stmts.iter())
+        .filter_map(|stmt| match stmt {
+            Stmt::Assign {
+                value: Rvalue::Binary { op, checked, .. },
+                ..
+            } => Some((*op, *checked)),
+            _ => None,
+        })
+        .collect()
+}
 use zyl_sema::module::ModuleGraph;
 
 fn lower(source: &str) -> Program {
@@ -115,6 +130,51 @@ fn unbounded_counter_widens_to_the_type_top() {
         ivs.iter().any(|(_, iv)| iv.hi == i64::MAX as i128),
         "unbounded s must widen to the type top: {ivs:?}"
     );
+}
+
+#[test]
+fn induction_increment_elides_conditional_counter_does_not() {
+    let program = lower(
+        "fn f() -> int {\n    let bytes: [u8; 63] = [34; 63];\n    let mut s = 0;\n    let mut i = 0;\n    while i < bytes.len() {\n        if bytes[i] == 34 { s += 1; }\n        i += 1;\n    }\n    s\n}",
+    );
+    let sites = binary_sites(&program, 0);
+    let adds: Vec<bool> = sites
+        .iter()
+        .filter(|(op, _)| *op == BinOp::Add)
+        .map(|(_, checked)| *checked)
+        .collect();
+    assert!(
+        adds.contains(&false),
+        "induction increment should be elided (checked=false): {sites:?}"
+    );
+    assert!(
+        adds.contains(&true),
+        "conditional counter increment must stay checked: {sites:?}"
+    );
+}
+
+#[test]
+fn overflowing_mul_loop_stays_checked() {
+    let program = lower("fn f() -> int {\n    let mut x = 2;\n    loop { x *= 2; }\n    x\n}");
+    let sites = binary_sites(&program, 0);
+    let muls: Vec<bool> = sites
+        .iter()
+        .filter(|(op, _)| *op == BinOp::Mul)
+        .map(|(_, checked)| *checked)
+        .collect();
+    assert!(!muls.is_empty(), "expected a mul site: {sites:?}");
+    assert!(
+        muls.iter().all(|&checked| checked),
+        "mul loop must stay checked (it overflows at runtime): {sites:?}"
+    );
+}
+
+#[test]
+fn intrinsic_stub_functions_do_not_panic_the_analysis() {
+    // Extern/intrinsic stubs have no blocks; elision runs inside
+    // lowering, so merely lowering this program exercises the guard.
+    let program = lower("fn main() -> () { print(1); }");
+    let _ = analyze_ranges(&program);
 }
 
 #[test]

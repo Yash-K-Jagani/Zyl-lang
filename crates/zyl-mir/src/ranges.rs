@@ -75,10 +75,16 @@ impl Interval {
     }
 }
 
-/// Per-function block-entry intervals from `analyze_ranges`.
+/// Per-function block-entry intervals from `analyze_ranges`, plus the
+/// checked-arithmetic sites the analysis proves cannot overflow
+/// (`(function, block, statement)` indices into the analyzed program).
 pub struct RangeFacts {
-    funcs: Vec<Vec<Option<Vec<Interval>>>>,
+    funcs: Vec<BlockStates>,
+    proven: HashSet<(usize, u32, u32)>,
 }
+
+type BlockStates = Vec<Option<Vec<Interval>>>;
+type ProvenSites = HashSet<(u32, u32)>;
 
 impl RangeFacts {
     /// Interval of `local` at entry to `block` in `program.functions[func]`.
@@ -90,15 +96,42 @@ impl RangeFacts {
     }
 }
 
-/// Run interval analysis over every function. Pure: lowering results
-/// are unchanged; stage 2 will consult these facts during codegen.
+/// Run interval analysis over every function.
 pub fn analyze_ranges(program: &Program) -> RangeFacts {
-    RangeFacts {
-        funcs: program
+    let mut funcs = Vec::with_capacity(program.functions.len());
+    let mut proven = HashSet::new();
+    for (index, func) in program.functions.iter().enumerate() {
+        let (states, func_proven) = analyze_func(program, func);
+        funcs.push(states);
+        proven.extend(
+            func_proven
+                .into_iter()
+                .map(|(block, stmt)| (index, block, stmt)),
+        );
+    }
+    RangeFacts { funcs, proven }
+}
+
+/// Stage-2a elision: flip `checked` off at every Binary arithmetic
+/// site the analysis proves cannot overflow. Sound by construction —
+/// unproven sites keep their checks and panic exactly as before.
+/// Applied at the end of lowering so interpreter and codegen both
+/// consume the elided program.
+pub fn elide_proven_overflow(program: &mut Program) {
+    let proven = analyze_ranges(program).proven;
+    for (func, block, stmt) in proven {
+        if let Some(stmt) = program
             .functions
-            .iter()
-            .map(|f| analyze_func(program, f))
-            .collect(),
+            .get_mut(func)
+            .and_then(|f| f.blocks.get_mut(block as usize))
+            .and_then(|b| b.stmts.get_mut(stmt as usize))
+            && let Stmt::Assign {
+                value: Rvalue::Binary { checked, .. },
+                ..
+            } = stmt
+        {
+            *checked = false;
+        }
     }
 }
 
@@ -143,7 +176,11 @@ fn const_int_value(value: u128, ty: &MirTy) -> i128 {
     }
 }
 
-fn analyze_func(program: &Program, func: &Function) -> Vec<Option<Vec<Interval>>> {
+fn analyze_func(program: &Program, func: &Function) -> (BlockStates, ProvenSites) {
+    // Extern/intrinsic stubs have no blocks to analyze.
+    if func.blocks.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
     let top_state: Vec<Interval> = func
         .locals
         .iter()
@@ -162,7 +199,8 @@ fn analyze_func(program: &Program, func: &Function) -> Vec<Option<Vec<Interval>>
             let Some(in_state) = states[index].clone() else {
                 continue;
             };
-            let (out_state, defs, copies) = transfer(program, func, block, in_state, &taken_roots);
+            let (out_state, defs, copies) =
+                transfer(program, func, block, in_state, &taken_roots, None);
             for (succ, edge) in successors(block) {
                 let refined = refine_edge(out_state.clone(), &defs, &copies, edge);
                 let slot = &mut states[succ.0 as usize];
@@ -189,7 +227,22 @@ fn analyze_func(program: &Program, func: &Function) -> Vec<Option<Vec<Interval>>
             break;
         }
     }
-    states
+    // Recording pass over converged states only: intervals grow during
+    // the fixpoint, so a site proven early may be unproven at the end.
+    let mut proven = HashSet::new();
+    for (index, block) in func.blocks.iter().enumerate() {
+        if let Some(in_state) = states[index].clone() {
+            transfer(
+                program,
+                func,
+                block,
+                in_state,
+                &taken_roots,
+                Some(&mut proven),
+            );
+        }
+    }
+    (states, proven)
 }
 
 fn hull_state(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
@@ -352,16 +405,38 @@ fn transfer(
     block: &crate::BasicBlock,
     mut state: Vec<Interval>,
     taken_roots: &HashSet<LocalId>,
+    mut proven: Option<&mut HashSet<(u32, u32)>>,
 ) -> (Vec<Interval>, Defs, HashMap<LocalId, LocalId>) {
     let mut defs = HashMap::new();
     let mut copies: HashMap<LocalId, LocalId> = HashMap::new();
-    for stmt in &block.stmts {
+    for (stmt_index, stmt) in block.stmts.iter().enumerate() {
         match stmt {
             Stmt::Assign { place, value, .. } => {
                 if matches!(value, Rvalue::Call { .. }) {
                     // A call may mutate anything whose address escaped.
                     for root in taken_roots {
                         state[root.0 as usize] = type_range(&func.locals[root.0 as usize].ty);
+                    }
+                }
+                // Recording pass only (converged states): a checked
+                // arithmetic site whose mathematical result interval
+                // fits the type range cannot overflow on any path
+                // reaching it.
+                if let Some(proven) = proven.as_deref_mut()
+                    && let Rvalue::Binary {
+                        op,
+                        lhs,
+                        rhs,
+                        checked: true,
+                        ty,
+                    } = value
+                    && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                    && let Some(raw) =
+                        raw_binary_math(*op, state[lhs.0 as usize], state[rhs.0 as usize])
+                {
+                    let range = type_range(ty);
+                    if raw.lo >= range.lo && raw.hi <= range.hi {
+                        proven.insert((block.id.0, stmt_index as u32));
                     }
                 }
                 let interval = eval_rvalue(program, func, &state, value);
@@ -583,32 +658,44 @@ fn eval_binary(op: BinOp, l: Interval, r: Interval, checked: bool, ty: &MirTy) -
         }
     };
     match op {
-        BinOp::Add | BinOp::SatAdd => match (l.lo.checked_add(r.lo), l.hi.checked_add(r.hi)) {
-            (Some(lo), Some(hi)) => full(Interval::range(lo, hi)),
-            _ => range,
-        },
-        BinOp::Sub | BinOp::SatSub => match (l.lo.checked_sub(r.hi), l.hi.checked_sub(r.lo)) {
-            (Some(lo), Some(hi)) => full(Interval::range(lo, hi)),
-            _ => range,
-        },
-        BinOp::Mul | BinOp::SatMul => {
-            let (mut lo, mut hi) = (i128::MAX, i128::MIN);
-            for a in [l.lo, l.hi] {
-                for b in [r.lo, r.hi] {
-                    let Some(p) = a.checked_mul(b) else {
-                        return range;
-                    };
-                    lo = lo.min(p);
-                    hi = hi.max(p);
-                }
+        BinOp::Add | BinOp::SatAdd | BinOp::Sub | BinOp::SatSub | BinOp::Mul | BinOp::SatMul => {
+            match raw_binary_math(op, l, r) {
+                Some(v) => full(v),
+                None => range,
             }
-            full(Interval::range(lo, hi))
         }
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             comparison_interval(op, l, r)
         }
         // Division, remainder, shifts, bitwise: stage-1 havoc.
         _ => range,
+    }
+}
+
+/// Mathematical (unclamped) interval result of an arithmetic op;
+/// `None` when i128 itself would overflow computing the bounds.
+fn raw_binary_math(op: BinOp, l: Interval, r: Interval) -> Option<Interval> {
+    match op {
+        BinOp::Add | BinOp::SatAdd => Some(Interval::range(
+            l.lo.checked_add(r.lo)?,
+            l.hi.checked_add(r.hi)?,
+        )),
+        BinOp::Sub | BinOp::SatSub => Some(Interval::range(
+            l.lo.checked_sub(r.hi)?,
+            l.hi.checked_sub(r.lo)?,
+        )),
+        BinOp::Mul | BinOp::SatMul => {
+            let (mut lo, mut hi) = (i128::MAX, i128::MIN);
+            for a in [l.lo, l.hi] {
+                for b in [r.lo, r.hi] {
+                    let p = a.checked_mul(b)?;
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+            }
+            Some(Interval::range(lo, hi))
+        }
+        _ => None,
     }
 }
 

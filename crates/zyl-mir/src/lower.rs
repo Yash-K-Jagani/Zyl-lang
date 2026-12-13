@@ -797,6 +797,10 @@ impl<'g> Lowerer<'g> {
             .iter()
             .position(|def| def.name == "main" && def.module == self.graph.root && !def.is_method)
             .and_then(|id| self.fn_map.get(&id).copied());
+        // Stage-2a elision: flip `checked` off at sites the interval
+        // analysis proves cannot overflow (sound by construction;
+        // unproven sites keep their panic checks).
+        crate::ranges::elide_proven_overflow(&mut program);
         program
     }
 
