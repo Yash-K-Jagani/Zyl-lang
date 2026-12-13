@@ -3347,6 +3347,43 @@ impl<'g> Checker<'g> {
         }
     }
 
+    /// Whether `fn_id` was declared `async`. Contextual keyword: an
+    /// `async` identifier token before `fn` in the declaration.
+    /// Synthetic/intrinsic fns are never async.
+    pub fn is_async_fn(&self, fn_id: usize) -> bool {
+        let Some(def) = self.fns.get(fn_id) else {
+            return false;
+        };
+        if def.intrinsic {
+            return false;
+        }
+        let tree = self.tree_of(def.module);
+        let source = self.source_of(def.module);
+        for element in syntax::sig_children(tree, def.node) {
+            match element {
+                Element::Token(t) => {
+                    let token = tree.token(t);
+                    if token.kind == TokenKind::Keyword(zyl_lexer::Keyword::Fn) {
+                        return false;
+                    }
+                    if token.kind == TokenKind::Ident && token.text(source) == "async" {
+                        return true;
+                    }
+                }
+                Element::Node(_) => {}
+            }
+        }
+        false
+    }
+
+    /// The `std::thread::JoinHandle` ADT id, if registered.
+    pub fn join_handle_id(&self) -> Option<AdtId> {
+        self.adts
+            .iter()
+            .position(|def| def.name == "JoinHandle")
+            .map(|index| AdtId(index as u32))
+    }
+
     fn resolve_param(&mut self, module: ModuleId, param: NodeId, self_ty: TyId) -> ParamDef {
         let tree = self.tree_of(module);
         let source = self.source_of(module);

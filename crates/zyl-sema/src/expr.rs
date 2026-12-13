@@ -2466,6 +2466,35 @@ impl<'g> Checker<'g> {
             );
         }
         let sig = self.fns[fn_id].sig.clone();
+        // Async calls return a join handle for the declared return
+        // type; `.await` joins it. Trait dispatch has no async story
+        // yet — diagnose instead of silently calling directly.
+        let is_async = self.is_async_fn(fn_id);
+        let wrap_handle = is_async && self.fns[fn_id].trait_id.is_none();
+        if wrap_handle && self.join_handle_id().is_none() {
+            // `JoinHandle` arrives with the demand-loaded std::thread
+            // module; an async-only program may not have referenced it.
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E2009",
+                    "async calls need `std::thread` in scope for the future handle type",
+                    tree.span(node),
+                )
+                .with_primary_label("async call without `std::thread`")
+                .with_help("reference `std::thread` (e.g. a `Nursery` or `spawn`) in this program"),
+            );
+        }
+        if is_async && self.fns[fn_id].trait_id.is_some() {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E2009",
+                    "async trait methods are not supported yet",
+                    tree.span(node),
+                )
+                .with_primary_label("async trait method call")
+                .with_help("call the concrete inherent method, or drop `async`"),
+            );
+        }
         let params: Vec<TyId> = sig
             .params
             .iter()
@@ -2553,7 +2582,19 @@ impl<'g> Checker<'g> {
         // fails the ordinary `expect_ty` at the use site (or the
         // enclosing return check) instead of silently retyping the
         // call.
-        if let Some(exp) = expected {
+        // For async calls the use-site expectation is a handle type:
+        // peel `JoinHandle<R>` to `R` for return unification.
+        let expected_inner = if wrap_handle {
+            expected.and_then(|exp| match self.interner.get(exp).clone() {
+                Ty::Adt(id, args) if Some(id) == self.join_handle_id() && args.len() == 1 => {
+                    Some(args[0])
+                }
+                _ => None,
+            })
+        } else {
+            expected
+        };
+        if let Some(exp) = expected_inner {
             let ret = self.substitute(sig.ret, &subs);
             if self.contains_param(ret) {
                 self.unify(ret, exp, &mut subs);
@@ -2589,7 +2630,12 @@ impl<'g> Checker<'g> {
             }
         }
         self.check_call_bounds(fn_id, &subs, tree.span(node));
-        self.substitute(sig.ret, &subs)
+        let ret = self.substitute(sig.ret, &subs);
+        if wrap_handle && let Some(handle) = self.join_handle_id() {
+            self.interner.intern(Ty::Adt(handle, vec![ret]))
+        } else {
+            ret
+        }
     }
 
     fn call_typed_value(
@@ -3039,6 +3085,20 @@ impl<'g> Checker<'g> {
         let (field_name, field_span) =
             field_token_of(self, module, node).unwrap_or_else(|| (String::new(), tree.span(node)));
         let recv_ty = self.infer_expr(module, recv, env, None);
+        // `.await` on a join handle (from an async call or a spawn)
+        // joins it and yields the task's return type.
+        if field_name == "await" {
+            let bare = match self.interner.get(recv_ty).clone() {
+                Ty::Ref { inner, .. } => inner,
+                _ => recv_ty,
+            };
+            if let Ty::Adt(id, args) = self.interner.get(bare).clone()
+                && Some(id) == self.join_handle_id()
+                && args.len() == 1
+            {
+                return args[0];
+            }
+        }
         match self.interner.get(recv_ty).clone() {
             Ty::Tuple(elems) => {
                 if let Ok(index) = field_name.parse::<usize>()
