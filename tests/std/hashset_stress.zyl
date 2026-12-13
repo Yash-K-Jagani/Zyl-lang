@@ -1,0 +1,214 @@
+// std::hash::HashSet under churn: a seeded workload checked against a
+// brute-force Vec model, dedup and growth, string keys, and owned keys
+// dropped by replace/remove/clear. Deterministic on every engine; the
+// model is plain Zyl, so a divergence is either a set bug or a model
+// bug, never an engine quirk.
+struct D { id: int }
+
+impl Drop for D { fn drop(&mut self) -> () { print("D"); print(self.id); print(" "); } }
+
+impl Eq for D { fn eq(&self, other: &D) -> bool { self.id == other.id } }
+
+impl std::hash::Hash for D { fn hash(&self) -> int { self.id.wrapping_mul(2654435761) } }
+
+/// Whether `key` is in the model list.
+fn model_contains(model: &Vec<int>, key: int) -> bool {
+    let mut i = 0;
+    while i < model.len() {
+        if model[i] == key {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Add `key` to the model; returns `true` when it was not already there.
+fn model_insert(model: &mut Vec<int>, key: int) -> bool {
+    if model_contains(&*model, key) {
+        return false;
+    }
+    model.push(key);
+    true
+}
+
+/// Remove `key` from the model; returns `true` when it was present.
+fn model_remove(model: &mut Vec<int>, key: int) -> bool {
+    let mut kept: Vec<int> = Vec::new();
+    let mut was_present = false;
+    let mut i = 0;
+    while i < model.len() {
+        let entry = model[i];
+        if entry == key {
+            was_present = true;
+        } else {
+            kept.push(entry);
+        }
+        i = i + 1;
+    }
+    model.clear();
+    let mut j = 0;
+    while j < kept.len() {
+        model.push(kept[j]);
+        j = j + 1;
+    }
+    was_present
+}
+
+/// Count a bool divergence and report it; returns the new count.
+fn note_bool(actual: bool, expected: bool, bad: int) -> int {
+    if actual == expected {
+        return bad;
+    }
+    print("mismatch: set=");
+    print(actual);
+    print(" model=");
+    print(expected);
+    print("\n");
+    bad + 1
+}
+
+fn main() -> () {
+    // Growth + dedup: 100 inserts with every third a repeat of the
+    // previous key, so the table grows past several doublings while
+    // `len` counts distinct keys only.
+    let mut grown: std::hash::HashSet<int> = std::hash::HashSet::new();
+    let mut distinct = 0;
+    let mut g = 0;
+    while g < 100 {
+        if grown.insert(g) {
+            distinct = distinct + 1;
+        }
+        if g % 3 == 0 && grown.insert(g) {
+            distinct = distinct + 1;
+        }
+        g = g + 1;
+    }
+    print(grown.len());
+    print("\n");
+    print(distinct);
+    print("\n");
+    let mut missing = 0;
+    let mut k = 0;
+    while k < 100 {
+        if !grown.contains(&k) {
+            missing = missing + 1;
+        }
+        k = k + 1;
+    }
+    print(missing);
+    print("\n");
+    print(grown.contains(&100));
+    print("\n");
+    // Seeded churn: insert/remove/contains over a 29-key space, so
+    // duplicates, removals of absent keys, and rehashes all occur.
+    // Every observable (return bool, length) is checked against the
+    // model each step.
+    let mut set: std::hash::HashSet<int> = std::hash::HashSet::new();
+    let mut model: Vec<int> = Vec::new();
+    let mut seed: u64 = 11400714819323198485;
+    let mut sum = 0;
+    let mut bad = 0;
+    let mut step = 0;
+    while step < 3000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let op = ((seed >> 61) % 3) as int;
+        let key = ((seed >> 17) % 29) as int;
+        let mut observed = false;
+        if op == 0 {
+            observed = set.insert(key);
+            let expected = model_insert(&mut model, key);
+            bad = note_bool(observed, expected, bad);
+        } else if op == 1 {
+            observed = set.remove(&key);
+            let expected = model_remove(&mut model, key);
+            bad = note_bool(observed, expected, bad);
+        } else {
+            observed = set.contains(&key);
+            let expected = model_contains(&model, key);
+            bad = note_bool(observed, expected, bad);
+        }
+        if set.len() != model.len() {
+            print("len mismatch at ");
+            print(step);
+            print(": set=");
+            print(set.len());
+            print(" model=");
+            print(model.len());
+            print("\n");
+            bad = bad + 1;
+        }
+        if observed {
+            sum = sum + 1;
+        }
+        sum = (sum * 31 + key) % 1000003;
+        step = step + 1;
+    }
+    print(set.len());
+    print("\n");
+    print(model.len());
+    print("\n");
+    print(bad);
+    print("\n");
+    print(sum);
+    print("\n");
+    // Drain every key: hits and misses must agree and leave both empty.
+    let mut d = 0;
+    while d < 29 {
+        let in_set = set.remove(&d);
+        let in_model = model_remove(&mut model, d);
+        bad = note_bool(in_set, in_model, bad);
+        d = d + 1;
+    }
+    print(bad);
+    print("\n");
+    print(set.len());
+    print("\n");
+    print(set.is_empty());
+    print("\n");
+    print(model.len());
+    print("\n");
+    // String keys: hashing by content, duplicates recognized by value.
+    let mut words: std::hash::HashSet<string> = std::hash::HashSet::new();
+    print(words.insert("pear".to_string()));
+    print("\n");
+    print(words.insert("apple".to_string()));
+    print("\n");
+    print(words.insert("pear".to_string()));
+    print("\n");
+    print(words.len());
+    print("\n");
+    print(words.contains(&"pear".to_string()));
+    print("\n");
+    print(words.remove(&"pear".to_string()));
+    print("\n");
+    print(words.remove(&"pear".to_string()));
+    print("\n");
+    print(words.len());
+    print("\n");
+    words.clear();
+    print(words.is_empty());
+    print("\n");
+    // Owned keys: inserting a duplicate replaces (and drops) the old
+    // key, remove drops its key, clear drops the rest.
+    let mut owned: std::hash::HashSet<D> = std::hash::HashSet::new();
+    owned.insert(D { id: 1 });
+    owned.insert(D { id: 2 });
+    owned.insert(D { id: 3 });
+    print("built ");
+    print(owned.len());
+    print("\n");
+    print("dup ");
+    print(owned.insert(D { id: 2 }));
+    print("\n");
+    print("remove ");
+    print(owned.remove(&D { id: 1 }));
+    print("\n");
+    print("clear ");
+    owned.clear();
+    print("\n");
+    print(owned.len());
+    print("\n");
+    print(owned.is_empty());
+    print("\n");
+}
