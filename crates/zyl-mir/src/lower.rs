@@ -679,7 +679,8 @@ impl Builder {
     /// or under it (records for ancestors stay — siblings may still be
     /// moved out).
     fn clear_moved_under(&mut self, place: &Place) {
-        self.moved_places.retain(|entry| !place_is_prefix(place, entry));
+        self.moved_places
+            .retain(|entry| !place_is_prefix(place, entry));
     }
 
     fn lookup(&self, name: &str) -> Option<LocalBinding> {
@@ -4945,10 +4946,12 @@ impl<'g> Lowerer<'g> {
                 Place::Local(id) => builder.emit_drop_if_live(*id),
                 _ => {
                     if !mir_is_copy(&target_ty) && !builder.place_moved_out(&place) {
-                        builder.blocks[builder.current.0 as usize].stmts.push(Stmt::Drop {
-                            place: place.clone(),
-                            span,
-                        });
+                        builder.blocks[builder.current.0 as usize]
+                            .stmts
+                            .push(Stmt::Drop {
+                                place: place.clone(),
+                                span,
+                            });
                     }
                 }
             }
