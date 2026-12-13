@@ -8,6 +8,24 @@ impl Drop for D { fn drop(&mut self) -> () { print("D"); print(self.id); print("
 
 enum E { A(D), B(int), C(D, D), Empty }
 
+// Recursive: dropping must not unfold the type forever at compile
+// time; generation escapes to a per-type drop function.
+enum J {
+    Leaf(D),
+    Kids(Vec<J>),
+}
+
+fn recursive() -> () {
+    let mut kids: Vec<J> = Vec::new();
+    let leaf: J = J::Leaf(D { id: 10 });
+    kids.push(leaf);
+    let mut inner: Vec<J> = Vec::new();
+    let leaf2: J = J::Leaf(D { id: 11 });
+    inner.push(leaf2);
+    kids.push(J::Kids(inner));
+    print("recursive built\n");
+}
+
 fn option_some() -> () {
     let x: Option<D> = Option::Some(D { id: 1 });
     print("some bound\n");
@@ -58,5 +76,6 @@ fn main() -> () {
     vec_scope();
     variants();
     nested();
+    recursive();
     print("done\n");
 }
