@@ -263,6 +263,10 @@ struct Builder {
     /// Locals moved anywhere in this function (flow-insensitive; a moved
     /// local's Drop is skipped — leaking beats double-dropping in v1).
     moved: std::collections::HashSet<LocalId>,
+    /// Non-local places read by value anywhere in this function
+    /// (drop-on-assign phase 2: a place moved-from must not be dropped
+    /// when overwritten). Flow-insensitive like `moved`.
+    moved_places: Vec<Place>,
     loops: Vec<LoopFrame>,
     ret: MirTy,
     self_adt: Option<AdtId>,
@@ -430,6 +434,45 @@ fn mir_is_copy(ty: &MirTy) -> bool {
     }
 }
 
+/// Shape equality ignoring index temporaries: each lowering of an
+/// index expression mints fresh locals, so `v[i]` places from two
+/// statements differ in their index local even for the same element.
+/// Drop-on-assign matching is deliberately conservative across them.
+fn place_shape_eq(a: &Place, b: &Place) -> bool {
+    match (a, b) {
+        (Place::Local(x), Place::Local(y)) => x == y,
+        (Place::Field(ab, i), Place::Field(bb, j)) => i == j && place_shape_eq(ab, bb),
+        (Place::Index(ab, _), Place::Index(bb, _)) => place_shape_eq(ab, bb),
+        (Place::Deref(ab), Place::Deref(bb)) => place_shape_eq(ab, bb),
+        (Place::EnumPayload(ab, v, i), Place::EnumPayload(bb, w, j)) => {
+            v == w && i == j && place_shape_eq(ab, bb)
+        }
+        _ => false,
+    }
+}
+
+fn place_parent(place: &Place) -> Option<&Place> {
+    match place {
+        Place::Local(_) => None,
+        Place::Field(base, _) | Place::Index(base, _) | Place::Deref(base) => Some(base),
+        Place::EnumPayload(base, _, _) => Some(base),
+    }
+}
+
+/// Whether `anc` is `place` itself or one of its ancestors (shape-wise).
+fn place_is_prefix(anc: &Place, place: &Place) -> bool {
+    let mut cur = place;
+    loop {
+        if place_shape_eq(anc, cur) {
+            return true;
+        }
+        match place_parent(cur) {
+            Some(parent) => cur = parent,
+            None => return false,
+        }
+    }
+}
+
 impl Builder {
     fn new(unchecked: bool) -> Self {
         let entry = BasicBlock {
@@ -444,6 +487,7 @@ impl Builder {
             scopes: vec![HashMap::new()],
             scope_locals: vec![Vec::new()],
             moved: std::collections::HashSet::new(),
+            moved_places: Vec::new(),
             loops: Vec::new(),
             ret: MirTy::Error,
             self_adt: None,
@@ -616,6 +660,26 @@ impl Builder {
             place: Place::Local(local),
             span,
         });
+    }
+
+    /// Whether `place` (or anything containing it / contained in it) was
+    /// read by value anywhere in this function, or its root local was
+    /// moved wholesale. Drop-on-assign skips such places: the value now
+    /// lives elsewhere and dropping it here would double-drop.
+    fn place_moved_out(&self, place: &Place) -> bool {
+        if self.moved.contains(&place.root()) {
+            return true;
+        }
+        self.moved_places
+            .iter()
+            .any(|entry| place_is_prefix(entry, place) || place_is_prefix(place, entry))
+    }
+
+    /// Assignment to `place` re-initializes it: forget move records at
+    /// or under it (records for ancestors stay — siblings may still be
+    /// moved out).
+    fn clear_moved_under(&mut self, place: &Place) {
+        self.moved_places.retain(|entry| !place_is_prefix(place, entry));
     }
 
     fn lookup(&self, name: &str) -> Option<LocalBinding> {
@@ -2484,6 +2548,12 @@ impl<'g> Lowerer<'g> {
     }
 
     fn copy_place(&self, builder: &mut Builder, place: &Place, ty: MirTy, span: Span) -> LocalId {
+        // A by-value read of a non-Copy place moves it out for
+        // drop-on-assign purposes (conservative: recursive base copies
+        // for payload reads record the base too).
+        if !mir_is_copy(&ty) {
+            builder.moved_places.push(place.clone());
+        }
         if let Place::Local(id) = place {
             let copy = builder.temp(ty, span);
             builder.emit(Place::Local(copy), Rvalue::Use(*id), span);
@@ -4863,17 +4933,26 @@ impl<'g> Lowerer<'g> {
         };
         let target_ty = self.place_ty(builder, &place);
         if op_kind == TokenKind::Eq {
-            let value = self.lower_expr(module, builder, rhs_node, Some(target_ty));
-            // Drop-on-assign, phase 1 (whole locals; DESIGN "Assignment:
-            // overwriting a binding"): the replaced value drops before
-            // the store. RHS lowers first, so self-assignment and
+            let value = self.lower_expr(module, builder, rhs_node, Some(target_ty.clone()));
+            // Drop-on-assign (DESIGN "Assignment: overwriting a
+            // binding"): the replaced value drops before the store.
+            // RHS lowers first, so self-assignment and
             // move-then-reassign land the target in the flow-insensitive
-            // `moved` set and `emit_drop_if_live` skips them — leaking
-            // beats double-dropping. Field/index places follow in
-            // phase 2; compound assignment keeps its copy-out semantics.
-            if let Place::Local(id) = place {
-                builder.emit_drop_if_live(id);
+            // moved tracking and are skipped — leaking beats
+            // double-dropping. Compound assignment keeps its copy-out
+            // semantics for now.
+            match &place {
+                Place::Local(id) => builder.emit_drop_if_live(*id),
+                _ => {
+                    if !mir_is_copy(&target_ty) && !builder.place_moved_out(&place) {
+                        builder.blocks[builder.current.0 as usize].stmts.push(Stmt::Drop {
+                            place: place.clone(),
+                            span,
+                        });
+                    }
+                }
             }
+            builder.clear_moved_under(&place);
             builder.emit(place, Rvalue::Use(value), span);
             return self.unit_local(builder, span);
         }
