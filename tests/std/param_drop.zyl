@@ -1,0 +1,65 @@
+// By-value parameters drop at frame exit on every path (fallthrough
+// included): the outermost scope used to leak them on fallthrough
+// while explicit `return` dropped them. Compound assignment needs no
+// drop of its own: the old value moves into the operator's by-value
+// `self`, whose frame drop now fires.
+struct D { id: int }
+
+impl Drop for D { fn drop(&mut self) -> () { print("D"); print(self.id); print(" "); } }
+
+impl Add for D { fn add(self, other: D) -> D { D { id: self.id + other.id } } }
+
+struct Holder { item: D }
+
+fn untouched(d: D) -> () {
+    print("untouched ");
+}
+
+fn read_it(d: D) -> () {
+    print("read ");
+    print(d.id);
+    print(" ");
+}
+
+fn explicit(d: D) -> () {
+    print("explicit ");
+    return();
+}
+
+fn main() -> () {
+    untouched(D { id: 1 });
+    print("after untouched\n");
+    read_it(D { id: 2 });
+    print("after read\n");
+    explicit(D { id: 3 });
+    print("after explicit\n");
+    // Closure parameter drops at closure-frame exit.
+    let show = |d: D|{
+        print("closure ");
+        print(d.id);
+        print(" ");
+    };
+    show(D { id: 4 });
+    print("after closure\n");
+    // A captured value is an alias into the closure environment: it
+    // drops once, owned by `main`'s scope — not at closure exit.
+    let kept = D { id: 7 };
+    let grab = |x: int|{
+        print("grab ");
+        print(kept.id);
+        print(" ");
+    };
+    grab(0);
+    print("after grab\n");
+    // Compound assignment: old self/other drop in the callee frame.
+    let mut x = D { id: 5 };
+    x += D { id: 6 };
+    print("compound ");
+    print(x.id);
+    print("\n");
+    let mut h = Holder { item: D { id: 7 } };
+    h.item += D { id: 8 };
+    print("field compound ");
+    print(h.item.id);
+    print("\n");
+}

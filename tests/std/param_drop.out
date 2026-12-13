@@ -1,0 +1,8 @@
+untouched D1 after untouched
+read 2 D2 after read
+explicit D3 after explicit
+closure 4 D4 after closure
+grab 7 after grab
+D6 D5 compound 11
+D8 D7 field compound 15
+D11 D7 

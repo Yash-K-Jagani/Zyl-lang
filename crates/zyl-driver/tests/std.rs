@@ -39,6 +39,7 @@ fn std_agrees_across_engines() {
     assert_agrees("tuple_drop");
     assert_agrees("enum_drop");
     assert_agrees("assign_drop");
+    assert_agrees("param_drop");
     assert_agrees("method_chains");
 }
 
