@@ -1,0 +1,21 @@
+{
+  "commit": "14e2f29",
+  "os": "windows",
+  "unchecked": true,
+  "geomean_vs_rust": 1.0172, "geomean_vs_c": 1.1764,
+  "cold_check_ms": 5510.1, "incremental_check_ms": 880.3,
+  "programs": [
+    {"name": "nbody", "zyl_ms": 20.515, "rust_ms": 21.664, "c_ms": 17.564, "checksum": "1919710"},
+    {"name": "spectral-norm", "zyl_ms": 21.451, "rust_ms": 21.101, "c_ms": 18.716, "checksum": "1259398"},
+    {"name": "fannkuch", "zyl_ms": 28.807, "rust_ms": 28.977, "c_ms": 25.282, "checksum": "-783"},
+    {"name": "binary-trees", "zyl_ms": 46.943, "rust_ms": 45.971, "c_ms": 33.018, "checksum": "35587871"},
+    {"name": "mandelbrot", "zyl_ms": 25.463, "rust_ms": 24.188, "c_ms": 21.227, "checksum": "6978"},
+    {"name": "k-nucleotide", "zyl_ms": 17.487, "rust_ms": 17.386, "c_ms": 14.275, "checksum": "9395"},
+    {"name": "json-parse", "zyl_ms": 25.500, "rust_ms": 21.175, "c_ms": 20.580, "checksum": "332"},
+    {"name": "string-build", "zyl_ms": 20.007, "rust_ms": 19.732, "c_ms": 17.089, "checksum": "7125651518"},
+    {"name": "map-heavy", "zyl_ms": 232.692, "rust_ms": 235.304, "c_ms": 230.484, "checksum": "71353184"},
+    {"name": "sort", "zyl_ms": 20.437, "rust_ms": 20.736, "c_ms": 18.388, "checksum": "134538538"},
+    {"name": "matrix-mul", "zyl_ms": 23.130, "rust_ms": 23.256, "c_ms": 19.214, "checksum": "2333125000"},
+    {"name": "tokenizer", "zyl_ms": 19.673, "rust_ms": 19.628, "c_ms": 17.483, "checksum": "1045910064"}
+  ]
+}
