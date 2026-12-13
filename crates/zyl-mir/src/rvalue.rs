@@ -497,6 +497,22 @@ pub enum Rvalue {
     SleepMs {
         ms: LocalId,
     },
+    /// Poll-mode readiness probes (stage 2): produced only by the
+    /// poll transform (`suspend::poll_transform`), executed by the
+    /// interpreter's poll scheduler. Codegen never sees them in
+    /// practice (the transform is interp-only); arms there emit
+    /// constants so the match stays total.
+    /// `true` iff the joined task is done.
+    TryJoin {
+        handle: Place,
+    },
+    /// `true` iff a `ChanRecv` would not block (item, closed, or a
+    /// forced wake from the scheduler).
+    TryRecv {
+        receiver: Place,
+    },
+    /// Virtual clock milliseconds (interp poll scheduler).
+    NowMs,
     /// `Rc::new(v)`: allocate `[count | T]` block.
     RcNew {
         value: LocalId,
@@ -824,6 +840,9 @@ impl fmt::Display for Rvalue {
                 write!(f, "nursery_is_cancelled({nursery})")
             }
             Rvalue::SleepMs { ms } => write!(f, "sleep_ms(_{})", ms.0),
+            Rvalue::TryJoin { handle } => write!(f, "try_join({handle})"),
+            Rvalue::TryRecv { receiver } => write!(f, "try_recv({receiver})"),
+            Rvalue::NowMs => write!(f, "now_ms()"),
             Rvalue::RcNew { value } => write!(f, "rc_new(_{})", value.0),
             Rvalue::RcClone { place } => write!(f, "rc_clone({place})"),
             Rvalue::RcData { place } => write!(f, "rc_data({place})"),

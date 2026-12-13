@@ -98,6 +98,24 @@ order; simultaneous completions resolve by spawn order at join).
 
 ### 2a — MIR transform + interp poll (no native change)
 
+*Increment 2a-ii landed 2026-12-13 (continue session): MIR
+state-machine transform.* `zyl_mir::poll_transform` rewrites async
+clones with suspend sites into poll functions (heap state ADT:
+captures, discriminant, result, sleep deadline, live-across
+locals; check/first-entry probe blocks per suspend point;
+`TryJoin`/`TryRecv`/`NowMs` probe rvalues; `Program::poll_infos`
+layout metadata). The driver applies it to the interpreter's
+program copy only — codegen never sees probes (its arms emit
+constants). Interp executes poll tasks by calling the poll fn
+with the heap state; PC-resident suspension (2a-i) remains for
+untransformed programs using `Interpreter::new` directly.
+Two transform bugs were caught by fixtures and fixed: check-block
+loads must not run on first entry (separate probe-only blocks),
+and piece-start loads were removed (resume loads live in the
+check block; first-pass locals are fresh). Remaining: 2b
+(codegen poll + runtime queue), 2c (channel suspend native +
+`select`).
+
 *Increment 2a-i landed 2026-12-13 (continue session): interp
 PC-resident poll execution (no MIR transform yet).* Async tasks
 suspend at `SleepMs` (virtual clock), `ThreadJoin` (inner not

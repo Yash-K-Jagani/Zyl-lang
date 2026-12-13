@@ -353,6 +353,8 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
         | Rvalue::ChanRecv { receiver: place }
         | Rvalue::ChanClose { place }
         | Rvalue::ThreadJoin { handle: place }
+        | Rvalue::TryJoin { handle: place }
+        | Rvalue::TryRecv { receiver: place }
         | Rvalue::NurseryJoinAll { nursery: place }
         | Rvalue::NurseryCancel { nursery: place }
         | Rvalue::NurseryIsCancelled { nursery: place }
@@ -401,6 +403,7 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             out.push(*closure);
         }
         Rvalue::SleepMs { ms } => out.push(*ms),
+        Rvalue::NowMs => {}
         Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew | Rvalue::EnvArgs => {}
     }
     out
@@ -1256,6 +1259,8 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
         | Rvalue::ChanRecv { receiver: place }
         | Rvalue::ChanClose { place }
         | Rvalue::ThreadJoin { handle: place }
+        | Rvalue::TryJoin { handle: place }
+        | Rvalue::TryRecv { receiver: place }
         | Rvalue::NurseryJoinAll { nursery: place }
         | Rvalue::NurseryCancel { nursery: place }
         | Rvalue::NurseryIsCancelled { nursery: place }
@@ -1304,6 +1309,7 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push(Place::Local(*closure));
         }
         Rvalue::SleepMs { ms } => out.push(Place::Local(*ms)),
+        Rvalue::NowMs => {}
         Rvalue::MapInsert { map, key, value } => {
             out.push((*map).clone());
             out.push(Place::Local(*key));

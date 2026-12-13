@@ -48,8 +48,26 @@ struct SlotWriteback {
     slot: usize,
 }
 
+/// Borrowed or owned program. The owned arm is an `Rc` so call
+/// sites can clone the handle out and borrow the program without
+/// holding `&self` across `&mut self` calls.
+pub enum ProgramRef<'p> {
+    Borrowed(&'p Program),
+    Owned(std::rc::Rc<Program>),
+}
+
+impl std::ops::Deref for ProgramRef<'_> {
+    type Target = Program;
+    fn deref(&self) -> &Program {
+        match self {
+            ProgramRef::Borrowed(p) => p,
+            ProgramRef::Owned(rc) => rc,
+        }
+    }
+}
+
 pub struct Interpreter<'p> {
-    program: &'p Program,
+    program: ProgramRef<'p>,
     input: Vec<u8>,
     input_pos: usize,
     output: String,
@@ -88,6 +106,10 @@ pub struct Interpreter<'p> {
     /// when every runnable task is asleep, so traces never depend
     /// on wall time.
     now_ms: u64,
+    /// Set by the scheduler when no task can progress: poll-mode
+    /// `TryRecv` then reports ready so the segment executes the
+    /// recv and observes the pre-poll `None` outcome.
+    poll_force_chan: bool,
 }
 
 /// A suspended async-task frame (stage-2 interp poll execution):
@@ -129,6 +151,9 @@ struct TaskState {
     env_drop: bool,
     /// Parked poll frame for async tasks suspended mid-body.
     suspended: Option<SuspendedFrame>,
+    /// Heap state value for poll-transformed async tasks
+    /// (`Program::poll_infos` present for the closure's function).
+    poll: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -156,6 +181,24 @@ const DEFAULT_STEP_LIMIT: u64 = 100_000_000;
 
 impl<'p> Interpreter<'p> {
     pub fn new(program: &'p Program, input: &[u8]) -> Self {
+        Self::with_ref(ProgramRef::Borrowed(program), input)
+    }
+
+    /// Interpreter over an owned (e.g. poll-transformed) program.
+    pub fn new_owned(program: Program, input: &[u8]) -> Self {
+        Self::with_ref(ProgramRef::Owned(std::rc::Rc::new(program)), input)
+    }
+
+    /// A cloneable handle to the program (borrow outlives `&self`
+    /// borrows for frame-local use in call paths).
+    fn program_ref(&self) -> ProgramRef<'p> {
+        match &self.program {
+            ProgramRef::Borrowed(p) => ProgramRef::Borrowed(p),
+            ProgramRef::Owned(rc) => ProgramRef::Owned(rc.clone()),
+        }
+    }
+
+    fn with_ref(program: ProgramRef<'p>, input: &[u8]) -> Self {
         Self {
             program,
             input: input.to_vec(),
@@ -176,6 +219,7 @@ impl<'p> Interpreter<'p> {
             program_env: HashMap::new(),
             slot_writebacks: RefCell::new(HashMap::new()),
             now_ms: 0,
+            poll_force_chan: false,
         }
     }
 
@@ -261,7 +305,7 @@ impl<'p> Interpreter<'p> {
                     self.stderr.push_str(&signed.to_string());
                 }
                 Value::Str(text) => self.stderr.push_str(text),
-                _ => self.stderr.push_str(&format_value(self.program, &err)),
+                _ => self.stderr.push_str(&format_value(&self.program, &err)),
             }
             self.stderr.push('\n');
             1
@@ -287,11 +331,12 @@ impl<'p> Interpreter<'p> {
         args: Vec<Value>,
         span: Span,
     ) -> Result<Value, Panic> {
-        let func = &self.program.functions[index];
+        let holder = self.program_ref();
+        let func = &holder.functions[index];
         let mut locals: Vec<Value> = func
             .locals
             .iter()
-            .map(|local| default_value(self.program, &local.ty, 0))
+            .map(|local| default_value(&self.program, &local.ty, 0))
             .collect();
         let mut inits: std::collections::HashSet<zyl_mir::LocalId> =
             std::collections::HashSet::new();
@@ -907,7 +952,8 @@ impl<'p> Interpreter<'p> {
         let func_index = self
             .async_func_of(task_id)
             .expect("poll_step on async task");
-        let program = self.program;
+        let holder = self.program_ref();
+        let program: &Program = &holder;
         let func = &program.functions[func_index];
         let frame = self.tasks[task_id].suspended.take();
         let (mut locals, mut block_id, mut pc, mut bypass) = match frame {
@@ -1012,7 +1058,16 @@ impl<'p> Interpreter<'p> {
                 if self.tasks[id].done {
                     continue;
                 }
-                if self.async_func_of(id).is_some() {
+                if self.tasks[id].poll.is_some() {
+                    match self.poll_step2(id, span)? {
+                        PollStep::Done(result) => {
+                            let closure = self.tasks[id].closure.clone();
+                            let env_drop = self.tasks[id].env_drop;
+                            self.finish_task(id, &closure, env_drop, result, span)?;
+                        }
+                        PollStep::Suspended => {}
+                    }
+                } else if self.async_func_of(id).is_some() {
                     let ready = self.tasks[id]
                         .suspended
                         .as_ref()
@@ -1037,6 +1092,95 @@ impl<'p> Interpreter<'p> {
         Ok(done_after > done_before || queued_after > queued_before)
     }
 
+    /// Step a poll-transformed task once: call its poll function
+    /// with the heap state; 1 = Ready (result in the state slot),
+    /// anything else = Pending.
+    fn poll_step2(&mut self, task_id: usize, span: Span) -> Result<PollStep, Panic> {
+        let func_index = match &self.tasks[task_id].closure {
+            Value::Closure { func, .. } => *func,
+            _ => unreachable!(),
+        };
+        let info = self.program.poll_infos[&func_index].clone();
+        let state = self.tasks[task_id].poll.clone().expect("poll state");
+        let forced = self.poll_force_chan;
+        let outcome = self.call_function(func_index, vec![state.clone()], span);
+        if forced {
+            self.poll_force_chan = false;
+        }
+        let outcome = outcome?;
+        if matches!(outcome, Value::Int(1)) {
+            let result = match &state {
+                Value::Struct { fields, .. } => fields.borrow()[info.result_field].clone(),
+                _ => Value::Unit,
+            };
+            Ok(PollStep::Done(result))
+        } else {
+            Ok(PollStep::Suspended)
+        }
+    }
+
+    /// Run a poll-transformed task to completion, driving other
+    /// tasks and the virtual clock while it is Pending.
+    fn run_task_poll2(&mut self, task_id: usize, span: Span) -> Result<Value, Panic> {
+        loop {
+            self.task_depth += 1;
+            let step = self.poll_step2(task_id, span);
+            self.task_depth -= 1;
+            match step? {
+                PollStep::Done(result) => {
+                    let closure = self.tasks[task_id].closure.clone();
+                    let env_drop = self.tasks[task_id].env_drop;
+                    self.finish_task(task_id, &closure, env_drop, result.clone(), span)?;
+                    return Ok(result);
+                }
+                PollStep::Suspended => {
+                    if self.step_pending_once(Some(task_id), span)? {
+                        continue;
+                    }
+                    match self.min_deadline_all() {
+                        Some(deadline) if deadline > self.now_ms => {
+                            self.now_ms = deadline;
+                        }
+                        _ => {
+                            if !self.poll_force_chan {
+                                self.poll_force_chan = true;
+                            } else {
+                                self.tick(span)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nearest wake deadline among PC-suspended sleepers and
+    /// poll-transformed tasks' state deadlines.
+    fn min_deadline_all(&self) -> Option<u64> {
+        let mut best = self.min_sleep_deadline();
+        for task in &self.tasks {
+            if task.done {
+                continue;
+            }
+            let Value::Closure { func, .. } = &task.closure else {
+                continue;
+            };
+            let Some(info) = self.program.poll_infos.get(func) else {
+                continue;
+            };
+            let Some(Value::Struct { fields, .. }) = &task.poll else {
+                continue;
+            };
+            if let Value::Int(bits) = fields.borrow()[info.deadline_field] {
+                let d = bits as u64;
+                if d > 0 {
+                    best = Some(best.map_or(d, |b: u64| b.min(d)));
+                }
+            }
+        }
+        best
+    }
+
     fn min_sleep_deadline(&self) -> Option<u64> {
         self.tasks
             .iter()
@@ -1053,6 +1197,9 @@ impl<'p> Interpreter<'p> {
     fn run_task(&mut self, task_id: usize, span: Span) -> Result<Value, Panic> {
         if self.tasks[task_id].done {
             return Ok(self.tasks[task_id].result.clone());
+        }
+        if self.tasks[task_id].poll.is_some() {
+            return self.run_task_poll2(task_id, span);
         }
         if self.async_func_of(task_id).is_some() {
             return self.run_task_poll(task_id, span);
@@ -1089,23 +1236,54 @@ impl<'p> Interpreter<'p> {
             if self.step_pending_once(None, span)? {
                 continue;
             }
-            match self.min_sleep_deadline() {
-                Some(deadline) => {
-                    self.now_ms = self.now_ms.max(deadline);
+            match self.min_deadline_all() {
+                Some(deadline) if deadline > self.now_ms => {
+                    self.now_ms = deadline;
                 }
-                None => return Ok(()),
+                _ => {
+                    if !self.poll_force_chan {
+                        self.poll_force_chan = true;
+                    } else {
+                        return Ok(());
+                    }
+                }
             }
         }
         Ok(())
     }
 
     fn spawn_task(&mut self, closure: Value, env_drop: bool) -> usize {
+        // Poll-transformed async clones run as state machines:
+        // build the heap state (captures in, defaults elsewhere).
+        let poll = match &closure {
+            Value::Closure { func, captures, .. } => {
+                self.program.poll_infos.get(func).map(|info| {
+                    let def = self.program.adt(info.state_adt).expect("poll state adt");
+                    let mut fields: Vec<Value> = def
+                        .fields
+                        .iter()
+                        .map(|f| default_value(&self.program, &f.ty, 0))
+                        .collect();
+                    for (i, cap) in captures.iter().enumerate().take(info.captures) {
+                        if let Some(slot) = fields.get_mut(i) {
+                            *slot = cap.clone();
+                        }
+                    }
+                    Value::Struct {
+                        adt: info.state_adt,
+                        fields: std::rc::Rc::new(std::cell::RefCell::new(fields)),
+                    }
+                })
+            }
+            _ => None,
+        };
         self.tasks.push(TaskState {
             closure,
             done: false,
             result: Value::Unit,
             env_drop,
             suspended: None,
+            poll,
         });
         self.tasks.len() - 1
     }
@@ -1347,8 +1525,8 @@ impl<'p> Interpreter<'p> {
                 };
                 Value::Str(text)
             }
-            Rvalue::SizeOf { ty } => Value::Int(zyl_mir::layout_of(self.program, ty).0 as u128),
-            Rvalue::AlignOf { ty } => Value::Int(zyl_mir::layout_of(self.program, ty).1 as u128),
+            Rvalue::SizeOf { ty } => Value::Int(zyl_mir::layout_of(&self.program, ty).0 as u128),
+            Rvalue::AlignOf { ty } => Value::Int(zyl_mir::layout_of(&self.program, ty).1 as u128),
             Rvalue::StrAsStr { string } => match &self.get_place(func, locals, string, span)? {
                 Value::Str(s) => Value::Str(s.clone()),
                 Value::Ref(cell) => match &*cell.borrow() {
@@ -2085,6 +2263,17 @@ impl<'p> Interpreter<'p> {
             // `zyl_sleep_ms`). Programs must not depend on elapsed
             // wall time — there is no clock read to depend on.
             Rvalue::SleepMs { .. } => Value::Unit,
+            Rvalue::TryJoin { handle } => {
+                let raw = self.place_field(func, locals, handle, 0, span)?;
+                let inner = Self::handle_id_of(raw);
+                Value::Bool(inner < 0 || self.tasks.get(inner as usize).is_none_or(|t| t.done))
+            }
+            Rvalue::TryRecv { receiver } => {
+                let raw = self.place_field(func, locals, receiver, 0, span)?;
+                let id = Self::handle_id_of(raw);
+                Value::Bool(self.poll_force_chan || self.chan_ready(id))
+            }
+            Rvalue::NowMs => Value::Int(self.now_ms as u128),
             Rvalue::NurserySpawn {
                 nursery,
                 closure,

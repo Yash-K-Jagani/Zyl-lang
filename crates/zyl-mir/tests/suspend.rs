@@ -89,6 +89,72 @@ fn sleep_site_carries_locals_used_after() {
 }
 
 #[test]
+fn poll_transform_rewrites_async_clones_into_state_machines() {
+    use zyl_mir::{Rvalue, Terminator, poll_transform};
+
+    let program = lower_with_std(
+        "async fn inner(x: int) -> int { x * 2 }\n\
+         async fn outer(x: int) -> int {\n    let a = x + 1;\n    let h = inner(a);\n    let b = h.await;\n    b + a\n}\n\
+         fn main() -> () { let _n: std::thread::Nursery<int> = std::thread::Nursery::new(); print(outer(20).await); }",
+    );
+    let transformed = poll_transform(&program);
+    assert!(!transformed.poll_infos.is_empty(), "expected poll metadata");
+    let (idx, info) = transformed.poll_infos.iter().next().unwrap();
+    let func = &transformed.functions[*idx];
+    assert!(func.symbol.contains("#poll"), "{}", func.symbol);
+    assert_eq!(func.ret, zyl_mir::MirTy::Int, "poll fn returns 0/1");
+    // Entry is a discriminant dispatch switch.
+    let entry = &func.blocks[func.entry.0 as usize];
+    assert!(
+        matches!(entry.terminator, Some(Terminator::Switch { .. })),
+        "entry must dispatch on discriminant: {:?}",
+        entry.terminator
+    );
+    // A TryJoin probe exists and the state ADT carries the layout.
+    let has_try_join = func.blocks.iter().any(|b| {
+        b.stmts.iter().any(|s| {
+            matches!(
+                s,
+                Stmt::Assign {
+                    value: Rvalue::TryJoin { .. },
+                    ..
+                }
+            )
+        })
+    });
+    assert!(has_try_join, "expected a TryJoin probe");
+    let adt = transformed.adt(info.state_adt).unwrap();
+    let names: Vec<&str> = adt.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names[info.disc_field], "disc");
+    assert_eq!(names[info.result_field], "result");
+    assert_eq!(names[info.deadline_field], "deadline");
+    assert_eq!(names[0], "cap0");
+    // The untransformed program is untouched.
+    assert!(program.poll_infos.is_empty());
+    assert!(
+        !program.functions[*idx].symbol.contains("#poll"),
+        "original must not be mutated"
+    );
+}
+
+#[test]
+fn poll_transform_leaves_plain_programs_alone() {
+    use zyl_mir::poll_transform;
+
+    let program =
+        lower_with_std("fn plain(x: int) -> int { x + 1 }\nfn main() -> () { print(plain(1)); }");
+    let transformed = poll_transform(&program);
+    assert!(transformed.poll_infos.is_empty());
+    assert_eq!(transformed.functions.len(), program.functions.len());
+    assert!(
+        transformed
+            .functions
+            .iter()
+            .all(|f| !f.symbol.contains("#poll"))
+    );
+}
+
+#[test]
 fn plain_functions_are_not_analyzed() {
     let program = lower_with_std(
         "fn plain(x: int) -> int { x + 1 }\n\

@@ -1263,6 +1263,23 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Rvalue::NurseryIsCancelled { nursery });
         }
+        if self.eat_ident("try_join") {
+            self.expect_sym("(")?;
+            let handle = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::TryJoin { handle });
+        }
+        if self.eat_ident("try_recv") {
+            self.expect_sym("(")?;
+            let receiver = self.parse_place()?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::TryRecv { receiver });
+        }
+        if self.eat_ident("now_ms") {
+            self.expect_sym("(")?;
+            self.expect_sym(")")?;
+            return Ok(Rvalue::NowMs);
+        }
         if self.eat_ident("sleep_ms") {
             self.expect_sym("(")?;
             let ms = self.parse_local_id()?;

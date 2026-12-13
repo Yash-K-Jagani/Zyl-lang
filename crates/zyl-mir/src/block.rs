@@ -218,6 +218,20 @@ pub struct VTableDef {
     pub drop_fn: Option<usize>,
 }
 
+/// Layout of one poll-transformed async fn's heap state struct
+/// (see `suspend::poll_transform`): captures first, then the
+/// discriminant, result slot, sleep deadline, and live-across
+/// locals. Keyed by function index in `Program::poll_infos`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PollInfo {
+    pub state_adt: AdtId,
+    pub disc_field: usize,
+    pub result_field: usize,
+    pub deadline_field: usize,
+    /// Number of leading capture fields.
+    pub captures: usize,
+}
+
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Program {
     pub adts: Vec<AdtDef>,
@@ -226,6 +240,9 @@ pub struct Program {
     pub entry: Option<usize>,
     /// Trait-object vtables created by `dyn` casts during lowering.
     pub vtables: Vec<VTableDef>,
+    /// Poll-transform metadata by function index (interp-only
+    /// transform; empty for native/JIT programs).
+    pub poll_infos: std::collections::HashMap<usize, PollInfo>,
 }
 
 impl Program {

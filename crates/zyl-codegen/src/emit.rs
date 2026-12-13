@@ -2806,6 +2806,14 @@ impl<'p> Codegen<'p> {
                 );
                 self.ctx.undef(self.ctx.struct_ty(&[]))
             }
+            // Poll-transform probes: interp-only by construction
+            // (the transform runs inside the interpreter's program
+            // copy). Native code never sees them; emit `false`/`0`
+            // so the match stays total.
+            Rvalue::TryJoin { .. } | Rvalue::TryRecv { .. } => {
+                self.ctx.const_int(self.ctx.int1(), 0, false)
+            }
+            Rvalue::NowMs => self.ctx.const_int(self.ctx.int64(), 0, false),
             Rvalue::NurserySpawn {
                 nursery,
                 closure,

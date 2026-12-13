@@ -917,6 +917,7 @@ impl<'g> Lowerer<'g> {
             functions: Vec::new(),
             entry: None,
             vtables: Vec::new(),
+            poll_infos: Default::default(),
         };
         // Seed one instance for every non-generic function that has a body.
         // Generic functions are instantiated on demand from call sites and

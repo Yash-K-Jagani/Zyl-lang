@@ -15,8 +15,8 @@ pub mod suspend;
 pub mod ty;
 
 pub use block::{
-    AdtDef, AdtKind, BasicBlock, BlockId, FieldDef, Function, Param, ParamKind, Program, Stmt,
-    Terminator, VTableDef, VariantDef,
+    AdtDef, AdtKind, BasicBlock, BlockId, FieldDef, Function, Param, ParamKind, PollInfo, Program,
+    Stmt, Terminator, VTableDef, VariantDef,
 };
 pub use lower::{
     lower_checked, lower_checked_cached, lower_graph, lower_graph_level, lower_graph_with_cap,
@@ -24,5 +24,5 @@ pub use lower::{
 pub use place::{LocalDef, LocalId, Place};
 pub use ranges::{Interval, RangeFacts, analyze_ranges};
 pub use rvalue::{BinOp, Callee, Constant, Rvalue, UnOp};
-pub use suspend::{AsyncSuspends, SuspendKind, SuspendSite, analyze_suspends};
+pub use suspend::{AsyncSuspends, SuspendKind, SuspendSite, analyze_suspends, poll_transform};
 pub use ty::{MirTy, PayloadTy, layout_of};
