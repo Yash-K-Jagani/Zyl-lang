@@ -4864,6 +4864,16 @@ impl<'g> Lowerer<'g> {
         let target_ty = self.place_ty(builder, &place);
         if op_kind == TokenKind::Eq {
             let value = self.lower_expr(module, builder, rhs_node, Some(target_ty));
+            // Drop-on-assign, phase 1 (whole locals; DESIGN "Assignment:
+            // overwriting a binding"): the replaced value drops before
+            // the store. RHS lowers first, so self-assignment and
+            // move-then-reassign land the target in the flow-insensitive
+            // `moved` set and `emit_drop_if_live` skips them — leaking
+            // beats double-dropping. Field/index places follow in
+            // phase 2; compound assignment keeps its copy-out semantics.
+            if let Place::Local(id) = place {
+                builder.emit_drop_if_live(id);
+            }
             builder.emit(place, Rvalue::Use(value), span);
             return self.unit_local(builder, span);
         }
