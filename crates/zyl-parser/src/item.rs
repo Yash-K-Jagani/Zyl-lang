@@ -64,6 +64,13 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::LBrace if saw_extern => return Some(ItemKind::ExternBlock),
                 TokenKind::Keyword(Keyword::Fn) => return Some(ItemKind::Fn),
+                // Contextual `async`: an identifier directly before `fn`.
+                TokenKind::Ident
+                    if self.peek_nth(offset).text(self.source) == "async"
+                        && self.peek_nth(offset + 1).kind == TokenKind::Keyword(Keyword::Fn) =>
+                {
+                    offset += 1
+                }
                 TokenKind::Keyword(Keyword::Struct) => return Some(ItemKind::Struct),
                 TokenKind::Keyword(Keyword::Enum) => return Some(ItemKind::Enum),
                 TokenKind::Keyword(Keyword::Trait) => return Some(ItemKind::Trait),
@@ -82,6 +89,11 @@ impl<'a> Parser<'a> {
     fn eat_item_prefixes(&mut self) -> bool {
         let mut saw_extern = false;
         loop {
+            // Contextual `async` prefix (only before `fn`).
+            if self.at_word("async") && self.peek2_kind() == TokenKind::Keyword(Keyword::Fn) {
+                self.bump();
+                continue;
+            }
             if self.eat_kw(Keyword::Pub) || self.eat_kw(Keyword::Unsafe) {
                 continue;
             }

@@ -152,6 +152,9 @@ impl<'a> Parser<'a> {
         if self.at_kw(Keyword::Unsafe) {
             return self.peek2_kind() == TokenKind::Keyword(Keyword::Fn);
         }
+        if self.at_word("async") {
+            return self.peek2_kind() == TokenKind::Keyword(Keyword::Fn);
+        }
         if self.at_kw(Keyword::Extern) {
             return match self.peek2_kind() {
                 TokenKind::Keyword(Keyword::Fn) => true,
