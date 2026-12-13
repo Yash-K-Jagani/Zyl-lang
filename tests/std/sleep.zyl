@@ -1,0 +1,18 @@
+// `std::thread::sleep_ms`: blocks the current thread natively (and
+// in JIT); virtual time in the interpreter. Inside an async task
+// (stage 1, thread-backed) it blocks the task's thread. Negative
+// values sleep zero. Outputs must not depend on elapsed time.
+async fn nap(x: int) -> int {
+    std::thread::sleep_ms(1);
+    x + 1
+}
+
+fn main() -> () {
+    std::thread::sleep_ms(1);
+    std::thread::sleep_ms(-5);
+    let mut n: std::thread::Nursery<int> = std::thread::Nursery::new();
+    n.spawn_async(nap(41));
+    let results = n.join_all();
+    print(results[0]);
+    print("\n");
+}

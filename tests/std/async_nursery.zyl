@@ -1,0 +1,22 @@
+// Nursery-owned async spawns: `spawn_async` takes a direct async
+// call and registers the task with the nursery; `join_all`
+// collects results in spawn order.
+async fn work(x: int) -> int {
+    x * 10
+}
+
+async fn plus_one(x: int) -> int {
+    x + 1
+}
+
+fn main() -> () {
+    let mut n: std::thread::Nursery<int> = std::thread::Nursery::new();
+    n.spawn_async(work(1));
+    n.spawn_async(work(2));
+    n.spawn_async(plus_one(100));
+    let results = n.join_all();
+    print(results.len());
+    print(" ");
+    print(results[0] + results[1] + results[2]);
+    print("\n");
+}

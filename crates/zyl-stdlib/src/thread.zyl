@@ -1,7 +1,11 @@
 // std::thread — structured concurrency: nurseries own their
 // children, and there is no detached spawn. `spawn` is a compiler
 // intrinsic (like `Vec::map`): it takes a closure whose captures
-// must be `Send` (checked at lowering, E4011).
+// must be `Send` (checked at lowering, E4011). `sleep_ms(ms: int)`
+// is also an intrinsic: it blocks the current thread (native/JIT)
+// and is virtual time in the interpreter. Negative values sleep
+// zero; inside an async task it blocks the task's thread
+// (stage-1 semantics until the poll executor).
 
 /// Handle to a spawned thread; join by consuming it.
 pub struct JoinHandle<R> {

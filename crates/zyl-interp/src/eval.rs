@@ -1714,6 +1714,11 @@ impl<'p> Interpreter<'p> {
                     Value::Ref(Rc::new(RefCell::new(Value::Int(0)))),
                 ])),
             },
+            // Virtual time: sleeping changes no observable state, so
+            // the interpreter does not actually wait (native/JIT call
+            // `zyl_sleep_ms`). Programs must not depend on elapsed
+            // wall time — there is no clock read to depend on.
+            Rvalue::SleepMs { .. } => Value::Unit,
             Rvalue::NurserySpawn { nursery, closure } => {
                 let task_id = self.spawn_task(locals[closure.0 as usize].clone());
                 let handle =

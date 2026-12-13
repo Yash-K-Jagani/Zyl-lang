@@ -398,6 +398,7 @@ fn rvalue_locals(value: &Rvalue) -> Vec<LocalId> {
             place_locals(nursery, &mut out);
             out.push(*closure);
         }
+        Rvalue::SleepMs { ms } => out.push(*ms),
         Rvalue::VecNew { .. } | Rvalue::Const(_) | Rvalue::ArenaNew | Rvalue::EnvArgs => {}
     }
     out
@@ -1298,6 +1299,7 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
             out.push((*nursery).clone());
             out.push(Place::Local(*closure));
         }
+        Rvalue::SleepMs { ms } => out.push(Place::Local(*ms)),
         Rvalue::MapInsert { map, key, value } => {
             out.push((*map).clone());
             out.push(Place::Local(*key));

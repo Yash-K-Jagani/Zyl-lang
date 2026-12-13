@@ -169,6 +169,131 @@ fn overflowing_mul_loop_stays_checked() {
     );
 }
 
+fn sites_for(program: &Program, func: usize, wanted: BinOp) -> Vec<bool> {
+    binary_sites(program, func)
+        .into_iter()
+        .filter(|(op, _)| *op == wanted)
+        .map(|(_, checked)| checked)
+        .collect()
+}
+
+#[test]
+fn div_and_rem_elide_only_without_the_min_neg_one_pair() {
+    // Divisor is a positive constant: (MIN, -1) impossible.
+    let program = lower("fn f(a: int) -> int { a / 2 }");
+    let divs = sites_for(&program, 0, BinOp::Div);
+    assert!(
+        divs.iter().all(|c| !c),
+        "a / 2 should elide the overflow branch: {divs:?}"
+    );
+    let program = lower("fn f(a: int) -> int { a % 7 }");
+    let rems = sites_for(&program, 0, BinOp::Rem);
+    assert!(
+        rems.iter().all(|c| !c),
+        "a % 7 should elide the overflow branch: {rems:?}"
+    );
+    // Both operands unconstrained: MIN / -1 can occur, stay checked.
+    let program = lower("fn f(a: int, b: int) -> int { a / b }");
+    let divs = sites_for(&program, 0, BinOp::Div);
+    assert!(
+        !divs.is_empty() && divs.iter().all(|c| *c),
+        "a / b must stay checked: {divs:?}"
+    );
+    // A guard excluding MIN proves the pair away on the taken branch.
+    let program = lower("fn f(a: int) -> int { if a > 0 { a / -1 } else { 0 } }");
+    let divs = sites_for(&program, 0, BinOp::Div);
+    assert!(
+        divs.iter().all(|c| !c),
+        "guarded a / -1 should elide: {divs:?}"
+    );
+}
+
+#[test]
+fn div_shift_and_bitwise_transfers_bound_results() {
+    // x halves toward zero from 100: its interval must stay within
+    // [0, 100], not havoc to the type top.
+    let program =
+        lower("fn f() -> int {\n    let mut x = 100;\n    while x > 0 { x = x / 2; }\n    x\n}");
+    let xs = const_initialized_locals(&program, 0, 100);
+    assert_eq!(xs.len(), 1, "expected x initializer: {xs:?}");
+    let ivs = non_entry_intervals(&program, 0, xs[0]);
+    assert!(!ivs.is_empty());
+    assert!(
+        ivs.iter().all(|(_, iv)| iv.lo >= 0 && iv.hi <= 100),
+        "x escaped [0, 100] through division: {ivs:?}"
+    );
+
+    // (a & 255) << 2 stays within [0, 1020] on every path.
+    let program =
+        lower("fn f(a: int) -> int { let y = (a & 255) << 2; if y > 0 { y } else { 0 } }");
+    let f = &program.functions[0];
+    let y = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.stmts.iter())
+        .find_map(|stmt| match stmt {
+            Stmt::Assign {
+                place: Place::Local(id),
+                value: Rvalue::Binary { op: BinOp::Shl, .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("shift result local");
+    let ivs = non_entry_intervals(&program, 0, y);
+    assert!(!ivs.is_empty());
+    assert!(
+        ivs.iter().all(|(_, iv)| iv.lo >= 0 && iv.hi <= 1020),
+        "masked shift escaped [0, 1020]: {ivs:?}"
+    );
+}
+
+#[test]
+fn loop_invariant_refines_the_counter_so_its_increment_elides() {
+    // Stage 4: `invariant s <= i;` is a runtime ContractCheck at the
+    // statement point; the analysis refines `s` by `i`'s guard bound
+    // there, so the conditional increment — unprovable relationally
+    // without it — elides. The invariant check itself stays.
+    let program = lower(
+        "fn f() -> int {\n    let bytes: [u8; 63] = [34; 63];\n    let mut s = 0;\n    let mut i = 0;\n    while i < bytes.len() {\n        invariant s <= i;\n        if bytes[i] == 34 { s += 1; }\n        i += 1;\n    }\n    s\n}",
+    );
+    let sites = binary_sites(&program, 0);
+    let adds: Vec<bool> = sites
+        .iter()
+        .filter(|(op, _)| *op == BinOp::Add)
+        .map(|(_, checked)| *checked)
+        .collect();
+    assert!(
+        adds.iter().all(|c| !c),
+        "invariant-bounded increments should elide: {sites:?}"
+    );
+    let checks = program.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|b| b.stmts.iter())
+        .filter(|s| matches!(s, Stmt::ContractCheck { .. }))
+        .count();
+    assert!(
+        checks >= 1,
+        "the invariant runtime check must remain in MIR"
+    );
+
+    // An invariant that does not bound the counter changes nothing.
+    let program = lower(
+        "fn f() -> int {\n    let bytes: [u8; 63] = [34; 63];\n    let mut s = 0;\n    let mut i = 0;\n    while i < bytes.len() {\n        invariant s >= 0;\n        if bytes[i] == 34 { s += 1; }\n        i += 1;\n    }\n    s\n}",
+    );
+    let sites = binary_sites(&program, 0);
+    let adds: Vec<bool> = sites
+        .iter()
+        .filter(|(op, _)| *op == BinOp::Add)
+        .map(|(_, checked)| *checked)
+        .collect();
+    assert!(
+        adds.contains(&true),
+        "unbounding invariant must not elide the counter: {sites:?}"
+    );
+}
+
 #[test]
 fn intrinsic_stub_functions_do_not_panic_the_analysis() {
     // Extern/intrinsic stubs have no blocks; elision runs inside

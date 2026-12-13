@@ -1,8 +1,11 @@
 # 1.1 — Async and effects (design)
 
 **Status:** stage 1 implemented 2026-12-13 (thread-backed futures via
-free-spawn handles; `nursery.spawn_async` and the poll executor are
-later stages). Builds on Phase 12
+free-spawn handles). Stage 1b landed 2026-12-13 (session): explicit
+nursery ownership via `nursery.spawn_async(direct_async_call)` and
+the `sleep_ms` surface. The poll executor (stage 2) remains future
+work; its blockers and the closure-env drop gap are recorded in the
+exceptions ledger. Builds on Phase 12
 (threads, nurseries, channels, `Send`/`Share` auto traits) and the
 master plan's constraints for this slice: the ownership and
 concurrency models are settled, and there is **no `Pin`** — lifetimes
@@ -77,6 +80,23 @@ opt-in only if a real workload needs it.
    environment captures are not dropped by spawn machinery (all
    engines, pre-existing) — a `D` parameter moved into a task leaks
    its drop until env-drop glue exists.
+   *Stage 1b (2026-12-13):* open question 1 decided for explicit
+   ownership — `n.spawn_async(fetch(url))` takes a *direct* async
+   call only (sema `E2009`, one diagnostic, no cascade; a plain call
+   or a pre-spawned handle is rejected) and lowers to the existing
+   `NurserySpawn` rvalue, built by the shared `async_closure_local`
+   helper; `join_all` collects in spawn order
+   (`tests/std/async_nursery.zyl`, all engines). Free async calls
+   (returning a handle the caller awaits) remain for the bound-handle
+   style. `std::thread::sleep_ms(ms: int)` landed as a compiler
+   intrinsic (`SleepMs` rvalue): native/JIT call `zyl_sleep_ms`,
+   the interpreter models it as virtual time (no-op); inside a
+   stage-1 task it blocks the task's thread
+   (`tests/std/sleep.zyl`, all engines). Open question 2 decided:
+   millisecond integers, no `Duration` type. Closure-env drops stay
+   open with a named blocker (see exceptions ledger): `MirTy::Fn`
+   carries no capture types, so a spawn adapter cannot know what an
+   env holds for closures arriving through parameters.
 2. **Poll executor (v2).** When async I/O surface grows (timers,
    async file/network reads), futures lower to MIR state machines:
    suspend points at await expressions, live locals across a suspend

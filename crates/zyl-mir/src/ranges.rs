@@ -1,13 +1,14 @@
-//! Interval range analysis over MIR (stage 1: analysis only, no
-//! elision yet — see `docs/plans/2026-12-13-range-analysis.md`).
+//! Interval range analysis over MIR — see
+//! `docs/plans/2026-12-13-range-analysis.md` for the staging.
 //!
 //! Abstract interpretation with interval domain per local, joined at
 //! merges and widened at loop heads with thresholds taken from the
 //! function's constants. Branch edges refine through comparison
-//! temporaries (`while i < 63` bounds `i` in the body). Anything the
-//! analysis cannot model becomes the full type range — stage 2 will
-//! only elide checked operations this analysis proves in range, so
-//! every approximation here must stay sound (over-approximate).
+//! temporaries (`while i < 63` bounds `i` in the body), and emitted
+//! contract checks refine the state at their statement point (loop
+//! invariants, stage 4). Checked operations are elided only where
+//! this analysis proves them in range, so every approximation here
+//! must stay sound (over-approximate).
 
 use std::collections::{HashMap, HashSet};
 
@@ -430,12 +431,23 @@ fn transfer(
                         checked: true,
                         ty,
                     } = value
-                    && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
-                    && let Some(raw) =
-                        raw_binary_math(*op, state[lhs.0 as usize], state[rhs.0 as usize])
                 {
+                    let l = state[lhs.0 as usize];
+                    let r = state[rhs.0 as usize];
                     let range = type_range(ty);
-                    if raw.lo >= range.lo && raw.hi <= range.hi {
+                    // Add/Sub/Mul: the mathematical result fits the
+                    // type range. Div/Rem: elision only removes the
+                    // `MIN / -1` overflow branch (division by zero
+                    // panics on every engine regardless of `checked`),
+                    // so the proof is that the (MIN, -1) pair cannot
+                    // occur — unsigned types have no such pair.
+                    let proved = match op {
+                        BinOp::Add | BinOp::Sub | BinOp::Mul => raw_binary_math(*op, l, r)
+                            .is_some_and(|raw| raw.lo >= range.lo && raw.hi <= range.hi),
+                        BinOp::Div | BinOp::Rem => l.lo > range.lo || r.lo > -1 || r.hi < -1,
+                        _ => false,
+                    };
+                    if proved {
                         proven.insert((block.id.0, stmt_index as u32));
                     }
                 }
@@ -465,6 +477,30 @@ fn transfer(
                         let root = place.root();
                         state[root.0 as usize] = type_range(&func.locals[root.0 as usize].ty);
                     }
+                }
+            }
+            Stmt::ContractCheck { cond, .. } => {
+                // Stage 4 (invariants): a contract check that reaches
+                // this point held — executions where it failed panicked
+                // or exited. Refine the state with its comparison, so
+                // loop invariants (`invariant s <= i;`) bound locals in
+                // the body, including relational facts whose other side
+                // is bounded at this point. Only checks actually emitted
+                // as statements participate; prover-discharged clauses
+                // emit none (and need no runtime fact).
+                if let Some((op, lhs, rhs)) = defs.get(cond).copied() {
+                    fn resolve(mut local: LocalId, copies: &HashMap<LocalId, LocalId>) -> LocalId {
+                        let mut seen = HashSet::new();
+                        while let Some(src) = copies.get(&local) {
+                            if !seen.insert(local) {
+                                break;
+                            }
+                            local = *src;
+                        }
+                        local
+                    }
+                    let (lhs, rhs) = (resolve(lhs, &copies), resolve(rhs, &copies));
+                    refine_comparison(&mut state, op, lhs, rhs, true);
                 }
             }
             Stmt::Drop {
@@ -667,9 +703,144 @@ fn eval_binary(op: BinOp, l: Interval, r: Interval, checked: bool, ty: &MirTy) -
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             comparison_interval(op, l, r)
         }
-        // Division, remainder, shifts, bitwise: stage-1 havoc.
-        _ => range,
+        BinOp::Div => match div_interval(l, r) {
+            Some(v) => full(v),
+            None => range,
+        },
+        BinOp::Rem => match rem_interval(l, r) {
+            Some(v) => full(v),
+            None => range,
+        },
+        BinOp::Shl => match shift_interval(l, r, ty, true) {
+            Some(v) => full(v),
+            None => range,
+        },
+        BinOp::Shr => match shift_interval(l, r, ty, false) {
+            Some(v) => full(v),
+            None => range,
+        },
+        BinOp::BitAnd => full(bitand_interval(l, r)),
+        BinOp::BitOr => full(bitor_interval(l, r)),
+        BinOp::BitXor => full(bitxor_interval(l, r)),
     }
+}
+
+/// Candidate divisors for interval division: the endpoints, plus ±1
+/// when in range (the closest-to-zero divisors maximize magnitude).
+fn divisor_candidates(r: Interval) -> Vec<i128> {
+    let mut out: Vec<i128> = Vec::new();
+    for d in [r.lo, r.hi, 1, -1] {
+        if d != 0 && d >= r.lo && d <= r.hi && !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// Truncating-division interval over non-zero divisors; `None` when
+/// every execution would panic on division by zero or i128 overflows
+/// computing a corner (the caller then havocs to the type range).
+fn div_interval(l: Interval, r: Interval) -> Option<Interval> {
+    let divisors = divisor_candidates(r);
+    if divisors.is_empty() || l.is_bottom() || r.is_bottom() {
+        return None;
+    }
+    let (mut lo, mut hi) = (i128::MAX, i128::MIN);
+    for a in [l.lo, l.hi] {
+        for d in &divisors {
+            let q = a.checked_div(*d)?;
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+    }
+    Some(Interval::range(lo, hi))
+}
+
+/// Remainder interval: magnitude below the largest divisor magnitude,
+/// sign following the dividend (Rust `%` semantics).
+fn rem_interval(l: Interval, r: Interval) -> Option<Interval> {
+    if l.is_bottom() || r.is_bottom() {
+        return None;
+    }
+    let mut max_abs: i128 = 0;
+    let mut any_nonzero = false;
+    for d in [r.lo, r.hi] {
+        if d != 0 {
+            any_nonzero = true;
+            max_abs = max_abs.max(d.checked_abs()?);
+        }
+    }
+    if !any_nonzero {
+        return None; // every execution panics on division by zero
+    }
+    let bound = max_abs.saturating_sub(1);
+    let (lo, hi) = if l.lo >= 0 {
+        (0, bound)
+    } else if l.hi <= 0 {
+        (-bound, 0)
+    } else {
+        (-bound, bound)
+    };
+    Some(Interval::range(lo, hi))
+}
+
+/// Shift interval over the in-range shift amounts (out-of-range
+/// shifts panic on the interpreter and are poison in LLVM, so
+/// continuing executions have amounts in `[0, bits)`).
+fn shift_interval(l: Interval, r: Interval, ty: &MirTy, left: bool) -> Option<Interval> {
+    if l.is_bottom() || r.is_bottom() {
+        return None;
+    }
+    let bits = ty.deref_ref().bits();
+    let slo = r.lo.max(0);
+    let shi = r.hi.min(bits as i128 - 1);
+    if slo > shi {
+        return None;
+    }
+    let (mut lo, mut hi) = (i128::MAX, i128::MIN);
+    for a in [l.lo, l.hi] {
+        for s in [slo, shi] {
+            let v = if left {
+                // `checked_shl` only guards the amount (results wrap),
+                // so shift via a checked multiply by 2^s instead.
+                a.checked_mul(1i128.checked_shl(s as u32)?)?
+            } else {
+                a.checked_shr(s as u32)?
+            };
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    Some(Interval::range(lo, hi))
+}
+
+fn bitand_interval(l: Interval, r: Interval) -> Interval {
+    // A non-negative single operand bounds the result to `[0, c]`
+    // regardless of the other side's sign (result bits ⊆ c's bits).
+    if r.lo == r.hi && r.lo >= 0 {
+        return Interval::range(0, r.lo);
+    }
+    if l.lo == l.hi && l.lo >= 0 {
+        return Interval::range(0, l.lo);
+    }
+    if l.lo >= 0 && r.lo >= 0 {
+        return Interval::range(0, l.hi.min(r.hi));
+    }
+    Interval::FULL
+}
+
+fn bitor_interval(l: Interval, r: Interval) -> Interval {
+    if l.lo >= 0 && r.lo >= 0 {
+        return Interval::range(l.lo.max(r.lo), l.hi.saturating_add(r.hi));
+    }
+    Interval::FULL
+}
+
+fn bitxor_interval(l: Interval, r: Interval) -> Interval {
+    if l.lo >= 0 && r.lo >= 0 {
+        return Interval::range(0, l.hi.saturating_add(r.hi));
+    }
+    Interval::FULL
 }
 
 /// Mathematical (unclamped) interval result of an arithmetic op;

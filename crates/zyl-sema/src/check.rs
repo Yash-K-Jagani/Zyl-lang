@@ -1657,6 +1657,22 @@ impl<'g> Checker<'g> {
                 true,
                 vec!["R".to_string()],
             );
+            // `spawn_async(call)`: nursery-owned async task; the
+            // argument must be a direct call to an `async fn` (checked
+            // at the call site in `infer_method_call`). Results are
+            // collected by `join_all`, like `spawn`.
+            method(
+                self,
+                nursery_id,
+                "spawn_async",
+                vec![
+                    param("self", ref_mut_nursery, ParamKind::SelfMutRef),
+                    param("f", handle_ty, ParamKind::Normal),
+                ],
+                unit,
+                true,
+                vec!["R".to_string()],
+            );
             let vec_ret = match vec_id {
                 Some(vec) => adt_ty(&mut self.interner, vec, vec![t]),
                 None => t,
@@ -1719,6 +1735,43 @@ impl<'g> Checker<'g> {
                 thread_module,
                 "spawn".to_string(),
                 ItemDef::Fn(spawn_id),
+                dummy,
+                true,
+            );
+            // Free `std::thread::sleep_ms(ms: int) -> ()` (synthetic):
+            // blocks the current thread. Stage-1 async tasks are
+            // thread-backed, so this is the honest sleep; the poll
+            // executor (async stage 2) will suspend instead.
+            let sleep_id = self.fns.len();
+            self.fns.push(FnDef {
+                name: "sleep_ms".to_string(),
+                module: thread_module,
+                node: NodeId(0),
+                sig: FnSig {
+                    params: vec![param("ms", int_ty, ParamKind::Normal)],
+                    ret: unit,
+                },
+                name_span: dummy,
+                is_method: false,
+                is_unsafe: false,
+                is_extern: false,
+                has_requires: false,
+                self_adt: None,
+                has_arrow: true,
+                sig_resolved: true,
+                generic_params: Vec::new(),
+                owner_generic_params: Vec::new(),
+                impl_self_ty: None,
+                trait_id: None,
+                bounds: Vec::new(),
+                level: 0,
+                pure: false,
+                intrinsic: true,
+            });
+            self.register_item(
+                thread_module,
+                "sleep_ms".to_string(),
+                ItemDef::Fn(sleep_id),
                 dummy,
                 true,
             );

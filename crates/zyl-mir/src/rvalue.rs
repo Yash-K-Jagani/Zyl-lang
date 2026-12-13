@@ -480,6 +480,13 @@ pub enum Rvalue {
     NurseryIsCancelled {
         nursery: Place,
     },
+    /// `std::thread::sleep_ms(ms)`: block the current thread. The
+    /// interpreter models it as a no-op (virtual time; outputs must
+    /// not depend on elapsed wall time), native code calls
+    /// `zyl_sleep_ms`.
+    SleepMs {
+        ms: LocalId,
+    },
     /// `Rc::new(v)`: allocate `[count | T]` block.
     RcNew {
         value: LocalId,
@@ -794,6 +801,7 @@ impl fmt::Display for Rvalue {
             Rvalue::NurseryIsCancelled { nursery } => {
                 write!(f, "nursery_is_cancelled({nursery})")
             }
+            Rvalue::SleepMs { ms } => write!(f, "sleep_ms(_{})", ms.0),
             Rvalue::RcNew { value } => write!(f, "rc_new(_{})", value.0),
             Rvalue::RcClone { place } => write!(f, "rc_clone({place})"),
             Rvalue::RcData { place } => write!(f, "rc_data({place})"),

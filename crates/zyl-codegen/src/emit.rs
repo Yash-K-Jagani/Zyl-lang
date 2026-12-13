@@ -135,6 +135,7 @@ struct RuntimeFns {
     cleanup_remove: (Function, Type),
     cleanup_pop_frame: (Function, Type),
     cleanup_unwind: (Function, Type),
+    sleep_ms: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -379,6 +380,7 @@ impl<'p> Codegen<'p> {
                 cleanup_remove: declare("zyl_cleanup_remove", void, &[ptr])?,
                 cleanup_pop_frame: declare("zyl_cleanup_pop_frame", void, &[ptr])?,
                 cleanup_unwind: declare("zyl_cleanup_unwind", void, &[])?,
+                sleep_ms: declare("zyl_sleep_ms", void, &[i64t])?,
             }
         };
         Ok(Self {
@@ -2699,6 +2701,16 @@ impl<'p> Codegen<'p> {
                 self.builder
                     .store(self.ctx.const_int(i64t, 0, false), cancelled);
                 self.build_aggregate(state, &dest, &[handles, cancelled], span)?
+            }
+            Rvalue::SleepMs { ms } => {
+                let value = self.gen_use(state, *ms, span)?;
+                self.builder.call(
+                    self.runtime.sleep_ms.1,
+                    self.runtime.sleep_ms.0,
+                    &[value],
+                    "sleep_ms",
+                );
+                self.ctx.undef(self.ctx.struct_ty(&[]))
             }
             Rvalue::NurserySpawn { nursery, closure } => {
                 let handle = self.gen_thread_spawn(state, *closure, span)?;
@@ -5327,7 +5339,12 @@ impl<'p> Codegen<'p> {
                 let ok_block = self.ctx.append_block(state.llvm_fn, "div.ok");
                 self.builder.cond_br(is_zero, panic_zero, ok_block);
                 self.set_builder(state, ok_block);
-                if ty.is_signed() {
+                // The `MIN / -1` overflow branch is the only part of
+                // division `checked` governs (division by zero panics
+                // unconditionally, matching the interpreter). Range
+                // elision flips `checked` off only where the pair is
+                // proven impossible, so the poison case is unreachable.
+                if ty.is_signed() && checked {
                     let (min, _) = ty.int_range().expect("signed range");
                     let min_value = self.const_like(ty, min as u128);
                     let neg_one = self.const_like(ty, u128::MAX);

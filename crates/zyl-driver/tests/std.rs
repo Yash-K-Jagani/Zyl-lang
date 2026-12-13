@@ -41,7 +41,68 @@ fn std_agrees_across_engines() {
     assert_agrees("assign_drop");
     assert_agrees("param_drop");
     assert_agrees("async");
+    assert_agrees("async_nursery");
+    assert_agrees("sleep");
     assert_agrees("method_chains");
+}
+
+/// `Nursery::spawn_async` owns the spawn, so its argument must be a
+/// direct async call: a plain call or a pre-spawned handle is one
+/// E2009 (shape), with no cascading type-mismatch diagnostic. These
+/// need a std-loaded check (`check_path`), so they live here rather
+/// than in the std-less sema/corpus harnesses.
+#[test]
+fn spawn_async_requires_a_direct_async_call() {
+    use zyl_common::render::render_human;
+
+    let scratch = std::env::temp_dir().join("zyl-spawn-async-shape");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let check = |name: &str, source: &str| -> String {
+        let path = scratch.join(name);
+        std::fs::write(&path, source).unwrap();
+        let (map, diagnostics) = zyl_driver::check::check_path(&path);
+        diagnostics.iter().map(|d| render_human(d, &map)).collect()
+    };
+
+    let plain = check(
+        "plain.zyl",
+        "fn g() -> int { 1 }\n\
+         fn main() -> () { let mut n: std::thread::Nursery<int> = std::thread::Nursery::new(); n.spawn_async(g()); print(n.join_all().len()); }\n",
+    );
+    assert_eq!(
+        plain.matches("error[E2009]").count(),
+        1,
+        "plain call must be exactly one E2009:\n{plain}"
+    );
+    assert!(
+        plain.contains("`spawn_async` expects a direct async call"),
+        "{plain}"
+    );
+
+    let bound = check(
+        "bound.zyl",
+        "async fn work(x: int) -> int { x }\n\
+         fn main() -> () { let mut n: std::thread::Nursery<int> = std::thread::Nursery::new(); let h = work(1); n.spawn_async(h); print(n.join_all().len()); }\n",
+    );
+    assert_eq!(
+        bound.matches("error[E2009]").count(),
+        1,
+        "bound handle must be exactly one E2009:\n{bound}"
+    );
+    assert!(
+        bound.contains("`spawn_async` expects a direct async call"),
+        "{bound}"
+    );
+
+    let direct = check(
+        "direct.zyl",
+        "async fn work(x: int) -> int { x }\n\
+         fn main() -> () { let mut n: std::thread::Nursery<int> = std::thread::Nursery::new(); n.spawn_async(work(1)); print(n.join_all().len()); }\n",
+    );
+    assert!(
+        !direct.contains("error["),
+        "direct async call rejected:\n{direct}"
+    );
 }
 
 /// `std::io` file wrappers are native-only (extern C calls); the

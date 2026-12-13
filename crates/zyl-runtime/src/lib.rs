@@ -80,6 +80,17 @@ pub extern "C" fn zyl_set_args(argc: c_int, argv: *const *const c_char) {
     }
 }
 
+/// Sleep the calling thread for `ms` milliseconds (negative values
+/// sleep zero). Used by the `std::thread::sleep_ms` intrinsic; on a
+/// stage-1 (thread-backed) async task this blocks the task's thread,
+/// which is the honest semantics until the poll executor lands.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_sleep_ms(ms: i64) {
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    }
+}
+
 /// Number of recorded process arguments (including argv\[0\]).
 #[unsafe(no_mangle)]
 pub extern "C" fn zyl_env_argc() -> i64 {

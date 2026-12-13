@@ -3024,6 +3024,57 @@ impl<'g> Checker<'g> {
             }
             return self.substitute(result, &seed);
         }
+        // `Nursery::spawn_async` takes a direct async call (MIR turns
+        // it into a nursery-owned spawned closure); anything else is
+        // rejected here rather than silently detached. Scoped to the
+        // real `std::thread::Nursery` receiver so a user type's own
+        // `spawn_async` method is unaffected.
+        let is_nursery_recv = matches!(
+            self.interner.get(bare_recv),
+            Ty::Adt(id, _) if self.adts[id.0 as usize].name == "Nursery"
+                && self.adts[id.0 as usize].module.is_some_and(|m| {
+                    self.graph.modules[m.0 as usize].path
+                        == ["std".to_string(), "thread".to_string()]
+                })
+        );
+        if field_name == "spawn_async" && is_nursery_recv && args.len() == 1 {
+            let direct_async_call = args.first().is_some_and(|arg| {
+                tree.kind(*arg) == NodeKind::Call
+                    && syntax::child_nodes(tree, *arg)
+                        .first()
+                        .is_some_and(|callee| tree.kind(*callee) == NodeKind::PathExpr)
+                    && syntax::child_nodes(tree, *arg)
+                        .first()
+                        .and_then(|callee| {
+                            let segments: Vec<(String, Span)> =
+                                syntax::path_segments(tree, source, *callee)
+                                    .into_iter()
+                                    .map(|(text, span, _)| (text, span))
+                                    .collect();
+                            match self.resolve_path(module, &segments, false) {
+                                Some(Resolved::Fn(id)) => Some(self.is_async_fn(id)),
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or(false)
+            });
+            if !direct_async_call {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E2009",
+                        "`spawn_async` expects a direct async call, e.g. `n.spawn_async(fetch(url))`",
+                        args.first().map(|a| tree.span(*a)).unwrap_or(field_span),
+                    )
+                    .with_primary_label("not an async call"),
+                );
+                // One root cause, one diagnostic: do not also unify the
+                // argument against `JoinHandle<R>` (a plain call's `int`
+                // result would add a cascading E2009). Still infer the
+                // argument so errors inside it surface.
+                self.infer_args_discarded(module, args, env);
+                return self.unit_ty();
+            }
+        }
         match self.lookup_method(recv_ty, &field_name) {
             MethodLookup::Found { fn_id, .. } => {
                 return self.call_fn(

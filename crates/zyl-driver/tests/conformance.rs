@@ -89,6 +89,37 @@ fn r9_checked_overflow_faults_unchecked_wraps() {
 }
 
 #[test]
+fn checked_div_overflow_faults_and_elided_div_by_zero_still_faults() {
+    // Stage-3 range elision removes only the `MIN / -1` branch, and
+    // only where proven impossible. `x` here is exactly MIN at the
+    // division, so the site must stay checked and fault.
+    let dir = tempdir("divovf");
+    let checked = dir.join("checked.zyl");
+    std::fs::write(
+        &checked,
+        "fn main() -> () { let x = -9223372036854775807 - 1; print(x / -1); }\n",
+    )
+    .unwrap();
+    let outcome = zyl_driver::run::run_path(&checked, zyl_driver::run::Engine::Interp, Some(&[]))
+        .unwrap_or_else(|_| panic!("checked div program must produce an outcome"));
+    assert_ne!(outcome.exit_code, 0, "MIN / -1 must fault when checked");
+
+    // Division by zero panics regardless of `checked` (the elision
+    // proof for this site holds: the dividend is a positive constant),
+    // so the fault survives elision.
+    let zero = dir.join("zero.zyl");
+    std::fs::write(
+        &zero,
+        "fn main() -> () { let mut b = 1; b -= 1; print(10 / b); }\n",
+    )
+    .unwrap();
+    let outcome = zyl_driver::run::run_path(&zero, zyl_driver::run::Engine::Interp, Some(&[]))
+        .unwrap_or_else(|_| panic!("div-by-zero program must produce an outcome"));
+    assert_ne!(outcome.exit_code, 0, "division by zero must fault");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn r10_string_indexing_is_rejected() {
     let errors = check_errors("fn main() -> () { let s = \"hi\"; print(s[0]); }\n");
     assert!(errors.iter().any(|code| code == "E2021"), "{errors:?}");

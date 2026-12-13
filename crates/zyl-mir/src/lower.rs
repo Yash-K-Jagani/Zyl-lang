@@ -435,6 +435,24 @@ impl<'g> Lowerer<'g> {
         capture_locals: Vec<LocalId>,
         span: Span,
     ) -> LocalId {
+        let closure =
+            self.async_closure_local(builder, fn_id, ret_ty.clone(), capture_locals, span);
+        let handle_ty = self.join_handle_ty(ret_ty);
+        builder.assign_new(handle_ty, Rvalue::ThreadSpawn { closure }, span)
+    }
+
+    /// Build the synthetic closure instance for an async call:
+    /// parameters become captures (each `Send`-checked), the body is
+    /// the async fn's own. Shared by free spawns (`ThreadSpawn`) and
+    /// nursery-owned spawns (`NurserySpawn`).
+    fn async_closure_local(
+        &mut self,
+        builder: &mut Builder,
+        fn_id: usize,
+        ret_ty: MirTy,
+        capture_locals: Vec<LocalId>,
+        span: Span,
+    ) -> LocalId {
         let def = &self.checker.fns[fn_id];
         let (node, module) = (def.node, def.module);
         let sig = def.sig.clone();
@@ -459,16 +477,14 @@ impl<'g> Lowerer<'g> {
             ret: ret_ty.clone(),
         };
         let slot = self.instance_for_closure(info);
-        let closure = builder.assign_new(
-            MirTy::Fn(Vec::new(), Box::new(ret_ty.clone())),
+        builder.assign_new(
+            MirTy::Fn(Vec::new(), Box::new(ret_ty)),
             Rvalue::MakeClosure {
                 func: slot,
                 captures: capture_locals,
             },
             span,
-        );
-        let handle_ty = self.join_handle_ty(ret_ty);
-        builder.assign_new(handle_ty, Rvalue::ThreadSpawn { closure }, span)
+        )
     }
 }
 
@@ -5690,6 +5706,18 @@ impl<'g> Lowerer<'g> {
                                 span,
                             );
                         }
+                        if fn_name == "sleep_ms"
+                            && module_path.iter().map(String::as_str).collect::<Vec<_>>()
+                                == ["std", "thread"]
+                        {
+                            let ms = match args.first() {
+                                Some(arg) => {
+                                    self.lower_expr(module, builder, *arg, Some(MirTy::Int))
+                                }
+                                None => self.unit_local(builder, span),
+                            };
+                            return builder.assign_new(MirTy::Unit, Rvalue::SleepMs { ms }, span);
+                        }
                     }
                     // Intrinsic `ArenaVec::new_in(&arena)`: resolve the
                     // arena handle by name from the builder's arena stack
@@ -8537,6 +8565,75 @@ impl<'g> Lowerer<'g> {
                         span,
                     );
                     self.unit_local(builder, span)
+                }
+                ("Nursery", "spawn_async") => {
+                    // `spawn_async(async_call(args))`: the argument is
+                    // a direct async call (sema enforces the shape);
+                    // build its closure and register it with the
+                    // nursery instead of detaching a free handle.
+                    let elem_ty = recv_deref
+                        .adt()
+                        .and_then(|(_, args)| args.first().cloned())
+                        .unwrap_or(MirTy::Error);
+                    let direct = args.first().and_then(|arg| {
+                        if tree.kind(*arg) != NodeKind::Call {
+                            return None;
+                        }
+                        let children = syntax::child_nodes(tree, *arg);
+                        let (callee, call_args) = children.split_first()?;
+                        if tree.kind(*callee) != NodeKind::PathExpr {
+                            return None;
+                        }
+                        let segments: Vec<(String, Span)> =
+                            syntax::path_segments(tree, source, *callee)
+                                .into_iter()
+                                .map(|(text, span, _)| (text, span))
+                                .collect();
+                        self.checker.current_module = module;
+                        let resolved = self.checker.resolve_path(module, &segments, false);
+                        self.checker.current_module = self.graph.root;
+                        match resolved {
+                            Some(zyl_sema::resolve::Resolved::Fn(id))
+                                if self.checker.is_async_fn(id) =>
+                            {
+                                Some((id, call_args.to_vec()))
+                            }
+                            _ => None,
+                        }
+                    });
+                    match direct {
+                        Some((fn_id, call_args)) => {
+                            let capture_locals: Vec<LocalId> = call_args
+                                .iter()
+                                .map(|arg| self.lower_expr(module, builder, *arg, None))
+                                .collect();
+                            self.emit_caller_requires(builder, fn_id, &capture_locals, span);
+                            let closure = self.async_closure_local(
+                                builder,
+                                fn_id,
+                                elem_ty,
+                                capture_locals,
+                                span,
+                            );
+                            builder.assign_new(
+                                MirTy::Unit,
+                                Rvalue::NurserySpawn {
+                                    nursery: place.clone(),
+                                    closure,
+                                },
+                                span,
+                            );
+                            self.unit_local(builder, span)
+                        }
+                        None => {
+                            // Sema already reported the shape error;
+                            // lower for side effects and move on.
+                            if let Some(arg) = args.first() {
+                                self.lower_expr(module, builder, *arg, None);
+                            }
+                            self.unit_local(builder, span)
+                        }
+                    }
                 }
                 ("Nursery", "join_all") => {
                     let elem_ty = recv_deref

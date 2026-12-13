@@ -92,9 +92,39 @@ assumes opportunistically once A exists.
 3. **Generalize** to sub/mul/div paths as transfer functions grow;
    reuse the same facts for bounds checks on slices/`Vec` indexing
    under proven guards.
+   *Landed 2026-12-13:* transfer functions for `Div`/`Rem` (truncating
+   corners over non-zero divisor candidates incl. ±1; remainder by
+   dividend sign and largest divisor magnitude), `Shl`/`Shr`
+   (in-range shift amounts only; left shift via checked multiply),
+   `BitAnd`/`BitOr`/`BitXor` (non-negative bounds). Elision extended
+   to `Div`/`Rem`: only the `MIN / -1` overflow branch is governed by
+   `checked` (division by zero panics on every engine regardless), so
+   those sites elide exactly when the `(MIN, -1)` pair is proven
+   impossible. Codegen now honors `checked` for that branch (it
+   previously ignored the flag — a latent interp/native divergence
+   in `unchecked` blocks, where the interpreter wrapped). Pinned by
+   `div_and_rem_elide_only_without_the_min_neg_one_pair`,
+   `div_shift_and_bitwise_transfers_bound_results`, and
+   `checked_div_overflow_faults_and_elided_div_by_zero_still_faults`.
+   Bounds-check reuse was assessed and not taken: fixed-array bounds
+   already fold in LLVM (zero `zyl_panic_bounds` in `json-parse` IR),
+   and `Vec`/slice bounds need the *length* as a relational fact the
+   interval domain cannot state — the same wall as counters without
+   invariants. No measured win exists to buy the plumbing risk.
 4. **Invariants (B)** as a complement: user-written loop invariants
    feed thresholds and discharge internal obligations the analysis
    cannot.
+   *Landed 2026-12-13 (runtime-checked form):* the transfer function
+   refines the state at every emitted `Stmt::ContractCheck` using the
+   comparison temp's operands — executions reaching that point
+   satisfied the check, so the fact is sound to assume afterwards.
+   A relational invariant `s <= i` bounds `s` at the loop head by
+   `i`'s guard interval, and the conditional counter increments
+   then elide (`loop_invariant_refines_the_counter_so_its_increment_elides`);
+   an invariant that does not bound the counter changes nothing.
+   Prover-discharged clauses emit no check and are not consumed —
+   they are already proven, and feeding `proved_sites` into the
+   analysis is future plumbing, not correctness.
 
 ## Non-goals
 
