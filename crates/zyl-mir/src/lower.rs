@@ -1954,6 +1954,7 @@ impl<'g> Lowerer<'g> {
             ty: obj_ty.clone(),
             kind: ParamKind::Normal,
         }];
+        let mut capture_locals: Vec<LocalId> = Vec::new();
         for (index, (name, ty)) in info.captures.iter().enumerate() {
             let mutable = matches!(ty, MirTy::Ref { mutable: true, .. });
             let mut fields = vec![MirTy::Fn(
@@ -1973,7 +1974,13 @@ impl<'g> Lowerer<'g> {
                 tree.span(info.node),
             );
             builder.bind(name, local, ty.clone(), mutable);
+            capture_locals.push(local);
         }
+        // Capture locals alias the closure environment's fields; the
+        // environment owns them, so they must not drop at closure exit
+        // (dropping an alias releases the captured value a second time
+        // when the environment itself is dropped).
+        builder.scope_locals[0].retain(|local| !capture_locals.contains(local));
         let mut pattern_params: Vec<(NodeId, LocalId, MirTy)> = Vec::new();
         for (name, ty, pattern) in &info.params {
             let local = builder.new_local(name, ty.clone(), false, tree.span(info.node));
@@ -2012,6 +2019,9 @@ impl<'g> Lowerer<'g> {
         };
         self.capture_refs = saved_refs;
         if !builder.terminated() {
+            // Same fallthrough scope-exit drops as function bodies:
+            // closure parameters live in the outermost scope.
+            builder.emit_all_scope_drops();
             builder.terminate(Terminator::Return(Some(tail)));
         }
         Function {
@@ -2092,6 +2102,11 @@ impl<'g> Lowerer<'g> {
         // branch only) still get their typed fallthrough return.
         if !builder.terminated() && builder.reachable_from_entry(builder.current) {
             self.emit_contract_checks(module, &mut builder, node, true, Some(tail), &ret);
+            // The body block's own scope already dropped; the outermost
+            // scope (parameters) only drops on the explicit-return path
+            // above. Emit it here too, or a by-value parameter that was
+            // never moved leaks on fallthrough.
+            builder.emit_all_scope_drops();
             builder.terminate(Terminator::Return(Some(tail)));
         }
         Function {
