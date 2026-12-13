@@ -1,0 +1,29 @@
+// Stage-2 interp poll execution: the consumer async task suspends
+// on `ChanRecv` until the producer task (after a virtual sleep)
+// sends; the nursery collects both results in spawn order. On
+// native/JIT the same program runs thread-backed (stage 1) — the
+// joined results agree on every engine.
+async fn producer(tx: std::sync::Sender<int>) -> int {
+    std::thread::sleep_ms(2);
+    match tx.send(41) {
+        Result::Ok(()) => 1,
+        Result::Err(_) => 0,
+    }
+}
+
+async fn consumer(rx: std::sync::Receiver<int>) -> int {
+    match rx.recv() {
+        Option::Some(v) => v + 1,
+        Option::None => 0,
+    }
+}
+
+fn main() -> () {
+    let (tx, rx) = std::sync::channel::<int>(1);
+    let mut n: std::thread::Nursery<int> = std::thread::Nursery::new();
+    n.spawn_async(consumer(rx));
+    n.spawn_async(producer(tx));
+    let results = n.join_all();
+    print(results[0] + results[1]);
+    print("\n");
+}

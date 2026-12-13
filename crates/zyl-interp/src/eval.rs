@@ -84,6 +84,38 @@ pub struct Interpreter<'p> {
     /// native aliasing; without this the write lands in a snapshot
     /// cell nobody reads again.
     slot_writebacks: RefCell<HashMap<usize, SlotWriteback>>,
+    /// Virtual clock (ms) for poll-mode `SleepMs`: advances only
+    /// when every runnable task is asleep, so traces never depend
+    /// on wall time.
+    now_ms: u64,
+}
+
+/// A suspended async-task frame (stage-2 interp poll execution):
+/// locals and PC parked at a suspend statement until its wake
+/// condition holds.
+struct SuspendedFrame {
+    locals: Vec<Value>,
+    inits: std::collections::HashSet<zyl_mir::LocalId>,
+    block: zyl_mir::BlockId,
+    stmt: usize,
+    wake: Wake,
+}
+
+/// Outcome of one `poll_step` on an async task.
+enum PollStep {
+    Done(Value),
+    Suspended,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Wake {
+    /// Virtual-clock deadline (ms).
+    Sleep(u64),
+    /// Inner task id (`.await`).
+    Join(usize),
+    /// Channel id (`ChanRecv`); `forced` resumes with the
+    /// pre-poll behavior (empty recv yields `None`).
+    Chan(i64, bool),
 }
 
 struct TaskState {
@@ -95,6 +127,8 @@ struct TaskState {
     /// task finishes — success path only; on panic the creator
     /// frame's unwind drops its locals as usual.
     env_drop: bool,
+    /// Parked poll frame for async tasks suspended mid-body.
+    suspended: Option<SuspendedFrame>,
 }
 
 #[derive(Clone)]
@@ -141,6 +175,7 @@ impl<'p> Interpreter<'p> {
             program_args: Vec::new(),
             program_env: HashMap::new(),
             slot_writebacks: RefCell::new(HashMap::new()),
+            now_ms: 0,
         }
     }
 
@@ -695,26 +730,21 @@ impl<'p> Interpreter<'p> {
         }
     }
 
-    /// Run one cooperative task to completion (its closure).
-    fn run_task(&mut self, task_id: usize, span: Span) -> Result<Value, Panic> {
-        if self.tasks[task_id].done {
-            return Ok(self.tasks[task_id].result.clone());
-        }
-        let closure = self.tasks[task_id].closure.clone();
-        let env_drop = self.tasks[task_id].env_drop;
-        self.task_depth += 1;
-        let result = match &closure {
-            Value::Closure { func, .. } => self.call_function(*func, vec![closure.clone()], span),
-            _ => Ok(Value::Unit),
-        };
-        self.task_depth -= 1;
-        let result = result?;
+    /// Record a finished task: env-capture drops, then done/result.
+    fn finish_task(
+        &mut self,
+        task_id: usize,
+        closure: &Value,
+        env_drop: bool,
+        result: Value,
+        span: Span,
+    ) -> Result<(), Panic> {
         if env_drop
             && let Value::Closure {
                 captures,
                 capture_tys,
                 ..
-            } = &closure
+            } = closure
         {
             for (capture, ty) in captures.iter().zip(capture_tys.iter()) {
                 // `&`/`&mut` captures: the env owns the reference,
@@ -726,36 +756,344 @@ impl<'p> Interpreter<'p> {
             }
         }
         self.tasks[task_id].done = true;
-        self.tasks[task_id].result = result.clone();
+        self.tasks[task_id].result = result;
+        Ok(())
+    }
+
+    /// The synthetic async-clone function index for a task, if the
+    /// task's closure is one (stage-2 poll execution applies only
+    /// to async clones; plain spawned closures run to completion).
+    fn async_func_of(&self, task_id: usize) -> Option<usize> {
+        match &self.tasks[task_id].closure {
+            Value::Closure { func, .. }
+                if self.program.functions[*func].symbol.contains(".$async") =>
+            {
+                Some(*func)
+            }
+            _ => None,
+        }
+    }
+
+    /// Run an async task to completion by polling it: step until
+    /// Done, satisfying each wake condition in turn (sleep advances
+    /// the virtual clock, join runs the inner task, channel waits
+    /// step the other pending tasks).
+    fn run_task_poll(&mut self, task_id: usize, span: Span) -> Result<Value, Panic> {
+        loop {
+            self.task_depth += 1;
+            let step = self.poll_step(task_id, span);
+            self.task_depth -= 1;
+            match step? {
+                PollStep::Done(result) => {
+                    let closure = self.tasks[task_id].closure.clone();
+                    let env_drop = self.tasks[task_id].env_drop;
+                    self.finish_task(task_id, &closure, env_drop, result.clone(), span)?;
+                    return Ok(result);
+                }
+                PollStep::Suspended => {
+                    match self.tasks[task_id].suspended.as_ref().map(|f| f.wake) {
+                        Some(Wake::Sleep(deadline)) => {
+                            self.now_ms = self.now_ms.max(deadline);
+                        }
+                        Some(Wake::Join(inner)) => {
+                            self.run_task(inner, span)?;
+                        }
+                        Some(Wake::Chan(id, _)) => {
+                            let mut guard = 0u32;
+                            loop {
+                                if self.chan_ready(id) {
+                                    break;
+                                }
+                                guard += 1;
+                                self.tick(span)?;
+                                if self.step_pending_once(Some(task_id), span)? {
+                                    continue;
+                                }
+                                // No progress: if some task is asleep,
+                                // jump the virtual clock to its deadline
+                                // and retry before forcing the wake.
+                                match self.min_sleep_deadline() {
+                                    Some(deadline) => {
+                                        self.now_ms = self.now_ms.max(deadline);
+                                    }
+                                    None => {
+                                        if let Some(frame) = &mut self.tasks[task_id].suspended {
+                                            frame.wake = Wake::Chan(id, true);
+                                        }
+                                        break;
+                                    }
+                                }
+                                if guard > 1000 {
+                                    if let Some(frame) = &mut self.tasks[task_id].suspended {
+                                        frame.wake = Wake::Chan(id, true);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn chan_ready(&self, id: i64) -> bool {
+        self.channels
+            .get(&id)
+            .is_none_or(|state| !state.queue.is_empty() || state.closed)
+    }
+
+    fn wake_ready(&self, wake: Wake) -> bool {
+        match wake {
+            Wake::Sleep(deadline) => self.now_ms >= deadline,
+            Wake::Join(inner) => self.tasks.get(inner).is_none_or(|t| t.done),
+            Wake::Chan(id, forced) => forced || self.chan_ready(id),
+        }
+    }
+
+    /// If `stmt` would block, the wake condition to park on.
+    fn suspend_wake(
+        &mut self,
+        func: &zyl_mir::Function,
+        locals: &[Value],
+        stmt: &Stmt,
+        span: Span,
+    ) -> Result<Option<Wake>, Panic> {
+        let Stmt::Assign { value, .. } = stmt else {
+            return Ok(None);
+        };
+        match value {
+            Rvalue::SleepMs { ms } => {
+                let ms = sign_extend(int_bits(&locals[ms.0 as usize]), 64);
+                if ms > 0 {
+                    Ok(Some(Wake::Sleep(self.now_ms.saturating_add(ms as u64))))
+                } else {
+                    Ok(None)
+                }
+            }
+            Rvalue::ThreadJoin { handle } => {
+                let raw = self.place_field(func, locals, handle, 0, span)?;
+                let inner = Self::handle_id_of(raw);
+                if inner >= 0
+                    && (inner as usize) < self.tasks.len()
+                    && !self.tasks[inner as usize].done
+                {
+                    Ok(Some(Wake::Join(inner as usize)))
+                } else {
+                    Ok(None)
+                }
+            }
+            Rvalue::ChanRecv { receiver } => {
+                let raw = self.place_field(func, locals, receiver, 0, span)?;
+                let id = Self::handle_id_of(raw);
+                let empty_open = self
+                    .channels
+                    .get(&id)
+                    .is_some_and(|state| state.queue.is_empty() && !state.closed);
+                if empty_open {
+                    Ok(Some(Wake::Chan(id, false)))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Step one async task once: run until it completes or hits a
+    /// suspending statement. Plain tasks never come here.
+    fn poll_step(&mut self, task_id: usize, span: Span) -> Result<PollStep, Panic> {
+        let func_index = self
+            .async_func_of(task_id)
+            .expect("poll_step on async task");
+        let program = self.program;
+        let func = &program.functions[func_index];
+        let frame = self.tasks[task_id].suspended.take();
+        let (mut locals, mut block_id, mut pc, mut bypass) = match frame {
+            Some(frame) => {
+                let ready = self.wake_ready(frame.wake);
+                self.frame_inits.push(frame.inits);
+                (frame.locals, frame.block, frame.stmt, ready)
+            }
+            None => {
+                let closure = self.tasks[task_id].closure.clone();
+                let mut locals: Vec<Value> = func
+                    .locals
+                    .iter()
+                    .map(|local| default_value(program, &local.ty, 0))
+                    .collect();
+                let mut inits = std::collections::HashSet::new();
+                for (param, arg) in func.params.iter().zip([&closure].iter()) {
+                    if let Some(slot) = locals.get_mut(param.local.0 as usize) {
+                        *slot = (*arg).clone();
+                        inits.insert(param.local);
+                    }
+                }
+                self.frame_inits.push(inits);
+                (locals, func.entry, 0, false)
+            }
+        };
+        loop {
+            let block = func.block(block_id).clone();
+            while pc < block.stmts.len() {
+                let stmt = block.stmts[pc].clone();
+                self.tick(stmt_span(&stmt))?;
+                if bypass {
+                    bypass = false;
+                } else if let Some(wake) = self.suspend_wake(func, &locals, &stmt, span)? {
+                    let inits = self.frame_inits.pop().expect("poll frame inits");
+                    self.tasks[task_id].suspended = Some(SuspendedFrame {
+                        locals,
+                        inits,
+                        block: block_id,
+                        stmt: pc,
+                        wake,
+                    });
+                    return Ok(PollStep::Suspended);
+                }
+                if let Err(panic) = self.exec_stmt(func, &mut locals, &stmt) {
+                    self.drop_frame_locals(func, &mut locals, span);
+                    self.frame_inits.pop();
+                    return Err(panic);
+                }
+                pc += 1;
+            }
+            block_id = match block.terminator.clone() {
+                Some(Terminator::Goto(target)) => target,
+                Some(Terminator::Switch {
+                    value,
+                    cases,
+                    default,
+                }) => {
+                    let key = switch_key(func, &locals, &value);
+                    cases
+                        .iter()
+                        .find(|(case, _)| *case == key)
+                        .map(|(_, target)| *target)
+                        .unwrap_or(default)
+                }
+                Some(Terminator::Return(Some(local))) => {
+                    self.frame_inits.pop();
+                    return Ok(PollStep::Done(locals[local.0 as usize].clone()));
+                }
+                Some(Terminator::Return(None)) => {
+                    self.frame_inits.pop();
+                    return Ok(PollStep::Done(Value::Unit));
+                }
+                Some(Terminator::Unreachable) | None => {
+                    self.frame_inits.pop();
+                    return Err(Panic {
+                        message: "execution reached unreachable code".to_string(),
+                        span,
+                    });
+                }
+            };
+            pc = 0;
+        }
+    }
+
+    /// Step every pending task once, in spawn order (async tasks
+    /// poll one segment; plain tasks run to completion). Returns
+    /// whether anything completed or a channel grew — i.e. whether
+    /// another scheduler round could make progress.
+    fn step_pending_once(&mut self, exclude: Option<usize>, span: Span) -> Result<bool, Panic> {
+        let queued_before: usize = self.channels.values().map(|s| s.queue.len()).sum();
+        let done_before = self.tasks.iter().filter(|t| t.done).count();
+        let pending: Vec<usize> = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(index, task)| !task.done && Some(*index) != exclude)
+            .map(|(index, _)| index)
+            .collect();
+        for batch in pending.chunks(self.workers.max(1)) {
+            for &id in batch {
+                if self.tasks[id].done {
+                    continue;
+                }
+                if self.async_func_of(id).is_some() {
+                    let ready = self.tasks[id]
+                        .suspended
+                        .as_ref()
+                        .is_none_or(|f| self.wake_ready(f.wake));
+                    if ready {
+                        match self.poll_step(id, span)? {
+                            PollStep::Done(result) => {
+                                let closure = self.tasks[id].closure.clone();
+                                let env_drop = self.tasks[id].env_drop;
+                                self.finish_task(id, &closure, env_drop, result, span)?;
+                            }
+                            PollStep::Suspended => {}
+                        }
+                    }
+                } else {
+                    self.run_task(id, span)?;
+                }
+            }
+        }
+        let queued_after: usize = self.channels.values().map(|s| s.queue.len()).sum();
+        let done_after = self.tasks.iter().filter(|t| t.done).count();
+        Ok(done_after > done_before || queued_after > queued_before)
+    }
+
+    fn min_sleep_deadline(&self) -> Option<u64> {
+        self.tasks
+            .iter()
+            .filter(|t| !t.done)
+            .filter_map(|t| t.suspended.as_ref())
+            .filter_map(|f| match f.wake {
+                Wake::Sleep(d) => Some(d),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// Run one cooperative task to completion (its closure).
+    fn run_task(&mut self, task_id: usize, span: Span) -> Result<Value, Panic> {
+        if self.tasks[task_id].done {
+            return Ok(self.tasks[task_id].result.clone());
+        }
+        if self.async_func_of(task_id).is_some() {
+            return self.run_task_poll(task_id, span);
+        }
+        let closure = self.tasks[task_id].closure.clone();
+        let env_drop = self.tasks[task_id].env_drop;
+        self.task_depth += 1;
+        let result = match &closure {
+            Value::Closure { func, .. } => self.call_function(*func, vec![closure.clone()], span),
+            _ => Ok(Value::Unit),
+        };
+        self.task_depth -= 1;
+        let result = result?;
+        self.finish_task(task_id, &closure, env_drop, result.clone(), span)?;
         Ok(result)
     }
 
     /// Run every pending task, in spawn order. Re-entrant calls (from
     /// inside a task) return immediately; the outer loop continues.
+    /// Async tasks poll segment-by-segment; when nothing can run,
+    /// the virtual clock advances to the nearest sleep deadline.
+    /// Deterministic batches: up to `workers` pending tasks are
+    /// considered together, but they still run in spawn order, so
+    /// the trace cannot depend on the worker count.
     fn run_pending(&mut self, span: Span) -> Result<(), Panic> {
         if self.task_depth > 0 {
             return Ok(());
         }
         for _ in 0..1000 {
-            let pending: Vec<usize> = self
-                .tasks
-                .iter()
-                .enumerate()
-                .filter(|(_, task)| !task.done)
-                .map(|(index, _)| index)
-                .collect();
-            if pending.is_empty() {
+            if self.tasks.iter().all(|t| t.done) {
                 return Ok(());
             }
-            // Deterministic batches: up to `workers` pending tasks are
-            // considered together, but they still run in spawn order, so
-            // the trace cannot depend on the worker count.
-            for batch in pending.chunks(self.workers.max(1)) {
-                for &id in batch {
-                    if !self.tasks[id].done {
-                        self.run_task(id, span)?;
-                    }
+            self.tick(span)?;
+            if self.step_pending_once(None, span)? {
+                continue;
+            }
+            match self.min_sleep_deadline() {
+                Some(deadline) => {
+                    self.now_ms = self.now_ms.max(deadline);
                 }
+                None => return Ok(()),
             }
         }
         Ok(())
@@ -767,6 +1105,7 @@ impl<'p> Interpreter<'p> {
             done: false,
             result: Value::Unit,
             env_drop,
+            suspended: None,
         });
         self.tasks.len() - 1
     }

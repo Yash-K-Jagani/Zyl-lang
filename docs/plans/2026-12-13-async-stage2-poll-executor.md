@@ -98,6 +98,21 @@ order; simultaneous completions resolve by spawn order at join).
 
 ### 2a — MIR transform + interp poll (no native change)
 
+*Increment 2a-i landed 2026-12-13 (continue session): interp
+PC-resident poll execution (no MIR transform yet).* Async tasks
+suspend at `SleepMs` (virtual clock), `ThreadJoin` (inner not
+ready), and `ChanRecv` (empty open channel) with locals+PC parked
+in `TaskState`; the scheduler steps poll rounds in spawn order,
+advancing the virtual clock to the nearest deadline when nothing
+can run. Observable semantics preserved: the full async fixture
+set agrees, `--workers=1`/`4` traces identical, and the new
+`async_poll.zyl` fixture (consumer suspends on recv until a
+sleeping producer sends) agrees on all engines. The MIR
+state-machine transform (needed for codegen poll in 2b) remains:
+2a-ii. One divergence found and fixed during 2a-i: a channel wait
+must advance the virtual clock past other tasks' sleeps before
+forcing the pre-poll `None` resume.
+
 *Step 0 landed 2026-12-13 (continue session): analysis only.*
 `zyl_mir::analyze_suspends` (`crates/zyl-mir/src/suspend.rs`)
 finds suspend sites (`ThreadJoin`/`SleepMs`/`ChanRecv`) in
