@@ -350,7 +350,21 @@ Borrow rules:
 3. Any number of shared borrows (`&T`); at most one mutable borrow (`&mut T`); shared and mutable exclude each other.
 4. Borrows end at last use (non-lexical), not at scope end.
 5. `Drop` runs at scope exit, reverse declaration order, after borrows end.
-6. A user type joins the drop path by implementing the prelude `Drop` trait (`fn drop(&mut self) -> ()`). Types without an impl are dropped trivially; `Drop` types cannot be `Copy` or arena-allocated (R8, `E4009`).
+6. A user type joins the drop path by implementing the prelude `Drop` trait (`fn drop(&mut self) -> ()`). Types without an impl are dropped trivially — except transparent aggregates: `Vec`/`Map`/`ArenaVec` elements, tuple fields, and enum payloads drop with their container. A struct's *fields* do not drop unless the struct itself implements `Drop`. `Drop` types cannot be `Copy` or arena-allocated (R8, `E4009`).
+
+#### Assignment: overwriting a binding (open decision, 2026-12-13)
+
+Probed on all three engines: assignment never drops the value it replaces. `x = new`, `h.field = new`, `v[i] = new`, and compound assignment leak the old value (its `Drop` never runs; its heap buffer is never freed). Consequences found in-tree: `HashMap::rehash`'s `self.buckets = fresh` leaks the old bucket buffers (elements were popped out first, so nothing drops late), and `HashMap::remove` had to bind its discarded key in a block scope to drop it at all. DESIGN's rule 5 ("`Drop` runs at scope exit") is the only drop trigger today.
+
+Options:
+
+- **A. Drop-on-assign (Rust-like).** Before storing, if the target place is initialized, not moved-from, and non-`Copy`, drop the old value. Phased: locals first (one site, `lower_assignment`), then field/index/deref places. `rehash` becomes leak-free with no stdlib change; the `clear()`-then-rebuild idioms are unaffected.
+- **B. Keep and document.** Scope-exit stays the only trigger; the block-binding idiom is required wherever a value is deliberately discarded. Silent leaks remain one forgotten `clear()` away.
+- **C. Locals only.** Option A restricted to whole-local assignment; field/index overwrites keep leaking.
+
+Recommendation: **A, phased**, with these questions settled first: self-assignment `x = x` for non-`Copy` (RHS lowers before the store today, so the place is moved-from by store time — reject in sema or special-case same-place); partial moves (assigning a field whose sibling was moved out); drop while borrowed (rule 2 should already reject the assignment — verify); panic during RHS evaluation (drop after RHS, before store: if RHS panics the old value is still initialized and unwind drops it exactly once — no double-drop); and edition compatibility (§19: post-1.0 changes are additive within an edition — drop-on-assign changes observable behavior, so decide whether it waits for a new edition).
+
+Status: **proposed, not implemented.** No compiler change until the decision is recorded here.
 
 ### Lifetime policy (the research bet)
 

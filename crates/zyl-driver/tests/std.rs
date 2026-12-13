@@ -37,6 +37,7 @@ fn std_agrees_across_engines() {
     assert_agrees("hashset_stress");
     assert_agrees("ref_containers");
     assert_agrees("tuple_drop");
+    assert_agrees("enum_drop");
     assert_agrees("method_chains");
 }
 

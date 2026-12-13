@@ -1,0 +1,62 @@
+// Enum payloads drop with the enum: the live variant's payload fields
+// drop front to back at scope exit, in Vec clear(), and nested. Dead
+// variants and scalar payloads do nothing. Enums are transparent like
+// tuples; an enum with its own Drop impl stays user-responsible.
+struct D { id: int }
+
+impl Drop for D { fn drop(&mut self) -> () { print("D"); print(self.id); print(" "); } }
+
+enum E { A(D), B(int), C(D, D), Empty }
+
+fn option_some() -> () {
+    let x: Option<D> = Option::Some(D { id: 1 });
+    print("some bound\n");
+}
+
+fn option_none() -> () {
+    let x: Option<D> = Option::None;
+    print("none bound\n");
+}
+
+fn vec_options() -> () {
+    let mut v: Vec<Option<D>> = Vec::new();
+    v.push(Option::Some(D { id: 2 }));
+    let none: Option<D> = Option::None;
+    v.push(none);
+    v.push(Option::Some(D { id: 3 }));
+    print("vec built\n");
+    v.clear();
+    print("vec cleared\n");
+}
+
+fn vec_scope() -> () {
+    let mut v: Vec<Result<D, int>> = Vec::new();
+    let ok: Result<D, int> = Result::Ok(D { id: 4 });
+    v.push(ok);
+    let err: Result<D, int> = Result::Err(9);
+    v.push(err);
+    print("results built\n");
+}
+
+fn variants() -> () {
+    let a = E::A(D { id: 5 });
+    let b = E::B(7);
+    let c = E::C(D { id: 6 }, D { id: 8 });
+    let e = E::Empty;
+    print("variants bound\n");
+}
+
+fn nested() -> () {
+    let x: Option<Option<D>> = Option::Some(Option::Some(D { id: 9 }));
+    print("nested bound\n");
+}
+
+fn main() -> () {
+    option_some();
+    option_none();
+    vec_options();
+    vec_scope();
+    variants();
+    nested();
+    print("done\n");
+}
