@@ -3283,9 +3283,23 @@ impl<'g> Lowerer<'g> {
             if tree.kind(callee) == NodeKind::FieldExpr {
                 let recv_node = syntax::child_nodes(tree, callee).first().copied();
                 let (name, _) = field_token(tree, source, callee).unwrap_or_default();
-                // Intrinsic string methods have concrete signatures.
+                // Intrinsic methods have concrete signatures.
                 let intrinsic_ret = match name.as_str() {
+                    "len" => Some(MirTy::Int),
                     "is_empty" => Some(MirTy::Bool),
+                    // Wrapping/saturating arithmetic keeps the receiver's
+                    // integral type, so a chain (`seed.wrapping_mul(a)
+                    // .wrapping_add(b)`) types correctly at each step.
+                    "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg"
+                    | "saturating_add" | "saturating_sub" | "saturating_mul" | "saturating_neg" => {
+                        recv_node.map(|recv| self.place_ty_of_expr(module, builder, recv))
+                    }
+                    // Copy-out intrinsics return the pointee type.
+                    "to_owned" | "into_owned" => recv_node.map(|recv| {
+                        self.place_ty_of_expr(module, builder, recv)
+                            .deref_ref()
+                            .clone()
+                    }),
                     "trim" => Some(MirTy::Ref {
                         mutable: false,
                         inner: Box::new(MirTy::Str),
@@ -7506,7 +7520,25 @@ impl<'g> Lowerer<'g> {
                     let local = self.lower_expr(module, builder, recv_node, None);
                     Place::Local(local)
                 });
-            let place = self.unboxed_place(builder, place);
+            let mut place = self.unboxed_place(builder, place);
+            // A borrowed container (`v: &mut Vec<int>`, `s: &string`)
+            // names the container through the reference; the rvalues
+            // below read a place of the container itself. Without the
+            // peel `VecPush` and friends wrote to a copy of the header
+            // (interpreter) or GEP'd into the reference (codegen).
+            loop {
+                let peel_box = matches!(
+                    self.place_ty(builder, &place),
+                    MirTy::Adt { name, args, .. }
+                        if name == "Box"
+                            && matches!(args.first(), Some(inner) if !matches!(inner, MirTy::Dyn { .. }))
+                );
+                match self.place_ty(builder, &place) {
+                    MirTy::Ref { .. } => place = Place::Deref(Box::new(place)),
+                    _ if peel_box => place = Place::Deref(Box::new(place)),
+                    _ => break,
+                }
+            }
             let vec_ty = self.place_ty(builder, &place);
             let recv_adt_name = recv_deref
                 .adt()
@@ -8417,7 +8449,47 @@ impl<'g> Lowerer<'g> {
                             builder.assign_new(ty, Rvalue::Ref { place, mutable }, span)
                         }
                     }
-                    None => self.lower_expr(module, builder, recv_node, None),
+                    // The receiver is not a place (`p.bump().get()`): the
+                    // call result is a temporary. Materialize it and borrow
+                    // that temporary; passing the value itself gave the
+                    // callee a `%zyt_P` where its `&self` signature has a
+                    // pointer, which failed LLVM verification.
+                    None => {
+                        let local = self.lower_expr(module, builder, recv_node, None);
+                        match builder.local_ty(local) {
+                            MirTy::Ref {
+                                mutable: inner_mut,
+                                inner,
+                            } => {
+                                let reborrow_ty = MirTy::Ref {
+                                    mutable: inner_mut,
+                                    inner: inner.clone(),
+                                };
+                                builder.assign_new(
+                                    reborrow_ty,
+                                    Rvalue::Ref {
+                                        place: Place::Deref(Box::new(Place::Local(local))),
+                                        mutable: inner_mut,
+                                    },
+                                    span,
+                                )
+                            }
+                            other => {
+                                let ty = MirTy::Ref {
+                                    mutable,
+                                    inner: Box::new(other),
+                                };
+                                builder.assign_new(
+                                    ty,
+                                    Rvalue::Ref {
+                                        place: Place::Local(local),
+                                        mutable,
+                                    },
+                                    span,
+                                )
+                            }
+                        }
+                    }
                 }
             }
             _ => self.lower_expr(module, builder, recv_node, None),
