@@ -157,8 +157,13 @@ pub struct Codegen<'p> {
     prof_counters: Vec<(String, Value)>,
     prof_weights: Option<HashMap<String, u64>>,
     prof_generate: Option<String>,
-    drop_glues: Vec<(String, Function, Value, usize, LocalId, Span)>,
+    drop_glues: Vec<(String, Function, Value, usize, LocalId, Span, MirTy)>,
     glue_map: HashMap<String, Value>,
+    // Types whose drop is currently being generated inline; re-entry
+    // escapes to a per-type drop function (recursive types like `Json`
+    // would otherwise recurse forever at compile time).
+    inline_drop_stack: Vec<String>,
+    recursive_drop_fns: HashMap<String, (Function, Type)>,
     module: Module,
     tm: TargetMachine,
     #[allow(dead_code)]
@@ -397,6 +402,8 @@ impl<'p> Codegen<'p> {
             prof_generate: None,
             drop_glues: Vec::new(),
             glue_map: HashMap::new(),
+            inline_drop_stack: Vec::new(),
+            recursive_drop_fns: HashMap::new(),
             module,
             tm,
             ctx,
@@ -648,27 +655,51 @@ impl<'p> Codegen<'p> {
         let param = params.first().copied().unwrap_or_else(|| func.as_value());
         let ptr = const_bitcast(func.as_value(), self.ctx.ptr_ty());
         self.glue_map.insert(key.clone(), ptr);
-        self.drop_glues
-            .push((key, func, param, func_index, template_local, span));
+        self.drop_glues.push((
+            key,
+            func,
+            param,
+            func_index,
+            template_local,
+            span,
+            ty.clone(),
+        ));
         Ok(ptr)
     }
 
     fn generate_drop_glues(&mut self) -> Result<(), String> {
-        let requests: Vec<_> = std::mem::take(&mut self.drop_glues);
-        for (_key, glue_fn, param, func_index, template_local, span) in requests {
-            let func = self.program.functions[func_index].clone();
-            let bb = self.ctx.append_block(glue_fn, "entry");
-            let mut allocas: HashMap<LocalId, Value> = HashMap::new();
-            allocas.insert(template_local, param);
-            let mut state = FnState {
-                func: &func,
-                llvm_fn: glue_fn,
-                allocas: &allocas,
-                current: bb,
-            };
-            self.builder.position_at_end(bb);
-            self.gen_drop(&mut state, &Place::Local(template_local), span)?;
-            self.builder.ret_void();
+        // Bodied glues can request further glues (recursive types whose
+        // inline generation escapes to a per-type drop function), so
+        // drain until empty rather than taking one snapshot.
+        while !self.drop_glues.is_empty() {
+            let requests: Vec<_> = std::mem::take(&mut self.drop_glues);
+            for (_key, glue_fn, param, func_index, template_local, span, ty) in requests {
+                let func = self.program.functions[func_index].clone();
+                let bb = self.ctx.append_block(glue_fn, "entry");
+                let mut allocas: HashMap<LocalId, Value> = HashMap::new();
+                allocas.insert(template_local, param);
+                let mut state = FnState {
+                    func: &func,
+                    llvm_fn: glue_fn,
+                    allocas: &allocas,
+                    current: bb,
+                };
+                self.builder.position_at_end(bb);
+                if func.local_ty(template_local) == ty {
+                    self.gen_drop(&mut state, &Place::Local(template_local), span)?;
+                } else {
+                    // Recursive-drop template: the local only lends its
+                    // slot; the stored type drives the drop.
+                    self.gen_drop_typed(
+                        &mut state,
+                        &ty,
+                        &Place::Local(template_local),
+                        Some(param),
+                        span,
+                    )?;
+                }
+                self.builder.ret_void();
+            }
         }
         Ok(())
     }
@@ -1105,33 +1136,48 @@ impl<'p> Codegen<'p> {
     /// element loops skip types whose standalone drop is a no-op
     /// (scalars, `string`, small arrays, drop-less structs).
     fn ty_needs_drop_action(&mut self, ty: &MirTy) -> bool {
+        // `visiting` breaks payload cycles (`enum Json { Arr(Vec<Json>) }`):
+        // containers short-circuit below, but a tuple/enum payload path
+        // back to the same ADT must not recurse forever.
+        let mut visiting: Vec<AdtId> = Vec::new();
+        self.ty_needs_drop_action_inner(ty, &mut visiting)
+    }
+
+    fn ty_needs_drop_action_inner(&mut self, ty: &MirTy, visiting: &mut Vec<AdtId>) -> bool {
         match ty.deref_ref() {
             MirTy::Adt { id, name, args } => {
-                // Enums are transparent like tuples: a payload field's
-                // drop is the enum's (dispatch happens in gen_drop_typed).
-                let enum_needs = {
-                    let variant_tys: Vec<Vec<MirTy>> = self
-                        .program
-                        .adt(*id)
-                        .filter(|def| def.kind == zyl_mir::AdtKind::Enum)
-                        .map(|def| {
-                            def.variants
-                                .iter()
-                                .map(|variant| Program::instantiate(&variant.fields, args))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    variant_tys
-                        .iter()
-                        .any(|tys| tys.iter().any(|elem| self.ty_needs_drop_action(elem)))
-                };
-                matches!(name.as_str(), "Vec" | "Map" | "ArenaVec" | "Box")
-                    || enum_needs
+                if matches!(name.as_str(), "Vec" | "Map" | "ArenaVec" | "Box")
                     || self
                         .program
                         .functions
                         .iter()
                         .any(|func| func.self_adt == Some(*id) && func.name == "drop")
+                {
+                    return true;
+                }
+                // Enums are transparent like tuples: a payload field's
+                // drop is the enum's (dispatch happens in gen_drop_typed).
+                if visiting.contains(id) {
+                    return false;
+                }
+                let variant_tys: Vec<Vec<MirTy>> = self
+                    .program
+                    .adt(*id)
+                    .filter(|def| def.kind == zyl_mir::AdtKind::Enum)
+                    .map(|def| {
+                        def.variants
+                            .iter()
+                            .map(|variant| Program::instantiate(&variant.fields, args))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                visiting.push(*id);
+                let needs = variant_tys.iter().any(|tys| {
+                    tys.iter()
+                        .any(|elem| self.ty_needs_drop_action_inner(elem, visiting))
+                });
+                visiting.pop();
+                needs
             }
             MirTy::Array(elem, count) => {
                 let elem = elem.clone();
@@ -1140,7 +1186,9 @@ impl<'p> Codegen<'p> {
                 size_of_type(self.tm.data, elem_llvm) * count > LARGE_ARRAY_BYTES
             }
             // Tuples are transparent: an element's drop is the tuple's.
-            MirTy::Tuple(elems) => elems.iter().any(|elem| self.ty_needs_drop_action(elem)),
+            MirTy::Tuple(elems) => elems
+                .iter()
+                .any(|elem| self.ty_needs_drop_action_inner(elem, visiting)),
             _ => false,
         }
     }
@@ -1256,7 +1304,82 @@ impl<'p> Codegen<'p> {
     /// Drop logic for a value of `ty` whose address is `known_addr` when
     /// given (a box's heap pointer), otherwise the address of `place`
     /// (computed lazily, only in the branches that need it).
+    /// Drop generation with a recursion guard: recursive types
+    /// (`enum Json { Arr(Vec<Json>) }`) would otherwise expand inline
+    /// forever at compile time. Re-entering a type already being
+    /// generated inline escapes to a per-type drop function (bodied with
+    /// the drop glues); without a template local of that type anywhere
+    /// in the program the drop is skipped, the pre-guard behavior.
     fn gen_drop_typed(
+        &mut self,
+        state: &mut FnState,
+        ty: &MirTy,
+        place: &Place,
+        known_addr: Option<Value>,
+        span: Span,
+    ) -> Result<(), String> {
+        let key = ty.deref_ref().to_string();
+        if self.inline_drop_stack.contains(&key) {
+            let addr = match known_addr {
+                Some(addr) => addr,
+                None => self.gen_place_addr(state, place, span)?,
+            };
+            if let Some((func, fn_ty)) = self.recursive_drop_fn(ty, span)? {
+                self.builder.call(fn_ty, func, &[addr], "recdrop");
+            }
+            return Ok(());
+        }
+        self.inline_drop_stack.push(key);
+        let result = self.gen_drop_typed_inner(state, ty, place, known_addr, span);
+        self.inline_drop_stack.pop();
+        result
+    }
+
+    /// The per-type drop function for a recursive `ty`, declared on
+    /// first use and bodied in `generate_drop_glues` from any program
+    /// local of that type. `None` when no such local exists (the escape
+    /// is then skipped rather than generated).
+    fn recursive_drop_fn(
+        &mut self,
+        ty: &MirTy,
+        span: Span,
+    ) -> Result<Option<(Function, Type)>, String> {
+        let key = ty.deref_ref().to_string();
+        if let Some(found) = self.recursive_drop_fns.get(&key) {
+            return Ok(Some(*found));
+        }
+        let template = self
+            .program
+            .functions
+            .iter()
+            .enumerate()
+            .find_map(|(index, func)| {
+                func.locals
+                    .iter()
+                    .find(|local| local.ty == *ty.deref_ref() || local.ty == *ty)
+                    .map(|local| (index, local.id))
+            });
+        let Some((func_index, template_local)) = template else {
+            return Ok(None);
+        };
+        let name = format!("zyl_drop_rec{}", self.recursive_drop_fns.len());
+        let fn_ty = self.ctx.fn_ty(self.ctx.void_ty(), &[self.ctx.ptr_ty()]);
+        let (func, params) = self.module.add_function(&name, fn_ty)?;
+        let param = params.first().copied().unwrap_or_else(|| func.as_value());
+        self.recursive_drop_fns.insert(key.clone(), (func, fn_ty));
+        self.drop_glues.push((
+            key,
+            func,
+            param,
+            func_index,
+            template_local,
+            span,
+            ty.deref_ref().clone(),
+        ));
+        Ok(Some((func, fn_ty)))
+    }
+
+    fn gen_drop_typed_inner(
         &mut self,
         state: &mut FnState,
         ty: &MirTy,
