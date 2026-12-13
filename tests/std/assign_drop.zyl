@@ -1,9 +1,7 @@
-// Drop-on-assign, phase 1 (whole locals): assigning to a live local
-// drops the value it replaces, before the store. Self-assignment and
-// assignment after a move do not drop (the value lives elsewhere).
-// Field/index places are phase 2 and still leak — pinned here so the
-// phase-2 change is a deliberate diff. See DESIGN "Assignment:
-// overwriting a binding".
+// Drop-on-assign: assigning to a live place drops the value it
+// replaces, before the store. Self-assignment and assignment after a
+// move do not drop (the value lives elsewhere). See DESIGN
+// "Assignment: overwriting a binding".
 struct D { id: int }
 
 impl Drop for D { fn drop(&mut self) -> () { print("D"); print(self.id); print(" "); } }
@@ -45,12 +43,18 @@ fn main() -> () {
     print("take ");
     print(z.id);
     print("\n");
-    // Phase 2 surfaces (still leaking, pinned): field and index
-    // overwrites do not drop the replaced value yet. The field case
-    // is doubly silent: Holder has no Drop impl (rule 6).
+    // Field overwrite drops the replaced field value (even though
+    // Holder itself has no Drop impl — scope exit still would not).
     let mut h = Holder { item: D { id: 5 } };
     h.item = D { id: 6 };
     print("field\n");
+    // Field moved out first: the overwrite must not drop (y owns it).
+    let moved_out = h.item;
+    h.item = D { id: 60 };
+    print("field moved ");
+    print(moved_out.id);
+    print("\n");
+    // Index overwrite drops the replaced element.
     let mut w: Vec<D> = Vec::new();
     w.push(D { id: 7 });
     w[0] = D { id: 8 };
