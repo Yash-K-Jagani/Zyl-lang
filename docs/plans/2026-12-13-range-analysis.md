@@ -34,9 +34,15 @@ MIR blocks:
   with widening. Plain widening sends conditional counters straight
   to ⊤ (`s` merges `[0,0]` at entry with `[0, s+1]` on the back
   edge), so widening needs **thresholds** — constants appearing in
-  guards/comparisons (`63`, `20000`) become widening bounds, giving
-  `s ∈ [0, 64]`-style results. A narrowing pass after widening
-  recovers precision where possible.
+  guards/comparisons (`63`, `20000`) become widening bounds. Stage 1
+  (landed): thresholds bound the *induction variable* itself
+  (`i ∈ [0, 63]` under `i < 63`, including when the bound is a
+  `len()`), but a data-dependent counter still widens past every
+  threshold to ⊤ — `s ≤ i` is relational, and intervals cannot state
+  it. Bounding counters needs either a relational (difference)
+  domain or user invariants (option B); the stage-1 tests pin ⊤ for
+  `s` deliberately so stage 2's precision gain is visible. A
+  narrowing pass after widening recovers precision where possible.
 - Transfer functions cover MIR rvalues; calls havoc locals passed by
   reference (their pointee may change arbitrarily), by-value moves
   transfer the interval with the value.

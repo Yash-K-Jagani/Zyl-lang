@@ -1,0 +1,657 @@
+//! Interval range analysis over MIR (stage 1: analysis only, no
+//! elision yet — see `docs/plans/2026-12-13-range-analysis.md`).
+//!
+//! Abstract interpretation with interval domain per local, joined at
+//! merges and widened at loop heads with thresholds taken from the
+//! function's constants. Branch edges refine through comparison
+//! temporaries (`while i < 63` bounds `i` in the body). Anything the
+//! analysis cannot model becomes the full type range — stage 2 will
+//! only elide checked operations this analysis proves in range, so
+//! every approximation here must stay sound (over-approximate).
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{
+    BinOp, BlockId, Constant, Function, LocalId, MirTy, Place, Program, Rvalue, Stmt, Terminator,
+    UnOp,
+};
+
+/// Inclusive integer interval. `lo > hi` is bottom (unreachable).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Interval {
+    pub lo: i128,
+    pub hi: i128,
+}
+
+impl Interval {
+    pub const FULL: Interval = Interval {
+        lo: i128::MIN,
+        hi: i128::MAX,
+    };
+
+    pub fn single(value: i128) -> Interval {
+        Interval {
+            lo: value,
+            hi: value,
+        }
+    }
+
+    pub fn range(lo: i128, hi: i128) -> Interval {
+        Interval { lo, hi }
+    }
+
+    pub fn is_bottom(&self) -> bool {
+        self.lo > self.hi
+    }
+
+    /// Least upper bound (hull); bottom joins away.
+    pub fn hull(&self, other: Interval) -> Interval {
+        if self.is_bottom() {
+            return other;
+        }
+        if other.is_bottom() {
+            return *self;
+        }
+        Interval {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+
+    /// Greatest lower bound; may become bottom.
+    pub fn meet(&self, other: Interval) -> Interval {
+        Interval {
+            lo: self.lo.max(other.lo),
+            hi: self.hi.min(other.hi),
+        }
+    }
+
+    /// Clamp to a type range. A value wholly outside the range cannot
+    /// occur for a well-typed local, so fall back to the full range
+    /// rather than an empty meet.
+    pub fn clamp(&self, range: Interval) -> Interval {
+        let met = self.meet(range);
+        if met.is_bottom() { range } else { met }
+    }
+}
+
+/// Per-function block-entry intervals from `analyze_ranges`.
+pub struct RangeFacts {
+    funcs: Vec<Vec<Option<Vec<Interval>>>>,
+}
+
+impl RangeFacts {
+    /// Interval of `local` at entry to `block` in `program.functions[func]`.
+    /// `None` when the block is unreachable.
+    pub fn at(&self, func: usize, block: BlockId, local: LocalId) -> Option<Interval> {
+        let states = self.funcs.get(func)?;
+        let state = states.get(block.0 as usize)?.as_ref()?;
+        state.get(local.0 as usize).copied()
+    }
+}
+
+/// Run interval analysis over every function. Pure: lowering results
+/// are unchanged; stage 2 will consult these facts during codegen.
+pub fn analyze_ranges(program: &Program) -> RangeFacts {
+    RangeFacts {
+        funcs: program
+            .functions
+            .iter()
+            .map(|f| analyze_func(program, f))
+            .collect(),
+    }
+}
+
+/// The representable range of an integral type, as i128 bounds.
+/// `U128`'s top is clamped to `i128::MAX` (stage-1 limitation: no
+/// elision may rely on `U128` intervals until the domain widens).
+fn type_range(ty: &MirTy) -> Interval {
+    match ty.deref_ref() {
+        MirTy::Bool => Interval::range(0, 1),
+        MirTy::I8 => Interval::range(i8::MIN as i128, i8::MAX as i128),
+        MirTy::I16 => Interval::range(i16::MIN as i128, i16::MAX as i128),
+        MirTy::I32 => Interval::range(i32::MIN as i128, i32::MAX as i128),
+        MirTy::Int => Interval::range(i64::MIN as i128, i64::MAX as i128),
+        MirTy::I128 => Interval::range(i128::MIN, i128::MAX),
+        MirTy::U8 => Interval::range(0, u8::MAX as i128),
+        MirTy::U16 => Interval::range(0, u16::MAX as i128),
+        MirTy::U32 => Interval::range(0, u32::MAX as i128),
+        MirTy::U64 => Interval::range(0, u64::MAX as i128),
+        MirTy::U128 => Interval::range(0, i128::MAX),
+        MirTy::Char => Interval::range(0, 0x10FFFF),
+        _ => Interval::range(i64::MIN as i128, i64::MAX as i128),
+    }
+}
+
+fn const_int_value(value: u128, ty: &MirTy) -> i128 {
+    let bits = match ty.deref_ref() {
+        MirTy::I8 | MirTy::U8 => 8,
+        MirTy::I16 | MirTy::U16 => 16,
+        MirTy::I32 | MirTy::U32 => 32,
+        MirTy::Int | MirTy::U64 => 64,
+        _ => 128,
+    };
+    let masked = if bits >= 128 {
+        value
+    } else {
+        value & ((1u128 << bits) - 1)
+    };
+    if ty.is_signed() && bits < 128 && (masked >> (bits - 1)) & 1 == 1 {
+        masked as i128 - (1i128 << bits)
+    } else {
+        masked as i128
+    }
+}
+
+fn analyze_func(program: &Program, func: &Function) -> Vec<Option<Vec<Interval>>> {
+    let top_state: Vec<Interval> = func
+        .locals
+        .iter()
+        .map(|local| type_range(&local.ty))
+        .collect();
+    let thresholds = collect_thresholds(func);
+    let loop_heads = loop_head_blocks(func);
+    let taken_roots = address_taken_roots(func);
+
+    let mut states: Vec<Option<Vec<Interval>>> = vec![None; func.blocks.len()];
+    states[func.entry.0 as usize] = Some(top_state);
+    // Bounded sweeps: widening guarantees termination well below this.
+    for _ in 0..10_000 {
+        let mut changed = false;
+        for (index, block) in func.blocks.iter().enumerate() {
+            let Some(in_state) = states[index].clone() else {
+                continue;
+            };
+            let (out_state, defs, copies) = transfer(program, func, block, in_state, &taken_roots);
+            for (succ, edge) in successors(block) {
+                let refined = refine_edge(out_state.clone(), &defs, &copies, edge);
+                let slot = &mut states[succ.0 as usize];
+                match slot {
+                    None => {
+                        *slot = Some(refined);
+                        changed = true;
+                    }
+                    Some(old) => {
+                        let joined = if loop_heads.contains(&succ) {
+                            widen(old, &refined, &thresholds, func)
+                        } else {
+                            hull_state(old, &refined)
+                        };
+                        if joined != *old {
+                            *slot = Some(joined);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    states
+}
+
+fn hull_state(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
+    a.iter().zip(b.iter()).map(|(x, y)| x.hull(*y)).collect()
+}
+
+fn widen(
+    old: &[Interval],
+    new: &[Interval],
+    thresholds: &[i128],
+    func: &Function,
+) -> Vec<Interval> {
+    old.iter()
+        .zip(new.iter())
+        .enumerate()
+        .map(|(index, (o, n))| {
+            let range = type_range(&func.locals[index].ty);
+            let lo = if n.lo < o.lo {
+                thresholds
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&t| t < o.lo)
+                    .unwrap_or(range.lo)
+            } else {
+                o.lo
+            };
+            let hi = if n.hi > o.hi {
+                thresholds
+                    .iter()
+                    .copied()
+                    .find(|&t| t > o.hi)
+                    .unwrap_or(range.hi)
+            } else {
+                o.hi
+            };
+            Interval::range(lo, hi)
+        })
+        .collect()
+}
+
+fn collect_thresholds(func: &Function) -> Vec<i128> {
+    let mut set = HashSet::new();
+    // Array lengths never appear as constants (`len` computes them),
+    // but they are the thresholds loop guards compare against.
+    for local in &func.locals {
+        if let MirTy::Array(_, count) = local.ty.deref_ref() {
+            let count = *count as i128;
+            set.insert(count);
+            set.insert(count.saturating_sub(1));
+            set.insert(count.saturating_add(1));
+        }
+    }
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let Stmt::Assign { value, .. } = stmt
+                && let Rvalue::Const(Constant::Int { value, ty }) = value
+            {
+                let v = const_int_value(*value, ty);
+                set.insert(v);
+                set.insert(v.saturating_sub(1));
+                set.insert(v.saturating_add(1));
+            }
+        }
+    }
+    let mut thresholds: Vec<i128> = set.into_iter().collect();
+    thresholds.sort_unstable();
+    thresholds
+}
+
+#[derive(Clone)]
+enum Edge {
+    Goto,
+    Case { value: LocalId, case: i128 },
+    Default { value: LocalId, cases: Vec<i128> },
+}
+
+fn successors(block: &crate::BasicBlock) -> Vec<(BlockId, Edge)> {
+    match &block.terminator {
+        Some(Terminator::Goto(target)) => vec![(*target, Edge::Goto)],
+        Some(Terminator::Switch {
+            value,
+            cases,
+            default,
+        }) => cases
+            .iter()
+            .map(|(case, target)| {
+                (
+                    *target,
+                    Edge::Case {
+                        value: *value,
+                        case: *case,
+                    },
+                )
+            })
+            .chain(std::iter::once((
+                *default,
+                Edge::Default {
+                    value: *value,
+                    cases: cases.iter().map(|(v, _)| *v).collect(),
+                },
+            )))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn loop_head_blocks(func: &Function) -> HashSet<BlockId> {
+    // A block is a loop head when some successor can reach back to it.
+    let succs: Vec<Vec<BlockId>> = func
+        .blocks
+        .iter()
+        .map(|block| successors(block).iter().map(|(t, _)| *t).collect())
+        .collect();
+    let reaches = |from: BlockId, to: BlockId| -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![from];
+        while let Some(cur) = stack.pop() {
+            if cur == to {
+                return true;
+            }
+            if seen.insert(cur)
+                && let Some(next) = succs.get(cur.0 as usize)
+            {
+                stack.extend(next.iter().copied());
+            }
+        }
+        false
+    };
+    let mut heads = HashSet::new();
+    for (index, block) in func.blocks.iter().enumerate() {
+        for (succ, _) in successors(block) {
+            if reaches(succ, BlockId(index as u32)) {
+                heads.insert(succ);
+            }
+        }
+    }
+    heads
+}
+
+fn address_taken_roots(func: &Function) -> HashSet<LocalId> {
+    let mut roots = HashSet::new();
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let Stmt::Assign { value, .. } = stmt
+                && let Rvalue::Ref { place, .. } = value
+            {
+                roots.insert(place.root());
+            }
+        }
+    }
+    roots
+}
+
+type Defs = HashMap<LocalId, (BinOp, LocalId, LocalId)>;
+
+fn transfer(
+    program: &Program,
+    func: &Function,
+    block: &crate::BasicBlock,
+    mut state: Vec<Interval>,
+    taken_roots: &HashSet<LocalId>,
+) -> (Vec<Interval>, Defs, HashMap<LocalId, LocalId>) {
+    let mut defs = HashMap::new();
+    let mut copies: HashMap<LocalId, LocalId> = HashMap::new();
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Assign { place, value, .. } => {
+                if matches!(value, Rvalue::Call { .. }) {
+                    // A call may mutate anything whose address escaped.
+                    for root in taken_roots {
+                        state[root.0 as usize] = type_range(&func.locals[root.0 as usize].ty);
+                    }
+                }
+                let interval = eval_rvalue(program, func, &state, value);
+                match place {
+                    Place::Local(id) => {
+                        let range = type_range(&func.locals[id.0 as usize].ty);
+                        state[id.0 as usize] = interval.clamp(range);
+                        match value {
+                            Rvalue::Binary { op, lhs, rhs, .. } if op.is_comparison() => {
+                                defs.insert(*id, (*op, *lhs, *rhs));
+                                copies.remove(id);
+                            }
+                            Rvalue::Use(src) => {
+                                copies.insert(*id, *src);
+                                defs.remove(id);
+                            }
+                            _ => {
+                                defs.remove(id);
+                                copies.remove(id);
+                            }
+                        }
+                    }
+                    // Writes through a place may change the aggregate's
+                    // contents arbitrarily: havoc the root.
+                    _ => {
+                        let root = place.root();
+                        state[root.0 as usize] = type_range(&func.locals[root.0 as usize].ty);
+                    }
+                }
+            }
+            Stmt::Drop {
+                place: Place::Local(id),
+                ..
+            } => {
+                state[id.0 as usize] = Interval::range(1, 0);
+            }
+            _ => {}
+        }
+    }
+    (state, defs, copies)
+}
+
+fn refine_edge(
+    mut state: Vec<Interval>,
+    defs: &Defs,
+    copies: &HashMap<LocalId, LocalId>,
+    edge: Edge,
+) -> Vec<Interval> {
+    // Boolean-comparison temps dispatch as switch on 0/1: a case edge
+    // also refines the comparison's operands (the loop-guard facts
+    // that bound induction variables in the body). Operands are often
+    // copy temps (`_2 = _1; _4 = _2 < _3`); chase copies back to the
+    // underlying locals so the refinement lands where increments read.
+    let resolve = |mut local: LocalId| -> LocalId {
+        let mut seen = HashSet::new();
+        while let Some(src) = copies.get(&local) {
+            if !seen.insert(local) {
+                break;
+            }
+            local = *src;
+        }
+        local
+    };
+    let refine_bool = |state: &mut Vec<Interval>, value: LocalId, truthy: bool| {
+        if let Some((op, lhs, rhs)) = defs.get(&value) {
+            refine_comparison(state, *op, resolve(*lhs), resolve(*rhs), truthy);
+        }
+    };
+    match edge {
+        Edge::Goto => {}
+        Edge::Case { value, case } => {
+            state[value.0 as usize] = state[value.0 as usize].meet(Interval::single(case));
+            if case == 1 {
+                refine_bool(&mut state, value, true);
+            } else if case == 0 {
+                refine_bool(&mut state, value, false);
+            }
+        }
+        Edge::Default { value, cases } => {
+            if cases.as_slice() == [1] {
+                refine_bool(&mut state, value, false);
+            } else if cases.as_slice() == [0] {
+                refine_bool(&mut state, value, true);
+            }
+        }
+    }
+    state
+}
+
+fn refine_comparison(
+    state: &mut Vec<Interval>,
+    op: BinOp,
+    lhs: LocalId,
+    rhs: LocalId,
+    truthy: bool,
+) {
+    if lhs == rhs {
+        return;
+    }
+    let (l0, r0) = (state[lhs.0 as usize], state[rhs.0 as usize]);
+    let (mut l, mut r) = (l0, r0);
+    match (op, truthy) {
+        (BinOp::Eq, true) | (BinOp::Ne, false) => {
+            let m = l0.meet(r0);
+            l = m;
+            r = m;
+        }
+        (BinOp::Eq, false) | (BinOp::Ne, true) => {}
+        (BinOp::Lt, true) => {
+            l.hi = l.hi.min(r0.hi.saturating_sub(1));
+            r.lo = r.lo.max(l0.lo.saturating_add(1));
+        }
+        (BinOp::Lt, false) => {
+            l.lo = l.lo.max(r0.lo);
+            r.hi = r.hi.min(l0.hi);
+        }
+        (BinOp::Le, true) => {
+            l.hi = l.hi.min(r0.hi);
+            r.lo = r.lo.max(l0.lo);
+        }
+        (BinOp::Le, false) => {
+            l.lo = l.lo.max(r0.hi.saturating_add(1));
+            r.hi = r.hi.min(l0.hi.saturating_sub(1));
+        }
+        (BinOp::Gt, t) => {
+            refine_comparison(state, BinOp::Lt, rhs, lhs, t);
+            return;
+        }
+        (BinOp::Ge, t) => {
+            refine_comparison(state, BinOp::Le, rhs, lhs, t);
+            return;
+        }
+        _ => {}
+    }
+    state[lhs.0 as usize] = l;
+    state[rhs.0 as usize] = r;
+}
+
+fn eval_rvalue(program: &Program, func: &Function, state: &[Interval], value: &Rvalue) -> Interval {
+    let get = |id: LocalId| state.get(id.0 as usize).copied().unwrap_or(Interval::FULL);
+    match value {
+        Rvalue::Use(id) => get(*id),
+        Rvalue::Const(Constant::Bool(b)) => Interval::single(i128::from(*b)),
+        Rvalue::Const(Constant::Int { value, ty }) => Interval::single(const_int_value(*value, ty)),
+        Rvalue::Const(Constant::Char(c)) => Interval::single(*c as i128),
+        Rvalue::Binary {
+            op,
+            lhs,
+            rhs,
+            checked,
+            ty,
+        } => eval_binary(*op, get(*lhs), get(*rhs), *checked, ty),
+        Rvalue::Unary { op, operand, .. } => match op {
+            UnOp::Neg => {
+                let v = get(*operand);
+                Interval::range(
+                    v.hi.checked_neg().unwrap_or(i128::MAX),
+                    v.lo.checked_neg().unwrap_or(i128::MIN),
+                )
+            }
+            UnOp::Not => {
+                let v = get(*operand);
+                Interval::range(
+                    v.hi.checked_neg().map(|x| x - 1).unwrap_or(i128::MIN),
+                    v.lo.checked_neg().map(|x| x - 1).unwrap_or(i128::MAX),
+                )
+            }
+        },
+        Rvalue::Cast { operand, ty } => {
+            let v = get(*operand);
+            let range = type_range(ty);
+            if v.lo >= range.lo && v.hi <= range.hi {
+                v
+            } else {
+                range
+            }
+        }
+        Rvalue::Len(place) => match place {
+            Place::Local(id) => match func.locals[id.0 as usize].ty.deref_ref() {
+                MirTy::Array(_, count) => Interval::single(*count as i128),
+                _ => Interval::range(0, i64::MAX as i128),
+            },
+            _ => Interval::range(0, i64::MAX as i128),
+        },
+        Rvalue::EnumTag(id) => {
+            let ty = func.locals[id.0 as usize].ty.deref_ref().clone();
+            match ty.adt() {
+                Some((adt, _)) => {
+                    let count = program
+                        .adts
+                        .get(adt.0 as usize)
+                        .map(|def| def.variants.len() as i128)
+                        .unwrap_or(1);
+                    Interval::range(0, count.saturating_sub(1))
+                }
+                None => Interval::range(0, 1),
+            }
+        }
+        // Field/index/deref reads, calls, aggregates, references:
+        // havoc (full range, clamped to the target by the caller).
+        _ => Interval::FULL,
+    }
+}
+
+fn eval_binary(op: BinOp, l: Interval, r: Interval, checked: bool, ty: &MirTy) -> Interval {
+    let range = type_range(ty);
+    // Checked ops continue only when the mathematical result is in
+    // range (overflow panics), saturating ops clamp — intersecting is
+    // sound for both. Unchecked ops wrap, so an out-of-range math
+    // interval must become the full range.
+    let saturating = matches!(op, BinOp::SatAdd | BinOp::SatSub | BinOp::SatMul);
+    let full = |v: Interval| {
+        if saturating || checked {
+            v.clamp(range)
+        } else if v.lo >= range.lo && v.hi <= range.hi {
+            v
+        } else {
+            range
+        }
+    };
+    match op {
+        BinOp::Add | BinOp::SatAdd => match (l.lo.checked_add(r.lo), l.hi.checked_add(r.hi)) {
+            (Some(lo), Some(hi)) => full(Interval::range(lo, hi)),
+            _ => range,
+        },
+        BinOp::Sub | BinOp::SatSub => match (l.lo.checked_sub(r.hi), l.hi.checked_sub(r.lo)) {
+            (Some(lo), Some(hi)) => full(Interval::range(lo, hi)),
+            _ => range,
+        },
+        BinOp::Mul | BinOp::SatMul => {
+            let (mut lo, mut hi) = (i128::MAX, i128::MIN);
+            for a in [l.lo, l.hi] {
+                for b in [r.lo, r.hi] {
+                    let Some(p) = a.checked_mul(b) else {
+                        return range;
+                    };
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+            }
+            full(Interval::range(lo, hi))
+        }
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            comparison_interval(op, l, r)
+        }
+        // Division, remainder, shifts, bitwise: stage-1 havoc.
+        _ => range,
+    }
+}
+
+fn comparison_interval(op: BinOp, l: Interval, r: Interval) -> Interval {
+    match decidable_comparison(op, l, r) {
+        Some(true) => Interval::single(1),
+        Some(false) => Interval::single(0),
+        None => Interval::range(0, 1),
+    }
+}
+
+fn decidable_comparison(op: BinOp, l: Interval, r: Interval) -> Option<bool> {
+    match op {
+        BinOp::Eq => {
+            if l.hi < r.lo || r.hi < l.lo {
+                Some(false)
+            } else if l.lo == l.hi && r.lo == r.hi && l.lo == r.lo {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        BinOp::Ne => decidable_comparison(BinOp::Eq, l, r).map(|eq| !eq),
+        BinOp::Lt => {
+            if l.hi < r.lo {
+                Some(true)
+            } else if l.lo >= r.hi {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        BinOp::Le => {
+            if l.hi <= r.lo {
+                Some(true)
+            } else if l.lo > r.hi {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        BinOp::Gt => decidable_comparison(BinOp::Lt, r, l),
+        BinOp::Ge => decidable_comparison(BinOp::Le, r, l),
+        _ => None,
+    }
+}
