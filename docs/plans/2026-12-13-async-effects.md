@@ -103,7 +103,10 @@ opt-in only if a real workload needs it.
    creator-owned; closures through parameters keep creator drops.
    `tests/std/spawn_env_drop.zyl` pins exactly one drop per capture
    on all engines.
-2. **Poll executor (v2).** When async I/O surface grows (timers,
+2. **Poll executor (v2).** Executable plan:
+   `2026-12-13-async-stage2-poll-executor.md` (MIR state machines,
+   interp poll first, then codegen + runtime queue, then channel
+   suspend + `select`). When async I/O surface grows (timers,
    async file/network reads), futures lower to MIR state machines:
    suspend points at await expressions, live locals across a suspend
    point move into a heap state struct, and a runtime poll queue
