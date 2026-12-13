@@ -243,11 +243,16 @@ impl<K: Eq + Hash, V> HashMap<K, V> {
         loop {
             match self.buckets[b].pop() {
                 Option::Some(pair) => {
-                    if pair.0 == *key {
+                    let (k, v) = pair;
+                    if k == *key {
                         found = true;
-                        old = Option::Some(pair.1);
+                        old = Option::Some(v);
+                        // Bind the discarded key so it drops at the end
+                        // of this block; assignment alone never drops the
+                        // value it overwrites.
+                        let _gone = k;
                     } else {
-                        kept.push(pair);
+                        kept.push((k, v));
                     }
                 }
                 Option::None => break,
