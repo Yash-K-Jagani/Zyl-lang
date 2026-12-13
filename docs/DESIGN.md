@@ -785,6 +785,6 @@ These were open in the interview; v1.0 closes them along Rust's lines, adjusted 
 
 ## 19. After 1.0
 
-1.0 is the first stability milestone, not the end of the language. The next slices, in order: **1.1** async and effects; **1.2** macros; **1.3** const generics beyond fixed arrays and specialization; **1.4** self-hosting (the compiler written in Zyl); **1.5** a signed package ecosystem at scale; **2.0** distributed and embedded profiles. Compiler-internal workstreams run alongside: MIR range analysis for checked-arithmetic elision is designed in [`plans/2026-12-13-range-analysis.md`](plans/2026-12-13-range-analysis.md).
+1.0 is the first stability milestone, not the end of the language. The next slices, in order: **1.1** async and effects; **1.2** macros; **1.3** const generics beyond fixed arrays and specialization; **1.4** self-hosting (the compiler written in Zyl); **1.5** a signed package ecosystem at scale; **2.0** distributed and embedded profiles. Compiler-internal workstreams run alongside: MIR range analysis for checked-arithmetic elision is designed in [`plans/2026-12-13-range-analysis.md`](plans/2026-12-13-range-analysis.md); 1.1 async/effects (structured, eager tasks under nursery ownership, no `Pin`) is designed in [`plans/2026-12-13-async-effects.md`](plans/2026-12-13-async-effects.md).
 
 Everything after 1.0 is additive within an edition. A change that breaks code waits for a new edition and a design revision. The full table, with reasons, is in the master plan under "After 1.0".
