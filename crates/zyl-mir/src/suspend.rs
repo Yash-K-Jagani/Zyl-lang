@@ -581,10 +581,16 @@ fn transform_func(program: &mut crate::Program, entry: &AsyncSuspends) {
     let const0 = new_local(&mut func, MirTy::Int);
     let const1 = new_local(&mut func, MirTy::Int);
 
-    let state_ty = MirTy::Adt {
-        id: state_id,
-        name: adt_name,
-        args: Vec::new(),
+    // The state parameter is a reference: poll fns mutate the heap
+    // state in place across calls (a by-value aggregate param
+    // would copy it and lose every store).
+    let state_ty = MirTy::Ref {
+        mutable: true,
+        inner: Box::new(MirTy::Adt {
+            id: state_id,
+            name: adt_name,
+            args: Vec::new(),
+        }),
     };
     if let Some(p) = func.params.first_mut() {
         p.ty = state_ty.clone();
@@ -803,7 +809,21 @@ fn transform_func(program: &mut crate::Program, entry: &AsyncSuspends) {
                 let k = suspend_idxs.iter().position(|&x| x == si).unwrap();
                 pieces[k + 1]
             };
-            new_blocks[sb.seg.0 as usize].stmts = vec![rewrite_stmt(orig_stmt)];
+            // Sleep segments execute only past the deadline, so the
+            // sleep itself is already satisfied: unit constant.
+            let seg_stmt = if site.kind == SuspendKind::Sleep {
+                match orig_stmt {
+                    Stmt::Assign { place, span: s, .. } => Stmt::Assign {
+                        place: place.clone(),
+                        value: Rvalue::Const(Constant::Unit),
+                        span: *s,
+                    },
+                    other => rewrite_stmt(other),
+                }
+            } else {
+                rewrite_stmt(orig_stmt)
+            };
+            new_blocks[sb.seg.0 as usize].stmts = vec![seg_stmt];
             new_blocks[sb.seg.0 as usize].terminator = Some(Terminator::Goto(piece_next));
             // Store block: park live locals + discriminant, return 0.
             let mut store_stmts: Vec<Stmt> = site

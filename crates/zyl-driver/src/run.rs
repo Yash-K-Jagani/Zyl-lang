@@ -221,7 +221,9 @@ fn std_scan(text: &str) -> StdScan {
 fn load_and_lower(path: &Path) -> Result<(ModuleGraph, Program), Failure> {
     let graph = load_graph(path);
     match lower_graph(&graph) {
-        Ok(program) => Ok((graph, program)),
+        // Stage 2b: every engine executes poll-transformed async
+        // clones (interp scheduler, native poll spawn, JIT alike).
+        Ok(program) => Ok((graph, zyl_mir::poll_transform(&program))),
         Err(diagnostics) => Err(Failure::Diagnostics(graph.source_map.clone(), diagnostics)),
     }
 }
@@ -296,11 +298,7 @@ pub fn run_path_workers(
                     )
                 })
                 .collect();
-            // Stage-2a-ii: the interpreter executes poll-transformed
-            // async clones (state machines); native/JIT keep the
-            // thread-backed lowering of the shared program.
-            let program = zyl_mir::poll_transform(&program);
-            let mut interp = zyl_interp::Interpreter::new_owned(program, &input)
+            let mut interp = zyl_interp::Interpreter::new(&program, &input)
                 .with_workers(workers)
                 .with_program_args(argv)
                 .with_program_env(env);

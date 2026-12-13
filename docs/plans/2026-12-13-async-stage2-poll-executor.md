@@ -155,6 +155,21 @@ change yet.
 
 ### 2b — Codegen poll + runtime queue
 
+*Increment 2b-i landed 2026-12-13 (continue session): native/JIT
+poll execution.* The transform now applies in `load_and_lower`
+for every engine. Codegen spawns poll tasks via `zyl_poll_spawn`
+(heap state from env captures, result slot, per-state drop glue
+for env-owned captures); the runtime runs a thread-per-task poll
+loop (1ms backoff) that copies the result out and runs drop glue
+before setting the done flag. `TryJoin`/`TryRecv`/`NowMs` have
+real codegen (tagged thread handles, `zyl_chan_ready`,
+`zyl_now_ms`); sleep segments execute as unit constants past
+their deadlines. The poll state parameter is a reference type —
+a by-value aggregate param silently lost every store (caught in
+LLVM IR; result read as 0 and sleep deadlines never persisted).
+Remaining 2b-ii: shared poll queue/worker pool (thread-per-task
+poll loops still occupy a thread per sleeping task), then 2c.
+
 - Codegen emits poll functions (state struct = env allocation);
   `ThreadSpawn`/`NurserySpawn` call `zyl_poll_spawn`.
 - `SleepMs` no longer blocks a thread (timer wheel); thread

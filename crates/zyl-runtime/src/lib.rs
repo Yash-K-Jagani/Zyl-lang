@@ -1498,6 +1498,21 @@ fn run_adapter(f: unsafe extern "C" fn(*mut c_void) -> *mut c_void, ctx: SendPtr
     SendPtr(unsafe { f(ctx.0) })
 }
 
+/// Tagged handle box for both spawn flavors. `tag` 1 = plain
+/// thread (result comes back through the std join), 2 = poll task
+/// (result pre-copied to `result_slot` before `done` is set).
+struct ThreadHandle {
+    tag: u64,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    plain: Option<std::thread::JoinHandle<SendPtr>>,
+    poll_thread: Option<std::thread::JoinHandle<()>>,
+    result_slot: *mut c_void,
+}
+
+// SAFETY: result_slot is written by the owning task thread before
+// `done` is stored; read only after join.
+unsafe impl Send for ThreadHandle {}
+
 /// Spawn a thread running `f(ctx)`; returns an opaque handle for
 /// [`zyl_thread_join`]. `f` is a generated adapter (the Zyl closure
 /// call convention is marshalled by generated code).
@@ -1506,9 +1521,81 @@ pub extern "C" fn zyl_thread_spawn(
     f: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     ctx: *mut c_void,
 ) -> *mut c_void {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let done_thread = done.clone();
     let ctx = SendPtr(ctx);
-    let handle = std::thread::spawn(move || run_adapter(f, ctx));
-    Box::into_raw(Box::new(handle)) as *mut c_void
+    let handle = std::thread::spawn(move || {
+        let result = run_adapter(f, ctx);
+        done_thread.store(true, Ordering::SeqCst);
+        result
+    });
+    Box::into_raw(Box::new(ThreadHandle {
+        tag: 1,
+        done,
+        plain: Some(handle),
+        poll_thread: None,
+        result_slot: std::ptr::null_mut(),
+    })) as *mut c_void
+}
+
+/// Spawn a poll-transformed task on its own thread (2b-i: poll
+/// loop with 1ms backoff; the shared queue is 2b-ii). `poll_fn`
+/// returns 1 when Ready; then the result at `result_ptr` is copied
+/// to `result_slot` and `drop_fn` (if non-null) runs on the state
+/// before the done flag is set, so drops precede any join return.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_poll_spawn(
+    poll_fn: unsafe extern "C" fn(*mut c_void) -> i64,
+    state: *mut c_void,
+    result_ptr: *const c_void,
+    result_slot: *mut c_void,
+    result_size: usize,
+    drop_fn: unsafe extern "C" fn(*mut c_void),
+) -> *mut c_void {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let done_thread = done.clone();
+    let state_send = SendPtr(state);
+    let result_send = SendPtr(result_ptr as *mut c_void);
+    let slot_send = SendPtr(result_slot);
+    let drop_ptr = drop_fn as usize;
+    let thread = std::thread::spawn(move || {
+        let state = state_send;
+        let result_ptr = result_send;
+        let result_slot = slot_send;
+        loop {
+            // SAFETY: poll_fn/state are the generated adapter contract.
+            if unsafe { poll_fn(state.0) } == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // SAFETY: result_ptr points at the state's result field and
+        // result_slot is a caller allocation of result_size bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                result_ptr.0 as *const u8,
+                result_slot.0 as *mut u8,
+                result_size,
+            );
+        }
+        if drop_ptr != 0 {
+            // SAFETY: drop_fn is the generated env-drop glue for
+            // this state (or null-checked above).
+            let glue: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(drop_ptr) };
+            unsafe { glue(state.0) };
+        }
+        done_thread.store(true, Ordering::SeqCst);
+    });
+    Box::into_raw(Box::new(ThreadHandle {
+        tag: 2,
+        done,
+        plain: None,
+        poll_thread: Some(thread),
+        result_slot,
+    })) as *mut c_void
 }
 
 /// Join a thread from [`zyl_thread_spawn`], returning its result
@@ -1519,12 +1606,40 @@ pub extern "C" fn zyl_thread_join(handle: *mut c_void) -> *mut c_void {
     if handle.is_null() {
         return std::ptr::null_mut();
     }
-    // SAFETY: handle came from zyl_thread_spawn and is consumed once.
-    let boxed = unsafe { Box::from_raw(handle as *mut std::thread::JoinHandle<SendPtr>) };
-    match boxed.join() {
-        Ok(result) => result.0,
-        Err(_) => std::ptr::null_mut(),
+    // SAFETY: handle came from a spawn fn and is consumed once.
+    let mut boxed = unsafe { Box::from_raw(handle as *mut ThreadHandle) };
+    if boxed.tag == 2 {
+        if let Some(thread) = boxed.poll_thread.take() {
+            let _ = thread.join();
+        }
+        return boxed.result_slot;
     }
+    match boxed.plain.take().map(|t| t.join()) {
+        Some(Ok(result)) => result.0,
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Non-consuming completion probe for poll `TryJoin`.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_try_join(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        return 1;
+    }
+    // SAFETY: handle from a spawn fn, alive until join.
+    let boxed = unsafe { &*(handle as *const ThreadHandle) };
+    i32::from(boxed.done.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Monotonic millisecond clock for poll `NowMs` (stage 2).
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_now_ms() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as i64
 }
 
 /// Spinlock state behind mutex handles. (std MutexGuard cannot be
@@ -1786,6 +1901,19 @@ pub extern "C" fn zyl_channel_recv(
         }
         None => false,
     }
+}
+
+/// Non-blocking readiness probe for poll `TryRecv`: true when a
+/// recv would not block (item queued or channel closed).
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn zyl_chan_ready(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        return 1;
+    }
+    let state = chan(handle);
+    let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    i32::from(!guard.queue.is_empty() || guard.closed)
 }
 
 /// Close a channel: blocked senders/receivers wake; receivers drain

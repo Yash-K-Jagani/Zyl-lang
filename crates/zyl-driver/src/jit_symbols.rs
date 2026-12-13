@@ -363,6 +363,19 @@ pub fn runtime_symbols() -> Vec<(&'static str, usize)> {
             zyl_runtime::zyl_thread_join as *const () as usize,
         ),
         (
+            "zyl_poll_spawn",
+            zyl_runtime::zyl_poll_spawn as *const () as usize,
+        ),
+        (
+            "zyl_try_join",
+            zyl_runtime::zyl_try_join as *const () as usize,
+        ),
+        (
+            "zyl_chan_ready",
+            zyl_runtime::zyl_chan_ready as *const () as usize,
+        ),
+        ("zyl_now_ms", zyl_runtime::zyl_now_ms as *const () as usize),
+        (
             "zyl_thread_spawn",
             zyl_runtime::zyl_thread_spawn as *const () as usize,
         ),

@@ -136,6 +136,10 @@ struct RuntimeFns {
     cleanup_pop_frame: (Function, Type),
     cleanup_unwind: (Function, Type),
     sleep_ms: (Function, Type),
+    poll_spawn: (Function, Type),
+    try_join: (Function, Type),
+    chan_ready: (Function, Type),
+    now_ms: (Function, Type),
 }
 
 pub struct Codegen<'p> {
@@ -381,6 +385,10 @@ impl<'p> Codegen<'p> {
                 cleanup_pop_frame: declare("zyl_cleanup_pop_frame", void, &[ptr])?,
                 cleanup_unwind: declare("zyl_cleanup_unwind", void, &[])?,
                 sleep_ms: declare("zyl_sleep_ms", void, &[i64t])?,
+                poll_spawn: declare("zyl_poll_spawn", ptr, &[ptr, ptr, ptr, ptr, i64t, ptr])?,
+                try_join: declare("zyl_try_join", i32t, &[ptr])?,
+                chan_ready: declare("zyl_chan_ready", i32t, &[ptr])?,
+                now_ms: declare("zyl_now_ms", i64t, &[])?,
             }
         };
         Ok(Self {
@@ -1853,6 +1861,23 @@ impl<'p> Codegen<'p> {
         self.builder.gep(agg_ty, addr, &[zero, idx], "field")
     }
 
+    /// Raw handle pointer (field 0) of a `JoinHandle`/`Receiver`-shaped
+    /// place, for runtime probe calls.
+    fn handle_raw(
+        &mut self,
+        state: &mut FnState,
+        place: &Place,
+        span: Span,
+    ) -> Result<Value, String> {
+        let place_ty = self.place_ty_of(state, place).deref_ref().clone();
+        let addr = self.deref_place_addr(state, place, span)?;
+        let ptr_ty_mir = MirTy::RawPtr {
+            mutable: false,
+            inner: Box::new(MirTy::Unit),
+        };
+        Ok(self.load_field(&place_ty, addr, 0, &ptr_ty_mir))
+    }
+
     /// Load struct field `index` (LLVM type `field_ty`) from `addr`.
     fn load_field(&mut self, ty: &MirTy, addr: Value, index: usize, field_ty: &MirTy) -> Value {
         let field_addr = self.field_addr(ty, addr, index);
@@ -1992,6 +2017,42 @@ impl<'p> Codegen<'p> {
     ) -> Result<Value, String> {
         let closure_ty = state.func.local_ty(closure);
         let obj = self.gen_use(state, closure, span)?;
+        // Locate the MakeClosure that built this closure in the
+        // same function (slot + captures). Poll spawns need it for
+        // the state layout; env-drop adapters for capture types.
+        let site: Option<(usize, Vec<(LocalId, MirTy)>)> = {
+            let mut found = None;
+            'outer: for block in &state.func.blocks {
+                for stmt in &block.stmts {
+                    if let Stmt::Assign {
+                        place: Place::Local(id),
+                        value:
+                            Rvalue::MakeClosure {
+                                func: slot,
+                                captures,
+                            },
+                        ..
+                    } = stmt
+                        && *id == closure
+                    {
+                        found = Some((
+                            *slot,
+                            captures
+                                .iter()
+                                .map(|cap| (*cap, state.func.local_ty(*cap)))
+                                .collect(),
+                        ));
+                        break 'outer;
+                    }
+                }
+            }
+            found
+        };
+        if let Some((slot, caps)) = &site
+            && let Some(info) = self.program.poll_infos.get(slot).cloned()
+        {
+            return self.gen_poll_spawn(state, &closure_ty, obj, &info, caps, env_drop, span);
+        }
         // With `env_drop`, the capture types come from the
         // MakeClosure that built this closure in the same function
         // (lowering only sets the flag when it found that site).
@@ -2028,6 +2089,183 @@ impl<'p> Codegen<'p> {
             spawn_fn,
             &[adapter.as_value(), obj],
             "threadspawn",
+        ))
+    }
+
+    /// Drop glue for a poll state: drop env-owned capture fields
+    /// (when `env_drop`), then free the state allocation. Runs on
+    /// the task thread after Ready, before the done flag is set.
+    fn poll_drop_glue(
+        &mut self,
+        state: &mut FnState,
+        info: &zyl_mir::PollInfo,
+        caps: Option<&[(LocalId, MirTy)]>,
+        span: Span,
+    ) -> Result<(Function, Type), String> {
+        let key = format!("polldrop|{}|{}", info.state_adt.0, caps.is_some());
+        if let Some(found) = self.map_cmps.get(&key) {
+            return Ok(*found);
+        }
+        let ordinal = self.map_cmps.len();
+        let name = format!("zylpolldrop{ordinal}_{}", sanitize(&key));
+        let ptr = self.ctx.ptr_ty();
+        let fn_ty = self.ctx.fn_ty(self.ctx.void_ty(), &[ptr]);
+        let (func, params) = self.module.add_function(&name, fn_ty)?;
+        let saved = state.current;
+        let entry = self.ctx.append_block(func, "entry");
+        self.builder.position_at_end(entry);
+        let def = self.program.adts[info.state_adt.0 as usize].clone();
+        let field_llvms: Vec<Type> = def.fields.iter().map(|f| self.ty(&f.ty)).collect();
+        let state_ty = self.ctx.struct_ty(&field_llvms);
+        if let Some(caps) = caps {
+            let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+            let mut ast = FnState {
+                func: state.func,
+                llvm_fn: func,
+                allocas: state.allocas,
+                current: entry,
+            };
+            for (index, (cap_local, cap_ty)) in caps.iter().enumerate() {
+                if matches!(cap_ty, MirTy::Ref { .. }) {
+                    continue;
+                }
+                let idx = self.ctx.const_int(self.ctx.int32(), index as u128, false);
+                let field_addr =
+                    self.builder
+                        .gep(state_ty, params[0], &[zero, idx], "polldrop.field");
+                self.gen_drop_typed(
+                    &mut ast,
+                    cap_ty,
+                    &Place::Local(*cap_local),
+                    Some(field_addr),
+                    span,
+                )?;
+            }
+        }
+        let size = size_of_type(self.tm.data, state_ty);
+        let align = align_of_type(self.tm.data, state_ty) as u64;
+        let i64t = self.ctx.int64();
+        let (free_fn, free_ty) = self.runtime.free;
+        self.builder.call(
+            free_ty,
+            free_fn,
+            &[
+                params[0],
+                self.ctx.const_int(i64t, size as u128, false),
+                self.ctx.const_int(i64t, align as u128, false),
+            ],
+            "polldrop.free",
+        );
+        self.builder.ret_void();
+        self.builder.position_at_end(saved);
+        self.map_cmps.insert(key, (func, fn_ty));
+        Ok((func, fn_ty))
+    }
+
+    /// Spawn a poll-transformed async clone natively: allocate the
+    /// state struct, copy captures out of the closure env, zero
+    /// discriminant/deadline, and hand off to `zyl_poll_spawn`.
+    #[allow(clippy::too_many_arguments)]
+    fn gen_poll_spawn(
+        &mut self,
+        state: &mut FnState,
+        closure_ty: &MirTy,
+        obj: Value,
+        info: &zyl_mir::PollInfo,
+        caps: &[(LocalId, MirTy)],
+        env_drop: bool,
+        span: Span,
+    ) -> Result<Value, String> {
+        let ptr = self.ctx.ptr_ty();
+        let i64t = self.ctx.int64();
+        let def = self.program.adts[info.state_adt.0 as usize].clone();
+        let field_llvms: Vec<Type> = def.fields.iter().map(|f| self.ty(&f.ty)).collect();
+        let state_ty = self.ctx.struct_ty(&field_llvms);
+        let size = size_of_type(self.tm.data, state_ty);
+        let align = align_of_type(self.tm.data, state_ty) as u64;
+        let (alloc_fn, alloc_ty) = self.runtime.alloc;
+        let state_ptr = self.builder.call(
+            alloc_ty,
+            alloc_fn,
+            &[
+                self.ctx.const_int(i64t, size as u128, false),
+                self.ctx.const_int(i64t, align as u128, false),
+            ],
+            "pollstate",
+        );
+        // Poll fn pointer is env field 0 (transform keeps the index).
+        let head_ty = self.ctx.struct_ty(&[ptr]);
+        let loaded = self.builder.load(head_ty, obj, "pollobj");
+        let fn_ptr = self.builder.extract_value(loaded, 0, "pollfn");
+        // Copy captures env -> state.
+        let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
+        let mut env_llvms = vec![ptr];
+        for (_, ty) in caps {
+            env_llvms.push(self.ty(ty));
+        }
+        let env_ty = self.ctx.struct_ty(&env_llvms);
+        for (index, (_, cap_ty)) in caps.iter().enumerate() {
+            let src_idx = self
+                .ctx
+                .const_int(self.ctx.int32(), (index + 1) as u128, false);
+            let src = self
+                .builder
+                .gep(env_ty, obj, &[zero, src_idx], "pollcap.src");
+            let cap_llvm = self.ty(cap_ty);
+            let value = self.builder.load(cap_llvm, src, "pollcap");
+            let dst_idx = self.ctx.const_int(self.ctx.int32(), index as u128, false);
+            let dst = self
+                .builder
+                .gep(state_ty, state_ptr, &[zero, dst_idx], "pollcap.dst");
+            self.builder.store(value, dst);
+        }
+        // Zero discriminant + deadline (result/live fields are
+        // written before any read by construction of the transform).
+        for field in [info.disc_field, info.deadline_field] {
+            let idx = self.ctx.const_int(self.ctx.int32(), field as u128, false);
+            let dst = self
+                .builder
+                .gep(state_ty, state_ptr, &[zero, idx], "pollzero");
+            self.builder.store(self.ctx.const_int(i64t, 0, false), dst);
+        }
+        let result_idx = self
+            .ctx
+            .const_int(self.ctx.int32(), info.result_field as u128, false);
+        let result_ptr = self
+            .builder
+            .gep(state_ty, state_ptr, &[zero, result_idx], "pollresult");
+        let ret_ty = match closure_ty {
+            MirTy::Fn(_, ret) => (**ret).clone(),
+            _ => MirTy::Error,
+        };
+        let ret_llvm = self.ty(&ret_ty);
+        let result_size = size_of_type(self.tm.data, ret_llvm).max(1);
+        let result_align = align_of_type(self.tm.data, ret_llvm) as u64;
+        let result_slot = self.builder.call(
+            alloc_ty,
+            alloc_fn,
+            &[
+                self.ctx.const_int(i64t, result_size as u128, false),
+                self.ctx.const_int(i64t, result_align as u128, false),
+            ],
+            "pollslot",
+        );
+        let glue_caps: Option<Vec<(LocalId, MirTy)>> =
+            if env_drop { Some(caps.to_vec()) } else { None };
+        let (glue, _glue_ty) = self.poll_drop_glue(state, info, glue_caps.as_deref(), span)?;
+        let (spawn_fn, spawn_ty) = self.runtime.poll_spawn;
+        Ok(self.builder.call(
+            spawn_ty,
+            spawn_fn,
+            &[
+                fn_ptr,
+                state_ptr,
+                result_ptr,
+                result_slot,
+                self.ctx.const_int(i64t, result_size as u128, false),
+                glue.as_value(),
+            ],
+            "pollspawn",
         ))
     }
 
@@ -2806,14 +3044,32 @@ impl<'p> Codegen<'p> {
                 );
                 self.ctx.undef(self.ctx.struct_ty(&[]))
             }
-            // Poll-transform probes: interp-only by construction
-            // (the transform runs inside the interpreter's program
-            // copy). Native code never sees them; emit `false`/`0`
-            // so the match stays total.
-            Rvalue::TryJoin { .. } | Rvalue::TryRecv { .. } => {
-                self.ctx.const_int(self.ctx.int1(), 0, false)
+            Rvalue::TryJoin { handle } => {
+                let raw = self.handle_raw(state, handle, span)?;
+                let (callee, ty) = self.runtime.try_join;
+                let got = self.builder.call(ty, callee, &[raw], "tryjoin");
+                self.builder.icmp(
+                    ICMP_NE,
+                    got,
+                    self.ctx.const_int(self.ctx.int32(), 0, false),
+                    "tryjoin.ok",
+                )
             }
-            Rvalue::NowMs => self.ctx.const_int(self.ctx.int64(), 0, false),
+            Rvalue::TryRecv { receiver } => {
+                let raw = self.handle_raw(state, receiver, span)?;
+                let (callee, ty) = self.runtime.chan_ready;
+                let got = self.builder.call(ty, callee, &[raw], "tryrecv");
+                self.builder.icmp(
+                    ICMP_NE,
+                    got,
+                    self.ctx.const_int(self.ctx.int32(), 0, false),
+                    "tryrecv.ok",
+                )
+            }
+            Rvalue::NowMs => {
+                let (callee, ty) = self.runtime.now_ms;
+                self.builder.call(ty, callee, &[], "nowms")
+            }
             Rvalue::NurserySpawn {
                 nursery,
                 closure,
