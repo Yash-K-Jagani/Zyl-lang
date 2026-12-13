@@ -830,6 +830,23 @@ fn loop_invariants_hypothesize_call_site_proofs() {
         "{g}@level(prove)\nfn f(n: int) -> int requires n >= 0 {{\n    let mut i = 0;\n    while i < n {{\n        invariant i <= n;\n        i = i + 1;\n    }}\n    g(i, n)\n}}"
     );
     assert!(names_g_requires(&leaked), "{:?}", diagnostics(&leaked));
+    // A match-arm pattern binding shadows the outer `i`: the
+    // `requires i <= 10` hypothesis is about the parameter, not the
+    // arm's `i` (bound to the scrutinee 20), so the call inside the
+    // arm must not discharge from it.
+    let shadowed = "fn g(x: int) -> int requires x <= 10 { x }\n@level(prove)\nfn f(i: int) -> int requires i <= 10 { match 20 { i => g(i) } }";
+    assert!(
+        diagnostics(shadowed)
+            .iter()
+            .any(|d| d.code.0 == "E6005" && d.message.contains("`requires x <= 10` of `g`")),
+        "shadowed arm must not discharge: {:?}",
+        diagnostics(shadowed)
+    );
+    assert!(
+        !error_codes(shadowed).iter().any(|c| c == "E6004"),
+        "shadowed arm is undecided, not refuted: {:?}",
+        diagnostics(shadowed)
+    );
 }
 
 #[test]

@@ -45,6 +45,17 @@ fn collect_pattern_names(
 ) {
     let mut stack = vec![node];
     while let Some(current) = stack.pop() {
+        if tree.kind(current) == NodeKind::BindingPattern {
+            for element in syntax::sig_children(tree, current) {
+                if let Element::Token(t) = element {
+                    let token = tree.token(t);
+                    if token.kind == TokenKind::Ident {
+                        out.insert(token.text(source).to_string());
+                    }
+                }
+            }
+            continue;
+        }
         if tree.kind(current) == NodeKind::Pattern {
             let mut inner = vec![current];
             while let Some(p) = inner.pop() {
@@ -851,6 +862,17 @@ impl<'g> Checker<'g> {
                 }
                 NodeKind::Block => {
                     self.discharge_walk(caller_id, module, child, hyps);
+                }
+                NodeKind::MatchArm => {
+                    // Pattern bindings shadow outer variables of the
+                    // same name (atoms are name-based): hypotheses
+                    // over them do not apply inside the arm.
+                    let mut names = std::collections::HashSet::new();
+                    collect_pattern_names(tree, self.source_of(module), child, &mut names);
+                    let saved_hyps = hyps.clone();
+                    Self::invalidate_named(hyps, &names);
+                    self.discharge_walk(caller_id, module, child, hyps);
+                    *hyps = saved_hyps;
                 }
                 NodeKind::For => {
                     // The loop variable shadows any outer binding of
