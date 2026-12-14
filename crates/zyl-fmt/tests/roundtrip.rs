@@ -43,6 +43,27 @@ fn format_or_panic(source: &str) -> String {
 }
 
 #[test]
+fn semicolon_mod_formats_without_a_stray_block() {
+    // Regression: `mod name;` went through the brace-body printer and
+    // gained a `{}` that no longer parses.
+    let source = "mod tokens;\n\nfn f() -> int { 1 }\n";
+    let formatted = format_or_panic(source);
+    assert!(
+        formatted.contains("mod tokens;"),
+        "semicolon mod lost its form: {formatted:?}"
+    );
+    assert!(
+        !formatted.contains("mod tokens; {}"),
+        "stray block emitted: {formatted:?}"
+    );
+    let (reparsed, _) = parse(&formatted, FileId(0));
+    let (before_tree, _) = parse(source, FileId(0));
+    let shape_before = node_shape(&before_tree);
+    let shape_after = node_shape(&reparsed);
+    assert_eq!(shape_before, shape_after);
+}
+
+#[test]
 fn the_corpus_has_twenty_programs() {
     assert_eq!(corpus_files().len(), 20);
 }

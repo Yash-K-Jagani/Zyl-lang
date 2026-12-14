@@ -268,7 +268,7 @@ fn expected_check_dump(
 ) -> String {
     let mut out = format!("@@ {header}\n");
     for diagnostic in diagnostics {
-        if !include(&diagnostic.code.0) {
+        if !include(diagnostic.code.0) {
             continue;
         }
         out.push_str(&format!(

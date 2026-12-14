@@ -41,7 +41,11 @@ impl<'a> Printer<'a> {
                 self.print_brace_body_prefix(id, indent, inline, NodeKind::TraitItem, false)
             }
             NodeKind::Impl => self.print_impl(id, indent, inline),
-            NodeKind::Mod => self.print_brace_body_prefix(id, indent, inline, NodeKind::Fn, true),
+            // `mod name;` (file module) has no brace body; routing it
+            // through the brace-body printer emitted a stray `{}`.
+            NodeKind::Mod if self.has_direct_token(id, TokenKind::LBrace) => {
+                self.print_brace_body_prefix(id, indent, inline, NodeKind::Fn, true)
+            }
             NodeKind::Match => self.print_match(id, indent, inline),
             NodeKind::Call => self.print_call(id, indent, inline),
             NodeKind::StructLiteral => self.print_struct_literal(id, indent, inline),
