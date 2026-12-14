@@ -1,8 +1,8 @@
 # Self-hosting bootstrap
 
-**Status:** started 2026-12-13. Stages 1a (lexer) and 1b (parser)
-landed with differential gates. Stages 1c–1f and the stage-2 fixpoint are
-open.
+**Status:** started 2026-12-13. Stages 1a (lexer), 1b (parser) and 1c-i
+(name resolution) landed with differential gates. Stage 1c-ii (type
+checking), 1d–1f and the stage-2 fixpoint are open.
 
 ## Terms
 
@@ -28,7 +28,8 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | --- | --- | --- |
 | 1a | `bootstrap/src/lexer.zyl` — lossless token stream | Token kind + boundary equality with `zyl_lexer` over `tests/std`, `crates/zyl-stdlib/src`, `bootstrap/src` (`bootstrap_lexer_matches_stage0`) |
 | 1b | AST + parser for the full grammar | Parse the corpus; pre-order syntax tree dump equality with stage 0 (`bootstrap_parser_matches_stage0`) |
-| 1c | Name resolution + type checking | Diagnostics equality on `tests/corpus` (codes and spans), and no false errors on the clean corpus |
+| 1c-i | Name resolution (`E1002`–`E1006`) | Diagnostics equality on `tests/corpus` for the `E1xxx` cases, and no `E1xxx` false errors on any other corpus case or `tests/std` (`bootstrap_resolver_matches_stage0`) |
+| 1c-ii | Type checking (`E2xxx`, `E8xxx`, …) | Full diagnostics equality on `tests/corpus` |
 | 1d | MIR lowering | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
@@ -94,6 +95,65 @@ Deliberate stage-1b limits:
 - The recursion guard (`MAX_DEPTH = 200`) is carried over so adversarial
   nesting cannot overflow the stack even though the corpus never hits it.
 
+## Stage 1c-i — name resolution (landed)
+
+`bootstrap/src/sema.zyl` declares the module tree and resolves value
+paths and locals, reporting the five name diagnostics stage 0 reports
+with the same spans, labels, messages, help and structured fixes:
+`E1002` unknown name (with stage 0's `nearest` suggestion and its edit),
+`E1003` private item, `E1004` prelude shadowing, `E1005` duplicate
+module item, and `E1006` same-block shadowing (`let`/parameters use
+"shadowing in the same block", pattern bindings "duplicate binding",
+both with a "first defined here" secondary label).
+`bootstrap/src/check_dump.zyl` is the front end: it prints a canonical
+dump per input
+
+```
+@@ <path>
+<code>\t<start>\t<end>\t<label>\t<message>
+sec\t<start>\t<end>\t<label>
+help\t<text>
+fix\t<description>
+edit\t<start>\t<end>\t<expected>\t<replacement>
+```
+
+and takes `--std <dir>` to mount every `<dir>/*.zyl` as `std::<stem>`.
+
+The gate (`bootstrap_resolver_matches_stage0`) checks every
+`crates/zyl-sema/tests/corpus` case with stage 0: the `E1xxx` cases
+must match byte for byte, and every other case must produce no `E1xxx`
+diagnostic of its own. It also checks all of `tests/std` (clean in
+stage 0) and requires no `E1xxx` output. Expectations are computed at
+test time; no files are checked in.
+
+Module and scope model: declaration tables are built per module (`fn`,
+`struct`/`enum` with variant names, `type`, `const`, `trait`, `impl`
+methods, `extern` members, inline `mod`); value paths resolve from the
+current module; `crate::` restarts at the root; `Self::…` is accepted;
+each block, closure, match arm, `for` and `if let`/`while let` pushes a
+scope; parameters live in scope 0; an `arena` name binds as a local.
+
+Deliberate stage-1c-i limits, each chosen so a miss is possible but a
+false diagnostic is not:
+
+- Only `PathExpr` value positions are resolved. Type paths, attributes,
+  import trees and paths inside patterns are not, so an unknown variant
+  in a pattern is not reported yet.
+- A qualified path whose root resolves to a non-module item (an ADT,
+  trait, or associated item) is accepted wholesale; unknown associated
+  functions/variants are not reported.
+- `std` is mounted from declarations only. Std bodies are never walked,
+  and a miss inside a std module is accepted because stage 0
+  synthesizes some items (`std::mem::size_of`, `std::thread::spawn`, …).
+- `arena` names bind as ordinary locals because stage 0 does not infer
+  the arena argument of `new_in`.
+- Shorthand struct fields (`P { x }`) are not resolved; the long form's
+  field initializers are.
+- Contract clauses are walked with `result` bound in every clause, so a
+  misplaced `result` in `requires` is not reported.
+- Type checking is stage 1c-ii: every `E2xxx`/`E8xxx` diagnostic is
+  absent by design, and the gate only compares `E1xxx`.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -102,4 +162,4 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1c (name resolution and type checking).
+Next: 1c-ii (type checking), then 1d (MIR lowering).

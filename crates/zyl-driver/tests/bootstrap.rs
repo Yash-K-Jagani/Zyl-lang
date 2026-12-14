@@ -257,3 +257,136 @@ fn bootstrap_parser_matches_stage0() {
         report_mismatch("parser", &expected, &actual, "zyl-bootstrap-parser-debug");
     }
 }
+
+/// Serialize stage-0 E1xxx diagnostics in the canonical form
+/// `bootstrap/src/check_dump.zyl` prints.
+fn expected_check_dump(header: &str, diagnostics: &[zyl_common::Diagnostic]) -> String {
+    let mut out = format!("@@ {header}\n");
+    for diagnostic in diagnostics {
+        if !diagnostic.code.0.starts_with("E1") {
+            continue;
+        }
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            diagnostic.code.0,
+            diagnostic.primary.span.start,
+            diagnostic.primary.span.end,
+            diagnostic.primary.message,
+            diagnostic.message,
+        ));
+        for label in &diagnostic.secondary {
+            out.push_str(&format!(
+                "sec\t{}\t{}\t{}\n",
+                label.span.start, label.span.end, label.message
+            ));
+        }
+        if let Some(help) = &diagnostic.help {
+            out.push_str(&format!("help\t{help}\n"));
+        }
+        if let Some(fix) = &diagnostic.fix {
+            out.push_str(&format!("fix\t{}\n", fix.description));
+            for edit in &fix.edits {
+                out.push_str(&format!(
+                    "edit\t{}\t{}\t{}\t{}\n",
+                    edit.span.start, edit.span.end, edit.expected, edit.replacement
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn run_bootstrap_args(exe: &Path, args: &[String]) -> String {
+    let output = Command::new(exe)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("run {}: {error}", exe.display()));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "bootstrap program exited abnormally; stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("bootstrap stdout is UTF-8")
+}
+
+/// Stage 1c-i: the name resolver written in Zyl must report the same E1xxx
+/// diagnostics as stage 0 over the E1xxx corpus and report *no* E1xxx
+/// diagnostics over programs stage 0 accepts (the rest of the corpus and
+/// `tests/std`).
+#[test]
+fn bootstrap_resolver_matches_stage0() {
+    if !zyl_driver::link::native_link_available() {
+        eprintln!("skipping bootstrap resolver gate: no linker path on this host");
+        return;
+    }
+    if zyl_driver::link::find_runtime_archive().is_none() {
+        eprintln!("skipping bootstrap resolver gate: runtime archive not built");
+        return;
+    }
+
+    let exe = build_bootstrap("bootstrap/src/check_dump.zyl", "check-dump");
+    let std_dir = repo_root().join("crates/zyl-stdlib/src");
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut expected = String::new();
+
+    // The diagnostic corpus: E1xxx cases must match exactly; every other
+    // case must produce no E1xxx diagnostic of its own.
+    let corpus_root = repo_root().join("crates/zyl-sema/tests/corpus");
+    let mut cases: Vec<PathBuf> = std::fs::read_dir(&corpus_root)
+        .unwrap_or_else(|error| panic!("read_dir {}: {error}", corpus_root.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    cases.sort();
+    for case in &cases {
+        let input = case.join("input.zyl");
+        let text = std::fs::read_to_string(&input)
+            .unwrap_or_else(|error| panic!("read {}: {error}", input.display()));
+        let (_, diagnostics) = zyl_sema::check_text("input.zyl", &text);
+        expected.push_str(&expected_check_dump(
+            &input.display().to_string(),
+            &diagnostics,
+        ));
+        files.push(input);
+    }
+
+    // `tests/std`: every program checks clean in stage 0.
+    let std_root = repo_root().join("tests/std");
+    let mut std_files: Vec<PathBuf> = std::fs::read_dir(&std_root)
+        .unwrap_or_else(|error| panic!("read_dir {}: {error}", std_root.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "zyl"))
+        .collect();
+    std_files.sort();
+    assert!(
+        std_files.len() >= 30,
+        "tests/std unexpectedly small: {} files",
+        std_files.len()
+    );
+    for path in &std_files {
+        let (graph, _) = zyl_sema::load_with_std(path, &zyl_stdlib::sources());
+        let diagnostics = zyl_sema::check_graph(&graph);
+        let file_id = graph.file_of(graph.root).file_id;
+        let own: Vec<zyl_common::Diagnostic> = diagnostics
+            .into_iter()
+            .filter(|diagnostic| diagnostic.primary.span.file == file_id)
+            .collect();
+        expected.push_str(&expected_check_dump(&path.display().to_string(), &own));
+        files.push(path.clone());
+    }
+
+    let mut args: Vec<String> = vec!["--std".to_string(), std_dir.display().to_string()];
+    args.extend(files.iter().map(|path| path.display().to_string()));
+    let actual = run_bootstrap_args(&exe, &args);
+
+    if actual != expected {
+        report_mismatch(
+            "resolver",
+            &expected,
+            &actual,
+            "zyl-bootstrap-resolver-debug",
+        );
+    }
+}

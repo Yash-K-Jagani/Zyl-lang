@@ -1,0 +1,2002 @@
+// Name resolution, stage 1c-i of the self-hosting bootstrap.
+//
+// This slice reproduces the *name* diagnostics of stage 0 over the
+// checked-in corpus: E1002 (unknown name), E1003 (private item), E1004
+// (prelude shadow), E1005 (duplicate definition) and E1006 (same-block
+// shadowing). Type checking is a later slice; every other E-series code
+// is deliberately absent.
+//
+// The resolver is conservative where a false E1002 would be worse than a
+// missed one:
+//   * only `PathExpr` nodes are name-resolved (types, attributes and
+//     import trees are not),
+//   * a qualified path rooted at a user module is walked segment by
+//     segment; one rooted at an ADT (assoc fn / variant) or at `Self`
+//     is accepted wholesale,
+//   * std modules are mounted from source as declaration tables, and a
+//     miss inside one of them is accepted (the compiler synthesizes some
+//     of those items, e.g. `std::mem::size_of` and
+//     `std::thread::spawn`),
+//   * `arena` names are treated as locals because stage 0 never infers
+//     the arena argument of `new_in`.
+//
+// Diagnostics are printed in the canonical form consumed by
+// `crates/zyl-driver/tests/bootstrap.rs`. See `docs/plans/` for the gate.
+
+
+const K_FN: int = 1;
+const K_ADT: int = 2;
+const K_CONST: int = 3;
+const K_ALIAS: int = 4;
+const K_MODULE: int = 5;
+const K_TRAIT: int = 6;
+
+pub struct ItemDef {
+    name: string,
+    kind: int,
+    is_pub: bool,
+    variants: Vec<string>,
+    child: int,
+    start: int,
+    end: int,
+}
+
+pub struct ModInfo {
+    path: Vec<string>,
+    parent: int,
+    is_std: bool,
+    items: Vec<ItemDef>,
+    item_nodes: Vec<int>,
+}
+
+struct NameSpan {
+    name: string,
+    start: int,
+    end: int,
+}
+
+struct Binding {
+    name: string,
+    start: int,
+    end: int,
+}
+
+struct Scope {
+    bindings: Vec<Binding>,
+}
+
+struct Env {
+    scopes: Vec<Scope>,
+}
+
+struct FnEntry {
+    node: int,
+    module: int,
+}
+
+struct ConstEntry {
+    node: int,
+    module: int,
+}
+
+struct Diag {
+    code: string,
+    start: int,
+    end: int,
+    label: string,
+    message: string,
+    has_sec: bool,
+    sec_start: int,
+    sec_end: int,
+    sec_label: string,
+    help: string,
+    has_fix: bool,
+    fix_desc: string,
+    edit_start: int,
+    edit_end: int,
+    edit_expected: string,
+    edit_replacement: string,
+}
+
+struct Reported {
+    module: int,
+    name: string,
+}
+
+struct Suggestion {
+    found: bool,
+    text: string,
+}
+
+struct Checker {
+    parser: crate::parser::Parser,
+    mods: Vec<ModInfo>,
+    root: int,
+    diags: Vec<Diag>,
+    reported: Vec<Reported>,
+    fns: Vec<FnEntry>,
+    consts: Vec<ConstEntry>,
+}
+
+// -- small string helpers --------------------------------------------------
+
+fn copy_str(s: &str) -> string {
+    let mut out: string = "";
+    out.push_str(s);
+    out
+}
+
+fn str_eq(a: &str, b: &str) -> bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn str_lt(a: &str, b: &str) -> bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    let mut i = 0;
+    while i < ab.len() && i < bb.len() {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i];
+        }
+        i = i + 1;
+    }
+    ab.len() < bb.len()
+}
+
+// -- tree helpers ---------------------------------------------------------
+
+fn is_node_el(el: int) -> bool {
+    el < 0
+}
+
+fn el_node(el: int) -> int {
+    0 - el - 1
+}
+
+fn is_path_token(kind: int) -> bool {
+    if kind == crate::tokens::T_IDENT {
+        return true;
+    }
+    if kind == crate::tokens::T_KW_CRATE {
+        return true;
+    }
+    if kind == crate::tokens::T_KW_SELF_VALUE {
+        return true;
+    }
+    if kind == crate::tokens::T_KW_SELF_TYPE {
+        return true;
+    }
+    if kind >= crate::tokens::T_P_INT && kind <= crate::tokens::T_P_F64 {
+        return true;
+    }
+    false
+}
+
+fn is_pattern_kind(kind: int) -> bool {
+    if kind == crate::nodes::N_BINDING_PATTERN {
+        return true;
+    }
+    if kind == crate::nodes::N_TUPLE_PATTERN {
+        return true;
+    }
+    if kind == crate::nodes::N_PATTERN {
+        return true;
+    }
+    if kind == crate::nodes::N_WILDCARD_PATTERN {
+        return true;
+    }
+    if kind == crate::nodes::N_STRUCT_PATTERN {
+        return true;
+    }
+    if kind == crate::nodes::N_LITERAL_PATTERN {
+        return true;
+    }
+    if kind == crate::nodes::N_RANGE_PATTERN {
+        return true;
+    }
+    if kind == crate::nodes::N_OR_PATTERN {
+        return true;
+    }
+    false
+}
+
+fn child_nodes(parser: &crate::parser::Parser, node: int) -> Vec<int> {
+    let mut out: Vec<int> = Vec::new();
+    let count = parser.node_children(node);
+    let mut i = 0;
+    while i < count {
+        let el = parser.node_child(node, i);
+        if is_node_el(el) {
+            out.push(el_node(el));
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn first_child_of_kind(parser: &crate::parser::Parser, node: int, kind: int) -> int {
+    let count = parser.node_children(node);
+    let mut i = 0;
+    while i < count {
+        let el = parser.node_child(node, i);
+        if is_node_el(el) {
+            let c = el_node(el);
+            if parser.node_kind(c) == kind {
+                return c;
+            }
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+fn has_direct_token(parser: &crate::parser::Parser, node: int, token_kind: int) -> bool {
+    let count = parser.node_children(node);
+    let mut i = 0;
+    while i < count {
+        let el = parser.node_child(node, i);
+        if el >= 0 {
+            if parser.token_kind(el) == token_kind {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn first_ident(parser: &crate::parser::Parser, node: int) -> NameSpan {
+    let count = parser.node_children(node);
+    let mut i = 0;
+    while i < count {
+        let el = parser.node_child(node, i);
+        if el >= 0 {
+            if parser.token_kind(el) == crate::tokens::T_IDENT {
+                return NameSpan {
+                    name: parser.token_text(el),
+                    start: parser.token_start(el),
+                    end: parser.token_end(el),
+                };
+            }
+        }
+        i = i + 1;
+    }
+    NameSpan {
+        name: "".to_string(),
+        start: parser.node_start(node),
+        end: parser.node_end(node),
+    }
+}
+
+fn binding_name(parser: &crate::parser::Parser, node: int) -> NameSpan {
+    let count = parser.node_children(node);
+    let mut i = 0;
+    let mut after_at = false;
+    while i < count {
+        let el = parser.node_child(node, i);
+        if el >= 0 {
+            let kind = parser.token_kind(el);
+            if kind == crate::tokens::T_AT {
+                after_at = true;
+            } else if kind == crate::tokens::T_IDENT && !after_at {
+                return NameSpan {
+                    name: parser.token_text(el),
+                    start: parser.token_start(el),
+                    end: parser.token_end(el),
+                };
+            }
+        }
+        i = i + 1;
+    }
+    NameSpan {
+        name: "".to_string(),
+        start: parser.node_start(node),
+        end: parser.node_end(node),
+    }
+}
+
+fn is_item_keyword(kind: int) -> bool {
+    if kind == crate::tokens::T_KW_FN {
+        return true;
+    }
+    if kind == crate::tokens::T_KW_STRUCT {
+        return true;
+    }
+    if kind == crate::tokens::T_KW_ENUM {
+        return true;
+    }
+    if kind == crate::tokens::T_KW_TRAIT {
+        return true;
+    }
+    if kind == crate::tokens::T_KW_TYPE {
+        return true;
+    }
+    if kind == crate::tokens::T_KW_MOD {
+        return true;
+    }
+    if kind == crate::tokens::T_KW_CONST {
+        return true;
+    }
+    if kind == crate::tokens::T_KW_IMPL {
+        return true;
+    }
+    false
+}
+
+fn is_name_token(kind: int) -> bool {
+    if kind == crate::tokens::T_IDENT {
+        return true;
+    }
+    if kind == crate::tokens::T_KW_SELF_TYPE {
+        return true;
+    }
+    if kind >= crate::tokens::T_P_INT && kind <= crate::tokens::T_P_F64 {
+        return true;
+    }
+    false
+}
+
+fn item_name(parser: &crate::parser::Parser, node: int) -> NameSpan {
+    // The name is the identifier after the item keyword (Rust-style
+    // prefix modifiers such as `async` are just identifiers to the lexer,
+    // so the first identifier is not always the name).
+    let count = parser.node_children(node);
+    let mut after_keyword = false;
+    let mut i = 0;
+    while i < count {
+        let el = parser.node_child(node, i);
+        i = i + 1;
+        if el >= 0 {
+            let kind = parser.token_kind(el);
+            if !crate::tokens::is_trivia(kind) {
+                if after_keyword {
+                    if is_name_token(kind) {
+                        return NameSpan {
+                            name: parser.token_text(el),
+                            start: parser.token_start(el),
+                            end: parser.token_end(el),
+                        };
+                    }
+                    return NameSpan {
+                        name: "".to_string(),
+                        start: parser.node_start(node),
+                        end: parser.node_end(node),
+                    };
+                }
+                if is_item_keyword(kind) {
+                    after_keyword = true;
+                }
+            }
+        }
+    }
+    NameSpan {
+        name: "".to_string(),
+        start: parser.node_start(node),
+        end: parser.node_end(node),
+    }
+}
+
+fn param_name(parser: &crate::parser::Parser, node: int) -> NameSpan {
+    let count = parser.node_children(node);
+    let mut i = 0;
+    while i < count {
+        let el = parser.node_child(node, i);
+        if el >= 0 {
+            let kind = parser.token_kind(el);
+            if kind == crate::tokens::T_KW_SELF_VALUE {
+                return NameSpan {
+                    name: "self".to_string(),
+                    start: parser.token_start(el),
+                    end: parser.token_end(el),
+                };
+            }
+            if kind == crate::tokens::T_IDENT {
+                return NameSpan {
+                    name: parser.token_text(el),
+                    start: parser.token_start(el),
+                    end: parser.token_end(el),
+                };
+            }
+        }
+        i = i + 1;
+    }
+    NameSpan {
+        name: "".to_string(),
+        start: parser.node_start(node),
+        end: parser.node_end(node),
+    }
+}
+
+fn segment_tokens(parser: &crate::parser::Parser, node: int) -> Vec<NameSpan> {
+    let mut out: Vec<NameSpan> = Vec::new();
+    let count = parser.node_children(node);
+    let mut i = 0;
+    while i < count {
+        let el = parser.node_child(node, i);
+        if el >= 0 {
+            let kind = parser.token_kind(el);
+            if is_path_token(kind) {
+                out.push(NameSpan {
+                    name: parser.token_text(el),
+                    start: parser.token_start(el),
+                    end: parser.token_end(el),
+                });
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn expr_after_eq(parser: &crate::parser::Parser, node: int) -> int {
+    let count = parser.node_children(node);
+    let mut i = 0;
+    let mut after = false;
+    while i < count {
+        let el = parser.node_child(node, i);
+        if el >= 0 {
+            if parser.token_kind(el) == crate::tokens::T_EQ {
+                after = true;
+            }
+        } else if after {
+            return el_node(el);
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+fn is_prelude(name: &str) -> bool {
+    if str_eq(name, "Option") {
+        return true;
+    }
+    if str_eq(name, "Result") {
+        return true;
+    }
+    if str_eq(name, "Vec") {
+        return true;
+    }
+    if str_eq(name, "Map") {
+        return true;
+    }
+    if str_eq(name, "Range") {
+        return true;
+    }
+    if str_eq(name, "Box") {
+        return true;
+    }
+    if str_eq(name, "ArenaVec") {
+        return true;
+    }
+    false
+}
+
+fn is_prelude_trait(name: &str) -> bool {
+    if str_eq(name, "Add") {
+        return true;
+    }
+    if str_eq(name, "Sub") {
+        return true;
+    }
+    if str_eq(name, "Mul") {
+        return true;
+    }
+    if str_eq(name, "Div") {
+        return true;
+    }
+    if str_eq(name, "Rem") {
+        return true;
+    }
+    if str_eq(name, "Neg") {
+        return true;
+    }
+    if str_eq(name, "Eq") {
+        return true;
+    }
+    if str_eq(name, "Ord") {
+        return true;
+    }
+    if str_eq(name, "Index") {
+        return true;
+    }
+    if str_eq(name, "IndexMut") {
+        return true;
+    }
+    if str_eq(name, "Error") {
+        return true;
+    }
+    if str_eq(name, "Drop") {
+        return true;
+    }
+    false
+}
+
+fn is_builtin(name: &str) -> bool {
+    if str_eq(name, "print") {
+        return true;
+    }
+    if str_eq(name, "eprint") {
+        return true;
+    }
+    if str_eq(name, "read_ints") {
+        return true;
+    }
+    if str_eq(name, "read_bytes") {
+        return true;
+    }
+    if str_eq(name, "read_text") {
+        return true;
+    }
+    if str_eq(name, "read_line_raw") {
+        return true;
+    }
+    if str_eq(name, "from_bytes") {
+        return true;
+    }
+    if str_eq(name, "env_args") {
+        return true;
+    }
+    if str_eq(name, "env_var") {
+        return true;
+    }
+    if str_eq(name, "new_in") {
+        return true;
+    }
+    false
+}
+
+fn is_prelude_variant(name: &str) -> bool {
+    if str_eq(name, "Some") {
+        return true;
+    }
+    if str_eq(name, "None") {
+        return true;
+    }
+    if str_eq(name, "Ok") {
+        return true;
+    }
+    if str_eq(name, "Err") {
+        return true;
+    }
+    false
+}
+
+// -- cloning (std declarations are reused for every input file) -----------
+
+fn clone_strings(v: &Vec<string>) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        out.push(v[i].to_string());
+        i = i + 1;
+    }
+    out
+}
+
+fn clone_ints(v: &Vec<int>) -> Vec<int> {
+    let mut out: Vec<int> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    out
+}
+
+fn clone_item(item: &ItemDef) -> ItemDef {
+    ItemDef {
+        name: item.name.to_string(),
+        kind: item.kind,
+        is_pub: item.is_pub,
+        variants: clone_strings(&item.variants),
+        child: item.child,
+        start: item.start,
+        end: item.end,
+    }
+}
+
+fn clone_items(v: &Vec<ItemDef>) -> Vec<ItemDef> {
+    let mut out: Vec<ItemDef> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        out.push(clone_item(&v[i]));
+        i = i + 1;
+    }
+    out
+}
+
+fn clone_mod(m: &ModInfo) -> ModInfo {
+    ModInfo {
+        path: clone_strings(&m.path),
+        parent: m.parent,
+        is_std: m.is_std,
+        items: clone_items(&m.items),
+        item_nodes: clone_ints(&m.item_nodes),
+    }
+}
+
+fn clone_mods(v: &Vec<ModInfo>) -> Vec<ModInfo> {
+    let mut out: Vec<ModInfo> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        out.push(clone_mod(&v[i]));
+        i = i + 1;
+    }
+    out
+}
+
+fn push_item(mod_info: &mut ModInfo, def: ItemDef) -> () {
+    let mut i = 0;
+    while i < mod_info.items.len() {
+        if str_eq(mod_info.items[i].name.as_str(), def.name.as_str()) {
+            return;
+        }
+        i = i + 1;
+    }
+    mod_info.items.push(def);
+}
+
+fn collect_variants(parser: &crate::parser::Parser, node: int) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new();
+    let kids = child_nodes(parser, node);
+    let mut i = 0;
+    while i < kids.len() {
+        if parser.node_kind(kids[i]) == crate::nodes::N_VARIANT {
+            let ns = first_ident(parser, kids[i]);
+            if ns.name.len() > 0 {
+                out.push(ns.name);
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn make_item(parser: &crate::parser::Parser, node: int, kind: int) -> ItemDef {
+    let ns = item_name(parser, node);
+    let start = ns.start;
+    let end = ns.end;
+    let name = ns.name;
+    let mut variants: Vec<string> = Vec::new();
+    if kind == K_ADT && parser.node_kind(node) == crate::nodes::N_ENUM {
+        variants = collect_variants(parser, node);
+    }
+    ItemDef {
+        name: name,
+        kind: kind,
+        is_pub: has_direct_token(parser, node, crate::tokens::T_KW_PUB),
+        variants: variants,
+        child: -1,
+        start: start,
+        end: end,
+    }
+}
+
+fn collect_std_container(
+    parser: &crate::parser::Parser,
+    container: int,
+    mods: &mut Vec<ModInfo>,
+    m: int,
+) -> () {
+    let kids = child_nodes(parser, container);
+    let mut i = 0;
+    while i < kids.len() {
+        let node = kids[i];
+        i = i + 1;
+        let kind = parser.node_kind(node);
+        if kind == crate::nodes::N_FN {
+            let def = make_item(parser, node, K_FN);
+            if def.name.len() > 0 {
+                push_item(&mut mods[m], def);
+            }
+        } else if kind == crate::nodes::N_STRUCT || kind == crate::nodes::N_ENUM {
+            let def = make_item(parser, node, K_ADT);
+            if def.name.len() > 0 {
+                push_item(&mut mods[m], def);
+            }
+        } else if kind == crate::nodes::N_TYPE_ALIAS {
+            let def = make_item(parser, node, K_ALIAS);
+            if def.name.len() > 0 {
+                push_item(&mut mods[m], def);
+            }
+        } else if kind == crate::nodes::N_CONST_ITEM {
+            let def = make_item(parser, node, K_CONST);
+            if def.name.len() > 0 {
+                push_item(&mut mods[m], def);
+            }
+        } else if kind == crate::nodes::N_TRAIT {
+            let def = make_item(parser, node, K_TRAIT);
+            if def.name.len() > 0 {
+                push_item(&mut mods[m], def);
+            }
+        } else if kind == crate::nodes::N_EXTERN_BLOCK {
+            let members = child_nodes(parser, node);
+            let mut j = 0;
+            while j < members.len() {
+                if parser.node_kind(members[j]) == crate::nodes::N_FN {
+                    let def = make_item(parser, members[j], K_FN);
+                    if def.name.len() > 0 {
+                        push_item(&mut mods[m], def);
+                    }
+                }
+                j = j + 1;
+            }
+        } else if kind == crate::nodes::N_MOD && has_direct_token(parser, node, crate::tokens::T_LBRACE) {
+            let ns = item_name(parser, node);
+            if ns.name.len() == 0 {
+                continue;
+            }
+            let child = mods.len();
+            let mut cp: Vec<string> = clone_strings(&mods[m].path);
+            cp.push(ns.name.to_string());
+            mods.push(ModInfo {
+                path: cp,
+                parent: m,
+                is_std: true,
+                items: Vec::new(),
+                item_nodes: Vec::new(),
+            });
+            let def = ItemDef {
+                name: ns.name,
+                kind: K_MODULE,
+                is_pub: true,
+                variants: Vec::new(),
+                child: child,
+                start: ns.start,
+                end: ns.end,
+            };
+            push_item(&mut mods[m], def);
+            collect_std_container(parser, node, mods, child);
+        }
+    }
+}
+
+fn is_zyl_name(name: &str) -> bool {
+    let b = name.bytes();
+    let n = b.len();
+    if n < 4 {
+        return false;
+    }
+    b[n - 4] == 46 && b[n - 3] == 122 && b[n - 2] == 121 && b[n - 1] == 108
+}
+
+fn file_stem(name: &str) -> string {
+    let b = name.bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == 46 {
+            i = b.len();
+        } else {
+            out.push(b[i]);
+            i = i + 1;
+        }
+    }
+    match from_bytes(out.iter()) {
+        Option::Some(s) => s,
+        Option::None => "".to_string(),
+    }
+}
+
+/// Parse every `<module>.zyl` in `dir` as `std::<module>` and keep only
+/// its declaration table (no bodies). Stage 0 treats the standard library
+/// as a sibling module tree of the crate root.
+pub fn mount_std(dir: &str) -> Vec<ModInfo> {
+    let mut mods: Vec<ModInfo> = Vec::new();
+    let mut root_path: Vec<string> = Vec::new();
+    root_path.push("std".to_string());
+    mods.push(ModInfo {
+        path: root_path,
+        parent: -1,
+        is_std: true,
+        items: Vec::new(),
+        item_nodes: Vec::new(),
+    });
+    let names = match crate::std::fs::read_dir(dir) {
+        Result::Ok(v) => v,
+        Result::Err(_code) => return mods,
+    };
+    let mut i = 0;
+    while i < names.len() {
+        let entry = names[i].to_string();
+        i = i + 1;
+        if !is_zyl_name(entry.as_str()) {
+            continue;
+        }
+        let stem = file_stem(entry.as_str());
+        let full = crate::std::fs::join(dir, entry.as_str());
+        let text = match crate::std::io::read_file(full.as_str()) {
+            Result::Ok(t) => t,
+            Result::Err(_code) => continue,
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend(text.bytes());
+        let mut parsed = crate::parser::Parser::from_bytes(bytes);
+        parsed.parse_file();
+        let child = mods.len();
+        let mut cp: Vec<string> = Vec::new();
+        cp.push("std".to_string());
+        cp.push(stem.to_string());
+        mods.push(ModInfo {
+            path: cp,
+            parent: 0,
+            is_std: true,
+            items: Vec::new(),
+            item_nodes: Vec::new(),
+        });
+        collect_std_container(&parsed, parsed.root(), &mut mods, child);
+        let def = ItemDef {
+            name: stem,
+            kind: K_MODULE,
+            is_pub: true,
+            variants: Vec::new(),
+            child: child,
+            start: 0,
+            end: 0,
+        };
+        push_item(&mut mods[0], def);
+    }
+    mods
+}
+
+// -- module tree for the input file ---------------------------------------
+
+fn build_input_container(
+    mods: &mut Vec<ModInfo>,
+    parser: &crate::parser::Parser,
+    m: int,
+    container: int,
+) -> () {
+    let kids = child_nodes(parser, container);
+    let mut i = 0;
+    while i < kids.len() {
+        let node = kids[i];
+        i = i + 1;
+        let kind = parser.node_kind(node);
+        if kind == crate::nodes::N_MOD && has_direct_token(parser, node, crate::tokens::T_LBRACE) {
+            let ns = item_name(parser, node);
+            if ns.name.len() == 0 {
+                continue;
+            }
+            let child = mods.len();
+            let mut cp: Vec<string> = clone_strings(&mods[m].path);
+            cp.push(ns.name.to_string());
+            mods.push(ModInfo {
+                path: cp,
+                parent: m,
+                is_std: false,
+                items: Vec::new(),
+                item_nodes: Vec::new(),
+            });
+            let def = ItemDef {
+                name: ns.name,
+                kind: K_MODULE,
+                is_pub: true,
+                variants: Vec::new(),
+                child: child,
+                start: ns.start,
+                end: ns.end,
+            };
+            push_item(&mut mods[m], def);
+            build_input_container(mods, parser, child, node);
+        } else if kind == crate::nodes::N_FN
+            || kind == crate::nodes::N_STRUCT
+            || kind == crate::nodes::N_ENUM
+            || kind == crate::nodes::N_TYPE_ALIAS
+            || kind == crate::nodes::N_CONST_ITEM
+            || kind == crate::nodes::N_TRAIT
+            || kind == crate::nodes::N_IMPL
+            || kind == crate::nodes::N_EXTERN_BLOCK
+        {
+            mods[m].item_nodes.push(node);
+        }
+    }
+}
+
+fn build_input(mods: &mut Vec<ModInfo>, parser: &crate::parser::Parser) -> int {
+    let root = mods.len();
+    mods.push(ModInfo {
+        path: Vec::new(),
+        parent: -1,
+        is_std: false,
+        items: Vec::new(),
+        item_nodes: Vec::new(),
+    });
+    if root > 0 {
+        let def = ItemDef {
+            name: "std".to_string(),
+            kind: K_MODULE,
+            is_pub: true,
+            variants: Vec::new(),
+            child: 0,
+            start: 0,
+            end: 0,
+        };
+        push_item(&mut mods[root], def);
+    }
+    build_input_container(mods, parser, root, parser.root());
+    root
+}
+
+// -- environments ---------------------------------------------------------
+
+fn new_env() -> Env {
+    let mut scopes: Vec<Scope> = Vec::new();
+    scopes.push(Scope { bindings: Vec::new() });
+    Env { scopes: scopes }
+}
+
+fn env_push(env: &mut Env) -> () {
+    env.scopes.push(Scope { bindings: Vec::new() });
+}
+
+fn env_pop(env: &mut Env) -> () {
+    env.scopes.pop();
+}
+
+fn env_lookup(env: &mut Env, name: &str) -> bool {
+    let mut s = env.scopes.len();
+    while s > 0 {
+        s = s - 1;
+        let scope = &env.scopes[s];
+        let mut i = scope.bindings.len();
+        while i > 0 {
+            i = i - 1;
+            if str_eq(scope.bindings[i].name.as_str(), name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn env_find_current(env: &mut Env, name: &str) -> NameSpan {
+    let scope = &env.scopes[env.scopes.len() - 1];
+    let mut i = scope.bindings.len();
+    while i > 0 {
+        i = i - 1;
+        if str_eq(scope.bindings[i].name.as_str(), name) {
+            return NameSpan {
+                name: scope.bindings[i].name.to_string(),
+                start: scope.bindings[i].start,
+                end: scope.bindings[i].end,
+            };
+        }
+    }
+    NameSpan {
+        name: "".to_string(),
+        start: 0,
+        end: 0,
+    }
+}
+
+// -- suggestion search ----------------------------------------------------
+
+fn edit_distance(a: &str, b: &str) -> int {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    let n = ab.len();
+    let m = bb.len();
+    let mut prev: Vec<int> = Vec::new();
+    let mut j = 0;
+    while j <= m {
+        prev.push(j);
+        j = j + 1;
+    }
+    let mut i = 1;
+    while i <= n {
+        let mut cur: Vec<int> = Vec::new();
+        cur.push(i);
+        let mut k = 1;
+        while k <= m {
+            let mut cost = 1;
+            if ab[i - 1] == bb[k - 1] {
+                cost = 0;
+            }
+            let mut best = prev[k] + 1;
+            if cur[k - 1] + 1 < best {
+                best = cur[k - 1] + 1;
+            }
+            if prev[k - 1] + cost < best {
+                best = prev[k - 1] + cost;
+            }
+            cur.push(best);
+            k = k + 1;
+        }
+        prev = cur;
+        i = i + 1;
+    }
+    prev[m]
+}
+
+fn nearest(name: &str, candidates: &Vec<string>) -> Suggestion {
+    let mut best = -1;
+    let mut best_distance = 0;
+    let threshold = name.len() / 3;
+    let limit = if threshold > 1 { threshold } else { 1 };
+    let mut i = 0;
+    while i < candidates.len() {
+        let d = edit_distance(name, candidates[i].as_str());
+        if d <= limit && (best < 0 || d < best_distance) {
+            best = i;
+            best_distance = d;
+        }
+        i = i + 1;
+    }
+    if best < 0 {
+        return Suggestion {
+            found: false,
+            text: "".to_string(),
+        };
+    }
+    Suggestion {
+        found: true,
+        text: candidates[best].to_string(),
+    }
+}
+
+fn make_diag(code: &str, start: int, end: int, label: &str, message: &str) -> Diag {
+    Diag {
+        code: copy_str(code),
+        start: start,
+        end: end,
+        label: copy_str(label),
+        message: copy_str(message),
+        has_sec: false,
+        sec_start: 0,
+        sec_end: 0,
+        sec_label: "".to_string(),
+        help: "".to_string(),
+        has_fix: false,
+        fix_desc: "".to_string(),
+        edit_start: 0,
+        edit_end: 0,
+        edit_expected: "".to_string(),
+        edit_replacement: "".to_string(),
+    }
+}
+
+// -- the resolver ---------------------------------------------------------
+
+impl Checker {
+    fn find_item(&self, m: int, name: &str) -> int {
+        let items = &self.mods[m].items;
+        let mut i = 0;
+        while i < items.len() {
+            if str_eq(items[i].name.as_str(), name) {
+                return i;
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    fn item_is_pub(&self, m: int, name: &str) -> bool {
+        let index = self.find_item(m, name);
+        if index < 0 {
+            return true;
+        }
+        self.mods[m].items[index].is_pub
+    }
+
+    fn module_display(&self, m: int) -> string {
+        let mut s: string = "crate";
+        let mut i = 0;
+        while i < self.mods[m].path.len() {
+            s.push_str("::");
+            s.push_str(self.mods[m].path[i].as_str());
+            i = i + 1;
+        }
+        s
+    }
+
+    fn candidate_names(&self, m: int) -> Vec<string> {
+        let mut out: Vec<string> = Vec::new();
+        let mut i = 0;
+        while i < self.mods[m].items.len() {
+            out.push(self.mods[m].items[i].name.to_string());
+            i = i + 1;
+        }
+        out.push("Option".to_string());
+        out.push("Result".to_string());
+        out.push("Vec".to_string());
+        out.push("Map".to_string());
+        out.push("Range".to_string());
+        out.push("Box".to_string());
+        out.push("ArenaVec".to_string());
+        out
+    }
+
+    fn push_locals(&self, env: &mut Env, out: &mut Vec<string>) -> () {
+        let mut s = 0;
+        while s < env.scopes.len() {
+            let scope = &env.scopes[s];
+            let mut i = 0;
+            while i < scope.bindings.len() {
+                out.push(scope.bindings[i].name.to_string());
+                i = i + 1;
+            }
+            s = s + 1;
+        }
+    }
+
+    fn is_bare_variant(&self, m: int, name: &str) -> bool {
+        if is_prelude_variant(name) {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.mods[m].items.len() {
+            let item = &self.mods[m].items[i];
+            if item.kind == K_ADT {
+                let mut j = 0;
+                while j < item.variants.len() {
+                    if str_eq(item.variants[j].as_str(), name) {
+                        return true;
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    fn already_reported(&self, m: int, name: &str) -> bool {
+        let mut i = 0;
+        while i < self.reported.len() {
+            if self.reported[i].module == m
+                && str_eq(self.reported[i].name.as_str(), name)
+            {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    fn report_unknown(
+        &mut self,
+        m: int,
+        name: &str,
+        start: int,
+        end: int,
+        candidates: &Vec<string>,
+    ) -> () {
+        if self.already_reported(m, name) {
+            return;
+        }
+        self.reported.push(Reported {
+            module: m,
+            name: copy_str(name),
+        });
+        let mut message: string = "unknown name `";
+        message.push_str(name);
+        message.push_str("`");
+        let mut d = make_diag("E1002", start, end, "not defined here", message.as_str());
+        let suggestion = nearest(name, candidates);
+        if suggestion.found {
+            let mut help: string = "did you mean `";
+            help.push_str(suggestion.text.as_str());
+            help.push_str("`?");
+            d.help = help;
+            let mut desc: string = "replace `";
+            desc.push_str(name);
+            desc.push_str("` with `");
+            desc.push_str(suggestion.text.as_str());
+            desc.push_str("`");
+            d.has_fix = true;
+            d.fix_desc = desc;
+            d.edit_start = start;
+            d.edit_end = end;
+            d.edit_expected = copy_str(name);
+            d.edit_replacement = suggestion.text.to_string();
+        }
+        self.diags.push(d);
+    }
+
+    fn check_visibility(&mut self, current: int, defining: int, name: &str, start: int, end: int) -> () {
+        if current == defining {
+            return;
+        }
+        if self.item_is_pub(defining, name) {
+            return;
+        }
+        let owner = self.module_display(defining);
+        let mut message: string = "`";
+        message.push_str(name);
+        message.push_str("` is private to `");
+        message.push_str(owner.as_str());
+        message.push_str("`");
+        let mut d = make_diag("E1003", start, end, "not accessible here", message.as_str());
+        let mut help: string = "mark it `pub` in `";
+        help.push_str(owner.as_str());
+        help.push_str("`, or import it into its own module");
+        d.help = help;
+        self.diags.push(d);
+    }
+
+    fn resolve_value(&mut self, m: int, node: int, env: &mut Env) -> () {
+        let segments = segment_tokens(&self.parser, node);
+        if segments.len() == 0 {
+            return;
+        }
+        if segments.len() == 1 {
+            let name = &segments[0].name;
+            if str_eq(name.as_str(), "self") || str_eq(name.as_str(), "Self") {
+                return;
+            }
+            if env_lookup(env, name.as_str()) {
+                return;
+            }
+            if self.is_bare_variant(m, name.as_str()) {
+                return;
+            }
+            if self.find_item(m, name.as_str()) < 0
+                && !is_prelude(name.as_str())
+                && is_builtin(name.as_str())
+            {
+                return;
+            }
+            if self.find_item(m, name.as_str()) >= 0 {
+                return;
+            }
+            if is_prelude(name.as_str()) {
+                return;
+            }
+            let mut candidates = self.candidate_names(m);
+            self.push_locals(env, &mut candidates);
+            self.report_unknown(m, name.as_str(), segments[0].start, segments[0].end, &candidates);
+            return;
+        }
+        // Qualified path.
+        let mut module = m;
+        let mut index = 0;
+        if str_eq(segments[0].name.as_str(), "crate") {
+            module = self.root;
+            index = 1;
+            if segments.len() == 1 {
+                return;
+            }
+        } else if str_eq(segments[0].name.as_str(), "Self") {
+            return;
+        }
+        loop {
+            if index >= segments.len() {
+                return;
+            }
+            let name = &segments[index].name;
+            let start = segments[index].start;
+            let end = segments[index].end;
+            let is_last = index + 1 == segments.len();
+            let item_index = self.find_item(module, name.as_str());
+            if item_index >= 0 {
+                let kind = self.mods[module].items[item_index].kind;
+                let child = self.mods[module].items[item_index].child;
+                if kind == K_MODULE && !is_last {
+                    module = child;
+                    index = index + 1;
+                } else {
+                    if is_last {
+                        self.check_visibility(m, module, name.as_str(), start, end);
+                    }
+                    // A non-module segment in the middle is an ADT, trait
+                    // or module reached through an associated item: accept
+                    // it wholesale.
+                    return;
+                }
+            } else {
+                if self.mods[module].is_std {
+                    // Synthetic std items have no declaration. Do not guess.
+                    return;
+                }
+                if index == 0 && module == m && str_eq(name.as_str(), "std") {
+                    // No std tree is mounted: treat `std::…` as external.
+                    return;
+                }
+                if module == m && index == 0 && is_prelude(name.as_str()) {
+                    return;
+                }
+                let candidates = self.candidate_names(module);
+                self.report_unknown(module, name.as_str(), start, end, &candidates);
+                return;
+            }
+        }
+    }
+
+    // -- binding ----------------------------------------------------------
+
+    fn bind_local(&mut self, env: &mut Env, ns: &NameSpan, label: &str) -> () {
+        if ns.name.len() == 0 || str_eq(ns.name.as_str(), "_") {
+            return;
+        }
+        let existing = env_find_current(env, ns.name.as_str());
+        if existing.name.len() > 0 {
+            let mut message: string = "`";
+            message.push_str(ns.name.as_str());
+            message.push_str("` is already defined in this block");
+            let mut d = make_diag("E1006", ns.start, ns.end, label, message.as_str());
+            d.has_sec = true;
+            d.sec_start = existing.start;
+            d.sec_end = existing.end;
+            d.sec_label = "first defined here".to_string();
+            d.help = "rename one binding, or move it to a nested block".to_string();
+            self.diags.push(d);
+        }
+        env.scopes[env.scopes.len() - 1].bindings.push(Binding {
+            name: ns.name.to_string(),
+            start: ns.start,
+            end: ns.end,
+        });
+    }
+
+    fn bind_param(&mut self, env: &mut Env, param: int) -> () {
+        let kids = child_nodes(&self.parser, param);
+        let mut pattern = -1;
+        let mut i = 0;
+        while i < kids.len() {
+            if is_pattern_kind(self.parser.node_kind(kids[i])) {
+                pattern = kids[i];
+                i = kids.len();
+            } else {
+                i = i + 1;
+            }
+        }
+        if pattern >= 0 {
+            if self.parser.node_kind(pattern) == crate::nodes::N_BINDING_PATTERN
+                && child_nodes(&self.parser, pattern).len() == 0
+                && !has_direct_token(&self.parser, pattern, crate::tokens::T_AT)
+            {
+                let ns = binding_name(&self.parser, pattern);
+                self.bind_local(env, &ns, "shadowing in the same block");
+            } else {
+                self.bind_pattern(pattern, env);
+            }
+        } else {
+            let ns = param_name(&self.parser, param);
+            self.bind_local(env, &ns, "shadowing in the same block");
+        }
+    }
+
+    fn bind_pattern(&mut self, node: int, env: &mut Env) -> () {
+        let kind = self.parser.node_kind(node);
+        if kind == crate::nodes::N_BINDING_PATTERN {
+            let kids = child_nodes(&self.parser, node);
+            if kids.len() > 0 {
+                self.bind_pattern(kids[0], env);
+            }
+            let ns = binding_name(&self.parser, node);
+            self.bind_local(env, &ns, "duplicate binding");
+        } else if kind == crate::nodes::N_TUPLE_PATTERN {
+            let kids = child_nodes(&self.parser, node);
+            let mut i = 0;
+            while i < kids.len() {
+                self.bind_pattern(kids[i], env);
+                i = i + 1;
+            }
+        } else if kind == crate::nodes::N_PATTERN || kind == crate::nodes::N_STRUCT_PATTERN {
+            if has_direct_token(&self.parser, node, crate::tokens::T_AMP) {
+                let kids = child_nodes(&self.parser, node);
+                if kids.len() > 0 {
+                    self.bind_pattern(kids[kids.len() - 1], env);
+                }
+                return;
+            }
+            let kids = child_nodes(&self.parser, node);
+            let mut i = 0;
+            while i < kids.len() {
+                let child = kids[i];
+                let ck = self.parser.node_kind(child);
+                if ck != crate::nodes::N_PATH_EXPR {
+                    if ck == crate::nodes::N_FIELD_INIT {
+                        let sub = child_nodes(&self.parser, child);
+                        if sub.len() > 0 {
+                            self.bind_pattern(sub[0], env);
+                        } else {
+                            let ns = first_ident(&self.parser, child);
+                            self.bind_local(env, &ns, "duplicate binding");
+                        }
+                    } else {
+                        self.bind_pattern(child, env);
+                    }
+                }
+                i = i + 1;
+            }
+        } else if kind == crate::nodes::N_OR_PATTERN {
+            let kids = child_nodes(&self.parser, node);
+            let mut i = 0;
+            while i < kids.len() {
+                if i == 0 {
+                    self.bind_pattern(kids[i], env);
+                } else {
+                    env_push(env);
+                    self.bind_pattern(kids[i], env);
+                    env_pop(env);
+                }
+                i = i + 1;
+            }
+        } else if kind == crate::nodes::N_WILDCARD_PATTERN || kind == crate::nodes::N_LITERAL_PATTERN || kind == crate::nodes::N_RANGE_PATTERN {
+            return;
+        }
+    }
+
+    // -- walking expressions ----------------------------------------------
+
+    fn walk_block(&mut self, m: int, node: int, env: &mut Env) -> () {
+        env_push(env);
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            let stmt = kids[i];
+            i = i + 1;
+            let kind = self.parser.node_kind(stmt);
+            if kind == crate::nodes::N_LET_STMT {
+                self.walk_let(m, stmt, env);
+            } else if kind == crate::nodes::N_EXPR_STMT {
+                let inner = child_nodes(&self.parser, stmt);
+                if inner.len() > 0 {
+                    self.walk_expr(m, inner[0], env);
+                }
+            } else if kind == crate::nodes::N_CONTRACT {
+                let inner = child_nodes(&self.parser, stmt);
+                if inner.len() > 0 {
+                    self.walk_expr(m, inner[0], env);
+                }
+            }
+        }
+        env_pop(env);
+    }
+
+    fn walk_let(&mut self, m: int, node: int, env: &mut Env) -> () {
+        let mut pattern = -1;
+        let mut init = -1;
+        let mut saw_colon = false;
+        let mut saw_eq = false;
+        let count = self.parser.node_children(node);
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            i = i + 1;
+            if el >= 0 {
+                let kind = self.parser.token_kind(el);
+                if kind == crate::tokens::T_COLON {
+                    saw_colon = true;
+                } else if kind == crate::tokens::T_EQ {
+                    saw_eq = true;
+                }
+            } else {
+                let child = el_node(el);
+                if saw_eq {
+                    if init < 0 {
+                        init = child;
+                    }
+                } else if !saw_colon && pattern < 0 {
+                    pattern = child;
+                }
+            }
+        }
+        if init >= 0 {
+            self.walk_expr(m, init, env);
+        }
+        if pattern >= 0 {
+            if self.parser.node_kind(pattern) == crate::nodes::N_BINDING_PATTERN
+                && child_nodes(&self.parser, pattern).len() == 0
+                && !has_direct_token(&self.parser, pattern, crate::tokens::T_AT)
+            {
+                let ns = binding_name(&self.parser, pattern);
+                self.bind_local(env, &ns, "shadowing in the same block");
+            } else {
+                self.bind_pattern(pattern, env);
+            }
+        }
+    }
+
+    fn walk_if(&mut self, m: int, node: int, env: &mut Env) -> () {
+        let has_let = has_direct_token(&self.parser, node, crate::tokens::T_KW_LET);
+        let kids = child_nodes(&self.parser, node);
+        if has_let {
+            env_push(env);
+            if kids.len() > 0 {
+                self.bind_pattern(kids[0], env);
+            }
+            let mut i = 1;
+            while i < kids.len() {
+                self.walk_expr(m, kids[i], env);
+                i = i + 1;
+            }
+            env_pop(env);
+        } else {
+            let mut i = 0;
+            while i < kids.len() {
+                self.walk_expr(m, kids[i], env);
+                i = i + 1;
+            }
+        }
+    }
+
+    fn walk_for(&mut self, m: int, node: int, env: &mut Env) -> () {
+        let kids = child_nodes(&self.parser, node);
+        if kids.len() >= 2 {
+            self.walk_expr(m, kids[1], env);
+        }
+        env_push(env);
+        if kids.len() >= 1 {
+            self.bind_pattern(kids[0], env);
+        }
+        if kids.len() >= 3 {
+            self.walk_expr(m, kids[2], env);
+        }
+        env_pop(env);
+    }
+
+    fn walk_match(&mut self, m: int, node: int, env: &mut Env) -> () {
+        let kids = child_nodes(&self.parser, node);
+        if kids.len() == 0 {
+            return;
+        }
+        self.walk_expr(m, kids[0], env);
+        let mut i = 1;
+        while i < kids.len() {
+            let arm = kids[i];
+            i = i + 1;
+            if self.parser.node_kind(arm) != crate::nodes::N_MATCH_ARM {
+                continue;
+            }
+            let parts = child_nodes(&self.parser, arm);
+            env_push(env);
+            if parts.len() > 0 {
+                self.bind_pattern(parts[0], env);
+            }
+            let mut j = 1;
+            while j < parts.len() {
+                self.walk_expr(m, parts[j], env);
+                j = j + 1;
+            }
+            env_pop(env);
+        }
+    }
+
+    fn walk_closure(&mut self, m: int, node: int, env: &mut Env) -> () {
+        env_push(env);
+        let list = first_child_of_kind(&self.parser, node, crate::nodes::N_PARAM_LIST);
+        if list >= 0 {
+            let params = child_nodes(&self.parser, list);
+            let mut i = 0;
+            while i < params.len() {
+                if self.parser.node_kind(params[i]) == crate::nodes::N_PARAM {
+                    self.bind_param(env, params[i]);
+                }
+                i = i + 1;
+            }
+        }
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            if self.parser.node_kind(kids[i]) != crate::nodes::N_PARAM_LIST {
+                self.walk_expr(m, kids[i], env);
+            }
+            i = i + 1;
+        }
+        env_pop(env);
+    }
+
+    fn walk_arena(&mut self, m: int, node: int, env: &mut Env) -> () {
+        env_push(env);
+        let ns = first_ident(&self.parser, node);
+        if ns.name.len() > 0 {
+            self.bind_local(env, &ns, "duplicate binding");
+        }
+        let block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK);
+        if block >= 0 {
+            self.walk_expr(m, block, env);
+        }
+        env_pop(env);
+    }
+
+    fn walk_struct_literal(&mut self, m: int, node: int, env: &mut Env) -> () {
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            let child = kids[i];
+            i = i + 1;
+            if self.parser.node_kind(child) == crate::nodes::N_FIELD_INIT {
+                let parts = child_nodes(&self.parser, child);
+                let mut j = 0;
+                while j < parts.len() {
+                    self.walk_expr(m, parts[j], env);
+                    j = j + 1;
+                }
+            } else {
+                self.walk_expr(m, child, env);
+            }
+        }
+    }
+
+    fn walk_expr(&mut self, m: int, node: int, env: &mut Env) -> () {
+        let kind = self.parser.node_kind(node);
+        if kind == crate::nodes::N_PATH_EXPR {
+            self.resolve_value(m, node, env);
+        } else if kind == crate::nodes::N_BLOCK {
+            self.walk_block(m, node, env);
+        } else if kind == crate::nodes::N_IF {
+            self.walk_if(m, node, env);
+        } else if kind == crate::nodes::N_WHILE {
+            self.walk_if(m, node, env);
+        } else if kind == crate::nodes::N_FOR {
+            self.walk_for(m, node, env);
+        } else if kind == crate::nodes::N_MATCH {
+            self.walk_match(m, node, env);
+        } else if kind == crate::nodes::N_CLOSURE {
+            self.walk_closure(m, node, env);
+        } else if kind == crate::nodes::N_ARENA_BLOCK {
+            self.walk_arena(m, node, env);
+        } else if kind == crate::nodes::N_STRUCT_LITERAL {
+            self.walk_struct_literal(m, node, env);
+        } else if kind == crate::nodes::N_FIELD_EXPR {
+            let kids = child_nodes(&self.parser, node);
+            if kids.len() > 0 {
+                self.walk_expr(m, kids[0], env);
+            }
+        } else if kind == crate::nodes::N_UNSAFE_BLOCK || kind == crate::nodes::N_UNCHECKED_BLOCK {
+            let block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK);
+            if block >= 0 {
+                self.walk_expr(m, block, env);
+            }
+        } else if kind == crate::nodes::N_LOOP {
+            let block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK);
+            if block >= 0 {
+                self.walk_expr(m, block, env);
+            }
+        } else if kind == crate::nodes::N_LITERAL || kind == crate::nodes::N_ERROR {
+            return;
+        } else {
+            // Paren, tuple, array, call, index, binary, unary, range,
+            // return, break, continue, interpolated string: every child
+            // node is an expression (or, for a call, its callee).
+            let kids = child_nodes(&self.parser, node);
+            let mut i = 0;
+            while i < kids.len() {
+                self.walk_expr(m, kids[i], env);
+                i = i + 1;
+            }
+        }
+    }
+
+    // -- declarations -----------------------------------------------------
+
+    fn register_item(&mut self, m: int, name: &str, kind: int, is_pub: bool, variants: Vec<string>, start: int, end: int) -> () {
+        if self.find_item(m, name) >= 0 {
+            let index = self.find_item(m, name);
+            let first_start = self.mods[m].items[index].start;
+            let first_end = self.mods[m].items[index].end;
+            let mut message: string = "`";
+            message.push_str(name);
+            message.push_str("` is already defined in this module");
+            let mut d = make_diag("E1005", start, end, "duplicate definition", message.as_str());
+            d.has_sec = true;
+            d.sec_start = first_start;
+            d.sec_end = first_end;
+            d.sec_label = "first defined here".to_string();
+            d.help = "rename one of the definitions".to_string();
+            self.diags.push(d);
+            return;
+        }
+        self.mods[m].items.push(ItemDef {
+            name: copy_str(name),
+            kind: kind,
+            is_pub: is_pub,
+            variants: variants,
+            child: -1,
+            start: start,
+            end: end,
+        });
+    }
+
+    fn check_prelude_name(&mut self, name: &str, start: int, end: int) -> () {
+        if is_prelude(name) || is_prelude_trait(name) {
+            let mut message: string = "`";
+            message.push_str(name);
+            message.push_str("` is provided by the prelude and cannot be redefined");
+            let d = make_diag("E1004", start, end, "here", message.as_str());
+            self.diags.push(d);
+        }
+    }
+
+    fn declare_fn(&mut self, m: int, node: int) -> () {
+        let ns = item_name(&self.parser, node);
+        if ns.name.len() == 0 {
+            return;
+        }
+        self.check_prelude_name(ns.name.as_str(), ns.start, ns.end);
+        let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
+        self.register_item(m, ns.name.as_str(), K_FN, is_pub, Vec::new(), ns.start, ns.end);
+        self.fns.push(FnEntry { node: node, module: m });
+    }
+
+    fn record_impl_methods(&mut self, m: int, node: int) -> () {
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            let child = kids[i];
+            i = i + 1;
+            let kind = self.parser.node_kind(child);
+            if kind == crate::nodes::N_FN {
+                self.fns.push(FnEntry { node: child, module: m });
+            } else if kind == crate::nodes::N_TRAIT_ITEM {
+                let inner = child_nodes(&self.parser, child);
+                let mut j = 0;
+                while j < inner.len() {
+                    if self.parser.node_kind(inner[j]) == crate::nodes::N_FN {
+                        self.fns.push(FnEntry { node: inner[j], module: m });
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+    }
+
+    fn declare_trait(&mut self, m: int, node: int) -> () {
+        let ns = item_name(&self.parser, node);
+        if ns.name.len() == 0 {
+            return;
+        }
+        self.check_prelude_name(ns.name.as_str(), ns.start, ns.end);
+        let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
+        self.register_item(m, ns.name.as_str(), K_TRAIT, is_pub, Vec::new(), ns.start, ns.end);
+        self.record_impl_methods(m, node);
+    }
+
+    fn declare_adt(&mut self, m: int, node: int) -> () {
+        let ns = item_name(&self.parser, node);
+        if ns.name.len() == 0 {
+            return;
+        }
+        self.check_prelude_name(ns.name.as_str(), ns.start, ns.end);
+        let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
+        let variants = collect_variants(&self.parser, node);
+        self.register_item(m, ns.name.as_str(), K_ADT, is_pub, variants, ns.start, ns.end);
+    }
+
+    fn declare_alias(&mut self, m: int, node: int) -> () {
+        let ns = item_name(&self.parser, node);
+        if ns.name.len() == 0 {
+            return;
+        }
+        self.check_prelude_name(ns.name.as_str(), ns.start, ns.end);
+        let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
+        self.register_item(m, ns.name.as_str(), K_ALIAS, is_pub, Vec::new(), ns.start, ns.end);
+    }
+
+    fn declare_const(&mut self, m: int, node: int) -> () {
+        let ns = item_name(&self.parser, node);
+        if ns.name.len() == 0 {
+            return;
+        }
+        self.check_prelude_name(ns.name.as_str(), ns.start, ns.end);
+        let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
+        self.register_item(m, ns.name.as_str(), K_CONST, is_pub, Vec::new(), ns.start, ns.end);
+        self.consts.push(ConstEntry { node: node, module: m });
+    }
+
+    fn declare_node(&mut self, m: int, node: int) -> () {
+        let kind = self.parser.node_kind(node);
+        if kind == crate::nodes::N_FN {
+            self.declare_fn(m, node);
+        } else if kind == crate::nodes::N_STRUCT || kind == crate::nodes::N_ENUM {
+            self.declare_adt(m, node);
+        } else if kind == crate::nodes::N_TYPE_ALIAS {
+            self.declare_alias(m, node);
+        } else if kind == crate::nodes::N_CONST_ITEM {
+            self.declare_const(m, node);
+        } else if kind == crate::nodes::N_TRAIT {
+            self.declare_trait(m, node);
+        } else if kind == crate::nodes::N_IMPL {
+            self.record_impl_methods(m, node);
+        } else if kind == crate::nodes::N_EXTERN_BLOCK {
+            let members = child_nodes(&self.parser, node);
+            let mut i = 0;
+            while i < members.len() {
+                if self.parser.node_kind(members[i]) == crate::nodes::N_FN {
+                    self.declare_fn(m, members[i]);
+                }
+                i = i + 1;
+            }
+        }
+    }
+
+    fn register_items(&mut self) -> () {
+        let mut m = self.root;
+        while m < self.mods.len() {
+            let nodes = clone_ints(&self.mods[m].item_nodes);
+            let mut i = 0;
+            while i < nodes.len() {
+                self.declare_node(m, nodes[i]);
+                i = i + 1;
+            }
+            m = m + 1;
+        }
+    }
+
+    fn walk_fn(&mut self, entry_index: int) -> () {
+        let node = self.fns[entry_index].node;
+        let m = self.fns[entry_index].module;
+        let mut env = new_env();
+        let list = first_child_of_kind(&self.parser, node, crate::nodes::N_PARAM_LIST);
+        if list >= 0 {
+            let params = child_nodes(&self.parser, list);
+            let mut i = 0;
+            while i < params.len() {
+                if self.parser.node_kind(params[i]) == crate::nodes::N_PARAM {
+                    self.bind_param(&mut env, params[i]);
+                }
+                i = i + 1;
+            }
+        }
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            if self.parser.node_kind(kids[i]) == crate::nodes::N_CONTRACT {
+                let parts = child_nodes(&self.parser, kids[i]);
+                if parts.len() > 0 {
+                    let ensures = has_direct_token(&self.parser, kids[i], crate::tokens::T_KW_LET);
+                    let _ = ensures;
+                    env_push(&mut env);
+                    let span = self.parser.node_start(kids[i]);
+                    let span_end = self.parser.node_end(kids[i]);
+                    let result_ns = NameSpan {
+                        name: "result".to_string(),
+                        start: span,
+                        end: span_end,
+                    };
+                    self.bind_local(&mut env, &result_ns, "duplicate binding");
+                    let mut j = 0;
+                    while j < parts.len() {
+                        self.walk_expr(m, parts[j], &mut env);
+                        j = j + 1;
+                    }
+                    env_pop(&mut env);
+                }
+            }
+            i = i + 1;
+        }
+        let block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK);
+        if block >= 0 {
+            self.walk_block(m, block, &mut env);
+        }
+    }
+
+    fn run(&mut self) -> () {
+        self.register_items();
+        let mut c = 0;
+        while c < self.consts.len() {
+            let node = self.consts[c].node;
+            let m = self.consts[c].module;
+            let init = expr_after_eq(&self.parser, node);
+            if init >= 0 {
+                let mut env = new_env();
+                self.walk_expr(m, init, &mut env);
+            }
+            c = c + 1;
+        }
+        let mut f = 0;
+        while f < self.fns.len() {
+            self.walk_fn(f);
+            f = f + 1;
+        }
+    }
+
+    // -- output -----------------------------------------------------------
+
+    fn print_diag(&self, d: &Diag) -> () {
+        print(d.code);
+        print("\t");
+        print(d.start);
+        print("\t");
+        print(d.end);
+        print("\t");
+        print(d.label);
+        print("\t");
+        print(d.message);
+        print("\n");
+        if d.has_sec {
+            print("sec\t");
+            print(d.sec_start);
+            print("\t");
+            print(d.sec_end);
+            print("\t");
+            print(d.sec_label);
+            print("\n");
+        }
+        if d.help.len() > 0 {
+            print("help\t");
+            print(d.help);
+            print("\n");
+        }
+        if d.has_fix {
+            print("fix\t");
+            print(d.fix_desc);
+            print("\n");
+            print("edit\t");
+            print(d.edit_start);
+            print("\t");
+            print(d.edit_end);
+            print("\t");
+            print(d.edit_expected);
+            print("\t");
+            print(d.edit_replacement);
+            print("\n");
+        }
+    }
+
+    fn finish(&mut self, path: &str) -> () {
+        print("@@ ");
+        print(path);
+        print("\n");
+        let mut done: Vec<bool> = Vec::new();
+        let mut i = 0;
+        while i < self.diags.len() {
+            done.push(false);
+            i = i + 1;
+        }
+        let mut remaining = self.diags.len();
+        while remaining > 0 {
+            let mut best = 0 - 1;
+            let mut j = 0;
+            while j < self.diags.len() {
+                if !done[j] {
+                    if best < 0 || diag_less(&self.diags[j], &self.diags[best]) {
+                        best = j;
+                    }
+                }
+                j = j + 1;
+            }
+            done[best] = true;
+            remaining = remaining - 1;
+            self.print_diag(&self.diags[best]);
+        }
+    }
+}
+
+/// Diagnostics sort by `(start, code, message)`, matching stage 0.
+fn diag_less(a: &Diag, b: &Diag) -> bool {
+    if a.start != b.start {
+        return a.start < b.start;
+    }
+    if !str_eq(a.code.as_str(), b.code.as_str()) {
+        return str_lt(a.code.as_str(), b.code.as_str());
+    }
+    str_lt(a.message.as_str(), b.message.as_str())
+}
+
+/// Check one in-memory file. Std declarations in `std_mods` are reused
+/// (deep-copied) for every input; they are never walked themselves.
+pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str) -> () {
+    let mut mods = clone_mods(std_mods);
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend(text.bytes());
+    let mut parsed = crate::parser::Parser::from_bytes(bytes);
+    parsed.parse_file();
+    let root = build_input(&mut mods, &parsed);
+    let mut checker = Checker {
+        parser: parsed,
+        mods: mods,
+        root: root,
+        diags: Vec::new(),
+        reported: Vec::new(),
+        fns: Vec::new(),
+        consts: Vec::new(),
+    };
+    checker.run();
+    checker.finish(path);
+}

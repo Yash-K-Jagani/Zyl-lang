@@ -157,7 +157,7 @@ impl Builder {
 
 struct Seg { start: int, end: int, is_expr: bool }
 
-struct Parser {
+pub struct Parser {
     src: Vec<u8>,
     toks: crate::tokens::Tokens,
     pos: int,
@@ -231,6 +231,50 @@ impl Parser {
             builder: Builder::new(),
             depth: 0,
             eof_emitted: false,
+        }
+    }
+    /// Read access to the finished tree for the later stage-1 slices. The
+    /// parser proper never needs these; `dump` walks the builder directly.
+    pub fn root(&self) -> int {
+        self.builder.root
+    }
+    pub fn node_kind(&self, id: int) -> int {
+        self.builder.node_kind(id)
+    }
+    pub fn node_start(&self, id: int) -> int {
+        self.builder.node_start(id)
+    }
+    pub fn node_end(&self, id: int) -> int {
+        self.builder.node_end(id)
+    }
+    pub fn node_children(&self, id: int) -> int {
+        self.builder.child_count(id)
+    }
+    pub fn node_child(&self, id: int, at: int) -> int {
+        self.builder.child(id, at)
+    }
+    pub fn token_kind(&self, id: int) -> int {
+        self.toks.kind(id)
+    }
+    pub fn token_start(&self, id: int) -> int {
+        self.toks.start(id)
+    }
+    pub fn token_end(&self, id: int) -> int {
+        self.toks.end(id)
+    }
+    pub fn token_text(&self, id: int) -> string {
+        self.text_range(self.toks.start(id), self.toks.end(id))
+    }
+    pub fn text_range(&self, start: int, end: int) -> string {
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut i = start;
+        while i < end && i < self.src.len() {
+            bytes.push(self.src[i]);
+            i = i + 1;
+        }
+        match from_bytes(bytes.iter()) {
+            Option::Some(text) => text,
+            Option::None => "",
         }
     }
     fn peek_nth(&self, n: int) -> int {

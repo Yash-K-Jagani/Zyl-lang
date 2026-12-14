@@ -1,0 +1,87 @@
+// The stage-1 name-resolution front end (stage 1c-i of the self-hosting
+// bootstrap).
+//
+// Usage: check-dump [--std <dir>] <file>...
+//
+// For every input this prints a canonical dump of the E1xxx diagnostics the
+// stage-1 resolver produces:
+//
+//     @@ <path>
+//     <code>\t<start>\t<end>\t<label>\t<message>
+//     sec\t<start>\t<end>\t<label>          (optional)
+//     help\t<text>                          (optional)
+//     fix\t<description>                    (optional)
+//     edit\t<start>\t<end>\t<expected>\t<replacement>
+//
+// `crates/zyl-driver/tests/bootstrap.rs` checks the same files with stage 0
+// and requires identical dumps, so codes, spans, labels, messages, help and
+// fixes all agree.
+//
+// `--std <dir>` mounts the declarations of every `<dir>/*.zyl` as
+// `std::<stem>`; without it, `std::` paths are treated as external and never
+// reported.
+//
+// Native-only by construction: reading files and directories uses the
+// `std::io` / `std::fs` extern calls.
+mod tokens;
+mod nodes;
+mod parser;
+mod sema;
+
+fn arg_eq(a: &str, b: &str) -> bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn check_path(std_mods: &Vec<sema::ModInfo>, path: &str) -> () {
+    match std::io::read_file(path) {
+        Result::Ok(text) => {
+            sema::check_file(std_mods, path, text.as_str());
+        },
+        Result::Err(code) => {
+            print("@@ ");
+            print(path);
+            print("\n!read-error ");
+            print(code);
+            print("\n");
+        },
+    }
+}
+
+fn main() -> () {
+    let args = std::env::args();
+    let mut std_dir: string = "".to_string();
+    let mut files: Vec<string> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if arg_eq(&args[i], "--std") {
+            i = i + 1;
+            if i < args.len() {
+                std_dir = args[i].to_string();
+            }
+        } else {
+            files.push(args[i].to_string());
+        }
+        i = i + 1;
+    }
+    let mut std_mods: Vec<sema::ModInfo> = Vec::new();
+    if std_dir.len() > 0 {
+        std_mods = sema::mount_std(std_dir.as_str());
+    }
+    let mut f = 0;
+    while f < files.len() {
+        check_path(&std_mods, files[f].as_str());
+        f = f + 1;
+    }
+}
