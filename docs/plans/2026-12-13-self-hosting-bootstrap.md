@@ -1,10 +1,10 @@
 # Self-hosting bootstrap
 
 **Status:** started 2026-12-13. Stages 1a (lexer), 1b (parser), 1c-i
-(name resolution), 1c-ii[a] (signature diagnostics) and 1c-ii[b1]
-(first body type checking slice) landed with differential gates.
-Stage 1c-ii[b2] (calls/fields/methods/patterns), 1d–1f and the
-stage-2 fixpoint are open.
+(name resolution), 1c-ii[a] (signature diagnostics), 1c-ii[b1] (first
+body type checking slice) and 1c-ii[b2] (calls, fields, methods,
+patterns) landed with differential gates. Stages 1d–1f and the stage-2
+fixpoint are open.
 
 ## Terms
 
@@ -33,7 +33,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1c-i | Name resolution (`E1002`–`E1006`) | Diagnostics equality on `tests/corpus` for the `E1xxx` cases, and no `E1xxx` false errors on any other corpus case or `tests/std` (`bootstrap_resolver_matches_stage0`) |
 | 1c-ii[a] | Signature diagnostics (`E2004`, `E2013`–`E2016`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_signature_matches_stage0`) |
 | 1c-ii[b1] | Body type checking I (`E2001`–`E2003`, `E2005`, `E2007`–`E2009`, `E2017`, `E2021`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_body1_matches_stage0`) |
-| 1c-ii[b2] | Body type checking II (`E2006`, `E2010`–`E2012`, `E2019`, `E8001`–`E8005`, …) | Full diagnostics equality on `tests/corpus` |
+| 1c-ii[b2] | Body type checking II (`E2006`, `E2009`, `E2010`–`E2012`, `E2019`, `E7003`, `E8001`–`E8005`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_body2_matches_stage0`) |
 | 1d | MIR lowering | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
@@ -255,6 +255,50 @@ Deliberate stage-1c-ii[b1] limits (miss, never a false diagnostic):
 - Raw-pointer arithmetic/indexing is typed but its `unsafe` diagnostics
   (`E5001`/`E5002`) are not in this slice.
 
+## Stage 1c-ii[b2] — body type checking II (landed)
+
+`sema.zyl` now types calls, field access, struct literals and `match`
+patterns on the b1 `Ty`. ADT identity is `module_display::Name`, so
+receivers and patterns resolve across modules. On that basis it
+reports, with stage 0's spans, labels, messages, help and fixes:
+
+- `E2006` — call arity for free functions, variant constructors,
+  methods, builtins and local `fn` values (stage 0's singular/plural
+  wording and help placement).
+- `E2009` — `parse::<T>()` without a type argument, or with a type
+  other than `int`/`float`/`bool`.
+- `E2010` — calling a local whose type is not a function.
+- `E2011` — unknown field on a resolvable struct/ADT receiver.
+- `E2012` — struct literal missing a field (help points at `..base`).
+- `E2019` — unknown method on a resolvable non-std ADT receiver.
+- `E7003` — glob `import` (`*`), reported at the star.
+- `E8001`–`E8005` — match exhaustiveness (missing variants or
+  literals), overlapping arms, unreachable arms after a wildcard, and
+  a `_` arm hiding future variants.
+
+The gate (`bootstrap_body2_matches_stage0`) shares `run_dump_gate` and
+requires exact matches on the eleven corpus cases plus silence
+elsewhere, `tests/std` included.
+
+Deliberate stage-1c-ii[b2] limits (miss, never a false diagnostic):
+
+- A method name not declared in any `impl` block on a **std** type is
+  silent: `Sender::send`, `Receiver::recv`,
+  `Nursery::spawn_async`/`join_all` and friends are compiler
+  intrinsics with no source declaration, so absence from the `impl`
+  list is not evidence of a miss. `E2019` is therefore only reported
+  on non-std ADTs, where the declared methods are exhaustive. A real
+  typo on a std receiver is missed, not guessed.
+- `dyn` receivers resolve trait declarations only; unresolved
+  receivers fall back to the error type.
+- `E2011`/`E2019` require a receiver whose ADT identity resolves;
+  field access on primitives, tuples, slices and unresolved paths is
+  silent.
+- Pattern payload and field types come from the declared ADT shape; a
+  payload of unknown type binds as error.
+- Exhaustiveness treats an ADT's declared variant list as complete
+  and folds duplicate literal keys by text.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -263,5 +307,4 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1c-ii[b2] (calls, fields, methods, patterns), then 1d (MIR
-lowering).
+Next: 1d (MIR lowering).

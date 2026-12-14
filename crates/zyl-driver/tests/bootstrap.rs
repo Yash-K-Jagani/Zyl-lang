@@ -329,7 +329,12 @@ fn bootstrap_gate_available() -> bool {
 
 /// Compare a `check-dump` filter over the diagnostic corpus and `tests/std`.
 fn run_dump_gate(label: &str, only: &str, include: &dyn Fn(&str) -> bool) {
-    let exe = build_bootstrap("bootstrap/src/check_dump.zyl", "check-dump");
+    // One executable per gate: concurrent gates must not link over a
+    // binary another gate is running (Windows: "Permission denied").
+    let exe = build_bootstrap(
+        "bootstrap/src/check_dump.zyl",
+        &format!("check-dump-{label}"),
+    );
     let std_dir = repo_root().join("crates/zyl-stdlib/src");
 
     let mut files: Vec<PathBuf> = Vec::new();
@@ -449,6 +454,38 @@ fn bootstrap_body1_matches_stage0() {
                     | "E2009"
                     | "E2017"
                     | "E2021"
+            )
+        },
+    );
+}
+
+/// Stage 1c-ii[b2]: calls, fields, methods and patterns written in Zyl
+/// must report the same E2006/E2009/E2010/E2011/E2012/E2019/E7003/E8001–
+/// E8005 diagnostics as stage 0 over the corpus and report none over
+/// programs stage 0 accepts there or in `tests/std`.
+#[test]
+fn bootstrap_body2_matches_stage0() {
+    if !bootstrap_gate_available() {
+        return;
+    }
+    run_dump_gate(
+        "body2",
+        "E2006,E2009,E2010,E2011,E2012,E2019,E7003,E8001,E8002,E8003,E8004,E8005",
+        &|code| {
+            matches!(
+                code,
+                "E2006"
+                    | "E2009"
+                    | "E2010"
+                    | "E2011"
+                    | "E2012"
+                    | "E2019"
+                    | "E7003"
+                    | "E8001"
+                    | "E8002"
+                    | "E8003"
+                    | "E8004"
+                    | "E8005"
             )
         },
     );
