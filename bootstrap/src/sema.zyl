@@ -1,5 +1,6 @@
-// Name resolution (stage 1c-i) and signature diagnostics (stage
-// 1c-ii[a]) of the self-hosting bootstrap.
+// Name resolution (stage 1c-i), signature diagnostics (stage 1c-ii[a])
+// and the first body type checking slice (stage 1c-ii[b1]) of the
+// self-hosting bootstrap.
 //
 // Stage 1c-i reproduces the *name* diagnostics of stage 0 over the
 // checked-in corpus: E1002 (unknown name), E1003 (private item), E1004
@@ -7,9 +8,14 @@
 // shadowing). Stage 1c-ii[a] adds the signature diagnostics that need
 // declared types but no expression inference: E2004 (missing return
 // type), E2013 (generic argument count), E2014 (array length), E2015
-// (unsized type by value) and E2016 (`main` return shape). Body type
-// checking is a later slice; every other E-series code is deliberately
-// absent.
+// (unsized type by value) and E2016 (`main` return shape). Stage
+// 1c-ii[b1] adds a typed body walk reporting E2001 (literal range),
+// E2002 (binary operands), E2003 (block semicolon), E2005 (`?` error
+// mismatch), E2007 (truthiness), E2008 (immutable assignment), E2009
+// (expected/found at the `expect_ty` sites), E2017 (break/continue)
+// and E2021 (indexing `str`). Remaining body diagnostics (calls,
+// fields, methods, patterns) are a later slice; every other E-series
+// code is deliberately absent.
 //
 // The resolver is conservative where a false E1002 would be worse than a
 // missed one:
@@ -61,10 +67,56 @@ struct NameSpan {
     end: int,
 }
 
+// -- types (stage 1c-ii[b]) -------------------------------------------------
+//
+// A structural type for the body checker. `name` is the display name
+// (`int`, `Vec`, a param name); `key` is ADT identity (the resolved
+// `module::Name`, or the prelude name). `args` holds element/inner/
+// generic arguments (for `fn` types: parameters with the return type
+// last). The error type is compatible with everything, mirroring stage
+// 0's recovery type, so an unknown here never cascades.
+
+const TY_ERROR: int = 0;
+const TY_UNIT: int = 1;
+const TY_BOOL: int = 2;
+const TY_PRIM: int = 3;
+const TY_ADT: int = 4;
+const TY_REF: int = 5;
+const TY_RAWPTR: int = 6;
+const TY_SLICE: int = 7;
+const TY_ARRAY: int = 8;
+const TY_TUPLE: int = 9;
+const TY_FN: int = 10;
+const TY_PARAM: int = 11;
+const TY_NEVER: int = 12;
+const TY_DYN: int = 13;
+
+struct Ty {
+    kind: int,
+    name: string,
+    key: string,
+    args: Vec<Ty>,
+    mutable: bool,
+    len: int,
+}
+
+struct LoopFrame {
+    allows_value: bool,
+    break_ty: Ty,
+    has_break: bool,
+}
+
+struct SubstEntry {
+    name: string,
+    ty: Ty,
+}
+
 struct Binding {
     name: string,
     start: int,
     end: int,
+    ty: Ty,
+    is_mut: bool,
 }
 
 struct Scope {
@@ -124,6 +176,9 @@ struct Checker {
     fns: Vec<FnEntry>,
     consts: Vec<ConstEntry>,
     filter: Vec<string>,
+    fn_ret: Ty,
+    loops: Vec<LoopFrame>,
+    all_params: Vec<string>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -765,6 +820,573 @@ fn parse_int_literal(text: &str) -> Vec<int> {
     out
 }
 
+fn ty_make(kind: int, name: &str, key: &str) -> Ty {
+    Ty {
+        kind: kind,
+        name: copy_str(name),
+        key: copy_str(key),
+        args: Vec::new(),
+        mutable: false,
+        len: 0,
+    }
+}
+
+fn ty_error() -> Ty {
+    ty_make(TY_ERROR, "_", "")
+}
+
+fn ty_unit() -> Ty {
+    ty_make(TY_UNIT, "()", "")
+}
+
+fn ty_bool_t() -> Ty {
+    ty_make(TY_BOOL, "bool", "")
+}
+
+fn ty_prim(name: &str) -> Ty {
+    ty_make(TY_PRIM, name, name)
+}
+
+fn ty_never() -> Ty {
+    ty_make(TY_NEVER, "!", "")
+}
+
+fn ty_clone(t: &Ty) -> Ty {
+    let mut args: Vec<Ty> = Vec::new();
+    let mut i = 0;
+    while i < t.args.len() {
+        args.push(ty_clone(&t.args[i]));
+        i = i + 1;
+    }
+    Ty {
+        kind: t.kind,
+        name: t.name.to_string(),
+        key: t.key.to_string(),
+        args: args,
+        mutable: t.mutable,
+        len: t.len,
+    }
+}
+
+fn ty_equal(a: &Ty, b: &Ty) -> bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == TY_ADT || a.kind == TY_DYN {
+        if !str_eq(a.key.as_str(), b.key.as_str()) {
+            return false;
+        }
+    } else if a.kind == TY_PRIM || a.kind == TY_PARAM {
+        if !str_eq(a.name.as_str(), b.name.as_str()) {
+            return false;
+        }
+    }
+    if a.kind == TY_REF || a.kind == TY_RAWPTR {
+        if a.mutable != b.mutable {
+            return false;
+        }
+    }
+    if a.kind == TY_ARRAY {
+        if a.len != b.len {
+            return false;
+        }
+    }
+    if a.args.len() != b.args.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.args.len() {
+        if !ty_equal(&a.args[i], &b.args[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn ty_compat(a: &Ty, b: &Ty) -> bool {
+    if ty_equal(a, b) {
+        return true;
+    }
+    if a.kind == TY_ERROR || b.kind == TY_ERROR {
+        return true;
+    }
+    if a.kind == TY_NEVER || b.kind == TY_NEVER {
+        return true;
+    }
+    false
+}
+
+fn ty_contains_param(t: &Ty) -> bool {
+    if t.kind == TY_PARAM {
+        return true;
+    }
+    let mut i = 0;
+    while i < t.args.len() {
+        if ty_contains_param(&t.args[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn ty_is_int_fam(t: &Ty) -> bool {
+    if t.kind != TY_PRIM {
+        return false;
+    }
+    let n = t.name.as_str();
+    if str_eq(n, "int") || str_eq(n, "i8") || str_eq(n, "i16") || str_eq(n, "i32") {
+        return true;
+    }
+    if str_eq(n, "i128") || str_eq(n, "u8") || str_eq(n, "u16") || str_eq(n, "u32") {
+        return true;
+    }
+    if str_eq(n, "u64") || str_eq(n, "u128") {
+        return true;
+    }
+    false
+}
+
+fn ty_is_float_ty(t: &Ty) -> bool {
+    t.kind == TY_PRIM && (str_eq(t.name.as_str(), "float") || str_eq(t.name.as_str(), "f32"))
+}
+
+fn ty_is_numeric_ty(t: &Ty) -> bool {
+    if ty_is_int_fam(t) {
+        return true;
+    }
+    ty_is_float_ty(t)
+}
+
+fn ty_render_depth(t: &Ty, depth: int) -> string {
+    if depth > 8 {
+        return "_".to_string();
+    }
+    if t.kind == TY_ERROR {
+        return "_".to_string();
+    }
+    if t.kind == TY_UNIT {
+        return "()".to_string();
+    }
+    if t.kind == TY_BOOL {
+        return "bool".to_string();
+    }
+    if t.kind == TY_PRIM || t.kind == TY_PARAM {
+        return t.name.to_string();
+    }
+    if t.kind == TY_NEVER {
+        return "!".to_string();
+    }
+    if t.kind == TY_ADT {
+        let mut out = t.name.to_string();
+        if t.args.len() > 0 {
+            out.push_str("<");
+            let mut i = 0;
+            while i < t.args.len() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let piece = ty_render_depth(&t.args[i], depth + 1);
+                out.push_str(piece.as_str());
+                i = i + 1;
+            }
+            out.push_str(">");
+        }
+        out
+    } else if t.kind == TY_DYN {
+        let mut out: string = "dyn ".to_string();
+        out.push_str(t.name.as_str());
+        if t.args.len() > 0 {
+            out.push_str("<");
+            let mut i = 0;
+            while i < t.args.len() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let piece = ty_render_depth(&t.args[i], depth + 1);
+                out.push_str(piece.as_str());
+                i = i + 1;
+            }
+            out.push_str(">");
+        }
+        out
+    } else if t.kind == TY_REF {
+        let mut out: string = "&".to_string();
+        if t.mutable {
+            out = "&mut ".to_string();
+        }
+        if t.args.len() > 0 {
+            let piece = ty_render_depth(&t.args[0], depth + 1);
+            out.push_str(piece.as_str());
+        } else {
+            out.push_str("_");
+        }
+        out
+    } else if t.kind == TY_RAWPTR {
+        let mut out: string = "*const ".to_string();
+        if t.mutable {
+            out = "*mut ".to_string();
+        }
+        if t.args.len() > 0 {
+            let piece = ty_render_depth(&t.args[0], depth + 1);
+            out.push_str(piece.as_str());
+        } else {
+            out.push_str("_");
+        }
+        out
+    } else if t.kind == TY_SLICE {
+        let mut out: string = "[".to_string();
+        if t.args.len() > 0 {
+            let piece = ty_render_depth(&t.args[0], depth + 1);
+            out.push_str(piece.as_str());
+        } else {
+            out.push_str("_");
+        }
+        out.push_str("]");
+        out
+    } else if t.kind == TY_ARRAY {
+        let mut out: string = "[".to_string();
+        if t.args.len() > 0 {
+            let piece = ty_render_depth(&t.args[0], depth + 1);
+            out.push_str(piece.as_str());
+        } else {
+            out.push_str("_");
+        }
+        out.push_str("; ");
+        out.push_str(int_str(t.len).as_str());
+        out.push_str("]");
+        out
+    } else if t.kind == TY_TUPLE {
+        let mut out: string = "(".to_string();
+        let mut i = 0;
+        while i < t.args.len() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let piece = ty_render_depth(&t.args[i], depth + 1);
+            out.push_str(piece.as_str());
+            i = i + 1;
+        }
+        out.push_str(")");
+        out
+    } else if t.kind == TY_FN {
+        let mut out: string = "fn(".to_string();
+        if t.args.len() == 0 {
+            return "_".to_string();
+        }
+        let mut i = 0;
+        while i + 1 < t.args.len() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let piece = ty_render_depth(&t.args[i], depth + 1);
+            out.push_str(piece.as_str());
+            i = i + 1;
+        }
+        out.push_str(") -> ");
+        let piece = ty_render_depth(&t.args[t.args.len() - 1], depth + 1);
+        out.push_str(piece.as_str());
+        out
+    } else {
+        "_".to_string()
+    }
+}
+
+fn ty_render(t: &Ty) -> string {
+    ty_render_depth(t, 0)
+}
+
+fn ty_substitute(t: &Ty, subs: &Vec<SubstEntry>) -> Ty {
+    if t.kind == TY_PARAM {
+        let mut i = 0;
+        while i < subs.len() {
+            if str_eq(subs[i].name.as_str(), t.name.as_str()) {
+                return ty_clone(&subs[i].ty);
+            }
+            i = i + 1;
+        }
+        return ty_clone(t);
+    }
+    let mut args: Vec<Ty> = Vec::new();
+    let mut i = 0;
+    while i < t.args.len() {
+        args.push(ty_substitute(&t.args[i], subs));
+        i = i + 1;
+    }
+    Ty {
+        kind: t.kind,
+        name: t.name.to_string(),
+        key: t.key.to_string(),
+        args: args,
+        mutable: t.mutable,
+        len: t.len,
+    }
+}
+
+fn collect_subst(param: &Ty, arg: &Ty, subs: &mut Vec<SubstEntry>) -> () {
+    if param.kind == TY_PARAM {
+        if arg.kind == TY_ERROR {
+            return;
+        }
+        let mut i = 0;
+        while i < subs.len() {
+            if str_eq(subs[i].name.as_str(), param.name.as_str()) {
+                return;
+            }
+            i = i + 1;
+        }
+        subs.push(SubstEntry {
+            name: param.name.to_string(),
+            ty: ty_clone(arg),
+        });
+        return;
+    }
+    if param.kind != arg.kind {
+        return;
+    }
+    if param.kind == TY_ADT || param.kind == TY_DYN {
+        if !str_eq(param.key.as_str(), arg.key.as_str()) {
+            return;
+        }
+    }
+    let n = param.args.len();
+    let mut i = 0;
+    while i < n && i < arg.args.len() {
+        collect_subst(&param.args[i], &arg.args[i], subs);
+        i = i + 1;
+    }
+}
+
+/// Inclusive `[min, max]` display strings for an integer type name.
+fn int_type_range(name: &str) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new();
+    if str_eq(name, "int") || str_eq(name, "i64") {
+        out.push("-9223372036854775808".to_string());
+        out.push("9223372036854775807".to_string());
+    } else if str_eq(name, "i8") {
+        out.push("-128".to_string());
+        out.push("127".to_string());
+    } else if str_eq(name, "i16") {
+        out.push("-32768".to_string());
+        out.push("32767".to_string());
+    } else if str_eq(name, "i32") {
+        out.push("-2147483648".to_string());
+        out.push("2147483647".to_string());
+    } else if str_eq(name, "i128") {
+        out.push("-170141183460469231731687303715884105728".to_string());
+        out.push("170141183460469231731687303715884105727".to_string());
+    } else if str_eq(name, "u8") {
+        out.push("0".to_string());
+        out.push("255".to_string());
+    } else if str_eq(name, "u16") {
+        out.push("0".to_string());
+        out.push("65535".to_string());
+    } else if str_eq(name, "u32") {
+        out.push("0".to_string());
+        out.push("4294967295".to_string());
+    } else if str_eq(name, "u64") {
+        out.push("0".to_string());
+        out.push("18446744073709551615".to_string());
+    } else if str_eq(name, "u128") {
+        out.push("0".to_string());
+        out.push("340282366920938463463374607431768211455".to_string());
+    }
+    out
+}
+
+fn int_type_neg_mag(name: &str) -> string {
+    if str_eq(name, "int") || str_eq(name, "i64") {
+        return "9223372036854775808".to_string();
+    }
+    if str_eq(name, "i8") {
+        return "128".to_string();
+    }
+    if str_eq(name, "i16") {
+        return "32768".to_string();
+    }
+    if str_eq(name, "i32") {
+        return "2147483648".to_string();
+    }
+    if str_eq(name, "i128") {
+        return "170141183460469231731687303715884105728".to_string();
+    }
+    "0".to_string()
+}
+
+/// Decimal digit string of an integer literal token (any base).
+fn int_literal_decimal(text: &str) -> string {
+    let bytes = text.bytes();
+    let mut base = 10;
+    let mut start = 0;
+    if bytes.len() >= 2 && bytes[0] == 48 && (bytes[1] == 120 || bytes[1] == 88) {
+        base = 16;
+        start = 2;
+    } else if bytes.len() >= 2 && bytes[0] == 48 && (bytes[1] == 111 || bytes[1] == 79) {
+        base = 8;
+        start = 2;
+    } else if bytes.len() >= 2 && bytes[0] == 48 && (bytes[1] == 98 || bytes[1] == 66) {
+        base = 2;
+        start = 2;
+    }
+    let mut dec: Vec<int> = Vec::new();
+    dec.push(0);
+    let mut i = start;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i = i + 1;
+        let mut d = 0 - 1;
+        if c >= 48 && c <= 57 {
+            d = (c - 48) as int;
+        } else if c >= 97 && c <= 102 {
+            d = (c - 97 + 10) as int;
+        } else if c >= 65 && c <= 70 {
+            d = (c - 65 + 10) as int;
+        }
+        if d >= 0 {
+            let mut carry = d;
+            let mut j = 0;
+            while j < dec.len() {
+                let v = dec[j] * base + carry;
+                dec[j] = v % 10;
+                carry = v / 10;
+                j = j + 1;
+            }
+            while carry > 0 {
+                dec.push(carry % 10);
+                carry = carry / 10;
+            }
+        }
+    }
+    let mut out: string = "".to_string();
+    let mut j = dec.len();
+    while j > 0 {
+        j = j - 1;
+        out.push((48 + dec[j]) as char);
+    }
+    out
+}
+
+fn decimal_le(a: &str, b: &str) -> bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if ab.len() != bb.len() {
+        return ab.len() < bb.len();
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i];
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// Whether the (unsigned) literal magnitude fits `tyname`, honouring the
+/// sign: a negative literal may reach `|min|`, a positive one `max`.
+fn int_literal_in_range(text: &str, tyname: &str, negative: bool) -> bool {
+    let dec = int_literal_decimal(text);
+    if negative {
+        let mag = int_type_neg_mag(tyname);
+        return decimal_le(dec.as_str(), mag.as_str());
+    }
+    let range = int_type_range(tyname);
+    if range.len() < 2 {
+        return true;
+    }
+    decimal_le(dec.as_str(), range[1].as_str())
+}
+
+fn parse_float_text(text: &str) -> float {
+    let bytes = text.bytes();
+    let mut value: float = 0.0;
+    let mut frac_digits = 0;
+    let mut seen_dot = false;
+    let mut in_exp = false;
+    let mut exp_val = 0;
+    let mut exp_neg = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i = i + 1;
+        if c == 95 {
+            // underscore separator
+        } else if c == 46 {
+            seen_dot = true;
+        } else if c == 101 || c == 69 {
+            in_exp = true;
+        } else if c == 45 {
+            if in_exp {
+                exp_neg = true;
+            }
+        } else if c == 43 {
+            // explicit exponent sign
+        } else if c >= 48 && c <= 57 {
+            let d = (c - 48) as float;
+            if in_exp {
+                exp_val = exp_val * 10 + (c - 48) as int;
+            } else {
+                value = value * 10.0 + d;
+                if seen_dot {
+                    frac_digits = frac_digits + 1;
+                }
+            }
+        }
+    }
+    let mut k = 0;
+    while k < frac_digits {
+        value = value / 10.0;
+        k = k + 1;
+    }
+    if exp_neg {
+        let mut j = 0;
+        while j < exp_val && j < 400 {
+            value = value / 10.0;
+            j = j + 1;
+        }
+    } else {
+        let mut j = 0;
+        while j < exp_val && j < 400 {
+            value = value * 10.0;
+            j = j + 1;
+        }
+    }
+    value
+}
+
+fn trim_text(s: &str) -> string {
+    let bytes = s.bytes();
+    let mut lo = 0;
+    let mut hi = bytes.len();
+    while lo < hi {
+        let c = bytes[lo];
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            lo = lo + 1;
+        } else {
+            break;
+        }
+    }
+    while hi > lo {
+        let c = bytes[hi - 1];
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            hi = hi - 1;
+        } else {
+            break;
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = lo;
+    while i < hi {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    match from_bytes(out.iter()) {
+        Option::Some(text) => text,
+        Option::None => "".to_string(),
+    }
+}
+
 // -- cloning (std declarations are reused for every input file) -----------
 
 fn clone_strings(v: &Vec<string>) -> Vec<string> {
@@ -905,6 +1527,179 @@ fn generic_param_count(parser: &crate::parser::Parser, node: int) -> int {
         i = i + 1;
     }
     count
+}
+
+fn generic_param_names(parser: &crate::parser::Parser, node: int) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new();
+    let kids = child_nodes(parser, node);
+    let mut i = 0;
+    while i < kids.len() {
+        if parser.node_kind(kids[i]) == crate::nodes::N_GENERIC_PARAMS {
+            let params = child_nodes(parser, kids[i]);
+            let mut j = 0;
+            while j < params.len() {
+                if parser.node_kind(params[j]) == crate::nodes::N_GENERIC_PARAM {
+                    let ns = first_ident(parser, params[j]);
+                    if ns.name.len() > 0 {
+                        out.push(ns.name);
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn collect_generic_names(parser: &crate::parser::Parser, node: int, out: &mut Vec<string>) -> () {
+    if parser.node_kind(node) == crate::nodes::N_GENERIC_PARAMS {
+        let params = child_nodes(parser, node);
+        let mut j = 0;
+        while j < params.len() {
+            if parser.node_kind(params[j]) == crate::nodes::N_GENERIC_PARAM {
+                let ns = first_ident(parser, params[j]);
+                if ns.name.len() > 0 {
+                    out.push(ns.name);
+                }
+            }
+            j = j + 1;
+        }
+        return;
+    }
+    let kids = child_nodes(parser, node);
+    let mut i = 0;
+    while i < kids.len() {
+        collect_generic_names(parser, kids[i], out);
+        i = i + 1;
+    }
+}
+
+fn ty_width(t: &Ty) -> int {
+    let n = t.name.as_str();
+    if str_eq(n, "i8") || str_eq(n, "u8") {
+        return 1;
+    }
+    if str_eq(n, "i16") || str_eq(n, "u16") {
+        return 2;
+    }
+    if str_eq(n, "i32") || str_eq(n, "u32") || str_eq(n, "f32") {
+        return 4;
+    }
+    8
+}
+
+fn cast_direction_of(from: &Ty, to: &Ty) -> string {
+    if ty_is_float_ty(from) || ty_is_float_ty(to) {
+        return "numeric conversion".to_string();
+    }
+    let fw = ty_width(from);
+    let tw = ty_width(to);
+    if tw > fw {
+        return "widening".to_string();
+    }
+    if tw < fw {
+        return "narrowing".to_string();
+    }
+    "same-width".to_string()
+}
+
+fn last_type_child_of(parser: &crate::parser::Parser, node: int) -> int {
+    let kids = child_nodes(parser, node);
+    let mut found = 0 - 1;
+    let mut i = 0;
+    while i < kids.len() {
+        if is_type_kind(parser.node_kind(kids[i])) {
+            found = kids[i];
+        }
+        i = i + 1;
+    }
+    found
+}
+
+fn elem_of_iterable(t: &Ty) -> Ty {
+    if t.kind == TY_REF && t.args.len() > 0 {
+        return elem_of_iterable(&t.args[0]);
+    }
+    if t.kind == TY_SLICE || t.kind == TY_ARRAY {
+        if t.args.len() > 0 {
+            return ty_clone(&t.args[0]);
+        }
+        return ty_error();
+    }
+    if t.kind == TY_ADT {
+        if t.args.len() > 0 {
+            return ty_clone(&t.args[0]);
+        }
+        return ty_error();
+    }
+    if t.kind == TY_PRIM && str_eq(t.name.as_str(), "string") {
+        return ty_prim("char");
+    }
+    ty_error()
+}
+
+fn join_ty(a: &Ty, b: &Ty, expected: &Ty) -> Ty {
+    if ty_equal(a, b) {
+        return ty_clone(a);
+    }
+    if a.kind == TY_NEVER {
+        return ty_clone(b);
+    }
+    if b.kind == TY_NEVER {
+        return ty_clone(a);
+    }
+    if a.kind == TY_ERROR {
+        return ty_clone(b);
+    }
+    if b.kind == TY_ERROR {
+        return ty_clone(a);
+    }
+    if expected.kind != TY_ERROR {
+        return ty_clone(expected);
+    }
+    ty_error()
+}
+
+fn letter_name(i: int) -> string {
+    let mut s: string = "".to_string();
+    s.push((84 + i) as char);
+    s
+}
+
+fn compat_expect(a: &Ty, b: &Ty) -> bool {
+    if ty_compat(a, b) {
+        return true;
+    }
+    if ty_contains_param(a) || ty_contains_param(b) {
+        return true;
+    }
+    // Unsizing: `string` -> `&str`, `&string` -> `&str`, `&[T; N]` -> `&[T]`.
+    if a.kind == TY_PRIM && str_eq(a.name.as_str(), "string") && b.kind == TY_REF && !b.mutable {
+        if b.args.len() > 0 {
+            let inner = &b.args[0];
+            if inner.kind == TY_PRIM && str_eq(inner.name.as_str(), "str") {
+                return true;
+            }
+        }
+    }
+    if a.kind == TY_REF && b.kind == TY_REF && a.mutable == b.mutable {
+        if a.args.len() > 0 && b.args.len() > 0 {
+            let ai = &a.args[0];
+            let bi = &b.args[0];
+            if ai.kind == TY_PRIM && str_eq(ai.name.as_str(), "string") && bi.kind == TY_PRIM && str_eq(bi.name.as_str(), "str") {
+                return true;
+            }
+            if ai.kind == TY_ARRAY && bi.kind == TY_SLICE {
+                if ai.args.len() > 0 && bi.args.len() > 0 {
+                    if ty_equal(&ai.args[0], &bi.args[0]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn make_item(parser: &crate::parser::Parser, node: int, kind: int) -> ItemDef {
@@ -1210,6 +2005,42 @@ fn env_lookup(env: &mut Env, name: &str) -> bool {
     false
 }
 
+fn env_lookup_ty(env: &mut Env, name: &str) -> Ty {
+    let mut s = env.scopes.len();
+    while s > 0 {
+        s = s - 1;
+        let scope = &env.scopes[s];
+        let mut i = scope.bindings.len();
+        while i > 0 {
+            i = i - 1;
+            if str_eq(scope.bindings[i].name.as_str(), name) {
+                return ty_clone(&scope.bindings[i].ty);
+            }
+        }
+    }
+    ty_error()
+}
+
+/// 1 = found and `mut`, 0 = found immutable, -1 = not found.
+fn env_lookup_mutable(env: &mut Env, name: &str) -> int {
+    let mut s = env.scopes.len();
+    while s > 0 {
+        s = s - 1;
+        let scope = &env.scopes[s];
+        let mut i = scope.bindings.len();
+        while i > 0 {
+            i = i - 1;
+            if str_eq(scope.bindings[i].name.as_str(), name) {
+                if scope.bindings[i].is_mut {
+                    return 1;
+                }
+                return 0;
+            }
+        }
+    }
+    0 - 1
+}
+
 fn env_find_current(env: &mut Env, name: &str) -> NameSpan {
     let scope = &env.scopes[env.scopes.len() - 1];
     let mut i = scope.bindings.len();
@@ -1318,7 +2149,135 @@ fn make_diag(code: &str, start: int, end: int, label: &str, message: &str) -> Di
 
 // -- the resolver ---------------------------------------------------------
 
+fn is_assignment_op(kind: int) -> bool {
+    if kind == crate::tokens::T_EQ {
+        return true;
+    }
+    if kind == crate::tokens::T_PLUS_EQ || kind == crate::tokens::T_MINUS_EQ {
+        return true;
+    }
+    if kind == crate::tokens::T_STAR_EQ || kind == crate::tokens::T_SLASH_EQ {
+        return true;
+    }
+    if kind == crate::tokens::T_PERCENT_EQ || kind == crate::tokens::T_AMP_EQ {
+        return true;
+    }
+    if kind == crate::tokens::T_PIPE_EQ || kind == crate::tokens::T_CARET_EQ {
+        return true;
+    }
+    if kind == crate::tokens::T_SHL_EQ || kind == crate::tokens::T_SHR_EQ {
+        return true;
+    }
+    false
+}
+
 impl Checker {
+    fn infer_pair(&mut self, m: int, lhs: int, rhs: int, env: &mut Env, expected: &Ty, op_kind: int, is_eq: bool) -> Vec<Ty> {
+        let mut out: Vec<Ty> = Vec::new();
+        if self.parser.node_kind(lhs) == crate::nodes::N_LITERAL {
+            let et = ty_error();
+            let rt = self.ty_expr(m, rhs, env, &et);
+            let mut lt = ty_error();
+            if is_eq && rt.kind == TY_RAWPTR {
+                lt = self.ty_expr(m, lhs, env, &et);
+            } else if expected.kind != TY_ERROR {
+                let exp = ty_clone(expected);
+                lt = self.ty_expr(m, lhs, env, &exp);
+            } else {
+                lt = self.ty_expr(m, lhs, env, &rt);
+            }
+            out.push(lt);
+            out.push(rt);
+            return out;
+        }
+        let lt = self.ty_expr(m, lhs, env, expected);
+        let et = ty_error();
+        let mut rt = ty_error();
+        if (is_eq || op_kind == crate::tokens::T_PLUS || op_kind == crate::tokens::T_MINUS)
+            && lt.kind == TY_RAWPTR
+            && self.parser.node_kind(rhs) == crate::nodes::N_LITERAL
+        {
+            rt = self.ty_expr(m, rhs, env, &et);
+        } else {
+            rt = self.ty_expr(m, rhs, env, &lt);
+        }
+        out.push(lt);
+        out.push(rt);
+        out
+    }
+
+    fn ty_binary(&mut self, m: int, node: int, env: &mut Env, expected: &Ty) -> Ty {
+        let parts = self.binary_parts(node);
+        let lhs = parts[0];
+        let rhs = parts[1];
+        let op_el = parts[2];
+        if lhs < 0 || rhs < 0 || op_el < 0 {
+            return ty_error();
+        }
+        let op_kind = self.parser.token_kind(op_el);
+        let op_text = self.parser.token_text(op_el);
+        let op_start = self.parser.token_start(op_el);
+        let op_end = self.parser.token_end(op_el);
+        if op_kind == crate::tokens::T_KW_AS {
+            let et = ty_error();
+            let _lt = self.ty_expr(m, lhs, env, &et);
+            return self.ty_of_type_node(m, rhs);
+        }
+        if is_assignment_op(op_kind) {
+            return self.ty_assignment(m, lhs, rhs, op_kind, env);
+        }
+        if op_kind == crate::tokens::T_AMP_AMP || op_kind == crate::tokens::T_PIPE_PIPE {
+            let et = ty_error();
+            let lt = self.ty_expr(m, lhs, env, &et);
+            let rt = self.ty_expr(m, rhs, env, &et);
+            self.require_bool(lhs, &lt, op_text.as_str());
+            self.require_bool(rhs, &rt, op_text.as_str());
+            return ty_bool_t();
+        }
+        let is_eq = op_kind == crate::tokens::T_EQ_EQ || op_kind == crate::tokens::T_BANG_EQ;
+        let pair = self.infer_pair(m, lhs, rhs, env, expected, op_kind, is_eq);
+        let lt = ty_clone(&pair[0]);
+        let rt = ty_clone(&pair[1]);
+        if is_eq {
+            let ptr_zero = (lt.kind == TY_RAWPTR && self.is_zero_literal_node(rhs))
+                || (rt.kind == TY_RAWPTR && self.is_zero_literal_node(lhs));
+            if !ptr_zero && !compat_expect(&lt, &rt) {
+                if lt.kind != TY_ADT && lt.kind != TY_DYN && rt.kind != TY_ADT && rt.kind != TY_DYN {
+                    self.binary_mismatch(op_text.as_str(), op_start, op_end, lhs, &lt, &rt);
+                }
+            }
+            return ty_bool_t();
+        }
+        if op_kind == crate::tokens::T_LT || op_kind == crate::tokens::T_LT_EQ || op_kind == crate::tokens::T_GT || op_kind == crate::tokens::T_GT_EQ {
+            if lt.kind != TY_ADT && lt.kind != TY_DYN {
+                let _ok = self.check_binop(op_text.as_str(), op_start, op_end, lhs, &lt, &rt, 3);
+            }
+            return ty_bool_t();
+        }
+        if op_kind == crate::tokens::T_PLUS || op_kind == crate::tokens::T_MINUS || op_kind == crate::tokens::T_STAR || op_kind == crate::tokens::T_SLASH || op_kind == crate::tokens::T_PERCENT {
+            if (op_kind == crate::tokens::T_PLUS || op_kind == crate::tokens::T_MINUS) && lt.kind == TY_RAWPTR {
+                return ty_clone(&lt);
+            }
+            if lt.kind == TY_ADT || lt.kind == TY_DYN {
+                return ty_clone(&lt);
+            }
+            if self.check_binop(op_text.as_str(), op_start, op_end, lhs, &lt, &rt, 1) {
+                return ty_clone(&lt);
+            }
+            return ty_error();
+        }
+        if op_kind == crate::tokens::T_SHL || op_kind == crate::tokens::T_SHR || op_kind == crate::tokens::T_AMP || op_kind == crate::tokens::T_PIPE || op_kind == crate::tokens::T_CARET {
+            if lt.kind == TY_ADT || lt.kind == TY_DYN {
+                return ty_clone(&lt);
+            }
+            if self.check_binop(op_text.as_str(), op_start, op_end, lhs, &lt, &rt, 2) {
+                return ty_clone(&lt);
+            }
+            return ty_error();
+        }
+        ty_clone(&lt)
+    }
+
     fn find_item(&self, m: int, name: &str) -> int {
         let items = &self.mods[m].items;
         let mut i = 0;
@@ -1586,6 +2545,8 @@ impl Checker {
             name: ns.name.to_string(),
             start: ns.start,
             end: ns.end,
+            ty: ty_error(),
+            is_mut: false,
         });
     }
 
@@ -2759,6 +3720,2030 @@ impl Checker {
         }
     }
 
+    // -- body type checking (stage 1c-ii[b]) ------------------------------
+    //
+    // A typed walk over bodies, separate from the resolver's `walk_*`
+    // pass (which stays diagnostics-identical for E1xxx). Unknown types
+    // are the error type, which is compatible with everything, so the
+    // pass only reports the diagnostics under its slice: E2001, E2002,
+    // E2003, E2007, E2008, E2009 (at the `expect_ty` sites), E2017 and
+    // E2021. Calls, fields and methods resolve only where the signature
+    // is directly declared; everything else is the error type.
+
+    fn line_col_of(&self, pos: int) -> string {
+        let prefix = self.parser.text_range(0, pos);
+        let bytes = prefix.bytes();
+        let mut line = 1;
+        let mut col = 1;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 10 {
+                line = line + 1;
+                col = 1;
+            } else {
+                col = col + 1;
+            }
+            i = i + 1;
+        }
+        let mut out: string = int_str(line);
+        out.push_str(":");
+        out.push_str(int_str(col).as_str());
+        out
+    }
+
+    fn first_token_span(&self, node: int) -> Vec<int> {
+        let count = self.parser.node_children(node);
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            if el >= 0 {
+                let kind = self.parser.token_kind(el);
+                if !crate::tokens::is_trivia(kind) {
+                    let mut out: Vec<int> = Vec::new();
+                    out.push(self.parser.token_start(el));
+                    out.push(self.parser.token_end(el));
+                    return out;
+                }
+            } else {
+                let found = self.first_token_span(el_node(el));
+                if found[0] >= 0 {
+                    return found;
+                }
+            }
+            i = i + 1;
+        }
+        let mut out: Vec<int> = Vec::new();
+        out.push(self.parser.node_start(node));
+        out.push(self.parser.node_end(node));
+        out
+    }
+
+    fn expect_ty(&mut self, start: int, end: int, found: &Ty, expected: &Ty) -> () {
+        if compat_expect(found, expected) {
+            return;
+        }
+        let found_name = ty_render(found);
+        let expected_name = ty_render(expected);
+        let mut message: string = "expected `".to_string();
+        message.push_str(expected_name.as_str());
+        message.push_str("`, found `");
+        message.push_str(found_name.as_str());
+        message.push_str("`");
+        let mut i = 0;
+        while i < self.diags.len() {
+            let d = &self.diags[i];
+            if str_eq(d.code.as_str(), "E2009") && d.start == start && d.end == end && str_eq(d.message.as_str(), message.as_str()) {
+                return;
+            }
+            i = i + 1;
+        }
+        let diag = make_diag("E2009", start, end, "here", message.as_str());
+        self.diags.push(diag);
+    }
+
+    fn require_bool(&mut self, node: int, ty: &Ty, what: &str) -> () {
+        if ty.kind == TY_ERROR || ty.kind == TY_BOOL {
+            return;
+        }
+        let ty_name = ty_render(ty);
+        let mut message: string = "expected `bool` in a `".to_string();
+        message.push_str(what);
+        message.push_str("` condition, found `");
+        message.push_str(ty_name.as_str());
+        message.push_str("`");
+        let mut d = make_diag("E2007", self.parser.node_start(node), self.parser.node_end(node), "conditions are `bool` (no truthiness)", message.as_str());
+        d.help = "compare explicitly, e.g. `x != 0`".to_string();
+        self.diags.push(d);
+    }
+
+    fn binary_mismatch(&mut self, op: &str, op_start: int, op_end: int, lhs_node: int, lhs_ty: &Ty, rhs_ty: &Ty) -> () {
+        let lhs_name = ty_render(lhs_ty);
+        let rhs_name = ty_render(rhs_ty);
+        let mut message: string = "cannot apply `".to_string();
+        message.push_str(op);
+        message.push_str("` to `");
+        message.push_str(lhs_name.as_str());
+        message.push_str("` and `");
+        message.push_str(rhs_name.as_str());
+        message.push_str("`");
+        let mut d = make_diag("E2002", op_start, op_end, "both operands must have the same type", message.as_str());
+        d.help = "convert one side explicitly".to_string();
+        if ty_is_numeric_ty(lhs_ty) && ty_is_numeric_ty(rhs_ty) {
+            let direction = cast_direction_of(lhs_ty, rhs_ty);
+            let lhs_span = self.first_token_span(lhs_node);
+            let raw_text = self.parser.text_range(self.parser.node_start(lhs_node), self.parser.node_end(lhs_node));
+            let lhs_text = trim_text(raw_text.as_str());
+            let lc = self.line_col_of(lhs_span[0]);
+            let mut help: string = "convert one side explicitly (".to_string();
+            help.push_str(direction.as_str());
+            help.push_str(")");
+            d.help = help;
+            let mut desc: string = "insert ` as ".to_string();
+            desc.push_str(rhs_name.as_str());
+            desc.push_str("` after `");
+            desc.push_str(lhs_text.as_str());
+            desc.push_str("` at ");
+            desc.push_str(lc.as_str());
+            d.has_fix = true;
+            d.fix_desc = desc;
+            d.edit_start = lhs_span[1];
+            d.edit_end = lhs_span[1];
+            d.edit_expected = "".to_string();
+            let mut repl: string = " as ".to_string();
+            repl.push_str(rhs_name.as_str());
+            d.edit_replacement = repl;
+        }
+        self.diags.push(d);
+    }
+
+    /// Categories: 1 numeric, 2 integral, 3 numeric-or-char.
+    fn check_binop(&mut self, op: &str, op_start: int, op_end: int, lhs_node: int, lhs_ty: &Ty, rhs_ty: &Ty, category: int) -> bool {
+        if lhs_ty.kind == TY_ERROR || rhs_ty.kind == TY_ERROR {
+            return true;
+        }
+        if ty_contains_param(lhs_ty) || ty_contains_param(rhs_ty) {
+            return true;
+        }
+        if !ty_equal(lhs_ty, rhs_ty) {
+            self.binary_mismatch(op, op_start, op_end, lhs_node, lhs_ty, rhs_ty);
+            return false;
+        }
+        let mut ok = false;
+        if category == 1 {
+            ok = ty_is_numeric_ty(lhs_ty);
+        } else if category == 2 {
+            ok = ty_is_int_fam(lhs_ty);
+        } else {
+            ok = ty_is_numeric_ty(lhs_ty);
+            if lhs_ty.kind == TY_PRIM && str_eq(lhs_ty.name.as_str(), "char") {
+                ok = true;
+            }
+        }
+        if !ok {
+            let lhs_name = ty_render(lhs_ty);
+            let mut message: string = "cannot apply `".to_string();
+            message.push_str(op);
+            message.push_str("` to `");
+            message.push_str(lhs_name.as_str());
+            message.push_str("` and `");
+            message.push_str(lhs_name.as_str());
+            message.push_str("`");
+            let d = make_diag("E2002", op_start, op_end, "unsupported operand types", message.as_str());
+            self.diags.push(d);
+            return false;
+        }
+        true
+    }
+
+    fn find_item_node(&self, m: int, name: &str) -> int {
+        let nodes = &self.mods[m].item_nodes;
+        let mut i = 0;
+        while i < nodes.len() {
+            let ns = item_name(&self.parser, nodes[i]);
+            if str_eq(ns.name.as_str(), name) {
+                return nodes[i];
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    fn generic_arg_tys(&self, m: int, node: int) -> Vec<Ty> {
+        let mut out: Vec<Ty> = Vec::new();
+        let args_node = first_child_of_kind(&self.parser, node, crate::nodes::N_GENERIC_ARGS);
+        if args_node >= 0 {
+            let kids = child_nodes(&self.parser, args_node);
+            let mut i = 0;
+            while i < kids.len() {
+                if is_type_kind(self.parser.node_kind(kids[i])) {
+                    out.push(self.ty_of_type_node(m, kids[i]));
+                }
+                i = i + 1;
+            }
+        }
+        out
+    }
+
+    fn adt_ty(&self, module: int, item_index: int, args: Vec<Ty>) -> Ty {
+        let item_name = self.mods[module].items[item_index].name.to_string();
+        let mut key = self.module_display(module);
+        key.push_str("::");
+        key.push_str(item_name.as_str());
+        Ty {
+            kind: TY_ADT,
+            name: item_name,
+            key: key,
+            args: args,
+            mutable: false,
+            len: 0,
+        }
+    }
+
+    fn ty_of_type_node(&self, m: int, node: int) -> Ty {
+        let kind = self.parser.node_kind(node);
+        if kind == crate::nodes::N_UNIT_TYPE {
+            return ty_unit();
+        }
+        if kind == crate::nodes::N_PATH_TYPE {
+            let segments = segment_tokens(&self.parser, node);
+            if segments.len() == 0 {
+                return ty_error();
+            }
+            let first_name = segments[0].name.to_string();
+            if segments.len() == 1 && is_primitive_name(first_name.as_str()) {
+                let canon = canonical_primitive(first_name.as_str());
+                if str_eq(canon.as_str(), "bool") {
+                    return ty_bool_t();
+                }
+                return ty_prim(canon.as_str());
+            }
+            if segments.len() == 1 && str_eq(first_name.as_str(), "Self") {
+                return ty_make(TY_PARAM, "Self", "");
+            }
+            let args = self.generic_arg_tys(m, node);
+            if segments.len() == 1
+                && prelude_generic_count(first_name.as_str()) >= 0
+                && self.find_item(m, first_name.as_str()) < 0
+            {
+                return Ty {
+                    kind: TY_ADT,
+                    name: copy_str(first_name.as_str()),
+                    key: first_name.to_string(),
+                    args: args,
+                    mutable: false,
+                    len: 0,
+                };
+            }
+            let resolved = self.resolve_type_item(m, &segments);
+            if resolved[0] < 0 {
+                if segments.len() == 1 {
+                    let mut i = 0;
+                    while i < self.all_params.len() {
+                        if str_eq(self.all_params[i].as_str(), first_name.as_str()) {
+                            return ty_make(TY_PARAM, first_name.as_str(), "");
+                        }
+                        i = i + 1;
+                    }
+                    let fb = first_name.bytes();
+                    if fb.len() <= 2 && fb.len() > 0 && fb[0] >= 65 && fb[0] <= 90 {
+                        return ty_make(TY_PARAM, first_name.as_str(), "");
+                    }
+                }
+                return ty_error();
+            }
+            let rmod = resolved[0];
+            let ridx = resolved[1];
+            let item_kind = self.mods[rmod].items[ridx].kind;
+            let item_name = self.mods[rmod].items[ridx].name.to_string();
+            if item_kind == K_ADT {
+                return self.adt_ty(rmod, ridx, args);
+            }
+            if item_kind == K_ALIAS {
+                let alias_node = self.find_item_node(rmod, item_name.as_str());
+                if alias_node >= 0 {
+                    let target = last_type_child_of(&self.parser, alias_node);
+                    if target >= 0 {
+                        let target_ty = self.ty_of_type_node(rmod, target);
+                        let names = generic_param_names(&self.parser, alias_node);
+                        let mut subs: Vec<SubstEntry> = Vec::new();
+                        let mut i = 0;
+                        while i < names.len() && i < args.len() {
+                            subs.push(SubstEntry {
+                                name: names[i].to_string(),
+                                ty: ty_clone(&args[i]),
+                            });
+                            i = i + 1;
+                        }
+                        return ty_substitute(&target_ty, &subs);
+                    }
+                }
+                return self.adt_ty(rmod, ridx, args);
+            }
+            return ty_error();
+        }
+        if kind == crate::nodes::N_REF_TYPE {
+            let inner_node = self.first_type_child(node);
+            let mut inner = ty_error();
+            if inner_node >= 0 {
+                inner = self.ty_of_type_node(m, inner_node);
+            }
+            let raw = has_direct_token(&self.parser, node, crate::tokens::T_STAR);
+            let mut args: Vec<Ty> = Vec::new();
+            args.push(inner);
+            let mut t = ty_make(if raw { TY_RAWPTR } else { TY_REF }, "", "");
+            t.args = args;
+            t.mutable = has_direct_token(&self.parser, node, crate::tokens::T_KW_MUT);
+            return t;
+        }
+        if kind == crate::nodes::N_SLICE_TYPE {
+            let inner_node = self.first_type_child(node);
+            let mut t = ty_make(TY_SLICE, "", "");
+            if inner_node >= 0 {
+                t.args.push(self.ty_of_type_node(m, inner_node));
+            }
+            return t;
+        }
+        if kind == crate::nodes::N_ARRAY_TYPE {
+            let kids = child_nodes(&self.parser, node);
+            let mut t = ty_make(TY_ARRAY, "", "");
+            if kids.len() > 0 {
+                t.args.push(self.ty_of_type_node(m, kids[0]));
+            }
+            if kids.len() > 1 {
+                let lit = self.find_int_literal(kids[1]);
+                if lit.name.len() > 0 {
+                    let parsed = parse_int_literal(lit.name.as_str());
+                    if parsed[0] == 0 {
+                        t.len = parsed[1];
+                    }
+                }
+            }
+            return t;
+        }
+        if kind == crate::nodes::N_TUPLE_TYPE {
+            let kids = child_nodes(&self.parser, node);
+            let mut t = ty_make(TY_TUPLE, "", "");
+            let mut i = 0;
+            while i < kids.len() {
+                t.args.push(self.ty_of_type_node(m, kids[i]));
+                i = i + 1;
+            }
+            return t;
+        }
+        if kind == crate::nodes::N_FN_TYPE {
+            let kids = child_nodes(&self.parser, node);
+            let mut t = ty_make(TY_FN, "", "");
+            let mut i = 0;
+            while i < kids.len() {
+                if is_type_kind(self.parser.node_kind(kids[i])) {
+                    t.args.push(self.ty_of_type_node(m, kids[i]));
+                }
+                i = i + 1;
+            }
+            return t;
+        }
+        if kind == crate::nodes::N_DYN_TYPE {
+            let path_node = first_child_of_kind(&self.parser, node, crate::nodes::N_PATH_TYPE);
+            if path_node < 0 {
+                return ty_error();
+            }
+            let segments = segment_tokens(&self.parser, path_node);
+            if segments.len() == 0 {
+                return ty_error();
+            }
+            let last_name = segments[segments.len() - 1].name.to_string();
+            let args = self.generic_arg_tys(m, path_node);
+            let mut t = ty_make(TY_DYN, last_name.as_str(), last_name.as_str());
+            t.args = args;
+            return t;
+        }
+        ty_error()
+    }
+
+    fn fn_param_tys(&self, m: int, node: int) -> Vec<Ty> {
+        let mut out: Vec<Ty> = Vec::new();
+        let list = first_child_of_kind(&self.parser, node, crate::nodes::N_PARAM_LIST);
+        if list >= 0 {
+            let params = child_nodes(&self.parser, list);
+            let mut i = 0;
+            while i < params.len() {
+                if self.parser.node_kind(params[i]) == crate::nodes::N_PARAM {
+                    let inner = self.first_type_child(params[i]);
+                    if inner >= 0 {
+                        out.push(self.ty_of_type_node(m, inner));
+                    } else {
+                        out.push(ty_error());
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        out
+    }
+
+    fn fn_ret_ty(&self, m: int, node: int) -> Ty {
+        let ret = self.return_type_node(node);
+        if ret >= 0 {
+            return self.ty_of_type_node(m, ret);
+        }
+        ty_error()
+    }
+
+    fn find_fn_entry(&self, m: int, name: &str) -> int {
+        let mut i = 0;
+        while i < self.fns.len() {
+            let entry = &self.fns[i];
+            if entry.module == m && !entry.is_method {
+                let ns = item_name(&self.parser, entry.node);
+                if str_eq(ns.name.as_str(), name) {
+                    return i;
+                }
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    fn const_ann_ty(&self, m: int, node: int) -> Ty {
+        let count = self.parser.node_children(node);
+        let mut after_colon = false;
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            if el >= 0 {
+                if self.parser.token_kind(el) == crate::tokens::T_COLON {
+                    after_colon = true;
+                }
+            } else if after_colon {
+                let child = el_node(el);
+                if is_type_kind(self.parser.node_kind(child)) {
+                    return self.ty_of_type_node(m, child);
+                }
+            }
+            i = i + 1;
+        }
+        ty_error()
+    }
+
+    fn bind_local_typed(&mut self, env: &mut Env, ns: &NameSpan, ty: &Ty, mutable: bool) -> () {
+        if ns.name.len() == 0 || str_eq(ns.name.as_str(), "_") {
+            return;
+        }
+        env.scopes[env.scopes.len() - 1].bindings.push(Binding {
+            name: ns.name.to_string(),
+            start: ns.start,
+            end: ns.end,
+            ty: ty_clone(ty),
+            is_mut: mutable,
+        });
+    }
+
+    fn bind_pattern_typed(&mut self, node: int, ty: &Ty, env: &mut Env) -> () {
+        let kind = self.parser.node_kind(node);
+        if kind == crate::nodes::N_BINDING_PATTERN {
+            let kids = child_nodes(&self.parser, node);
+            if kids.len() > 0 {
+                self.bind_pattern_typed(kids[0], ty, env);
+            }
+            let ns = binding_name(&self.parser, node);
+            self.bind_local_typed(env, &ns, ty, false);
+        } else if kind == crate::nodes::N_TUPLE_PATTERN {
+            let kids = child_nodes(&self.parser, node);
+            let mut i = 0;
+            while i < kids.len() {
+                let elem_ty = ty_error();
+                if ty.kind == TY_TUPLE && i < ty.args.len() {
+                    let elem_ty2 = ty_clone(&ty.args[i]);
+                    self.bind_pattern_typed(kids[i], &elem_ty2, env);
+                } else {
+                    self.bind_pattern_typed(kids[i], &elem_ty, env);
+                }
+                i = i + 1;
+            }
+        } else if kind == crate::nodes::N_PATTERN || kind == crate::nodes::N_STRUCT_PATTERN {
+            if has_direct_token(&self.parser, node, crate::tokens::T_AMP) {
+                let kids = child_nodes(&self.parser, node);
+                if kids.len() > 0 {
+                    let last = kids[kids.len() - 1];
+                    self.bind_pattern_typed(last, ty, env);
+                }
+                return;
+            }
+            let kids = child_nodes(&self.parser, node);
+            let err_ty = ty_error();
+            let mut i = 0;
+            while i < kids.len() {
+                let child = kids[i];
+                let ck = self.parser.node_kind(child);
+                if ck != crate::nodes::N_PATH_EXPR {
+                    if ck == crate::nodes::N_FIELD_INIT {
+                        let sub = child_nodes(&self.parser, child);
+                        if sub.len() > 0 {
+                            self.bind_pattern_typed(sub[0], &err_ty, env);
+                        } else {
+                            let ns = first_ident(&self.parser, child);
+                            self.bind_local_typed(env, &ns, &err_ty, false);
+                        }
+                    } else {
+                        self.bind_pattern_typed(child, &err_ty, env);
+                    }
+                }
+                i = i + 1;
+            }
+        } else if kind == crate::nodes::N_OR_PATTERN {
+            let kids = child_nodes(&self.parser, node);
+            if kids.len() > 0 {
+                self.bind_pattern_typed(kids[0], ty, env);
+            }
+        }
+    }
+
+    fn ty_let(&mut self, m: int, node: int, env: &mut Env) -> () {
+        let mutable = has_direct_token(&self.parser, node, crate::tokens::T_KW_MUT);
+        let mut pattern = -1;
+        let mut ann_node = -1;
+        let mut init = -1;
+        let mut saw_colon = false;
+        let mut saw_eq = false;
+        let count = self.parser.node_children(node);
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            if el >= 0 {
+                let kind = self.parser.token_kind(el);
+                if kind == crate::tokens::T_COLON {
+                    saw_colon = true;
+                } else if kind == crate::tokens::T_EQ {
+                    saw_eq = true;
+                }
+            } else {
+                let child = el_node(el);
+                if saw_eq {
+                    if init < 0 {
+                        init = child;
+                    }
+                } else if saw_colon && ann_node < 0 && is_type_kind(self.parser.node_kind(child)) {
+                    ann_node = child;
+                } else if pattern < 0 {
+                    pattern = child;
+                }
+            }
+            i = i + 1;
+        }
+        if init < 0 {
+            return;
+        }
+        let has_ann = ann_node >= 0;
+        let ann_ty = if has_ann {
+            self.ty_of_type_node(m, ann_node)
+        } else {
+            ty_error()
+        };
+        let init_ty = self.ty_expr(m, init, env, &ann_ty);
+        if has_ann && !ty_contains_param(&ann_ty) && !compat_expect(&init_ty, &ann_ty) {
+            let s = self.parser.node_start(init);
+            let e = self.parser.node_end(init);
+            self.expect_ty(s, e, &init_ty, &ann_ty);
+        }
+        let value_ty = if has_ann { ty_clone(&ann_ty) } else { ty_clone(&init_ty) };
+        if pattern >= 0 {
+            if self.parser.node_kind(pattern) == crate::nodes::N_BINDING_PATTERN
+                && child_nodes(&self.parser, pattern).len() == 0
+                && !has_direct_token(&self.parser, pattern, crate::tokens::T_AT)
+            {
+                let ns = binding_name(&self.parser, pattern);
+                self.bind_local_typed(env, &ns, &value_ty, mutable);
+            } else {
+                self.bind_pattern_typed(pattern, &value_ty, env);
+            }
+        }
+    }
+
+    fn ty_block(&mut self, m: int, node: int, env: &mut Env, expected: &Ty) -> Ty {
+        env_push(env);
+        let kids = child_nodes(&self.parser, node);
+        let mut result_ty = ty_error();
+        let mut has_result = false;
+        let mut semi_start = 0 - 1;
+        let mut semi_end = 0 - 1;
+        let mut i = 0;
+        while i < kids.len() {
+            let stmt = kids[i];
+            let kind = self.parser.node_kind(stmt);
+            let is_last = i + 1 == kids.len();
+            if kind == crate::nodes::N_LET_STMT {
+                self.ty_let(m, stmt, env);
+            } else if kind == crate::nodes::N_EXPR_STMT {
+                let inner = child_nodes(&self.parser, stmt);
+                let has_semi = has_direct_token(&self.parser, stmt, crate::tokens::T_SEMI);
+                if has_semi {
+                    let count = self.parser.node_children(stmt);
+                    let mut k = 0;
+                    while k < count {
+                        let el2 = self.parser.node_child(stmt, k);
+                        if el2 >= 0 && self.parser.token_kind(el2) == crate::tokens::T_SEMI {
+                            semi_start = self.parser.token_start(el2);
+                            semi_end = self.parser.token_end(el2);
+                        }
+                        k = k + 1;
+                    }
+                }
+                if inner.len() > 0 {
+                    if is_last && !has_semi {
+                        let t = self.ty_expr(m, inner[0], env, expected);
+                        let s = self.parser.node_start(inner[0]);
+                        let e = self.parser.node_end(inner[0]);
+                        self.expect_ty(s, e, &t, expected);
+                        result_ty = t;
+                        has_result = true;
+                    } else {
+                        let et = ty_error();
+                        let _unused = self.ty_expr(m, inner[0], env, &et);
+                    }
+                }
+            } else if kind == crate::nodes::N_CONTRACT {
+                let inner = child_nodes(&self.parser, stmt);
+                let et = ty_error();
+                let mut j = 0;
+                while j < inner.len() {
+                    let _unused2 = self.ty_expr(m, inner[j], env, &et);
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        env_pop(env);
+        if !has_result {
+            let unit = ty_unit();
+            if expected.kind != TY_ERROR && !compat_expect(&unit, expected) {
+                if semi_start >= 0 {
+                    let exp_name = ty_render(expected);
+                    let mut message: string = "this block returns `()` because it ends with `;`, expected `".to_string();
+                    message.push_str(exp_name.as_str());
+                    message.push_str("`");
+                    let lc = self.line_col_of(semi_start);
+                    let mut help: string = "remove the `;` at ".to_string();
+                    help.push_str(lc.as_str());
+                    let mut d = make_diag("E2003", semi_start, semi_end, "the `;` makes the block yield `()`", message.as_str());
+                    d.has_fix = true;
+                    d.fix_desc = copy_str(help.as_str());
+                    d.help = help;
+                    d.edit_start = semi_start;
+                    d.edit_end = semi_end;
+                    d.edit_expected = ";".to_string();
+                    d.edit_replacement = "".to_string();
+                    self.diags.push(d);
+                } else {
+                    let s = self.parser.node_start(node);
+                    let e = self.parser.node_end(node);
+                    self.expect_ty(s, e, &unit, expected);
+                }
+            }
+            return ty_unit();
+        }
+        result_ty
+    }
+
+    fn bind_param_typed(&mut self, m: int, param: int, env: &mut Env) -> () {
+        let ty_node = self.first_type_child(param);
+        let pty = if ty_node >= 0 {
+            self.ty_of_type_node(m, ty_node)
+        } else {
+            ty_error()
+        };
+        let mutable = has_direct_token(&self.parser, param, crate::tokens::T_KW_MUT);
+        let kids = child_nodes(&self.parser, param);
+        let mut pattern = -1;
+        let mut i = 0;
+        while i < kids.len() {
+            if is_pattern_kind(self.parser.node_kind(kids[i])) {
+                pattern = kids[i];
+                i = kids.len();
+            } else {
+                i = i + 1;
+            }
+        }
+        if pattern >= 0 {
+            if self.parser.node_kind(pattern) == crate::nodes::N_BINDING_PATTERN
+                && child_nodes(&self.parser, pattern).len() == 0
+                && !has_direct_token(&self.parser, pattern, crate::tokens::T_AT)
+            {
+                let ns = binding_name(&self.parser, pattern);
+                self.bind_local_typed(env, &ns, &pty, mutable);
+            } else {
+                self.bind_pattern_typed(pattern, &pty, env);
+            }
+        } else {
+            let ns = param_name(&self.parser, param);
+            self.bind_local_typed(env, &ns, &pty, mutable);
+        }
+    }
+
+    fn ty_check_fn(&mut self, entry_index: int) -> () {
+        let node = self.fns[entry_index].node;
+        let m = self.fns[entry_index].module;
+        let ret_ty = self.fn_ret_ty(m, node);
+        self.fn_ret = ty_clone(&ret_ty);
+        let mut env = new_env();
+        let list = first_child_of_kind(&self.parser, node, crate::nodes::N_PARAM_LIST);
+        if list >= 0 {
+            let params = child_nodes(&self.parser, list);
+            let mut i = 0;
+            while i < params.len() {
+                if self.parser.node_kind(params[i]) == crate::nodes::N_PARAM {
+                    let p = params[i];
+                    self.bind_param_typed(m, p, &mut env);
+                }
+                i = i + 1;
+            }
+        }
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            if self.parser.node_kind(kids[i]) == crate::nodes::N_CONTRACT {
+                let parts = child_nodes(&self.parser, kids[i]);
+                if parts.len() > 0 {
+                    env_push(&mut env);
+                    let result_ns = NameSpan {
+                        name: "result".to_string(),
+                        start: self.parser.node_start(kids[i]),
+                        end: self.parser.node_end(kids[i]),
+                    };
+                    self.bind_local_typed(&mut env, &result_ns, &ret_ty, false);
+                    let et = ty_error();
+                    let mut j = 0;
+                    while j < parts.len() {
+                        let _u = self.ty_expr(m, parts[j], &mut env, &et);
+                        j = j + 1;
+                    }
+                    env_pop(&mut env);
+                }
+            }
+            i = i + 1;
+        }
+        let block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK);
+        if block >= 0 {
+            let _bt = self.ty_block(m, block, &mut env, &ret_ty);
+        }
+        self.fn_ret = ty_error();
+    }
+
+    fn run_typed(&mut self) -> () {
+        let mut names: Vec<string> = Vec::new();
+        let mut m = self.root;
+        while m < self.mods.len() {
+            let nodes = clone_ints(&self.mods[m].item_nodes);
+            let mut j = 0;
+            while j < nodes.len() {
+                let n = nodes[j];
+                collect_generic_names(&self.parser, n, &mut names);
+                j = j + 1;
+            }
+            m = m + 1;
+        }
+        self.all_params = names;
+        let mut c = 0;
+        while c < self.consts.len() {
+            let node = self.consts[c].node;
+            let cm = self.consts[c].module;
+            let init = expr_after_eq(&self.parser, node);
+            if init >= 0 {
+                let mut env = new_env();
+                let ann_ty = self.const_ann_ty(cm, node);
+                let has_ann = ann_ty.kind != TY_ERROR;
+                let t = self.ty_expr(cm, init, &mut env, &ann_ty);
+                if has_ann && !compat_expect(&t, &ann_ty) {
+                    let s = self.parser.node_start(init);
+                    let e = self.parser.node_end(init);
+                    self.expect_ty(s, e, &t, &ann_ty);
+                }
+            }
+            c = c + 1;
+        }
+        let mut f = 0;
+        while f < self.fns.len() {
+            self.ty_check_fn(f);
+            f = f + 1;
+        }
+    }
+
+    fn ty_literal(&mut self, node: int, expected: &Ty) -> Ty {
+        let count = self.parser.node_children(node);
+        let mut tok_kind = 0 - 1;
+        let mut tok_text: string = "".to_string();
+        let mut tok_start = 0;
+        let mut tok_end = 0;
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            if el >= 0 && tok_kind < 0 {
+                let kind = self.parser.token_kind(el);
+                if !crate::tokens::is_trivia(kind) {
+                    tok_kind = kind;
+                    tok_text = self.parser.token_text(el);
+                    tok_start = self.parser.token_start(el);
+                    tok_end = self.parser.token_end(el);
+                }
+            }
+            i = i + 1;
+        }
+        if tok_kind < 0 {
+            return ty_unit();
+        }
+        if tok_kind == crate::tokens::T_INT {
+            let int_ty = ty_prim("int");
+            if expected.kind == TY_ERROR || ty_contains_param(expected) {
+                return int_ty;
+            }
+            if ty_is_int_fam(expected) {
+                if !int_literal_in_range(tok_text.as_str(), expected.name.as_str(), false) {
+                    let range = int_type_range(expected.name.as_str());
+                    let exp_name = ty_render(expected);
+                    let mut message: string = "integer literal is out of range for `".to_string();
+                    message.push_str(exp_name.as_str());
+                    message.push_str("` (");
+                    if range.len() >= 2 {
+                        message.push_str(range[0].as_str());
+                        message.push_str("..=");
+                        message.push_str(range[1].as_str());
+                    }
+                    message.push_str(")");
+                    let mut d = make_diag("E2001", tok_start, tok_end, "out of range", message.as_str());
+                    d.help = "choose a value in range, or a wider integer type".to_string();
+                    self.diags.push(d);
+                }
+                return ty_clone(expected);
+            }
+            self.expect_ty(tok_start, tok_end, &int_ty, expected);
+            return ty_error();
+        }
+        if tok_kind == crate::tokens::T_FLOAT {
+            let float_ty = ty_prim("float");
+            if expected.kind == TY_ERROR || ty_contains_param(expected) {
+                return float_ty;
+            }
+            if expected.kind == TY_PRIM && str_eq(expected.name.as_str(), "float") {
+                return ty_clone(expected);
+            }
+            if expected.kind == TY_PRIM && str_eq(expected.name.as_str(), "f32") {
+                let v = parse_float_text(tok_text.as_str());
+                if v > 3.4028235e38 {
+                    let d = make_diag("E2001", tok_start, tok_end, "out of range", "float literal is out of range for `f32` (-340282350000000000000000000000000000000..=340282350000000000000000000000000000000)");
+                    self.diags.push(d);
+                }
+                return ty_clone(expected);
+            }
+            self.expect_ty(tok_start, tok_end, &float_ty, expected);
+            return ty_error();
+        }
+        if tok_kind == crate::tokens::T_CHAR {
+            let char_ty = ty_prim("char");
+            if expected.kind != TY_ERROR {
+                self.expect_ty(tok_start, tok_end, &char_ty, expected);
+            }
+            return char_ty;
+        }
+        if tok_kind == crate::tokens::T_STR || tok_kind == crate::tokens::T_RAW_STR {
+            let string_ty = ty_prim("string");
+            if expected.kind == TY_ERROR || ty_contains_param(expected) {
+                return string_ty;
+            }
+            if expected.kind == TY_REF && expected.args.len() > 0 {
+                let inner = &expected.args[0];
+                if inner.kind == TY_PRIM && str_eq(inner.name.as_str(), "str") {
+                    return ty_clone(expected);
+                }
+            }
+            if expected.kind == TY_PRIM && (str_eq(expected.name.as_str(), "str") || str_eq(expected.name.as_str(), "string")) {
+                return ty_clone(expected);
+            }
+            self.expect_ty(tok_start, tok_end, &string_ty, expected);
+            return ty_error();
+        }
+        if tok_kind == crate::tokens::T_BYTE_STR {
+            return ty_error();
+        }
+        if tok_kind == crate::tokens::T_KW_TRUE || tok_kind == crate::tokens::T_KW_FALSE {
+            return ty_bool_t();
+        }
+        if tok_kind == crate::tokens::T_LPAREN {
+            return ty_unit();
+        }
+        ty_error()
+    }
+
+    fn variant_owner(&self, m: int, name: &str) -> Vec<int> {
+        let mut out: Vec<int> = Vec::new();
+        out.push(0 - 1);
+        out.push(0 - 1);
+        let mut i = 0;
+        while i < self.mods[m].items.len() {
+            let item = &self.mods[m].items[i];
+            if item.kind == K_ADT {
+                let mut j = 0;
+                while j < item.variants.len() {
+                    if str_eq(item.variants[j].as_str(), name) {
+                        out[0] = m;
+                        out[1] = i;
+                        return out;
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    fn adt_param_tys(&self, module: int, item_index: int) -> Vec<Ty> {
+        let mut out: Vec<Ty> = Vec::new();
+        let item_name = self.mods[module].items[item_index].name.to_string();
+        let node = self.find_item_node(module, item_name.as_str());
+        if node >= 0 {
+            let names = generic_param_names(&self.parser, node);
+            let mut i = 0;
+            while i < names.len() {
+                out.push(ty_make(TY_PARAM, names[i].as_str(), ""));
+                i = i + 1;
+            }
+            return out;
+        }
+        let count = self.mods[module].items[item_index].generic_count;
+        let mut i = 0;
+        while i < count {
+            out.push(ty_make(TY_PARAM, letter_name(i).as_str(), ""));
+            i = i + 1;
+        }
+        out
+    }
+
+    fn variant_ty(&self, module: int, item_index: int, args: Vec<Ty>) -> Ty {
+        if args.len() > 0 {
+            return self.adt_ty(module, item_index, args);
+        }
+        let param_tys = self.adt_param_tys(module, item_index);
+        self.adt_ty(module, item_index, param_tys)
+    }
+
+    fn prelude_adt_ty(&self, name: &str, args: Vec<Ty>) -> Ty {
+        Ty {
+            kind: TY_ADT,
+            name: copy_str(name),
+            key: copy_str(name),
+            args: args,
+            mutable: false,
+            len: 0,
+        }
+    }
+
+    fn ty_path_value(&mut self, m: int, node: int, env: &mut Env, expected: &Ty) -> Ty {
+        let segments = segment_tokens(&self.parser, node);
+        if segments.len() == 0 {
+            return ty_error();
+        }
+        if segments.len() == 1 {
+            let name = segments[0].name.to_string();
+            if env_lookup(env, name.as_str()) {
+                return env_lookup_ty(env, name.as_str());
+            }
+            if str_eq(name.as_str(), "None") {
+                let mut args: Vec<Ty> = Vec::new();
+                args.push(ty_make(TY_PARAM, "T", ""));
+                return self.prelude_adt_ty("Option", args);
+            }
+            let owner = self.variant_owner(m, name.as_str());
+            if owner[0] >= 0 {
+                let empty: Vec<Ty> = Vec::new();
+                return self.variant_ty(owner[0], owner[1], empty);
+            }
+            let item_index = self.find_item(m, name.as_str());
+            if item_index >= 0 {
+                let kind = self.mods[m].items[item_index].kind;
+                if kind == K_FN {
+                    let entry = self.find_fn_entry(m, name.as_str());
+                    if entry >= 0 {
+                        let fnode = self.fns[entry].node;
+                        let fm = self.fns[entry].module;
+                        let mut args = self.fn_param_tys(fm, fnode);
+                        args.push(self.fn_ret_ty(fm, fnode));
+                        let mut t = ty_make(TY_FN, "", "");
+                        t.args = args;
+                        return t;
+                    }
+                } else if kind == K_CONST {
+                    let cnode = self.find_item_node(m, name.as_str());
+                    if cnode >= 0 {
+                        return self.const_ann_ty(m, cnode);
+                    }
+                }
+                return ty_error();
+            }
+            return ty_error();
+        }
+        // Qualified: `Adt::Variant`?
+        let last_name = segments[segments.len() - 1].name.to_string();
+        let mut prefix: Vec<NameSpan> = Vec::new();
+        let mut i = 0;
+        while i + 1 < segments.len() {
+            prefix.push(NameSpan {
+                name: segments[i].name.to_string(),
+                start: segments[i].start,
+                end: segments[i].end,
+            });
+            i = i + 1;
+        }
+        let prefix_resolved = self.resolve_type_item(m, &prefix);
+        if prefix_resolved[0] >= 0 {
+            let pmod = prefix_resolved[0];
+            let pidx = prefix_resolved[1];
+            if self.mods[pmod].items[pidx].kind == K_ADT {
+                let variants = clone_strings(&self.mods[pmod].items[pidx].variants);
+                let mut j = 0;
+                while j < variants.len() {
+                    if str_eq(variants[j].as_str(), last_name.as_str()) {
+                        let gargs = self.generic_arg_tys(m, node);
+                        return self.variant_ty(pmod, pidx, gargs);
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        let resolved = self.resolve_type_item(m, &segments);
+        if resolved[0] >= 0 {
+            let rmod = resolved[0];
+            let ridx = resolved[1];
+            let kind = self.mods[rmod].items[ridx].kind;
+            let iname = self.mods[rmod].items[ridx].name.to_string();
+            if kind == K_FN {
+                let entry = self.find_fn_entry(rmod, iname.as_str());
+                if entry >= 0 {
+                    let fnode = self.fns[entry].node;
+                    let fm = self.fns[entry].module;
+                    let mut args = self.fn_param_tys(fm, fnode);
+                    args.push(self.fn_ret_ty(fm, fnode));
+                    let mut t = ty_make(TY_FN, "", "");
+                    t.args = args;
+                    return t;
+                }
+            } else if kind == K_CONST {
+                let cnode = self.find_item_node(rmod, iname.as_str());
+                if cnode >= 0 {
+                    return self.const_ann_ty(rmod, cnode);
+                }
+            }
+        }
+        ty_error()
+    }
+
+    fn ty_call(&mut self, m: int, node: int, env: &mut Env, expected: &Ty) -> Ty {
+        let kids = child_nodes(&self.parser, node);
+        if kids.len() == 0 {
+            return ty_error();
+        }
+        let callee = kids[0];
+        let et = ty_error();
+        if self.parser.node_kind(callee) == crate::nodes::N_PATH_EXPR {
+            let segments = segment_tokens(&self.parser, callee);
+            if segments.len() >= 1 {
+                let last_name = segments[segments.len() - 1].name.to_string();
+                // Local callable variable.
+                if segments.len() == 1 && env_lookup(env, last_name.as_str()) {
+                    let lt = env_lookup_ty(env, last_name.as_str());
+                    let mut i = 1;
+                    while i < kids.len() {
+                        let _u = self.ty_expr(m, kids[i], env, &et);
+                        i = i + 1;
+                    }
+                    if lt.kind == TY_FN && lt.args.len() > 0 {
+                        return ty_clone(&lt.args[lt.args.len() - 1]);
+                    }
+                    return ty_error();
+                }
+                // Variant constructors.
+                let mut variant_mod = 0 - 1;
+                let mut variant_item = 0 - 1;
+                if segments.len() == 1 {
+                    let owner = self.variant_owner(m, last_name.as_str());
+                    variant_mod = owner[0];
+                    variant_item = owner[1];
+                } else {
+                    let mut prefix: Vec<NameSpan> = Vec::new();
+                    let mut i = 0;
+                    while i + 1 < segments.len() {
+                        prefix.push(NameSpan {
+                            name: segments[i].name.to_string(),
+                            start: segments[i].start,
+                            end: segments[i].end,
+                        });
+                        i = i + 1;
+                    }
+                    let pr = self.resolve_type_item(m, &prefix);
+                    if pr[0] >= 0 && self.mods[pr[0]].items[pr[1]].kind == K_ADT {
+                        let variants = clone_strings(&self.mods[pr[0]].items[pr[1]].variants);
+                        let mut j = 0;
+                        while j < variants.len() {
+                            if str_eq(variants[j].as_str(), last_name.as_str()) {
+                                variant_mod = pr[0];
+                                variant_item = pr[1];
+                            }
+                            j = j + 1;
+                        }
+                    }
+                }
+                let is_prelude_variant = str_eq(last_name.as_str(), "Some")
+                    || str_eq(last_name.as_str(), "None")
+                    || str_eq(last_name.as_str(), "Ok")
+                    || str_eq(last_name.as_str(), "Err");
+                if variant_mod >= 0 || is_prelude_variant {
+                    let mut arg_tys: Vec<Ty> = Vec::new();
+                    let mut i = 1;
+                    while i < kids.len() {
+                        arg_tys.push(self.ty_expr(m, kids[i], env, &et));
+                        i = i + 1;
+                    }
+                    if str_eq(last_name.as_str(), "Some") {
+                        let mut args: Vec<Ty> = Vec::new();
+                        if arg_tys.len() > 0 {
+                            args.push(ty_clone(&arg_tys[0]));
+                        } else {
+                            args.push(ty_make(TY_PARAM, "T", ""));
+                        }
+                        return self.prelude_adt_ty("Option", args);
+                    }
+                    if str_eq(last_name.as_str(), "Ok") {
+                        let mut args: Vec<Ty> = Vec::new();
+                        if arg_tys.len() > 0 {
+                            args.push(ty_clone(&arg_tys[0]));
+                        } else {
+                            args.push(ty_make(TY_PARAM, "T", ""));
+                        }
+                        args.push(ty_make(TY_PARAM, "E", ""));
+                        return self.prelude_adt_ty("Result", args);
+                    }
+                    if str_eq(last_name.as_str(), "Err") {
+                        let mut args: Vec<Ty> = Vec::new();
+                        args.push(ty_make(TY_PARAM, "T", ""));
+                        if arg_tys.len() > 0 {
+                            args.push(ty_clone(&arg_tys[0]));
+                        } else {
+                            args.push(ty_make(TY_PARAM, "E", ""));
+                        }
+                        return self.prelude_adt_ty("Result", args);
+                    }
+                    if str_eq(last_name.as_str(), "None") {
+                        let mut args: Vec<Ty> = Vec::new();
+                        args.push(ty_make(TY_PARAM, "T", ""));
+                        return self.prelude_adt_ty("Option", args);
+                    }
+                    let gargs = self.generic_arg_tys(m, callee);
+                    return self.variant_ty(variant_mod, variant_item, gargs);
+                }
+                // Direct free-function call.
+                let mut entry = 0 - 1;
+                if segments.len() == 1 {
+                    entry = self.find_fn_entry(m, last_name.as_str());
+                } else {
+                    let resolved = self.resolve_type_item(m, &segments);
+                    if resolved[0] >= 0 && self.mods[resolved[0]].items[resolved[1]].kind == K_FN {
+                        let iname = self.mods[resolved[0]].items[resolved[1]].name.to_string();
+                        entry = self.find_fn_entry(resolved[0], iname.as_str());
+                    }
+                }
+                if entry >= 0 {
+                    let fnode = self.fns[entry].node;
+                    let fm = self.fns[entry].module;
+                    let param_tys = self.fn_param_tys(fm, fnode);
+                    let mut arg_tys: Vec<Ty> = Vec::new();
+                    let mut i = 1;
+                    while i < kids.len() {
+                        let pidx = i - 1;
+                        if pidx < param_tys.len() {
+                            let exp = ty_clone(&param_tys[pidx]);
+                            arg_tys.push(self.ty_expr(m, kids[i], env, &exp));
+                        } else {
+                            arg_tys.push(self.ty_expr(m, kids[i], env, &et));
+                        }
+                        i = i + 1;
+                    }
+                    let mut subs: Vec<SubstEntry> = Vec::new();
+                    let mut j = 0;
+                    while j < param_tys.len() && j < arg_tys.len() {
+                        collect_subst(&param_tys[j], &arg_tys[j], &mut subs);
+                        j = j + 1;
+                    }
+                    let ret_ty = self.fn_ret_ty(fm, fnode);
+                    return ty_substitute(&ret_ty, &subs);
+                }
+                // ADT tuple-struct constructor?
+                let resolved = self.resolve_type_item(m, &segments);
+                if resolved[0] >= 0 && self.mods[resolved[0]].items[resolved[1]].kind == K_ADT {
+                    let mut i = 1;
+                    while i < kids.len() {
+                        let _u = self.ty_expr(m, kids[i], env, &et);
+                        i = i + 1;
+                    }
+                    let gargs = self.generic_arg_tys(m, callee);
+                    return self.variant_ty(resolved[0], resolved[1], gargs);
+                }
+            }
+        }
+        // Method call or computed callee: walk everything, type unknown.
+        let _c = self.ty_expr(m, callee, env, &et);
+        let mut i = 1;
+        while i < kids.len() {
+            let _u = self.ty_expr(m, kids[i], env, &et);
+            i = i + 1;
+        }
+        ty_error()
+    }
+
+    fn is_zero_literal_node(&self, node: int) -> bool {
+        if self.parser.node_kind(node) != crate::nodes::N_LITERAL {
+            return false;
+        }
+        let text = self.parser.text_range(self.parser.node_start(node), self.parser.node_end(node));
+        let trimmed = trim_text(text.as_str());
+        let bytes = trimmed.bytes();
+        let mut i = 0;
+        if bytes.len() >= 2 && bytes[0] == 48 && (bytes[1] == 120 || bytes[1] == 88) {
+            i = 2;
+        }
+        if i >= bytes.len() {
+            return false;
+        }
+        while i < bytes.len() {
+            if bytes[i] != 48 && bytes[i] != 95 {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    fn binary_parts(&self, node: int) -> Vec<int> {
+        // [lhs, rhs, op_token_el]
+        let mut out: Vec<int> = Vec::new();
+        out.push(0 - 1);
+        out.push(0 - 1);
+        out.push(0 - 1);
+        let count = self.parser.node_children(node);
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            if el >= 0 {
+                let kind = self.parser.token_kind(el);
+                if !crate::tokens::is_trivia(kind) && out[2] < 0 {
+                    out[2] = el;
+                }
+            } else {
+                let child = el_node(el);
+                if out[0] < 0 {
+                    out[0] = child;
+                } else if out[1] < 0 {
+                    out[1] = child;
+                }
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    fn ty_assignment(&mut self, m: int, lhs: int, rhs: int, op_kind: int, env: &mut Env) -> Ty {
+        let et = ty_error();
+        let lt = self.ty_expr(m, lhs, env, &et);
+        let rt = self.ty_expr(m, rhs, env, &lt);
+        if self.parser.node_kind(lhs) == crate::nodes::N_PATH_EXPR {
+            let segments = segment_tokens(&self.parser, lhs);
+            if segments.len() == 1 {
+                let name = segments[0].name.to_string();
+                let mutability = env_lookup_mutable(env, name.as_str());
+                if mutability == 0 {
+                    let mut message: string = "cannot assign to `".to_string();
+                    message.push_str(name.as_str());
+                    message.push_str("`: it is not declared `mut`");
+                    let mut d = make_diag("E2008", segments[0].start, segments[0].end, "immutable binding", message.as_str());
+                    d.help = "declare it with `let mut` to assign to it".to_string();
+                    self.diags.push(d);
+                }
+            }
+        }
+        if op_kind == crate::tokens::T_EQ {
+            let mut rhs_is_assign = false;
+            if self.parser.node_kind(rhs) == crate::nodes::N_BINARY {
+                let count = self.parser.node_children(rhs);
+                let mut i = 0;
+                while i < count {
+                    let el = self.parser.node_child(rhs, i);
+                    if el >= 0 && is_assignment_op(self.parser.token_kind(el)) {
+                        rhs_is_assign = true;
+                    }
+                    i = i + 1;
+                }
+            }
+            if !rhs_is_assign && !compat_expect(&rt, &lt) {
+                let s = self.parser.node_start(rhs);
+                let e = self.parser.node_end(rhs);
+                self.expect_ty(s, e, &rt, &lt);
+            }
+        }
+        ty_unit()
+    }
+
+    fn unary_error(&mut self, op_start: int, op_end: int, ty: &Ty, op: &str) -> () {
+        let ty_name = ty_render(ty);
+        let mut message: string = "cannot apply unary `".to_string();
+        message.push_str(op);
+        message.push_str("` to `");
+        message.push_str(ty_name.as_str());
+        message.push_str("`");
+        let d = make_diag("E2002", op_start, op_end, "unsupported operand type", message.as_str());
+        self.diags.push(d);
+    }
+
+    fn ty_try(&mut self, operand: int, q_start: int, q_end: int, ty: &Ty) -> Ty {
+        if ty.kind == TY_ADT && str_eq(ty.key.as_str(), "Result") && ty.args.len() == 2 {
+            let err_ty = ty_clone(&ty.args[1]);
+            let ok_ty = ty_clone(&ty.args[0]);
+            let fret = ty_clone(&self.fn_ret);
+            if fret.kind == TY_ADT && str_eq(fret.key.as_str(), "Result") && fret.args.len() == 2 {
+                let fn_err = ty_clone(&fret.args[1]);
+                if !compat_expect(&err_ty, &fn_err) {
+                    let err_name = ty_render(&err_ty);
+                    let fn_name = ty_render(&fn_err);
+                    let mut message: string = "`?` error type `".to_string();
+                    message.push_str(err_name.as_str());
+                    message.push_str("` does not match the enclosing function's error type `");
+                    message.push_str(fn_name.as_str());
+                    message.push_str("`");
+                    let mut d = make_diag("E2005", q_start, q_end, "mismatched error types", message.as_str());
+                    d.help = "map the error explicitly, e.g. with `.map_err(...)` (there is no `From`)".to_string();
+                    self.diags.push(d);
+                }
+            }
+            return ok_ty;
+        }
+        ty_error()
+    }
+
+    fn ty_unary(&mut self, m: int, node: int, env: &mut Env, expected: &Ty) -> Ty {
+        let count = self.parser.node_children(node);
+        let mut op_kind = 0 - 1;
+        let mut op_start = 0;
+        let mut op_end = 0;
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            if el >= 0 && op_kind < 0 {
+                let kind = self.parser.token_kind(el);
+                if kind == crate::tokens::T_MINUS || kind == crate::tokens::T_BANG || kind == crate::tokens::T_STAR || kind == crate::tokens::T_TILDE || kind == crate::tokens::T_AMP || kind == crate::tokens::T_QUESTION {
+                    op_kind = kind;
+                    op_start = self.parser.token_start(el);
+                    op_end = self.parser.token_end(el);
+                }
+            }
+            i = i + 1;
+        }
+        let kids = child_nodes(&self.parser, node);
+        if kids.len() == 0 {
+            return ty_error();
+        }
+        let operand = kids[0];
+        if op_kind < 0 {
+            return self.ty_expr(m, operand, env, expected);
+        }
+        if op_kind == crate::tokens::T_QUESTION {
+            let et = ty_error();
+            let t = self.ty_expr(m, operand, env, &et);
+            return self.ty_try(operand, op_start, op_end, &t);
+        }
+        if op_kind == crate::tokens::T_MINUS {
+            if self.parser.node_kind(operand) == crate::nodes::N_LITERAL && ty_is_int_fam(expected) {
+                let lit = self.find_int_literal(operand);
+                if lit.name.len() > 0 {
+                    if !int_literal_in_range(lit.name.as_str(), expected.name.as_str(), true) {
+                        let range = int_type_range(expected.name.as_str());
+                        let exp_name = ty_render(expected);
+                        let mut message: string = "integer literal is out of range for `".to_string();
+                        message.push_str(exp_name.as_str());
+                        message.push_str("` (");
+                        if range.len() >= 2 {
+                            message.push_str(range[0].as_str());
+                            message.push_str("..=");
+                            message.push_str(range[1].as_str());
+                        }
+                        message.push_str(")");
+                        let mut d = make_diag("E2001", lit.start, lit.end, "out of range", message.as_str());
+                        d.help = "choose a value in range, or a wider integer type".to_string();
+                        self.diags.push(d);
+                    }
+                    return ty_clone(expected);
+                }
+            }
+            let t = self.ty_expr(m, operand, env, expected);
+            if t.kind == TY_ERROR {
+                return t;
+            }
+            if ty_is_numeric_ty(&t) || t.kind == TY_ADT || t.kind == TY_DYN {
+                return t;
+            }
+            self.unary_error(op_start, op_end, &t, "-");
+            return ty_error();
+        }
+        if op_kind == crate::tokens::T_BANG {
+            let t = self.ty_expr(m, operand, env, expected);
+            if t.kind == TY_ERROR {
+                return t;
+            }
+            if t.kind == TY_BOOL || ty_is_int_fam(&t) {
+                return t;
+            }
+            self.unary_error(op_start, op_end, &t, "!");
+            return ty_error();
+        }
+        if op_kind == crate::tokens::T_TILDE {
+            let t = self.ty_expr(m, operand, env, expected);
+            if t.kind == TY_ERROR {
+                return t;
+            }
+            if ty_is_int_fam(&t) {
+                return t;
+            }
+            self.unary_error(op_start, op_end, &t, "~");
+            return ty_error();
+        }
+        if op_kind == crate::tokens::T_STAR {
+            let et = ty_error();
+            let t = self.ty_expr(m, operand, env, &et);
+            if t.kind == TY_REF || t.kind == TY_RAWPTR {
+                if t.args.len() > 0 {
+                    return ty_clone(&t.args[0]);
+                }
+                return ty_error();
+            }
+            if t.kind == TY_ADT && str_eq(t.key.as_str(), "Box") && t.args.len() > 0 {
+                return ty_clone(&t.args[0]);
+            }
+            if t.kind == TY_ERROR {
+                return t;
+            }
+            let ty_name = ty_render(&t);
+            let mut message: string = "cannot dereference `".to_string();
+            message.push_str(ty_name.as_str());
+            message.push_str("`");
+            let d = make_diag("E2002", op_start, op_end, "not a reference", message.as_str());
+            self.diags.push(d);
+            return ty_error();
+        }
+        // Amp: reference.
+        let et = ty_error();
+        let inner = self.ty_expr(m, operand, env, &et);
+        let _ = expected;
+        let mutable = has_direct_token(&self.parser, node, crate::tokens::T_KW_MUT);
+        let mut t = ty_make(TY_REF, "", "");
+        t.mutable = mutable;
+        t.args.push(inner);
+        t
+    }
+
+    fn ty_index(&mut self, m: int, node: int, env: &mut Env) -> Ty {
+        let kids = child_nodes(&self.parser, node);
+        if kids.len() < 2 {
+            return ty_error();
+        }
+        let base = kids[0];
+        let index = kids[1];
+        let et = ty_error();
+        let base_ty = self.ty_expr(m, base, env, &et);
+        let int_ty = ty_prim("int");
+        let index_ty = self.ty_expr(m, index, env, &int_ty);
+        if index_ty.kind != TY_ERROR && !compat_expect(&index_ty, &int_ty) {
+            let s = self.parser.node_start(index);
+            let e = self.parser.node_end(index);
+            self.expect_ty(s, e, &index_ty, &int_ty);
+        }
+        let unwrapped = if base_ty.kind == TY_REF && base_ty.args.len() > 0 {
+            ty_clone(&base_ty.args[0])
+        } else {
+            ty_clone(&base_ty)
+        };
+        if unwrapped.kind == TY_PRIM && str_eq(unwrapped.name.as_str(), "str") {
+            let s = self.parser.node_start(base);
+            let e = self.parser.node_end(base);
+            let mut d = make_diag("E2021", s, e, "`str` is UTF-8, not bytes (R10)", "cannot index `str` with a number");
+            d.help = "use `.chars()` or `.bytes()`".to_string();
+            self.diags.push(d);
+            return ty_error();
+        }
+        if unwrapped.kind == TY_SLICE || unwrapped.kind == TY_ARRAY {
+            if unwrapped.args.len() > 0 {
+                return ty_clone(&unwrapped.args[0]);
+            }
+            return ty_error();
+        }
+        if unwrapped.kind == TY_ADT && str_eq(unwrapped.key.as_str(), "Vec") {
+            if unwrapped.args.len() > 0 {
+                return ty_clone(&unwrapped.args[0]);
+            }
+            return ty_error();
+        }
+        if unwrapped.kind == TY_RAWPTR {
+            if unwrapped.args.len() > 0 {
+                return ty_clone(&unwrapped.args[0]);
+            }
+            return ty_error();
+        }
+        if unwrapped.kind == TY_ERROR {
+            return ty_error();
+        }
+        if unwrapped.kind == TY_PRIM || unwrapped.kind == TY_TUPLE || unwrapped.kind == TY_FN || unwrapped.kind == TY_UNIT || unwrapped.kind == TY_BOOL {
+            let name = ty_render(&base_ty);
+            let mut message: string = "cannot index `".to_string();
+            message.push_str(name.as_str());
+            message.push_str("`");
+            let s = self.parser.node_start(base);
+            let e = self.parser.node_end(base);
+            let d = make_diag("E2021", s, e, "here", message.as_str());
+            self.diags.push(d);
+            return ty_error();
+        }
+        ty_error()
+    }
+
+    fn ty_expr(&mut self, m: int, node: int, env: &mut Env, expected: &Ty) -> Ty {
+        let kind = self.parser.node_kind(node);
+        let et = ty_error();
+        if kind == crate::nodes::N_LITERAL {
+            return self.ty_literal(node, expected);
+        }
+        if kind == crate::nodes::N_ERROR {
+            return ty_error();
+        }
+        if kind == crate::nodes::N_INTERPOLATED_STRING {
+            let kids = child_nodes(&self.parser, node);
+            let mut i = 0;
+            while i < kids.len() {
+                let _u = self.ty_expr(m, kids[i], env, &et);
+                i = i + 1;
+            }
+            if expected.kind == TY_REF && expected.args.len() > 0 {
+                let inner = &expected.args[0];
+                if inner.kind == TY_PRIM && str_eq(inner.name.as_str(), "str") {
+                    return ty_clone(expected);
+                }
+            }
+            if expected.kind == TY_PRIM && str_eq(expected.name.as_str(), "string") {
+                return ty_clone(expected);
+            }
+            return ty_prim("string");
+        }
+        if kind == crate::nodes::N_PATH_EXPR {
+            return self.ty_path_value(m, node, env, expected);
+        }
+        if kind == crate::nodes::N_BLOCK {
+            return self.ty_block(m, node, env, expected);
+        }
+        if kind == crate::nodes::N_PAREN {
+            let kids = child_nodes(&self.parser, node);
+            if kids.len() > 0 {
+                return self.ty_expr(m, kids[0], env, expected);
+            }
+            return ty_unit();
+        }
+        if kind == crate::nodes::N_TUPLE {
+            let kids = child_nodes(&self.parser, node);
+            let mut t = ty_make(TY_TUPLE, "", "");
+            let mut i = 0;
+            while i < kids.len() {
+                if expected.kind == TY_TUPLE && i < expected.args.len() {
+                    let exp = ty_clone(&expected.args[i]);
+                    t.args.push(self.ty_expr(m, kids[i], env, &exp));
+                } else {
+                    t.args.push(self.ty_expr(m, kids[i], env, &et));
+                }
+                i = i + 1;
+            }
+            if kids.len() == 0 {
+                return ty_unit();
+            }
+            return t;
+        }
+        if kind == crate::nodes::N_ARRAY {
+            let kids = child_nodes(&self.parser, node);
+            let mut elem_exp = ty_error();
+            if expected.kind == TY_ARRAY && expected.args.len() > 0 {
+                elem_exp = ty_clone(&expected.args[0]);
+            }
+            if has_direct_token(&self.parser, node, crate::tokens::T_SEMI) {
+                if kids.len() < 2 {
+                    return ty_error();
+                }
+                let vt = self.ty_expr(m, kids[0], env, &elem_exp);
+                let int_ty = ty_prim("int");
+                let _ct = self.ty_expr(m, kids[1], env, &int_ty);
+                let mut t = ty_make(TY_ARRAY, "", "");
+                t.args.push(vt);
+                let lit = self.find_int_literal(kids[1]);
+                if lit.name.len() > 0 {
+                    let parsed = parse_int_literal(lit.name.as_str());
+                    if parsed[0] == 0 {
+                        t.len = parsed[1];
+                    }
+                }
+                return t;
+            }
+            let mut t = ty_make(TY_ARRAY, "", "");
+            let mut first_ty = ty_error();
+            let mut i = 0;
+            while i < kids.len() {
+                if i == 0 {
+                    first_ty = self.ty_expr(m, kids[0], env, &elem_exp);
+                    t.args.push(ty_clone(&first_ty));
+                } else {
+                    let exp2 = if elem_exp.kind != TY_ERROR { ty_clone(&elem_exp) } else { ty_clone(&first_ty) };
+                    let _u = self.ty_expr(m, kids[i], env, &exp2);
+                }
+                i = i + 1;
+            }
+            if kids.len() == 0 {
+                t.args.push(ty_error());
+            }
+            t.len = kids.len();
+            return t;
+        }
+        if kind == crate::nodes::N_STRUCT_LITERAL {
+            let kids = child_nodes(&self.parser, node);
+            let mut result = ty_error();
+            let mut i = 0;
+            while i < kids.len() {
+                let child = kids[i];
+                if i == 0 && self.parser.node_kind(child) == crate::nodes::N_PATH_EXPR {
+                    let segments = segment_tokens(&self.parser, child);
+                    let resolved = self.resolve_type_item(m, &segments);
+                    if resolved[0] >= 0 && self.mods[resolved[0]].items[resolved[1]].kind == K_ADT {
+                        let gargs = self.generic_arg_tys(m, child);
+                        result = self.variant_ty(resolved[0], resolved[1], gargs);
+                    } else {
+                        let _u = self.ty_expr(m, child, env, &et);
+                    }
+                } else if self.parser.node_kind(child) == crate::nodes::N_FIELD_INIT {
+                    let parts = child_nodes(&self.parser, child);
+                    let mut j = 0;
+                    while j < parts.len() {
+                        let _u = self.ty_expr(m, parts[j], env, &et);
+                        j = j + 1;
+                    }
+                } else {
+                    let _u = self.ty_expr(m, child, env, &et);
+                }
+                i = i + 1;
+            }
+            return result;
+        }
+        if kind == crate::nodes::N_CALL {
+            return self.ty_call(m, node, env, expected);
+        }
+        if kind == crate::nodes::N_FIELD_EXPR {
+            let kids = child_nodes(&self.parser, node);
+            if kids.len() > 0 {
+                let _u = self.ty_expr(m, kids[0], env, &et);
+            }
+            return ty_error();
+        }
+        if kind == crate::nodes::N_INDEX {
+            return self.ty_index(m, node, env);
+        }
+        if kind == crate::nodes::N_BINARY {
+            return self.ty_binary(m, node, env, expected);
+        }
+        if kind == crate::nodes::N_UNARY {
+            return self.ty_unary(m, node, env, expected);
+        }
+        if kind == crate::nodes::N_RANGE {
+            let kids = child_nodes(&self.parser, node);
+            let mut elem = ty_prim("int");
+            let mut i = 0;
+            while i < kids.len() {
+                let t = self.ty_expr(m, kids[i], env, &et);
+                if i == 0 && ty_is_int_fam(&t) {
+                    elem = t;
+                }
+                i = i + 1;
+            }
+            let mut args: Vec<Ty> = Vec::new();
+            args.push(elem);
+            return self.prelude_adt_ty("Range", args);
+        }
+        if kind == crate::nodes::N_IF {
+            return self.ty_if(m, node, env, expected);
+        }
+        if kind == crate::nodes::N_WHILE {
+            return self.ty_while(m, node, env);
+        }
+        if kind == crate::nodes::N_FOR {
+            return self.ty_for(m, node, env);
+        }
+        if kind == crate::nodes::N_LOOP {
+            let block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK);
+            self.loops.push(LoopFrame {
+                allows_value: true,
+                break_ty: ty_error(),
+                has_break: false,
+            });
+            if block >= 0 {
+                let _bt = self.ty_block(m, block, env, &et);
+            }
+            let top = self.loops.len() - 1;
+            let has = self.loops[top].has_break;
+            let bt = ty_clone(&self.loops[top].break_ty);
+            self.loops.pop();
+            if has {
+                return bt;
+            }
+            return ty_never();
+        }
+        if kind == crate::nodes::N_RETURN {
+            let kids = child_nodes(&self.parser, node);
+            let ret = ty_clone(&self.fn_ret);
+            if kids.len() > 0 {
+                let t = self.ty_expr(m, kids[0], env, &ret);
+                let s = self.parser.node_start(kids[0]);
+                let e = self.parser.node_end(kids[0]);
+                self.expect_ty(s, e, &t, &ret);
+            } else if ret.kind != TY_ERROR {
+                let unit = ty_unit();
+                let s = self.parser.node_start(node);
+                let e = self.parser.node_end(node);
+                self.expect_ty(s, e, &unit, &ret);
+            }
+            return ty_never();
+        }
+        if kind == crate::nodes::N_BREAK {
+            let kids = child_nodes(&self.parser, node);
+            let value = if kids.len() > 0 { kids[0] } else { 0 - 1 };
+            if self.loops.len() == 0 {
+                let s = self.parser.node_start(node);
+                let e = self.parser.node_end(node);
+                let d = make_diag("E2017", s, e, "here", "`break` outside a loop");
+                self.diags.push(d);
+                if value >= 0 {
+                    let _u = self.ty_expr(m, value, env, &et);
+                }
+                return ty_never();
+            }
+            let top = self.loops.len() - 1;
+            let allows = self.loops[top].allows_value;
+            if value >= 0 {
+                if !allows {
+                    let s = self.parser.node_start(node);
+                    let e = self.parser.node_end(node);
+                    let d = make_diag("E2017", s, e, "while/for loops break with `()`", "`break` with a value is only allowed in `loop`");
+                    self.diags.push(d);
+                    let _u = self.ty_expr(m, value, env, &et);
+                } else {
+                    let t = self.ty_expr(m, value, env, &et);
+                    if !self.loops[top].has_break {
+                        self.loops[top].break_ty = ty_clone(&t);
+                        self.loops[top].has_break = true;
+                    } else {
+                        let first = ty_clone(&self.loops[top].break_ty);
+                        if !compat_expect(&t, &first) {
+                            let s = self.parser.node_start(value);
+                            let e = self.parser.node_end(value);
+                            self.expect_ty(s, e, &t, &first);
+                        }
+                    }
+                }
+            }
+            return ty_never();
+        }
+        if kind == crate::nodes::N_CONTINUE {
+            if self.loops.len() == 0 {
+                let s = self.parser.node_start(node);
+                let e = self.parser.node_end(node);
+                let d = make_diag("E2017", s, e, "here", "`continue` outside a loop");
+                self.diags.push(d);
+            }
+            return ty_never();
+        }
+        if kind == crate::nodes::N_MATCH {
+            return self.ty_match(m, node, env, expected);
+        }
+        if kind == crate::nodes::N_CLOSURE {
+            return self.ty_closure(m, node, env, expected);
+        }
+        if kind == crate::nodes::N_UNSAFE_BLOCK || kind == crate::nodes::N_UNCHECKED_BLOCK {
+            let block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK);
+            if block >= 0 {
+                return self.ty_block(m, block, env, expected);
+            }
+            return ty_error();
+        }
+        if kind == crate::nodes::N_ARENA_BLOCK {
+            env_push(env);
+            let ns = first_ident(&self.parser, node);
+            if ns.name.len() > 0 {
+                let err_ty = ty_error();
+                self.bind_local_typed(env, &ns, &err_ty, false);
+            }
+            let block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK);
+            let mut result = ty_error();
+            if block >= 0 {
+                result = self.ty_block(m, block, env, expected);
+            }
+            env_pop(env);
+            return result;
+        }
+        // Fallback: walk expression children, type unknown.
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            if !is_type_kind(self.parser.node_kind(kids[i])) {
+                let _u = self.ty_expr(m, kids[i], env, &et);
+            }
+            i = i + 1;
+        }
+        ty_error()
+    }
+
+    fn ty_if(&mut self, m: int, node: int, env: &mut Env, expected: &Ty) -> Ty {
+        let has_let = has_direct_token(&self.parser, node, crate::tokens::T_KW_LET);
+        let kids = child_nodes(&self.parser, node);
+        if kids.len() == 0 {
+            return ty_error();
+        }
+        let mut pushed = false;
+        let mut cond_node = -1;
+        let mut cond_ty = ty_error();
+        if has_let && kids.len() >= 2 {
+            env_push(env);
+            pushed = true;
+            cond_node = kids[1];
+            cond_ty = self.ty_expr(m, cond_node, env, &ty_error());
+            let pat = kids[0];
+            let scrut = ty_clone(&cond_ty);
+            self.bind_pattern_typed(pat, &scrut, env);
+        } else {
+            cond_node = kids[0];
+            cond_ty = self.ty_expr(m, cond_node, env, &ty_error());
+        }
+        self.require_bool(cond_node, &cond_ty, "if");
+        let start_at = if has_let { 2 } else { 1 };
+        let mut branches: Vec<int> = Vec::new();
+        let mut i = start_at;
+        while i < kids.len() {
+            branches.push(kids[i]);
+            i = i + 1;
+        }
+        let mut result = ty_unit();
+        if branches.len() > 0 {
+            let then_ty = self.ty_expr(m, branches[0], env, expected);
+            if branches.len() > 1 {
+                let else_ty = self.ty_expr(m, branches[1], env, expected);
+                result = join_ty(&then_ty, &else_ty, expected);
+            } else {
+                result = join_ty(&then_ty, &ty_unit(), expected);
+                if then_ty.kind == TY_NEVER {
+                    result = ty_unit();
+                }
+            }
+        }
+        if pushed {
+            env_pop(env);
+        }
+        result
+    }
+
+    fn ty_while(&mut self, m: int, node: int, env: &mut Env) -> Ty {
+        let has_let = has_direct_token(&self.parser, node, crate::tokens::T_KW_LET);
+        let kids = child_nodes(&self.parser, node);
+        if kids.len() == 0 {
+            return ty_unit();
+        }
+        let mut pushed = false;
+        let mut cond_node = -1;
+        let mut cond_ty = ty_error();
+        if has_let && kids.len() >= 2 {
+            env_push(env);
+            pushed = true;
+            cond_node = kids[1];
+            cond_ty = self.ty_expr(m, cond_node, env, &ty_error());
+            let pat = kids[0];
+            let scrut = ty_clone(&cond_ty);
+            self.bind_pattern_typed(pat, &scrut, env);
+        } else {
+            cond_node = kids[0];
+            cond_ty = self.ty_expr(m, cond_node, env, &ty_error());
+        }
+        self.require_bool(cond_node, &cond_ty, "while");
+        let block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK);
+        if block >= 0 {
+            self.loops.push(LoopFrame {
+                allows_value: false,
+                break_ty: ty_error(),
+                has_break: false,
+            });
+            let et = ty_error();
+            let _bt = self.ty_block(m, block, env, &et);
+            self.loops.pop();
+        }
+        if pushed {
+            env_pop(env);
+        }
+        ty_unit()
+    }
+
+    fn ty_for(&mut self, m: int, node: int, env: &mut Env) -> Ty {
+        let kids = child_nodes(&self.parser, node);
+        if kids.len() < 2 {
+            return ty_unit();
+        }
+        let et = ty_error();
+        let iter_ty = self.ty_expr(m, kids[1], env, &et);
+        let elem_ty = elem_of_iterable(&iter_ty);
+        env_push(env);
+        self.bind_pattern_typed(kids[0], &elem_ty, env);
+        if kids.len() >= 3 {
+            self.loops.push(LoopFrame {
+                allows_value: false,
+                break_ty: ty_error(),
+                has_break: false,
+            });
+            let _bt = self.ty_block(m, kids[2], env, &et);
+            self.loops.pop();
+        }
+        env_pop(env);
+        ty_unit()
+    }
+
+    fn ty_match(&mut self, m: int, node: int, env: &mut Env, expected: &Ty) -> Ty {
+        let kids = child_nodes(&self.parser, node);
+        if kids.len() == 0 {
+            return ty_error();
+        }
+        let et = ty_error();
+        let scrut_ty = self.ty_expr(m, kids[0], env, &et);
+        let mut result: Ty = ty_error();
+        let mut has_arm = false;
+        let mut i = 1;
+        while i < kids.len() {
+            let arm = kids[i];
+            if self.parser.node_kind(arm) == crate::nodes::N_MATCH_ARM {
+                let parts = child_nodes(&self.parser, arm);
+                env_push(env);
+                if parts.len() > 0 {
+                    let pat = parts[0];
+                    self.bind_pattern_typed(pat, &scrut_ty, env);
+                }
+                let mut arm_ty = ty_error();
+                if parts.len() > 0 {
+                    let mut j = 1;
+                    while j < parts.len() {
+                        if j + 1 == parts.len() {
+                            arm_ty = self.ty_expr(m, parts[j], env, expected);
+                        } else {
+                            let _g = self.ty_expr(m, parts[j], env, &et);
+                        }
+                        j = j + 1;
+                    }
+                }
+                env_pop(env);
+                if has_arm {
+                    result = join_ty(&result, &arm_ty, expected);
+                } else {
+                    result = arm_ty;
+                    has_arm = true;
+                }
+            }
+            i = i + 1;
+        }
+        if has_arm {
+            result
+        } else {
+            ty_error()
+        }
+    }
+
+    fn ty_closure(&mut self, m: int, node: int, env: &mut Env, expected: &Ty) -> Ty {
+        env_push(env);
+        let mut param_tys: Vec<Ty> = Vec::new();
+        let list = first_child_of_kind(&self.parser, node, crate::nodes::N_PARAM_LIST);
+        if list >= 0 {
+            let params = child_nodes(&self.parser, list);
+            let mut i = 0;
+            while i < params.len() {
+                if self.parser.node_kind(params[i]) == crate::nodes::N_PARAM {
+                    let p = params[i];
+                    let ty_node = self.first_type_child(p);
+                    if ty_node >= 0 {
+                        param_tys.push(self.ty_of_type_node(m, ty_node));
+                    } else {
+                        param_tys.push(ty_error());
+                    }
+                    self.bind_param_typed(m, p, env);
+                }
+                i = i + 1;
+            }
+        }
+        let mut ret_exp = ty_error();
+        if expected.kind == TY_FN && expected.args.len() > 0 {
+            ret_exp = ty_clone(&expected.args[expected.args.len() - 1]);
+        }
+        let kids = child_nodes(&self.parser, node);
+        let mut body_ty = ty_error();
+        let mut i = 0;
+        while i < kids.len() {
+            if self.parser.node_kind(kids[i]) != crate::nodes::N_PARAM_LIST {
+                body_ty = self.ty_expr(m, kids[i], env, &ret_exp);
+            }
+            i = i + 1;
+        }
+        env_pop(env);
+        param_tys.push(body_ty);
+        let mut t = ty_make(TY_FN, "", "");
+        t.args = param_tys;
+        t
+    }
+
     fn run(&mut self) -> () {
         self.register_items();
         self.check_signatures();
@@ -2778,6 +5763,7 @@ impl Checker {
             self.walk_fn(f);
             f = f + 1;
         }
+        self.run_typed();
     }
 
     // -- output -----------------------------------------------------------
@@ -2900,6 +5886,9 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         fns: Vec::new(),
         consts: Vec::new(),
         filter: clone_strings(filter),
+        fn_ret: ty_error(),
+        loops: Vec::new(),
+        all_params: Vec::new(),
     };
     checker.run();
     checker.finish(path);

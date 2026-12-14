@@ -1,8 +1,9 @@
 # Self-hosting bootstrap
 
 **Status:** started 2026-12-13. Stages 1a (lexer), 1b (parser), 1c-i
-(name resolution) and 1c-ii[a] (signature diagnostics) landed with
-differential gates. Stage 1c-ii[b] (body type checking), 1d–1f and the
+(name resolution), 1c-ii[a] (signature diagnostics) and 1c-ii[b1]
+(first body type checking slice) landed with differential gates.
+Stage 1c-ii[b2] (calls/fields/methods/patterns), 1d–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -31,7 +32,8 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1b | AST + parser for the full grammar | Parse the corpus; pre-order syntax tree dump equality with stage 0 (`bootstrap_parser_matches_stage0`) |
 | 1c-i | Name resolution (`E1002`–`E1006`) | Diagnostics equality on `tests/corpus` for the `E1xxx` cases, and no `E1xxx` false errors on any other corpus case or `tests/std` (`bootstrap_resolver_matches_stage0`) |
 | 1c-ii[a] | Signature diagnostics (`E2004`, `E2013`–`E2016`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_signature_matches_stage0`) |
-| 1c-ii[b] | Body type checking (remaining `E2xxx`, `E8xxx`, …) | Full diagnostics equality on `tests/corpus` |
+| 1c-ii[b1] | Body type checking I (`E2001`–`E2003`, `E2005`, `E2007`–`E2009`, `E2017`, `E2021`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_body1_matches_stage0`) |
+| 1c-ii[b2] | Body type checking II (`E2006`, `E2010`–`E2012`, `E2019`, `E8001`–`E8005`, …) | Full diagnostics equality on `tests/corpus` |
 | 1d | MIR lowering | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
@@ -153,8 +155,9 @@ false diagnostic is not:
   field initializers are.
 - Contract clauses are walked with `result` bound in every clause, so a
   misplaced `result` in `requires` is not reported.
-- Type checking is stages 1c-ii[a]/[b]: no `E2xxx`/`E8xxx` diagnostic is
-  reported by this slice, and the gate only compares `E1xxx`.
+- Type checking is stages 1c-ii[a]/[b1]/[b2]: no `E2xxx`/`E8xxx`
+  diagnostic is reported by this slice, and the gate only compares
+  `E1xxx`.
 
 ## Stage 1c-ii[a] — signature diagnostics (landed)
 
@@ -199,6 +202,59 @@ false diagnostic):
 - Messages that name a type (`E2015`, `E2016`) render it from syntax,
   folding `i64`/`f64` to `int`/`float` as stage 0's `ty_name` does.
 
+## Stage 1c-ii[b1] — body type checking I (landed)
+
+`sema.zyl` now has a structural type (`Ty`: primitives, ADTs by resolved
+identity, refs/raw pointers, slices, arrays, tuples, fn types, type
+parameters, `dyn`, never, and an error recovery type compatible with
+everything) and a typed expression walk (`ty_expr` and friends) that
+runs separately from the resolver pass. It types locals from
+annotations and initializers, parameters from declared types, blocks
+from their tail expression, and direct free-function calls through
+their declared signatures (with simple generic substitution). On that
+basis it reports, with stage 0's spans, labels, messages, help and
+fixes:
+
+- `E2001` — integer/float literals out of range for the expected type
+  (decimal-string comparison, so `i128`/`u128` bounds need no wide
+  arithmetic; unary minus is range-checked as a signed value).
+- `E2002` — binary operands of mismatched types or an unsupported
+  category (with stage 0's cast-insertion fix and its
+  widening/narrowing/numeric-conversion direction), plus the unary
+  `-`/`!`/`~` and dereference forms.
+- `E2003` — a block yielding `()` through a trailing `;` where a value
+  is expected (fix deletes the `;`; line:col computed from the source).
+- `E2005` — `?` whose error type differs from the enclosing function's
+  `Result<_, E>`.
+- `E2007` — non-`bool` conditions of `if`/`while` and `&&`/`||`
+  operands.
+- `E2008` — assignment to a non-`mut` local (parameters included).
+- `E2009` — at stage 0's `expect_ty` sites: let annotations, block
+  tails, `return`, assignments, index types and literal mismatches
+  (deduplicated by span and message, as stage 0).
+- `E2017` — `break` with a value outside `loop`, and `break`/`continue`
+  outside any loop.
+- `E2021` — indexing `str` (and other unindexable primitives).
+
+The gate (`bootstrap_body1_matches_stage0`) shares `run_dump_gate` and
+requires exact matches on the ten corpus cases plus silence elsewhere,
+`tests/std` included.
+
+Deliberate stage-1c-ii[b1] limits (miss, never a false diagnostic):
+
+- Method calls, field access and trait operator overloads return the
+  error type, so mismatches routed through them are missed; calls
+  through `Self::`/associated functions and std functions are not
+  resolved to signatures either. Direct free-function calls are.
+- An ADT-typed operand is assumed to possibly overload via a trait, so
+  binary-operator mismatches on ADTs are silent.
+- `E2009` is only emitted at the sites above; call-argument, field,
+  cast-validity and branch-join mismatches are 1c-ii[b2].
+- Pattern bindings are typed only where the scrutinee type destructures
+  syntactically (tuples); struct-pattern fields bind as error.
+- Raw-pointer arithmetic/indexing is typed but its `unsafe` diagnostics
+  (`E5001`/`E5002`) are not in this slice.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -207,4 +263,5 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1c-ii[b] (body type checking), then 1d (MIR lowering).
+Next: 1c-ii[b2] (calls, fields, methods, patterns), then 1d (MIR
+lowering).

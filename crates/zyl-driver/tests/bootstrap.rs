@@ -424,3 +424,32 @@ fn bootstrap_signature_matches_stage0() {
         matches!(code, "E2004" | "E2013" | "E2014" | "E2015" | "E2016")
     });
 }
+
+/// Stage 1c-ii[b1]: the body checker written in Zyl must report the same
+/// E2001/E2002/E2003/E2005/E2007/E2008/E2009/E2017/E2021 diagnostics as
+/// stage 0 over the corpus and report none over programs stage 0 accepts
+/// there or in `tests/std`.
+#[test]
+fn bootstrap_body1_matches_stage0() {
+    if !bootstrap_gate_available() {
+        return;
+    }
+    run_dump_gate(
+        "body1",
+        "E2001,E2002,E2003,E2005,E2007,E2008,E2009,E2017,E2021",
+        &|code| {
+            matches!(
+                code,
+                "E2001"
+                    | "E2002"
+                    | "E2003"
+                    | "E2005"
+                    | "E2007"
+                    | "E2008"
+                    | "E2009"
+                    | "E2017"
+                    | "E2021"
+            )
+        },
+    );
+}
