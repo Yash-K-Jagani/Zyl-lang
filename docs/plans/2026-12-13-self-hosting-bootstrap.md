@@ -1,8 +1,9 @@
 # Self-hosting bootstrap
 
-**Status:** started 2026-12-13. Stages 1a (lexer), 1b (parser) and 1c-i
-(name resolution) landed with differential gates. Stage 1c-ii (type
-checking), 1d–1f and the stage-2 fixpoint are open.
+**Status:** started 2026-12-13. Stages 1a (lexer), 1b (parser), 1c-i
+(name resolution) and 1c-ii[a] (signature diagnostics) landed with
+differential gates. Stage 1c-ii[b] (body type checking), 1d–1f and the
+stage-2 fixpoint are open.
 
 ## Terms
 
@@ -29,7 +30,8 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1a | `bootstrap/src/lexer.zyl` — lossless token stream | Token kind + boundary equality with `zyl_lexer` over `tests/std`, `crates/zyl-stdlib/src`, `bootstrap/src` (`bootstrap_lexer_matches_stage0`) |
 | 1b | AST + parser for the full grammar | Parse the corpus; pre-order syntax tree dump equality with stage 0 (`bootstrap_parser_matches_stage0`) |
 | 1c-i | Name resolution (`E1002`–`E1006`) | Diagnostics equality on `tests/corpus` for the `E1xxx` cases, and no `E1xxx` false errors on any other corpus case or `tests/std` (`bootstrap_resolver_matches_stage0`) |
-| 1c-ii | Type checking (`E2xxx`, `E8xxx`, …) | Full diagnostics equality on `tests/corpus` |
+| 1c-ii[a] | Signature diagnostics (`E2004`, `E2013`–`E2016`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_signature_matches_stage0`) |
+| 1c-ii[b] | Body type checking (remaining `E2xxx`, `E8xxx`, …) | Full diagnostics equality on `tests/corpus` |
 | 1d | MIR lowering | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
@@ -151,8 +153,51 @@ false diagnostic is not:
   field initializers are.
 - Contract clauses are walked with `result` bound in every clause, so a
   misplaced `result` in `requires` is not reported.
-- Type checking is stage 1c-ii: every `E2xxx`/`E8xxx` diagnostic is
-  absent by design, and the gate only compares `E1xxx`.
+- Type checking is stages 1c-ii[a]/[b]: no `E2xxx`/`E8xxx` diagnostic is
+  reported by this slice, and the gate only compares `E1xxx`.
+
+## Stage 1c-ii[a] — signature diagnostics (landed)
+
+`sema.zyl` now also checks the type nodes that appear outside bodies —
+function signatures (parameters, return types, bounds), ADT fields and
+variant payloads, alias targets, const annotations, and impl/trait/
+extern members — and reports the five diagnostics stage 0 reports there
+without needing expression types:
+
+- `E2004` — a signature with no `-> T` (span: the function name).
+- `E2013` — generic argument count for prelude ADTs, user ADTs and
+  aliases, and for `dyn` traits (span: the first path segment, or the
+  whole trait path for `dyn`); a zero-arity item given arguments says
+  `` `<name>` takes no generic arguments `` instead.
+- `E2014` — an array length that is not an integer literal, or one
+  larger than `u64::MAX` (overflow is judged by digit count and
+  lexicographic comparison, so no wide arithmetic is needed).
+- `E2015` — a slice or `dyn` type used by value rather than behind a
+  reference (`Box<dyn …>` arguments count as behind the box, as in
+  stage 0).
+- `E2016` — a root `main` returning neither `()` nor `Result<(), E>`
+  (span: the function name).
+
+`check_dump.zyl` gained `--only=<codes>` (comma-separated; a two-letter
+entry such as `E1` is a prefix), so each gate compares only its own
+codes. The gate (`bootstrap_signature_matches_stage0`) shares
+`run_dump_gate` with the 1c-i gate and requires exact matches on the
+five corpus cases plus silence everywhere else, `tests/std` included.
+
+Deliberate stage-1c-ii[a] limits, again conservative (miss, never a
+false diagnostic):
+
+- Types inside bodies are not walked, so a bad generic count, array
+  length or unsized type in a `let` annotation, cast or closure
+  parameter is missed.
+- An unresolvable type path (type parameter, `Self`, projection,
+  unknown name) is accepted silently, matching stage 0's recovery type.
+- `E2016` does not verify the `E: Error` bound, and an alias return
+  type is accepted wholesale.
+- Bounds (`E3xxx`), unused type parameters and every body diagnostic
+  (`E2001`–`E2003`, `E2005`–`E2012`, `E2017`+, `E8xxx`) are 1c-ii[b].
+- Messages that name a type (`E2015`, `E2016`) render it from syntax,
+  folding `i64`/`f64` to `int`/`float` as stage 0's `ty_name` does.
 
 ## Why the corpus gate is honest
 
@@ -162,4 +207,4 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1c-ii (type checking), then 1d (MIR lowering).
+Next: 1c-ii[b] (body type checking), then 1d (MIR lowering).

@@ -10,14 +10,16 @@ The self-hosted Zyl compiler, written in Zyl.
 - `src/nodes.zyl` — `NodeKind` integer tags (generated from
   `crates/zyl-parser/src/node.rs`).
 - `src/parse_dump.zyl` — stage 1b: prints the parsed syntax tree.
-- `src/sema.zyl` — stage 1c-i: the module/scope tables and the `E1xxx`
-  name diagnostics.
-- `src/check_dump.zyl` — stage 1c-i: prints a canonical diagnostic dump
-  (`--std <dir>` mounts `<dir>/*.zyl` as `std::<stem>`).
+- `src/sema.zyl` — stage 1c-i/1c-ii[a]: the module/scope tables, the
+  `E1xxx` name diagnostics and the signature diagnostics (`E2004`,
+  `E2013`–`E2016`).
+- `src/check_dump.zyl` — prints a canonical diagnostic dump
+  (`--std <dir>` mounts `<dir>/*.zyl` as `std::<stem>`; `--only=<codes>`
+  filters to the given codes, a two-letter entry being a prefix).
 - The plan, the slice ladder and the stage-1 limits live in
   `docs/plans/2026-12-13-self-hosting-bootstrap.md`.
-- Stages 1a, 1b and 1c-i are differentially gated by
-  `cargo test -p zyl-driver --test bootstrap`.
+- Stages 1a, 1b, 1c-i and 1c-ii[a] are differentially gated by
+  `cargo test -p zyl-driver --test bootstrap` (four gates).
 
 Run one front end directly on one file (native; stage 0 compiles and
 executes it):

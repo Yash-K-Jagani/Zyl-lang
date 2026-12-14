@@ -1,10 +1,15 @@
-// Name resolution, stage 1c-i of the self-hosting bootstrap.
+// Name resolution (stage 1c-i) and signature diagnostics (stage
+// 1c-ii[a]) of the self-hosting bootstrap.
 //
-// This slice reproduces the *name* diagnostics of stage 0 over the
+// Stage 1c-i reproduces the *name* diagnostics of stage 0 over the
 // checked-in corpus: E1002 (unknown name), E1003 (private item), E1004
 // (prelude shadow), E1005 (duplicate definition) and E1006 (same-block
-// shadowing). Type checking is a later slice; every other E-series code
-// is deliberately absent.
+// shadowing). Stage 1c-ii[a] adds the signature diagnostics that need
+// declared types but no expression inference: E2004 (missing return
+// type), E2013 (generic argument count), E2014 (array length), E2015
+// (unsized type by value) and E2016 (`main` return shape). Body type
+// checking is a later slice; every other E-series code is deliberately
+// absent.
 //
 // The resolver is conservative where a false E1002 would be worse than a
 // missed one:
@@ -39,6 +44,7 @@ pub struct ItemDef {
     child: int,
     start: int,
     end: int,
+    generic_count: int,
 }
 
 pub struct ModInfo {
@@ -72,6 +78,7 @@ struct Env {
 struct FnEntry {
     node: int,
     module: int,
+    is_method: bool,
 }
 
 struct ConstEntry {
@@ -116,6 +123,7 @@ struct Checker {
     reported: Vec<Reported>,
     fns: Vec<FnEntry>,
     consts: Vec<ConstEntry>,
+    filter: Vec<string>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -140,6 +148,22 @@ fn str_eq(a: &str, b: &str) -> bool {
         i = i + 1;
     }
     true
+}
+
+/// Whether `code` starts with the two bytes of `prefix` (e.g. `E1`).
+fn code_has_prefix2(code: &str, prefix: &str) -> bool {
+    let cb = code.bytes();
+    let pb = prefix.bytes();
+    if cb.len() < 2 {
+        return false;
+    }
+    if pb.len() != 2 {
+        return false;
+    }
+    if cb[0] != pb[0] {
+        return false;
+    }
+    cb[1] == pb[1]
 }
 
 fn str_lt(a: &str, b: &str) -> bool {
@@ -573,6 +597,174 @@ fn is_prelude_variant(name: &str) -> bool {
     false
 }
 
+fn is_primitive_name(name: &str) -> bool {
+    if str_eq(name, "int") || str_eq(name, "i64") {
+        return true;
+    }
+    if str_eq(name, "i8") || str_eq(name, "i16") || str_eq(name, "i32") || str_eq(name, "i128") {
+        return true;
+    }
+    if str_eq(name, "u8") || str_eq(name, "u16") || str_eq(name, "u32") || str_eq(name, "u64") {
+        return true;
+    }
+    if str_eq(name, "u128") || str_eq(name, "float") || str_eq(name, "f64") || str_eq(name, "f32") {
+        return true;
+    }
+    if str_eq(name, "bool") || str_eq(name, "char") || str_eq(name, "str") || str_eq(name, "string") {
+        return true;
+    }
+    false
+}
+
+/// Stage 0's `Ty::primitive_name` folds `i64` to `int` and `f64` to `float`.
+fn canonical_primitive(name: &str) -> string {
+    if str_eq(name, "i64") {
+        return "int".to_string();
+    }
+    if str_eq(name, "f64") {
+        return "float".to_string();
+    }
+    copy_str(name)
+}
+
+/// Generic arity of a prelude ADT, or -1 when `name` is not one.
+fn prelude_generic_count(name: &str) -> int {
+    if str_eq(name, "Option") {
+        return 1;
+    }
+    if str_eq(name, "Result") {
+        return 2;
+    }
+    if str_eq(name, "Vec") {
+        return 1;
+    }
+    if str_eq(name, "Map") {
+        return 2;
+    }
+    if str_eq(name, "Range") {
+        return 1;
+    }
+    if str_eq(name, "Box") {
+        return 1;
+    }
+    if str_eq(name, "ArenaVec") {
+        return 1;
+    }
+    0 - 1
+}
+
+/// Generic arity of a prelude trait (`Index`/`IndexMut` take `Elem`).
+fn prelude_trait_generic_count(name: &str) -> int {
+    if str_eq(name, "Index") {
+        return 1;
+    }
+    if str_eq(name, "IndexMut") {
+        return 1;
+    }
+    0
+}
+
+fn int_str(v: int) -> string {
+    v.to_string()
+}
+
+/// Parse an integer-literal token the way stage 0's `array_length` does:
+/// `[overflow (0/1), value]`. Overflow is judged against `u64::MAX` by
+/// digit count and lexicographic comparison, so no wide arithmetic is
+/// needed; the value saturates once it outgrows `int`.
+fn parse_int_literal(text: &str) -> Vec<int> {
+    let bytes = text.bytes();
+    let mut base = 10;
+    let mut start = 0;
+    let mut max_text: string = "18446744073709551615".to_string();
+    let mut digits: Vec<int> = Vec::new();
+    let mut bad = false;
+    if bytes.len() >= 2 && bytes[0] == 48 && (bytes[1] == 120 || bytes[1] == 88) {
+        base = 16;
+        start = 2;
+        max_text = "FFFFFFFFFFFFFFFF".to_string();
+    } else if bytes.len() >= 2 && bytes[0] == 48 && (bytes[1] == 111 || bytes[1] == 79) {
+        base = 8;
+        start = 2;
+        max_text = "1777777777777777777777".to_string();
+    } else if bytes.len() >= 2 && bytes[0] == 48 && (bytes[1] == 98 || bytes[1] == 66) {
+        base = 2;
+        start = 2;
+        max_text = "1111111111111111111111111111111111111111111111111111111111111111".to_string();
+    }
+    let mut i = start;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i = i + 1;
+        if c == 95 {
+            // underscore separator
+        } else if c >= 48 && c <= 57 {
+            digits.push((c - 48) as int);
+        } else if c >= 97 && c <= 102 {
+            digits.push((c - 97 + 10) as int);
+        } else if c >= 65 && c <= 70 {
+            digits.push((c - 65 + 10) as int);
+        } else {
+            bad = true;
+        }
+    }
+    let mut overflow = bad;
+    let max_bytes = max_text.bytes();
+    if digits.len() > max_bytes.len() {
+        overflow = true;
+    } else if digits.len() == max_bytes.len() {
+        let mut j = 0;
+        while j < digits.len() {
+            let d = digits[j];
+            let mut mc = max_bytes[j];
+            if mc >= 97 {
+                mc = mc - 32;
+            }
+            let md = if mc >= 48 && mc <= 57 {
+                (mc - 48) as int
+            } else if mc >= 65 && mc <= 70 {
+                (mc - 65 + 10) as int
+            } else {
+                0
+            };
+            if d > md {
+                overflow = true;
+                j = digits.len();
+            } else if d < md {
+                j = digits.len();
+            } else {
+                j = j + 1;
+            }
+        }
+    }
+    let mut too_big = overflow;
+    let mut j = 0;
+    let mut value: int = 0;
+    while j < digits.len() {
+        let d = digits[j];
+        if d >= base {
+            too_big = true;
+        }
+        if value > 900000000000000000 / base {
+            too_big = true;
+        } else {
+            value = value * base + d;
+        }
+        j = j + 1;
+    }
+    if too_big {
+        overflow = true;
+    }
+    let mut out: Vec<int> = Vec::new();
+    if overflow {
+        out.push(1);
+    } else {
+        out.push(0);
+    }
+    out.push(value);
+    out
+}
+
 // -- cloning (std declarations are reused for every input file) -----------
 
 fn clone_strings(v: &Vec<string>) -> Vec<string> {
@@ -604,6 +796,7 @@ fn clone_item(item: &ItemDef) -> ItemDef {
         child: item.child,
         start: item.start,
         end: item.end,
+        generic_count: item.generic_count,
     }
 }
 
@@ -664,6 +857,56 @@ fn collect_variants(parser: &crate::parser::Parser, node: int) -> Vec<string> {
     out
 }
 
+fn is_type_kind(kind: int) -> bool {
+    if kind == crate::nodes::N_PATH_TYPE {
+        return true;
+    }
+    if kind == crate::nodes::N_REF_TYPE {
+        return true;
+    }
+    if kind == crate::nodes::N_ARRAY_TYPE {
+        return true;
+    }
+    if kind == crate::nodes::N_SLICE_TYPE {
+        return true;
+    }
+    if kind == crate::nodes::N_TUPLE_TYPE {
+        return true;
+    }
+    if kind == crate::nodes::N_UNIT_TYPE {
+        return true;
+    }
+    if kind == crate::nodes::N_DYN_TYPE {
+        return true;
+    }
+    if kind == crate::nodes::N_FN_TYPE {
+        return true;
+    }
+    false
+}
+
+/// Number of `GenericParam` children across the item's `GenericParams`
+/// nodes (only adts, aliases and traits carry an arity stage 0 checks).
+fn generic_param_count(parser: &crate::parser::Parser, node: int) -> int {
+    let mut count = 0;
+    let kids = child_nodes(parser, node);
+    let mut i = 0;
+    while i < kids.len() {
+        if parser.node_kind(kids[i]) == crate::nodes::N_GENERIC_PARAMS {
+            let params = child_nodes(parser, kids[i]);
+            let mut j = 0;
+            while j < params.len() {
+                if parser.node_kind(params[j]) == crate::nodes::N_GENERIC_PARAM {
+                    count = count + 1;
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    count
+}
+
 fn make_item(parser: &crate::parser::Parser, node: int, kind: int) -> ItemDef {
     let ns = item_name(parser, node);
     let start = ns.start;
@@ -681,6 +924,7 @@ fn make_item(parser: &crate::parser::Parser, node: int, kind: int) -> ItemDef {
         child: -1,
         start: start,
         end: end,
+        generic_count: generic_param_count(parser, node),
     }
 }
 
@@ -756,6 +1000,7 @@ fn collect_std_container(
                 child: child,
                 start: ns.start,
                 end: ns.end,
+                generic_count: 0,
             };
             push_item(&mut mods[m], def);
             collect_std_container(parser, node, mods, child);
@@ -828,7 +1073,7 @@ pub fn mount_std(dir: &str) -> Vec<ModInfo> {
         let child = mods.len();
         let mut cp: Vec<string> = Vec::new();
         cp.push("std".to_string());
-        cp.push(stem.to_string());
+        cp.push(copy_str(stem.as_str()));
         mods.push(ModInfo {
             path: cp,
             parent: 0,
@@ -845,6 +1090,7 @@ pub fn mount_std(dir: &str) -> Vec<ModInfo> {
             child: child,
             start: 0,
             end: 0,
+            generic_count: 0,
         };
         push_item(&mut mods[0], def);
     }
@@ -888,6 +1134,7 @@ fn build_input_container(
                 child: child,
                 start: ns.start,
                 end: ns.end,
+                generic_count: 0,
             };
             push_item(&mut mods[m], def);
             build_input_container(mods, parser, child, node);
@@ -923,6 +1170,7 @@ fn build_input(mods: &mut Vec<ModInfo>, parser: &crate::parser::Parser) -> int {
             child: 0,
             start: 0,
             end: 0,
+            generic_count: 0,
         };
         push_item(&mut mods[root], def);
     }
@@ -1675,7 +1923,7 @@ impl Checker {
 
     // -- declarations -----------------------------------------------------
 
-    fn register_item(&mut self, m: int, name: &str, kind: int, is_pub: bool, variants: Vec<string>, start: int, end: int) -> () {
+    fn register_item(&mut self, m: int, name: &str, kind: int, is_pub: bool, variants: Vec<string>, start: int, end: int, generic_count: int) -> () {
         if self.find_item(m, name) >= 0 {
             let index = self.find_item(m, name);
             let first_start = self.mods[m].items[index].start;
@@ -1700,6 +1948,7 @@ impl Checker {
             child: -1,
             start: start,
             end: end,
+            generic_count: generic_count,
         });
     }
 
@@ -1720,8 +1969,8 @@ impl Checker {
         }
         self.check_prelude_name(ns.name.as_str(), ns.start, ns.end);
         let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
-        self.register_item(m, ns.name.as_str(), K_FN, is_pub, Vec::new(), ns.start, ns.end);
-        self.fns.push(FnEntry { node: node, module: m });
+        self.register_item(m, ns.name.as_str(), K_FN, is_pub, Vec::new(), ns.start, ns.end, 0);
+        self.fns.push(FnEntry { node: node, module: m, is_method: false });
     }
 
     fn record_impl_methods(&mut self, m: int, node: int) -> () {
@@ -1732,13 +1981,13 @@ impl Checker {
             i = i + 1;
             let kind = self.parser.node_kind(child);
             if kind == crate::nodes::N_FN {
-                self.fns.push(FnEntry { node: child, module: m });
+                self.fns.push(FnEntry { node: child, module: m, is_method: true });
             } else if kind == crate::nodes::N_TRAIT_ITEM {
                 let inner = child_nodes(&self.parser, child);
                 let mut j = 0;
                 while j < inner.len() {
                     if self.parser.node_kind(inner[j]) == crate::nodes::N_FN {
-                        self.fns.push(FnEntry { node: inner[j], module: m });
+                        self.fns.push(FnEntry { node: inner[j], module: m, is_method: true });
                     }
                     j = j + 1;
                 }
@@ -1753,7 +2002,8 @@ impl Checker {
         }
         self.check_prelude_name(ns.name.as_str(), ns.start, ns.end);
         let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
-        self.register_item(m, ns.name.as_str(), K_TRAIT, is_pub, Vec::new(), ns.start, ns.end);
+        let gc = generic_param_count(&self.parser, node);
+        self.register_item(m, ns.name.as_str(), K_TRAIT, is_pub, Vec::new(), ns.start, ns.end, gc);
         self.record_impl_methods(m, node);
     }
 
@@ -1765,7 +2015,8 @@ impl Checker {
         self.check_prelude_name(ns.name.as_str(), ns.start, ns.end);
         let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
         let variants = collect_variants(&self.parser, node);
-        self.register_item(m, ns.name.as_str(), K_ADT, is_pub, variants, ns.start, ns.end);
+        let gc = generic_param_count(&self.parser, node);
+        self.register_item(m, ns.name.as_str(), K_ADT, is_pub, variants, ns.start, ns.end, gc);
     }
 
     fn declare_alias(&mut self, m: int, node: int) -> () {
@@ -1775,7 +2026,8 @@ impl Checker {
         }
         self.check_prelude_name(ns.name.as_str(), ns.start, ns.end);
         let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
-        self.register_item(m, ns.name.as_str(), K_ALIAS, is_pub, Vec::new(), ns.start, ns.end);
+        let gc = generic_param_count(&self.parser, node);
+        self.register_item(m, ns.name.as_str(), K_ALIAS, is_pub, Vec::new(), ns.start, ns.end, gc);
     }
 
     fn declare_const(&mut self, m: int, node: int) -> () {
@@ -1785,7 +2037,7 @@ impl Checker {
         }
         self.check_prelude_name(ns.name.as_str(), ns.start, ns.end);
         let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
-        self.register_item(m, ns.name.as_str(), K_CONST, is_pub, Vec::new(), ns.start, ns.end);
+        self.register_item(m, ns.name.as_str(), K_CONST, is_pub, Vec::new(), ns.start, ns.end, 0);
         self.consts.push(ConstEntry { node: node, module: m });
     }
 
@@ -1876,8 +2128,640 @@ impl Checker {
         }
     }
 
+    // -- signature type checking (stage 1c-ii[a]) ------------------------
+    //
+    // The diagnostics that need declared types but no expression inference:
+    // E2004 (missing return type), E2013 (generic argument count), E2014
+    // (array length), E2015 (unsized type by value) and E2016 (`main`
+    // return shape). Unresolvable type paths are accepted silently (the
+    // recovery type in stage 0), so a miss is possible but a false
+    // diagnostic is not.
+
+    fn first_type_child(&self, node: int) -> int {
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            if is_type_kind(self.parser.node_kind(kids[i])) {
+                return kids[i];
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    fn type_name_of(&self, node: int) -> string {
+        let kind = self.parser.node_kind(node);
+        if kind == crate::nodes::N_UNIT_TYPE {
+            return "()".to_string();
+        }
+        if kind == crate::nodes::N_PATH_TYPE {
+            let segments = segment_tokens(&self.parser, node);
+            if segments.len() == 0 {
+                return "_".to_string();
+            }
+            if segments.len() == 1 {
+                let only = segments[0].name.to_string();
+                if is_primitive_name(only.as_str()) {
+                    return canonical_primitive(only.as_str());
+                }
+                let mut out = only;
+                let args_node = first_child_of_kind(&self.parser, node, crate::nodes::N_GENERIC_ARGS);
+                if args_node >= 0 {
+                    let args = child_nodes(&self.parser, args_node);
+                    if args.len() > 0 {
+                        out.push_str("<");
+                        let mut j = 0;
+                        while j < args.len() {
+                            if j > 0 {
+                                out.push_str(", ");
+                            }
+                            let piece = self.type_name_of(args[j]);
+                            out.push_str(piece.as_str());
+                            j = j + 1;
+                        }
+                        out.push_str(">");
+                    }
+                }
+                return out;
+            }
+            let last = segments[segments.len() - 1].name.to_string();
+            let mut out = last;
+            let args_node = first_child_of_kind(&self.parser, node, crate::nodes::N_GENERIC_ARGS);
+            if args_node >= 0 {
+                let args = child_nodes(&self.parser, args_node);
+                if args.len() > 0 {
+                    out.push_str("<");
+                    let mut j = 0;
+                    while j < args.len() {
+                        if j > 0 {
+                            out.push_str(", ");
+                        }
+                        let piece = self.type_name_of(args[j]);
+                        out.push_str(piece.as_str());
+                        j = j + 1;
+                    }
+                    out.push_str(">");
+                }
+            }
+            return out;
+        }
+        if kind == crate::nodes::N_REF_TYPE {
+            let inner = self.first_type_child(node);
+            let inner_name = if inner >= 0 {
+                self.type_name_of(inner)
+            } else {
+                "_".to_string()
+            };
+            let mut out: string = "&".to_string();
+            if has_direct_token(&self.parser, node, crate::tokens::T_STAR) {
+                out = "*const ".to_string();
+                if has_direct_token(&self.parser, node, crate::tokens::T_KW_MUT) {
+                    out = "*mut ".to_string();
+                }
+            } else if has_direct_token(&self.parser, node, crate::tokens::T_KW_MUT) {
+                out = "&mut ".to_string();
+            }
+            out.push_str(inner_name.as_str());
+            return out;
+        }
+        if kind == crate::nodes::N_SLICE_TYPE {
+            let inner = self.first_type_child(node);
+            let inner_name = if inner >= 0 {
+                self.type_name_of(inner)
+            } else {
+                "_".to_string()
+            };
+            let mut out: string = "[".to_string();
+            out.push_str(inner_name.as_str());
+            out.push_str("]");
+            out
+        } else if kind == crate::nodes::N_ARRAY_TYPE {
+            let kids = child_nodes(&self.parser, node);
+            let elem_name = if kids.len() > 0 {
+                self.type_name_of(kids[0])
+            } else {
+                "_".to_string()
+            };
+            let mut len_text: string = "0".to_string();
+            if kids.len() > 1 {
+                let lit = self.find_int_literal(kids[1]);
+                if lit.name.len() > 0 {
+                    let parsed = parse_int_literal(lit.name.as_str());
+                    if parsed[0] == 0 {
+                        len_text = int_str(parsed[1]);
+                    }
+                }
+            }
+            let mut out: string = "[".to_string();
+            out.push_str(elem_name.as_str());
+            out.push_str("; ");
+            out.push_str(len_text.as_str());
+            out.push_str("]");
+            out
+        } else if kind == crate::nodes::N_TUPLE_TYPE {
+            let kids = child_nodes(&self.parser, node);
+            let mut out: string = "(".to_string();
+            let mut j = 0;
+            while j < kids.len() {
+                if j > 0 {
+                    out.push_str(", ");
+                }
+                let piece = self.type_name_of(kids[j]);
+                out.push_str(piece.as_str());
+                j = j + 1;
+            }
+            out.push_str(")");
+            out
+        } else if kind == crate::nodes::N_FN_TYPE {
+            let kids = child_nodes(&self.parser, node);
+            let mut parts: Vec<int> = Vec::new();
+            let mut j = 0;
+            while j < kids.len() {
+                if is_type_kind(self.parser.node_kind(kids[j])) {
+                    parts.push(kids[j]);
+                }
+                j = j + 1;
+            }
+            if parts.len() == 0 {
+                return "_".to_string();
+            }
+            let mut out: string = "fn(".to_string();
+            let mut k = 0;
+            while k + 1 < parts.len() {
+                if k > 0 {
+                    out.push_str(", ");
+                }
+                let piece = self.type_name_of(parts[k]);
+                out.push_str(piece.as_str());
+                k = k + 1;
+            }
+            out.push_str(") -> ");
+            let ret_name = self.type_name_of(parts[parts.len() - 1]);
+            out.push_str(ret_name.as_str());
+            out
+        } else if kind == crate::nodes::N_DYN_TYPE {
+            let path_node = first_child_of_kind(&self.parser, node, crate::nodes::N_PATH_TYPE);
+            let inner_name = if path_node >= 0 {
+                self.type_name_of(path_node)
+            } else {
+                "_".to_string()
+            };
+            let mut out: string = "dyn ".to_string();
+            out.push_str(inner_name.as_str());
+            out
+        } else {
+            self.parser.text_range(self.parser.node_start(node), self.parser.node_end(node))
+        }
+    }
+
+    fn find_int_literal(&self, node: int) -> NameSpan {
+        let count = self.parser.node_children(node);
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            if el >= 0 {
+                if self.parser.token_kind(el) == crate::tokens::T_INT {
+                    return NameSpan {
+                        name: self.parser.token_text(el),
+                        start: self.parser.token_start(el),
+                        end: self.parser.token_end(el),
+                    };
+                }
+            } else {
+                let found = self.find_int_literal(el_node(el));
+                if found.name.len() > 0 {
+                    return found;
+                }
+            }
+            i = i + 1;
+        }
+        NameSpan {
+            name: "".to_string(),
+            start: 0,
+            end: 0,
+        }
+    }
+
+    /// Resolve a type path to `[module, item]`; `[-1, -1]` when it does not
+    /// resolve through the declaration tables (a miss stays silent).
+    fn resolve_type_item(&self, m: int, segments: &Vec<NameSpan>) -> Vec<int> {
+        let mut none: Vec<int> = Vec::new();
+        none.push(0 - 1);
+        none.push(0 - 1);
+        if segments.len() == 0 {
+            return none;
+        }
+        let mut module = m;
+        let mut index = 0;
+        let first = segments[0].name.to_string();
+        if str_eq(first.as_str(), "crate") {
+            module = self.root;
+            index = 1;
+            if segments.len() == 1 {
+                return none;
+            }
+        } else if str_eq(first.as_str(), "Self") {
+            return none;
+        }
+        while index + 1 < segments.len() {
+            let name = segments[index].name.to_string();
+            let mut next_module = 0 - 1;
+            let item_index = self.find_item(module, name.as_str());
+            if item_index >= 0 {
+                let kind = self.mods[module].items[item_index].kind;
+                let child = self.mods[module].items[item_index].child;
+                if kind == K_MODULE {
+                    next_module = child;
+                }
+            }
+            if next_module < 0 && index == 0 && str_eq(name.as_str(), "std") {
+                let std_index = self.find_item(self.root, "std");
+                if std_index >= 0 {
+                    next_module = self.mods[self.root].items[std_index].child;
+                }
+            }
+            if next_module < 0 {
+                return none;
+            }
+            module = next_module;
+            index = index + 1;
+        }
+        let last = segments[segments.len() - 1].name.to_string();
+        let item_index = self.find_item(module, last.as_str());
+        if item_index < 0 {
+            return none;
+        }
+        let mut out: Vec<int> = Vec::new();
+        out.push(module);
+        out.push(item_index);
+        out
+    }
+
+    fn check_arity(&mut self, name: &str, expected: int, has_args: bool, found: int, start: int, end: int) -> () {
+        if expected == 0 {
+            if has_args {
+                let mut message: string = "`".to_string();
+                message.push_str(name);
+                message.push_str("` takes no generic arguments");
+                let d = make_diag("E2013", start, end, "here", message.as_str());
+                self.diags.push(d);
+            }
+            return;
+        }
+        if found != expected {
+            let mut message: string = "`".to_string();
+            message.push_str(name);
+            message.push_str("` takes ");
+            let exp_text = int_str(expected);
+            message.push_str(exp_text.as_str());
+            message.push_str(" generic argument");
+            if expected != 1 {
+                message.push_str("s");
+            }
+            message.push_str(", found ");
+            let found_text = int_str(found);
+            message.push_str(found_text.as_str());
+            let d = make_diag("E2013", start, end, "here", message.as_str());
+            self.diags.push(d);
+        }
+    }
+
+    fn check_ty(&mut self, m: int, node: int, behind_ref: bool) -> () {
+        let kind = self.parser.node_kind(node);
+        if kind == crate::nodes::N_PATH_TYPE {
+            let segments = segment_tokens(&self.parser, node);
+            if segments.len() == 0 {
+                return;
+            }
+            let first_name = segments[0].name.to_string();
+            let last_name = segments[segments.len() - 1].name.to_string();
+            if segments.len() == 1 && is_primitive_name(first_name.as_str()) {
+                return;
+            }
+            if str_eq(first_name.as_str(), "Self") {
+                return;
+            }
+            let args_node = first_child_of_kind(&self.parser, node, crate::nodes::N_GENERIC_ARGS);
+            let has_args = args_node >= 0;
+            let mut arg_nodes: Vec<int> = Vec::new();
+            if has_args {
+                let kids = child_nodes(&self.parser, args_node);
+                let mut j = 0;
+                while j < kids.len() {
+                    if is_type_kind(self.parser.node_kind(kids[j])) {
+                        arg_nodes.push(kids[j]);
+                    }
+                    j = j + 1;
+                }
+            }
+            let in_box = str_eq(last_name.as_str(), "Box");
+            // Bare prelude ADT (when the module does not shadow it).
+            if segments.len() == 1
+                && prelude_generic_count(first_name.as_str()) >= 0
+                && self.find_item(m, first_name.as_str()) < 0
+            {
+                let expected = prelude_generic_count(first_name.as_str());
+                let name_copy = first_name.to_string();
+                let mut j = 0;
+                while j < arg_nodes.len() {
+                    let arg = arg_nodes[j];
+                    self.check_ty(m, arg, in_box);
+                    j = j + 1;
+                }
+                self.check_arity(name_copy.as_str(), expected, has_args, arg_nodes.len(), segments[0].start, segments[0].end);
+                return;
+            }
+            let resolved = self.resolve_type_item(m, &segments);
+            let mut j = 0;
+            while j < arg_nodes.len() {
+                let arg = arg_nodes[j];
+                self.check_ty(m, arg, in_box);
+                j = j + 1;
+            }
+            if resolved[0] < 0 {
+                return;
+            }
+            let item_kind = self.mods[resolved[0]].items[resolved[1]].kind;
+            if item_kind == K_ADT || item_kind == K_ALIAS {
+                let expected = self.mods[resolved[0]].items[resolved[1]].generic_count;
+                let item_name = self.mods[resolved[0]].items[resolved[1]].name.to_string();
+                let first_start = segments[0].start;
+                let first_end = segments[0].end;
+                self.check_arity(item_name.as_str(), expected, has_args, arg_nodes.len(), first_start, first_end);
+            }
+            return;
+        }
+        if kind == crate::nodes::N_FN_TYPE {
+            let kids = child_nodes(&self.parser, node);
+            let mut j = 0;
+            while j < kids.len() {
+                if is_type_kind(self.parser.node_kind(kids[j])) {
+                    let part = kids[j];
+                    self.check_ty(m, part, false);
+                }
+                j = j + 1;
+            }
+            return;
+        }
+        if kind == crate::nodes::N_REF_TYPE {
+            let inner = self.first_type_child(node);
+            if inner >= 0 {
+                self.check_ty(m, inner, true);
+            }
+            return;
+        }
+        if kind == crate::nodes::N_SLICE_TYPE {
+            let inner = self.first_type_child(node);
+            let inner_name = if inner >= 0 {
+                self.type_name_of(inner)
+            } else {
+                "_".to_string()
+            };
+            if inner >= 0 {
+                self.check_ty(m, inner, false);
+            }
+            if !behind_ref {
+                let mut message: string = "`[".to_string();
+                message.push_str(inner_name.as_str());
+                message.push_str("]` is unsized and may only appear behind a reference");
+                let mut d = make_diag("E2015", self.parser.node_start(node), self.parser.node_end(node), "unsized type", message.as_str());
+                d.help = "write `&[T]` to borrow a slice".to_string();
+                self.diags.push(d);
+            }
+            return;
+        }
+        if kind == crate::nodes::N_ARRAY_TYPE {
+            let kids = child_nodes(&self.parser, node);
+            if kids.len() > 0 {
+                let elem = kids[0];
+                self.check_ty(m, elem, false);
+            }
+            if kids.len() > 1 {
+                let len_node = kids[1];
+                let lit = self.find_int_literal(len_node);
+                if lit.name.len() == 0 {
+                    let mut d = make_diag("E2014", self.parser.node_start(len_node), self.parser.node_end(len_node), "not a constant", "array length must be a constant");
+                    d.help = "write an integer literal, e.g. `[int; 4]`".to_string();
+                    self.diags.push(d);
+                } else {
+                    let parsed = parse_int_literal(lit.name.as_str());
+                    if parsed[0] == 1 {
+                        let d = make_diag("E2014", lit.start, lit.end, "here", "array length is out of range");
+                        self.diags.push(d);
+                    }
+                }
+            }
+            return;
+        }
+        if kind == crate::nodes::N_TUPLE_TYPE {
+            let kids = child_nodes(&self.parser, node);
+            let mut j = 0;
+            while j < kids.len() {
+                let elem = kids[j];
+                self.check_ty(m, elem, false);
+                j = j + 1;
+            }
+            return;
+        }
+        if kind == crate::nodes::N_DYN_TYPE {
+            let path_node = first_child_of_kind(&self.parser, node, crate::nodes::N_PATH_TYPE);
+            if path_node < 0 {
+                return;
+            }
+            let segments = segment_tokens(&self.parser, path_node);
+            if segments.len() == 0 {
+                return;
+            }
+            let first_name = segments[0].name.to_string();
+            let mut trait_name: string = "".to_string();
+            let mut expected = 0 - 1;
+            if segments.len() == 1
+                && is_prelude_trait(first_name.as_str())
+                && self.find_item(m, first_name.as_str()) < 0
+            {
+                expected = prelude_trait_generic_count(first_name.as_str());
+                trait_name = first_name.to_string();
+            } else {
+                let resolved = self.resolve_type_item(m, &segments);
+                if resolved[0] >= 0 {
+                    let item_kind = self.mods[resolved[0]].items[resolved[1]].kind;
+                    if item_kind == K_TRAIT {
+                        trait_name = self.mods[resolved[0]].items[resolved[1]].name.to_string();
+                        expected = self.mods[resolved[0]].items[resolved[1]].generic_count;
+                    }
+                }
+            }
+            if expected < 0 {
+                return;
+            }
+            let args_node = first_child_of_kind(&self.parser, path_node, crate::nodes::N_GENERIC_ARGS);
+            let has_args = args_node >= 0;
+            let mut arg_count = 0;
+            if has_args {
+                let kids = child_nodes(&self.parser, args_node);
+                let mut j = 0;
+                while j < kids.len() {
+                    if is_type_kind(self.parser.node_kind(kids[j])) {
+                        let arg = kids[j];
+                        self.check_ty(m, arg, false);
+                        arg_count = arg_count + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+            let path_start = self.parser.node_start(path_node);
+            let path_end = self.parser.node_end(path_node);
+            let trait_copy = trait_name.to_string();
+            self.check_arity(trait_copy.as_str(), expected, has_args, arg_count, path_start, path_end);
+            if !behind_ref {
+                let mut message: string = "`dyn ".to_string();
+                message.push_str(trait_copy.as_str());
+                message.push_str("` is unsized and cannot be used by value");
+                let mut d = make_diag("E2015", self.parser.node_start(node), self.parser.node_end(node), "unsized type used by value", message.as_str());
+                let mut help: string = "write `&dyn ".to_string();
+                help.push_str(trait_copy.as_str());
+                help.push_str("` instead");
+                d.help = help;
+                self.diags.push(d);
+            }
+            return;
+        }
+    }
+
+    /// Every type node in a signature area (outside bodies), checked with
+    /// `behind_ref` starting false.
+    fn check_types_in(&mut self, m: int, node: int) -> () {
+        let kind = self.parser.node_kind(node);
+        if is_type_kind(kind) {
+            self.check_ty(m, node, false);
+            return;
+        }
+        if kind == crate::nodes::N_BLOCK {
+            return;
+        }
+        let kids = child_nodes(&self.parser, node);
+        let mut j = 0;
+        while j < kids.len() {
+            let kid = kids[j];
+            self.check_types_in(m, kid);
+            j = j + 1;
+        }
+    }
+
+    fn return_type_node(&self, fn_node: int) -> int {
+        let count = self.parser.node_children(fn_node);
+        let mut after_arrow = false;
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(fn_node, i);
+            if el >= 0 {
+                if self.parser.token_kind(el) == crate::tokens::T_ARROW {
+                    after_arrow = true;
+                }
+            } else if after_arrow {
+                let child = el_node(el);
+                if is_type_kind(self.parser.node_kind(child)) {
+                    return child;
+                }
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    fn check_main_ret(&mut self, m: int, fn_node: int, ns: &NameSpan) -> () {
+        let ret = self.return_type_node(fn_node);
+        if ret < 0 {
+            return;
+        }
+        let kind = self.parser.node_kind(ret);
+        if kind == crate::nodes::N_UNIT_TYPE {
+            return;
+        }
+        if kind == crate::nodes::N_PATH_TYPE {
+            let segments = segment_tokens(&self.parser, ret);
+            if segments.len() == 1 {
+                let name = segments[0].name.to_string();
+                if str_eq(name.as_str(), "Result") && self.find_item(m, name.as_str()) < 0 {
+                    let args_node = first_child_of_kind(&self.parser, ret, crate::nodes::N_GENERIC_ARGS);
+                    let mut ok = false;
+                    if args_node >= 0 {
+                        let args = child_nodes(&self.parser, args_node);
+                        if args.len() == 2
+                            && is_type_kind(self.parser.node_kind(args[0]))
+                            && self.parser.node_kind(args[0]) == crate::nodes::N_UNIT_TYPE
+                        {
+                            ok = true;
+                        }
+                    }
+                    if ok {
+                        return;
+                    }
+                } else if is_primitive_name(name.as_str()) {
+                    // falls through to the diagnostic below
+                } else if prelude_generic_count(name.as_str()) >= 0 && self.find_item(m, name.as_str()) < 0 {
+                    // falls through to the diagnostic below
+                } else {
+                    let resolved = self.resolve_type_item(m, &segments);
+                    if resolved[0] < 0 {
+                        return;
+                    }
+                    let item_kind = self.mods[resolved[0]].items[resolved[1]].kind;
+                    if item_kind != K_ADT {
+                        return;
+                    }
+                }
+            } else {
+                let resolved = self.resolve_type_item(m, &segments);
+                if resolved[0] < 0 {
+                    return;
+                }
+                let item_kind = self.mods[resolved[0]].items[resolved[1]].kind;
+                if item_kind != K_ADT {
+                    return;
+                }
+            }
+        }
+        let found = self.type_name_of(ret);
+        let mut message: string = "`main` must return `()` or `Result<(), E>` where `E: Error`, found `".to_string();
+        message.push_str(found.as_str());
+        message.push_str("`");
+        let d = make_diag("E2016", ns.start, ns.end, "invalid `main` signature", message.as_str());
+        self.diags.push(d);
+    }
+
+    fn check_signatures(&mut self) -> () {
+        let mut i = 0;
+        while i < self.fns.len() {
+            let node = self.fns[i].node;
+            let m = self.fns[i].module;
+            let is_method = self.fns[i].is_method;
+            let ns = item_name(&self.parser, node);
+            if !has_direct_token(&self.parser, node, crate::tokens::T_ARROW) {
+                let mut d = make_diag("E2004", ns.start, ns.end, "missing `-> T`", "every function signature needs an explicit return type");
+                d.help = "write `-> ()` if the function returns nothing".to_string();
+                self.diags.push(d);
+            } else if str_eq(ns.name.as_str(), "main") && m == self.root && !is_method {
+                self.check_main_ret(m, node, &ns);
+            }
+            i = i + 1;
+        }
+        let mut m = self.root;
+        while m < self.mods.len() {
+            let nodes = clone_ints(&self.mods[m].item_nodes);
+            let mut j = 0;
+            while j < nodes.len() {
+                let item_node = nodes[j];
+                self.check_types_in(m, item_node);
+                j = j + 1;
+            }
+            m = m + 1;
+        }
+    }
+
     fn run(&mut self) -> () {
         self.register_items();
+        self.check_signatures();
         let mut c = 0;
         while c < self.consts.len() {
             let node = self.consts[c].node;
@@ -1898,7 +2782,26 @@ impl Checker {
 
     // -- output -----------------------------------------------------------
 
-    fn print_diag(&self, d: &Diag) -> () {
+    fn print_diag(&self, at: int) -> () {
+        let d = &self.diags[at];
+        if self.filter.len() > 0 {
+            let mut show = false;
+            let mut i = 0;
+            while i < self.filter.len() {
+                let entry = &self.filter[i];
+                if entry.len() == 2 {
+                    if code_has_prefix2(d.code.as_str(), entry.as_str()) {
+                        show = true;
+                    }
+                } else if str_eq(d.code.as_str(), entry.as_str()) {
+                    show = true;
+                }
+                i = i + 1;
+            }
+            if !show {
+                return;
+            }
+        }
         print(d.code);
         print("\t");
         print(d.start);
@@ -1963,7 +2866,7 @@ impl Checker {
             }
             done[best] = true;
             remaining = remaining - 1;
-            self.print_diag(&self.diags[best]);
+            self.print_diag(best);
         }
     }
 }
@@ -1981,7 +2884,7 @@ fn diag_less(a: &Diag, b: &Diag) -> bool {
 
 /// Check one in-memory file. Std declarations in `std_mods` are reused
 /// (deep-copied) for every input; they are never walked themselves.
-pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str) -> () {
+pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<string>) -> () {
     let mut mods = clone_mods(std_mods);
     let mut bytes: Vec<u8> = Vec::new();
     bytes.extend(text.bytes());
@@ -1996,6 +2899,7 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str) -> () {
         reported: Vec::new(),
         fns: Vec::new(),
         consts: Vec::new(),
+        filter: clone_strings(filter),
     };
     checker.run();
     checker.finish(path);

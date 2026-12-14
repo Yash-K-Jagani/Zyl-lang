@@ -258,12 +258,17 @@ fn bootstrap_parser_matches_stage0() {
     }
 }
 
-/// Serialize stage-0 E1xxx diagnostics in the canonical form
-/// `bootstrap/src/check_dump.zyl` prints.
-fn expected_check_dump(header: &str, diagnostics: &[zyl_common::Diagnostic]) -> String {
+/// Serialize stage-0 diagnostics in the canonical form
+/// `bootstrap/src/check_dump.zyl` prints, keeping only the codes
+/// `include` accepts.
+fn expected_check_dump(
+    header: &str,
+    diagnostics: &[zyl_common::Diagnostic],
+    include: &dyn Fn(&str) -> bool,
+) -> String {
     let mut out = format!("@@ {header}\n");
     for diagnostic in diagnostics {
-        if !diagnostic.code.0.starts_with("E1") {
+        if !include(&diagnostic.code.0) {
             continue;
         }
         out.push_str(&format!(
@@ -310,29 +315,28 @@ fn run_bootstrap_args(exe: &Path, args: &[String]) -> String {
     String::from_utf8(output.stdout).expect("bootstrap stdout is UTF-8")
 }
 
-/// Stage 1c-i: the name resolver written in Zyl must report the same E1xxx
-/// diagnostics as stage 0 over the E1xxx corpus and report *no* E1xxx
-/// diagnostics over programs stage 0 accepts (the rest of the corpus and
-/// `tests/std`).
-#[test]
-fn bootstrap_resolver_matches_stage0() {
+fn bootstrap_gate_available() -> bool {
     if !zyl_driver::link::native_link_available() {
-        eprintln!("skipping bootstrap resolver gate: no linker path on this host");
-        return;
+        eprintln!("skipping bootstrap check gate: no linker path on this host");
+        return false;
     }
     if zyl_driver::link::find_runtime_archive().is_none() {
-        eprintln!("skipping bootstrap resolver gate: runtime archive not built");
-        return;
+        eprintln!("skipping bootstrap check gate: runtime archive not built");
+        return false;
     }
+    true
+}
 
+/// Compare a `check-dump` filter over the diagnostic corpus and `tests/std`.
+fn run_dump_gate(label: &str, only: &str, include: &dyn Fn(&str) -> bool) {
     let exe = build_bootstrap("bootstrap/src/check_dump.zyl", "check-dump");
     let std_dir = repo_root().join("crates/zyl-stdlib/src");
 
     let mut files: Vec<PathBuf> = Vec::new();
     let mut expected = String::new();
 
-    // The diagnostic corpus: E1xxx cases must match exactly; every other
-    // case must produce no E1xxx diagnostic of its own.
+    // The diagnostic corpus: cases whose diagnostics `include` accepts
+    // must match exactly; every other case must produce none of its own.
     let corpus_root = repo_root().join("crates/zyl-sema/tests/corpus");
     let mut cases: Vec<PathBuf> = std::fs::read_dir(&corpus_root)
         .unwrap_or_else(|error| panic!("read_dir {}: {error}", corpus_root.display()))
@@ -348,6 +352,7 @@ fn bootstrap_resolver_matches_stage0() {
         expected.push_str(&expected_check_dump(
             &input.display().to_string(),
             &diagnostics,
+            include,
         ));
         files.push(input);
     }
@@ -373,20 +378,49 @@ fn bootstrap_resolver_matches_stage0() {
             .into_iter()
             .filter(|diagnostic| diagnostic.primary.span.file == file_id)
             .collect();
-        expected.push_str(&expected_check_dump(&path.display().to_string(), &own));
+        expected.push_str(&expected_check_dump(
+            &path.display().to_string(),
+            &own,
+            include,
+        ));
         files.push(path.clone());
     }
 
-    let mut args: Vec<String> = vec!["--std".to_string(), std_dir.display().to_string()];
+    let mut args: Vec<String> = vec![
+        format!("--only={only}"),
+        "--std".to_string(),
+        std_dir.display().to_string(),
+    ];
     args.extend(files.iter().map(|path| path.display().to_string()));
     let actual = run_bootstrap_args(&exe, &args);
 
     if actual != expected {
-        report_mismatch(
-            "resolver",
-            &expected,
-            &actual,
-            "zyl-bootstrap-resolver-debug",
-        );
+        report_mismatch(label, &expected, &actual, "zyl-bootstrap-check-debug");
     }
+}
+
+/// Stage 1c-i: the name resolver written in Zyl must report the same E1xxx
+/// diagnostics as stage 0 over the E1xxx corpus and report *no* E1xxx
+/// diagnostics over programs stage 0 accepts (the rest of the corpus and
+/// `tests/std`).
+#[test]
+fn bootstrap_resolver_matches_stage0() {
+    if !bootstrap_gate_available() {
+        return;
+    }
+    run_dump_gate("resolver", "E1", &|code| code.starts_with("E1"));
+}
+
+/// Stage 1c-ii[a]: the signature checker written in Zyl must report the
+/// same E2004/E2013/E2014/E2015/E2016 diagnostics as stage 0 over the
+/// corpus and report none over programs stage 0 accepts there or in
+/// `tests/std`.
+#[test]
+fn bootstrap_signature_matches_stage0() {
+    if !bootstrap_gate_available() {
+        return;
+    }
+    run_dump_gate("signature", "E2004,E2013,E2014,E2015,E2016", &|code| {
+        matches!(code, "E2004" | "E2013" | "E2014" | "E2015" | "E2016")
+    });
 }
