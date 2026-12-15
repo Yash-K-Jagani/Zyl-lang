@@ -13,7 +13,8 @@ captures), 1d-ii[b7] (`Vec` adapter intrinsics) and 1d-ii[b8]
 (async lowering and the poll transform) landed with differential
 gates. Stage 1d-ii[b9] (spawn env-drop fidelity) and 1d-ii[b10]
 (async methods, channels, std seed slots) also landed.
-Stages 1d-ii[b11]–1f and the
+Stage 1d-ii[b11] (std fn body lowering) also landed.
+Stages 1d-ii[b12]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -56,6 +57,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b8] | Async lowering and poll transform (`bootstrap/mir-corpus/async.zyl`) | Same gate (now `--std`-mounted); more `tests/std` files match |
 | 1d-ii[b9] | Spawn env-drop fidelity (root-before-std ADT order, `thread::spawn`, await on async calls, container `len`/`is_empty` checker tys) | Same gate; another `tests/std` file matches |
 | 1d-ii[b10] | Async methods, channels, std seed slots (`bootstrap/mir-corpus/async.zyl`, extended) | Same gate; two more `tests/std` files match |
+| 1d-ii[b11] | Std fn body lowering (`bootstrap/mir-corpus/stdlib.zyl`) | Same gate; more `tests/std` files match |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -341,7 +343,8 @@ calls, control, strings, structs, plus patterns from 1d-ii[a],
 literals/elision from 1d-ii[b1], maps from 1d-ii[b2],
 traits/arenas from 1d-ii[b3], closures from 1d-ii[b4] and
 operators/to_strings from 1d-ii[b5], adapters from 1d-ii[b7] and
-async from 1d-ii[b8]; the gate mounts `--std` for both sides).
+async from 1d-ii[b8] and stdlib from 1d-ii[b11]; the gate mounts
+`--std` for both sides).
 Expectations are computed by stage 0 at test time; no files are
 checked in.
 
@@ -678,6 +681,31 @@ counted) and reserved as placeholders after the root module's
 seeded slots, for referenced modules only. `tests/std` matches
 go from twenty-two files to twenty-four (`async`, `async_poll`).
 
+## Stage 1d-ii[b11] — std fn body lowering (landed)
+
+Seeded std fns now lower for real: at MIR lowering start, each
+referenced std module is re-parsed and its seedable fns
+(non-generic, with body or extern; trait-decl members never seed)
+are registered as extra entries occupying their seeded slots in
+`sources()` order. Calls to `std::<mod>::<fn>` (and assoc calls)
+resolve to those slots; bodies lower in the slot-order pass with
+the module's parser swapped in (`mem::swap`), so intra-std calls
+and closures parent correctly. `std::mem::size_of::<T>()` /
+`align_of::<T>()` are name-based intrinsics over the turbofish
+type. Generic std fns stay misses (instantiation is 1d-ii[b12]).
+Extern fns render as plain-name `external` stubs. Std ADT
+variant payloads and fields resolve while their module's parser
+is swapped in (mount now records `item_nodes`; `find_item_node`
+refuses foreign parsers), and variant ADT ids follow the full
+registration order. Also fixed a latent hang: `mir_symbol_for`'s
+module-path loop never incremented its counter (invisible while
+only root modules with empty paths were symbolled). Parser
+switching is reparse-based (assignment drops the old parser):
+moving a `Parser` value through `mem::swap` corrupts it under
+stage 0's drop-on-assign native codegen. `tests/std` matches go
+from twenty-four files to twenty-nine (`env`, `read_line`, `io`,
+`json`, `determinism`).
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -686,7 +714,8 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b11] (widen the MIR corpus toward `tests/std`): the
-std intrinsic free fns (`env` 172 lines, `read_line` 174, `mem`
-201 — `std::env`/`std::io`/`std::mem` name-based intrinsic arms),
-then generic instantiation.
+Next: 1d-ii[b12] (widen the MIR corpus toward `tests/std`):
+generic instantiation (`mem` 135 lines — `swap::<T>` /
+`replace::<T>` monomorphized instances), then the remaining
+std-heavy files (`process`, `sync`, `fs`, `vec`, `set`, `deque`,
+`string`, `hash_stress`).

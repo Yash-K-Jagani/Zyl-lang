@@ -1,0 +1,33 @@
+// Std fn bodies lowered from their own modules (seeded slots),
+// plus the `std::mem` layout intrinsics.
+
+fn arg_count() -> int {
+    std::env::args().len()
+}
+
+fn lookup() -> int {
+    match std::env::var("ZYL_TEST_ENV") {
+        Option::Some(v) => v.len(),
+        Option::None => 0,
+    }
+}
+
+fn layouts() -> int {
+    std::mem::size_of::<int>() + std::mem::align_of::<u8>() + std::mem::size_of::<string>()
+}
+
+struct Mixed {
+    a: u8,
+    b: int,
+}
+
+fn mixed_layout() -> int {
+    std::mem::size_of::<Mixed>()
+}
+
+fn main() -> () {
+    print(arg_count() > 0);
+    print(lookup());
+    print(layouts());
+    print(mixed_layout());
+}
