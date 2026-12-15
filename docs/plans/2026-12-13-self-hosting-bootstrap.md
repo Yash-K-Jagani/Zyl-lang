@@ -11,8 +11,9 @@ closures) and 1d-ii[b5] (operator overloads, inferred closure
 signatures, primitive `to_string`) and 1d-ii[b6] (mutable closure
 captures), 1d-ii[b7] (`Vec` adapter intrinsics) and 1d-ii[b8]
 (async lowering and the poll transform) landed with differential
-gates. Stage 1d-ii[b9] (spawn env-drop fidelity) also landed.
-Stages 1d-ii[b10]–1f and the
+gates. Stage 1d-ii[b9] (spawn env-drop fidelity) and 1d-ii[b10]
+(async methods, channels, std seed slots) also landed.
+Stages 1d-ii[b11]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -54,6 +55,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b7] | `Vec` adapter intrinsics (`bootstrap/mir-corpus/adapters.zyl`) | Same gate; another `tests/std` file matches |
 | 1d-ii[b8] | Async lowering and poll transform (`bootstrap/mir-corpus/async.zyl`) | Same gate (now `--std`-mounted); more `tests/std` files match |
 | 1d-ii[b9] | Spawn env-drop fidelity (root-before-std ADT order, `thread::spawn`, await on async calls, container `len`/`is_empty` checker tys) | Same gate; another `tests/std` file matches |
+| 1d-ii[b10] | Async methods, channels, std seed slots (`bootstrap/mir-corpus/async.zyl`, extended) | Same gate; two more `tests/std` files match |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -658,6 +660,24 @@ patching enclosing `fn(...) -> _`/`JoinHandle<_>` locals).
 `tests/std` matches go from twenty-one files to twenty-two
 (`spawn_env_drop`), with no regressions.
 
+## Stage 1d-ii[b10] — async methods, channels, std seed slots (landed)
+
+Async method calls spawn like free calls (receiver becomes the
+first capture), and `.await` on an async method call resolves
+through the synthetic handle. Channel surface landed:
+`std::sync::channel::<T>(cap)` (`chan_new` with turbofish elem),
+`Sender::send` (`chan_send` -> `Result<(), T>`), `Receiver::recv`
+(`chan_recv` -> `Option<T>`, a poll suspend site), `close` on
+either handle. Prelude variant payload types now resolve
+`Result::Err` bindings to the second type argument. Std seed
+slots: stage 0 slots every mounted std fn with a body (or
+extern), so synthetic numbering counts them — captured at mount
+as a per-module count (non-generic own+owner rules, trait
+methods always owner-generic via `Self`, extern-block members
+counted) and reserved as placeholders after the root module's
+seeded slots, for referenced modules only. `tests/std` matches
+go from twenty-two files to twenty-four (`async`, `async_poll`).
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -666,7 +686,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b10] (widen the MIR corpus toward `tests/std`). The
-re-survey orders the remaining near-misses by diff size: `async`
-(145 lines — seeded-slot numbering around Drop impls plus
-channels), `async_poll` (165), then generic instantiation.
+Next: 1d-ii[b11] (widen the MIR corpus toward `tests/std`): the
+std intrinsic free fns (`env` 172 lines, `read_line` 174, `mem`
+201 — `std::env`/`std::io`/`std::mem` name-based intrinsic arms),
+then generic instantiation.

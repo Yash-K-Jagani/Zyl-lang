@@ -34,6 +34,37 @@ fn nursed() -> int {
     results[0] + results[1]
 }
 
+async fn producer(tx: std::sync::Sender<int>) -> int {
+    std::thread::sleep_ms(2);
+    match tx.send(41) {
+        Result::Ok(()) => 1,
+        Result::Err(_) => 0,
+    }
+}
+
+async fn consumer(rx: std::sync::Receiver<int>) -> int {
+    match rx.recv() {
+        Option::Some(v) => v + 1,
+        Option::None => 0,
+    }
+}
+
+fn channeled() -> int {
+    let (tx, rx) = std::sync::channel::<int>(1);
+    let mut n: std::thread::Nursery<int> = std::thread::Nursery::new();
+    n.spawn_async(consumer(rx));
+    n.spawn_async(producer(tx));
+    let results = n.join_all();
+    results[0] + results[1]
+}
+
+fn closed() -> bool {
+    let (tx, rx) = std::sync::channel::<int>(1);
+    tx.close();
+    rx.close();
+    true
+}
+
 fn main() -> () {
     print(joined());
     print("\n");
@@ -42,4 +73,7 @@ fn main() -> () {
     let h2 = instant(7);
     print(h2.await);
     print("\n");
+    print(channeled());
+    print("\n");
+    print(closed());
 }

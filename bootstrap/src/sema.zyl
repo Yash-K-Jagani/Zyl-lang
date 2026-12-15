@@ -69,6 +69,10 @@ pub struct ModInfo {
     // Source text for std modules ("" elsewhere): used to compute the
     // referenced-std closure for the MIR ADT header.
     src: string,
+    // Number of fns stage 0's seeding pass would slot for this
+    // module (non-generic, with body or extern): std bodies are not
+    // lowered by stage 1, but their slots shift synthetic numbering.
+    seed_count: int,
 }
 
 struct NameSpan {
@@ -1649,6 +1653,7 @@ fn clone_mod(m: &ModInfo) -> ModInfo {
         item_nodes: clone_ints(&m.item_nodes),
         adt_texts: clone_strings(&m.adt_texts),
         src: copy_str(m.src.as_str()),
+        seed_count: m.seed_count,
     }
 }
 
@@ -2437,6 +2442,7 @@ fn collect_std_container(
                 item_nodes: Vec::new(),
                 adt_texts: Vec::new(),
                 src: "".to_string(),
+                seed_count: 0,
             });
             let def = ItemDef {
                 name: ns.name,
@@ -2529,6 +2535,64 @@ fn collect_std_container(
     }
 }
 
+/// Count of fns stage 0's seeding pass would slot in a subtree:
+/// fns that are not generic (own params or owner impl/trait
+/// params) and have a body (or extern). `generic_adts` holds the
+/// file's ADT names declared with type parameters.
+fn std_seed_count(parser: &crate::parser::Parser, node: int, generic_adts: &Vec<string>, owner_generic: bool, in_extern: bool) -> int {
+    let kind = parser.node_kind(node);
+    if kind == crate::nodes::N_FN {
+        let generic = generic_param_count(parser, node) > 0;
+        let has_block = first_child_of_kind(parser, node, crate::nodes::N_BLOCK) >= 0;
+        let is_extern = has_direct_token(parser, node, crate::tokens::T_KW_EXTERN);
+        if !generic && !owner_generic && (has_block || is_extern || in_extern) {
+            return 1;
+        }
+        return 0;
+    }
+    let mut child_owner = owner_generic;
+    if kind == crate::nodes::N_IMPL {
+        // Owner-generic only from the impl's own declared params
+        // (stage 0's `declare_impl`); methods on generic ADTs seed.
+        let _ = generic_adts;
+        if generic_param_count(parser, node) > 0 {
+            child_owner = true;
+        }
+    } else if kind == crate::nodes::N_TRAIT {
+        // Trait methods always see `Self` as an owner generic.
+        child_owner = true;
+    }
+    let child_extern = in_extern || kind == crate::nodes::N_EXTERN_BLOCK;
+    let kids = child_nodes(parser, node);
+    let mut count = 0;
+    let mut i = 0;
+    while i < kids.len() {
+        count = count + std_seed_count(parser, kids[i], generic_adts, child_owner, child_extern);
+        i = i + 1;
+    }
+    count
+}
+
+/// Names of ADTs declared with type parameters in a std file.
+fn std_generic_adts(parser: &crate::parser::Parser, node: int, out: &mut Vec<string>) -> () {
+    let kind = parser.node_kind(node);
+    if kind == crate::nodes::N_STRUCT || kind == crate::nodes::N_ENUM {
+        if generic_param_count(parser, node) > 0 {
+            let ns = item_name(parser, node);
+            if ns.name.len() > 0 {
+                out.push(ns.name.to_string());
+            }
+        }
+        return;
+    }
+    let kids = child_nodes(parser, node);
+    let mut i = 0;
+    while i < kids.len() {
+        std_generic_adts(parser, kids[i], out);
+        i = i + 1;
+    }
+}
+
 fn is_zyl_name(name: &str) -> bool {
     let b = name.bytes();
     let n = b.len();
@@ -2571,6 +2635,7 @@ pub fn mount_std(dir: &str) -> Vec<ModInfo> {
         item_nodes: Vec::new(),
         adt_texts: Vec::new(),
         src: "".to_string(),
+        seed_count: 0,
     });
     let names = match crate::std::fs::read_dir(dir) {
         Result::Ok(v) => v,
@@ -2605,8 +2670,12 @@ pub fn mount_std(dir: &str) -> Vec<ModInfo> {
             item_nodes: Vec::new(),
             adt_texts: Vec::new(),
             src: copy_str(text.as_str()),
+            seed_count: 0,
         });
         collect_std_container(&parsed, parsed.root(), &mut mods, child);
+        let mut gen_adts: Vec<string> = Vec::new();
+        std_generic_adts(&parsed, parsed.root(), &mut gen_adts);
+        mods[child].seed_count = std_seed_count(&parsed, parsed.root(), &gen_adts, false, false);
         let def = ItemDef {
             name: stem,
             kind: K_MODULE,
@@ -2655,6 +2724,7 @@ fn build_input_container(
                 item_nodes: Vec::new(),
                 adt_texts: Vec::new(),
                 src: "".to_string(),
+                seed_count: 0,
             });
             let def = ItemDef {
                 name: ns.name,
@@ -2695,6 +2765,7 @@ fn build_input(mods: &mut Vec<ModInfo>, parser: &crate::parser::Parser) -> int {
         item_nodes: Vec::new(),
         adt_texts: Vec::new(),
         src: "".to_string(),
+        seed_count: 0,
     });
     if root > 0 {
         let def = ItemDef {
@@ -10125,9 +10196,15 @@ impl Checker {
         let mut out: Vec<Ty> = Vec::new();
         if rv[1] == 0 - 2 {
             let args = self.mir_whole_args(ty, rv[1], rv[2]);
-            if rv[3] == 0 {
-                if args.len() > 0 {
-                    out.push(ty_clone(&args[0]));
+            // Option::Some / Result::Ok carry arg 0; Result::Err arg 1.
+            let want = if rv[2] == 1 && rv[3] == 1 {
+                1
+            } else {
+                0
+            };
+            if rv[3] == 0 || rv[2] == 1 {
+                if want < args.len() {
+                    out.push(ty_clone(&args[want]));
                 } else {
                     out.push(ty_error());
                 }
@@ -13387,6 +13464,49 @@ impl Checker {
                     let ty = self.mir_prelude_ty("JoinHandle", oa);
                     return self.mir_assign_new(&ty, text.as_str());
                 }
+                if str_eq(last_name.as_str(), "channel") && str_eq(prev_name.as_str(), "sync") {
+                    // `std::sync::channel::<T>(cap)`: `chan_new`.
+                    let mut elem = ty_error();
+                    let ga = first_child_of_kind(&self.parser, callee, crate::nodes::N_GENERIC_ARGS);
+                    if ga >= 0 {
+                        let type_kids = child_nodes(&self.parser, ga);
+                        let mut j = 0;
+                        while j < type_kids.len() {
+                            if is_type_kind(self.parser.node_kind(type_kids[j])) {
+                                elem = self.ty_of_type_node(m, type_kids[j]);
+                                break;
+                            }
+                            j = j + 1;
+                        }
+                    }
+                    if elem.kind == TY_ERROR && expected.kind == TY_TUPLE && expected.args.len() > 0 && expected.args[0].kind == TY_ADT && expected.args[0].args.len() > 0 {
+                        elem = ty_clone(&expected.args[0].args[0]);
+                    }
+                    let ity = self.mir_int_ty();
+                    let cap_local = self.mir_lower_arg0(m, &args, &ity);
+                    let ret_ty = if expected.kind == TY_TUPLE && expected.args.len() >= 2 {
+                        ty_clone(expected)
+                    } else {
+                        let mut sa: Vec<Ty> = Vec::new();
+                        sa.push(ty_clone(&elem));
+                        let sender = self.mir_prelude_ty("Sender", sa);
+                        let mut ra: Vec<Ty> = Vec::new();
+                        ra.push(ty_clone(&elem));
+                        let receiver = self.mir_prelude_ty("Receiver", ra);
+                        let mut elems: Vec<Ty> = Vec::new();
+                        elems.push(sender);
+                        elems.push(receiver);
+                        self.mir_tuple_ty(&elems)
+                    };
+                    let et = self.mir_ty_text(&elem);
+                    let mut text: string = "chan_new(".to_string();
+                    text.push_str(et.as_str());
+                    text.push_str(", _");
+                    text.push_str(int_str(cap_local).as_str());
+                    text.push_str(")");
+                    let rt = ty_clone(&ret_ty);
+                    return self.mir_assign_new(&rt, text.as_str());
+                }
                 if str_eq(last_name.as_str(), "sleep_ms") {
                     let ity = self.mir_int_ty();
                     let arg_local = self.mir_lower_arg0(m, &args, &ity);
@@ -13595,6 +13715,26 @@ impl Checker {
                                     let mut oa: Vec<Ty> = Vec::new();
                                     oa.push(ret);
                                     deref_recv = self.mir_prelude_ty("JoinHandle", oa);
+                                }
+                            } else if ck.len() > 0 && self.parser.node_kind(ck[0]) == crate::nodes::N_FIELD_EXPR {
+                                let mrecv_ty = self.mir_place_ty_of_expr(m, child_nodes(&self.parser, ck[0])[0]);
+                                let mderef = mir_deref_ty(&mrecv_ty);
+                                let mfname = self.field_token_of(ck[0]).name;
+                                let found = self.find_method(&mderef, mfname.as_str());
+                                if found[0] == 1 {
+                                    let entry2 = found[1];
+                                    if self.mir_fn_is_async(entry2) && str_eq(self.fns[entry2].trait_name.as_str(), "") {
+                                        let em2 = self.fns[entry2].module;
+                                        let enode2 = self.fns[entry2].node;
+                                        let mut ret2 = self.fn_ret_ty(em2, enode2);
+                                        let loc2 = self.adt_of_ty(&mderef);
+                                        if loc2[0] >= 0 {
+                                            ret2 = self.subst_adt_params(loc2[0], loc2[1], &mderef.args, &ret2);
+                                        }
+                                        let mut oa2: Vec<Ty> = Vec::new();
+                                        oa2.push(ret2);
+                                        deref_recv = self.mir_prelude_ty("JoinHandle", oa2);
+                                    }
                                 }
                             }
                         }
@@ -14449,6 +14589,9 @@ impl Checker {
         if str_eq(adt_name.as_str(), "JoinHandle") && (str_eq(fname.as_str(), "join") || str_eq(fname.as_str(), "await")) {
             return self.mir_lower_join_handle(m, recv_node, &deref_recv);
         }
+        if (str_eq(adt_name.as_str(), "Sender") && (str_eq(fname.as_str(), "send") || str_eq(fname.as_str(), "close"))) || (str_eq(adt_name.as_str(), "Receiver") && (str_eq(fname.as_str(), "recv") || str_eq(fname.as_str(), "close"))) {
+            return self.mir_lower_channel_method(m, recv_node, &fname, &deref_recv, args);
+        }
         if deref_recv.kind == TY_DYN {
             if self.mir_unsupported.len() == 0 {
                 self.mir_unsupported = "dyn method calls".to_string();
@@ -14559,6 +14702,13 @@ impl Checker {
         let loc = self.adt_of_ty(&deref_recv);
         if loc[0] >= 0 {
             ret_ty = self.subst_adt_params(loc[0], loc[1], &deref_recv.args, &ret_ty);
+        }
+        // Async method call: spawn the body as a closure capturing
+        // receiver and arguments (stage 0's method-call arm).
+        if self.mir_fn_is_async(entry) && str_eq(self.fns[entry].trait_name.as_str(), "") {
+            let rt2 = ty_clone(&ret_ty);
+            let al = clone_ints(&arg_locals);
+            return self.mir_spawn_async_call(entry, &rt2, &al);
         }
         self.mir_calls.push(slot);
         let mut callee_text: string = "@".to_string();
@@ -14796,6 +14946,48 @@ impl Checker {
         text.push_str(pt.as_str());
         text.push_str(")");
         self.mir_assign_new(&bt, text.as_str())
+    }
+
+    /// Channel surface: `Sender::send` -> `Result<(), T>`,
+    /// `Receiver::recv` -> `Option<T>`, `close` on either handle.
+    fn mir_lower_channel_method(&mut self, m: int, recv_node: int, fname: &str, deref_recv: &Ty, args: &Vec<int>) -> int {
+        let place = self.mir_recv_place(m, recv_node);
+        let pt = self.mir_place_text(place);
+        let elem_ty = if deref_recv.args.len() > 0 {
+            ty_clone(&deref_recv.args[0])
+        } else {
+            ty_error()
+        };
+        if str_eq(fname, "send") {
+            let et0 = ty_clone(&elem_ty);
+            let value = self.mir_lower_arg0(m, args, &et0);
+            let ut = ty_unit();
+            let mut oa: Vec<Ty> = Vec::new();
+            oa.push(ut);
+            oa.push(ty_clone(&elem_ty));
+            let ty = self.mir_prelude_ty("Result", oa);
+            let mut text: string = "chan_send(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(", _");
+            text.push_str(int_str(value).as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ty, text.as_str());
+        }
+        if str_eq(fname, "recv") {
+            let mut oa: Vec<Ty> = Vec::new();
+            oa.push(elem_ty);
+            let ty = self.mir_prelude_ty("Option", oa);
+            let mut text: string = "chan_recv(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ty, text.as_str());
+        }
+        let ut = ty_unit();
+        let mut text: string = "chan_close(".to_string();
+        text.push_str(pt.as_str());
+        text.push_str(")");
+        self.mir_assign_new(&ut, text.as_str());
+        self.mir_unit_local()
     }
 
     fn mir_lower_intrinsic_method(&mut self, m: int, recv_node: int, fname: &str, deref_recv: &Ty, args: &Vec<int>) -> int {
@@ -17245,6 +17437,23 @@ impl Checker {
             self.mir_fns.push(self.mir_empty_fn());
             si = si + 1;
         }
+        // Std body fns occupy seeded slots after the root module's
+        // (stage 0 seeds every mounted std fn with a body): reserve
+        // their placeholders so synthetic numbering matches. They
+        // are never lowered or printed by stage 1.
+        let mut std_seed = 0;
+        let mut smi = 0;
+        while smi < self.mods.len() {
+            if self.mods[smi].is_std && self.mods[smi].path.len() >= 2 && str_eq(self.mods[smi].path[0].as_str(), "std") && self.mir_names_contains(&self.mir_needed_stems, self.mods[smi].path[1].as_str()) {
+                std_seed = std_seed + self.mods[smi].seed_count;
+            }
+            smi = smi + 1;
+        }
+        let mut si2 = 0;
+        while si2 < std_seed {
+            self.mir_fns.push(self.mir_empty_fn());
+            si2 = si2 + 1;
+        }
         let mut slot = 0;
         while slot < slot_entries.len() {
             let entry = slot_entries[slot];
@@ -17257,7 +17466,7 @@ impl Checker {
         // symbol parent for closures encountered inside closure
         // bodies — is the last function instance lowered, as stage
         // 0's `current_fn` is. May append more while lowering.
-        let mut cur_slot = slot_entries.len();
+        let mut cur_slot = slot_entries.len() + std_seed;
         while cur_slot < self.mir_fns.len() {
             let mut handled = false;
             let mut dup_idx = 0;
