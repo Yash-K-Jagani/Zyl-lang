@@ -353,7 +353,7 @@ struct Checker {
     mir_thunk_slots: Vec<int>,
     mir_dup_entries: Vec<int>,
     mir_dup_slots: Vec<int>,
-    mir_dup_slot: int,
+    mir_slot_override: int,
     mir_closure_jobs: Vec<MirClosureJob>,
     mir_sig_nodes: Vec<int>,
     mir_sig_tys: Vec<Ty>,
@@ -371,6 +371,12 @@ struct Checker {
     mir_std_self_kinds: Vec<int>,
     mir_std_asyncs: Vec<bool>,
     mir_cur_std_mod: int,
+    mir_entry_generics: Vec<Vec<string>>,
+    mir_inst_entries: Vec<int>,
+    mir_inst_slots: Vec<int>,
+    mir_inst_subs: Vec<Vec<SubstEntry>>,
+    mir_inst_keys: Vec<string>,
+    mir_cur_subst: Vec<SubstEntry>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -1333,6 +1339,25 @@ fn ty_substitute(t: &Ty, subs: &Vec<SubstEntry>) -> Ty {
     }
 }
 
+/// Stage 0's `mangle_type`: keep alphanumerics, everything else
+/// becomes `_` for symbol-safe instantiation suffixes.
+fn mangle_ty_text(rendered: &str) -> string {
+    let mut out: string = "".to_string();
+    let b = rendered.bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        if alnum {
+            out.push(c as char);
+        } else {
+            out.push('_');
+        }
+        i = i + 1;
+    }
+    out
+}
+
 fn collect_subst(param: &Ty, arg: &Ty, subs: &mut Vec<SubstEntry>) -> () {
     if param.kind == TY_PARAM {
         if arg.kind == TY_ERROR {
@@ -1613,6 +1638,19 @@ fn clone_strings(v: &Vec<string>) -> Vec<string> {
     let mut i = 0;
     while i < v.len() {
         out.push(v[i].to_string());
+        i = i + 1;
+    }
+    out
+}
+
+fn clone_subs(v: &Vec<SubstEntry>) -> Vec<SubstEntry> {
+    let mut out: Vec<SubstEntry> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        out.push(SubstEntry {
+            name: v[i].name.to_string(),
+            ty: ty_clone(&v[i].ty),
+        });
         i = i + 1;
     }
     out
@@ -4070,6 +4108,7 @@ impl Checker {
         let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
         self.register_item(m, ns.name.as_str(), K_FN, is_pub, Vec::new(), ns.start, ns.end, 0);
         self.fns.push(FnEntry { node: node, module: m, is_method: false, owner_mod: 0 - 1, owner_name: "".to_string(), trait_name: "".to_string(), is_trait_decl: false });
+        self.mir_entry_generics.push(generic_param_names(&self.parser, node));
     }
 
     fn record_impl_methods(&mut self, m: int, node: int) -> () {
@@ -4121,12 +4160,14 @@ impl Checker {
             let kind = self.parser.node_kind(child);
             if kind == crate::nodes::N_FN {
                 self.fns.push(FnEntry { node: child, module: m, is_method: true, owner_mod: owner_mod, owner_name: copy_str(owner_name.as_str()), trait_name: copy_str(trait_name.as_str()), is_trait_decl: is_decl });
+                self.mir_entry_generics.push(generic_param_names(&self.parser, child));
             } else if kind == crate::nodes::N_TRAIT_ITEM {
                 let inner = child_nodes(&self.parser, child);
                 let mut j = 0;
                 while j < inner.len() {
                     if self.parser.node_kind(inner[j]) == crate::nodes::N_FN {
                         self.fns.push(FnEntry { node: inner[j], module: m, is_method: true, owner_mod: owner_mod, owner_name: copy_str(owner_name.as_str()), trait_name: copy_str(trait_name.as_str()), is_trait_decl: is_decl });
+                        self.mir_entry_generics.push(generic_param_names(&self.parser, inner[j]));
                     }
                     j = j + 1;
                 }
@@ -5163,13 +5204,13 @@ impl Checker {
                     let mut i = 0;
                     while i < self.all_params.len() {
                         if str_eq(self.all_params[i].as_str(), first_name.as_str()) {
-                            return ty_make(TY_PARAM, first_name.as_str(), "");
+                            return self.mir_subst_param_ty(&ty_make(TY_PARAM, first_name.as_str(), ""));
                         }
                         i = i + 1;
                     }
                     let fb = first_name.bytes();
                     if fb.len() <= 2 && fb.len() > 0 && fb[0] >= 65 && fb[0] <= 90 {
-                        return ty_make(TY_PARAM, first_name.as_str(), "");
+                        return self.mir_subst_param_ty(&ty_make(TY_PARAM, first_name.as_str(), ""));
                     }
                 }
                 return ty_error();
@@ -9281,6 +9322,61 @@ impl Checker {
         self.mir_render_ty_p(t, &params, 0)
     }
 
+    /// Resolve a type-parameter reference against the instantiation
+    /// being lowered (stage 0's `mir_ty` substitution): inside a
+    /// generic instance body `T` types are already concrete.
+    fn mir_subst_param_ty(&self, t: &Ty) -> Ty {
+        if self.mir_cur_subst.len() == 0 {
+            return ty_clone(t);
+        }
+        let mut i = 0;
+        while i < self.mir_cur_subst.len() {
+            if str_eq(self.mir_cur_subst[i].name.as_str(), t.name.as_str()) {
+                return ty_clone(&self.mir_cur_subst[i].ty);
+            }
+            i = i + 1;
+        }
+        ty_clone(t)
+    }
+
+    /// Instantiated form of a cached template type list.
+    fn mir_subst_tys(&self, tys: &Vec<Ty>) -> Vec<Ty> {
+        let mut out: Vec<Ty> = Vec::new();
+        let mut i = 0;
+        while i < tys.len() {
+            out.push(ty_substitute(&tys[i], &self.mir_cur_subst));
+            i = i + 1;
+        }
+        out
+    }
+
+    /// A fn's parameter types as written (type parameters left
+    /// unresolved), whatever instantiation is being lowered.
+    fn mir_template_param_tys(&mut self, entry: int) -> Vec<Ty> {
+        let saved = clone_subs(&self.mir_cur_subst);
+        self.mir_cur_subst = Vec::new();
+        let tys = self.mir_fn_normal_param_tys(entry);
+        self.mir_cur_subst = saved;
+        tys
+    }
+
+    /// A fn's return type as written (type parameters unresolved).
+    fn mir_template_ret(&mut self, entry: int) -> Ty {
+        let saved = clone_subs(&self.mir_cur_subst);
+        self.mir_cur_subst = Vec::new();
+        let m = self.fns[entry].module;
+        let node = self.fns[entry].node;
+        let t = self.fn_ret_ty(m, node);
+        self.mir_cur_subst = saved;
+        t
+    }
+
+    /// Whether a fn entry needs monomorphization (own or owner
+    /// type parameters), stage 0's `fn_is_generic`.
+    fn mir_entry_is_generic(&self, entry: int) -> bool {
+        entry >= 0 && entry < self.mir_entry_generics.len() && self.mir_entry_generics[entry].len() > 0
+    }
+
     fn mir_new_local(&mut self, name: &str, ty: &Ty, mutable: bool) -> int {
         let id = self.mir_locals.len();
         self.mir_locals.push(MLocal {
@@ -13224,11 +13320,11 @@ impl Checker {
         self.mir_unit_local()
     }
 
-    /// Slot of the function currently being lowered (the duplicate
-    /// slot while lowering a fn-item dup instance).
+    /// Slot of the function currently being lowered (the forced
+    /// slot while lowering a fn-item dup or generic instance).
     fn mir_enc_slot(&self) -> int {
-        if self.mir_dup_slot >= 0 {
-            return self.mir_dup_slot;
+        if self.mir_slot_override >= 0 {
+            return self.mir_slot_override;
         }
         if self.mir_current_entry >= 0 && self.mir_current_entry < self.mir_fn_map.len() {
             return self.mir_fn_map[self.mir_current_entry];
@@ -13624,14 +13720,39 @@ impl Checker {
                 };
                 let sentry = self.mir_find_std_entry(stem.as_str(), eowner.as_str(), ename.as_str());
                 if sentry >= 0 {
-                    let tys = clone_tys(&self.mir_std_param_tys[sentry]);
-                    let arg_locals = self.mir_lower_arg_locals(m, &args, &tys);
-                    let slot2 = self.mir_fn_map[sentry];
+                    let templates = clone_tys(&self.mir_std_param_tys[sentry]);
+                    let generic = self.mir_entry_is_generic(sentry);
+                    let param_tys = if generic {
+                        self.mir_subst_tys(&templates)
+                    } else {
+                        clone_tys(&templates)
+                    };
+                    let arg_locals = self.mir_lower_arg_locals(m, &args, &param_tys);
+                    let ret_template = ty_clone(&self.mir_std_rets[sentry]);
+                    let mut rt = ty_clone(&ret_template);
+                    let mut slot2 = self.mir_fn_map[sentry];
+                    if generic {
+                        let mut arg_tys: Vec<Ty> = Vec::new();
+                        let mut at = 0;
+                        while at < arg_locals.len() {
+                            arg_tys.push(self.mir_local_ty(arg_locals[at]));
+                            at = at + 1;
+                        }
+                        let exp = ty_clone(expected);
+                        let subs = self.mir_infer_subst(sentry, &templates, &arg_tys, &ret_template, &exp);
+                        slot2 = self.mir_instance_slot(sentry, &subs);
+                        rt = ty_substitute(&ret_template, &subs);
+                    }
+                    if slot2 < 0 {
+                        if self.mir_unsupported.len() == 0 {
+                            self.mir_unsupported = "generic or unseeded std callee".to_string();
+                        }
+                        return self.mir_error_unit();
+                    }
                     self.mir_calls.push(slot2);
                     let mut callee2: string = "@".to_string();
                     callee2.push_str(int_str(slot2).as_str());
                     let text = self.mir_call_text(callee2.as_str(), &arg_locals);
-                    let rt = ty_clone(&self.mir_std_rets[sentry]);
                     return self.mir_assign_new(&rt, text.as_str());
                 }
             }
@@ -13682,20 +13803,50 @@ impl Checker {
             if entry >= 0 {
                 let em = self.fns[entry].module;
                 let enode = self.fns[entry].node;
-                let param_tys = self.mir_fn_normal_param_tys(entry);
+                let generic = self.mir_entry_is_generic(entry);
+                let templates = if generic {
+                    self.mir_template_param_tys(entry)
+                } else {
+                    self.mir_fn_normal_param_tys(entry)
+                };
+                let param_tys = if generic {
+                    self.mir_subst_tys(&templates)
+                } else {
+                    clone_tys(&templates)
+                };
                 let arg_locals = self.mir_lower_arg_locals(m, &args, &param_tys);
-                let slot = if entry < self.mir_fn_map.len() {
+                let mut slot = if entry < self.mir_fn_map.len() {
                     self.mir_fn_map[entry]
                 } else {
                     0 - 1
                 };
+                let ret_template = if generic {
+                    self.mir_template_ret(entry)
+                } else {
+                    self.fn_ret_ty(em, enode)
+                };
+                let mut ret_ty = ty_clone(&ret_template);
+                if generic {
+                    // Monomorphize on demand (stage 0's
+                    // `instantiate_call`): infer from the concrete
+                    // argument locals, then queue the instance.
+                    let mut arg_tys: Vec<Ty> = Vec::new();
+                    let mut at = 0;
+                    while at < arg_locals.len() {
+                        arg_tys.push(self.mir_local_ty(arg_locals[at]));
+                        at = at + 1;
+                    }
+                    let exp = ty_clone(expected);
+                    let subs = self.mir_infer_subst(entry, &templates, &arg_tys, &ret_template, &exp);
+                    slot = self.mir_instance_slot(entry, &subs);
+                    ret_ty = ty_substitute(&ret_template, &subs);
+                }
                 if slot < 0 {
                     if self.mir_unsupported.len() == 0 {
                         self.mir_unsupported = "generic or unseeded callee".to_string();
                     }
                     return self.mir_error_unit();
                 }
-                let ret_ty = self.fn_ret_ty(em, enode);
                 // Async free call: spawn the body as a closure
                 // capturing the arguments (stage 0's stage-1 path).
                 if self.mir_fn_is_async(entry) && !self.fns[entry].is_method {
@@ -15580,6 +15731,20 @@ impl Checker {
         out.push_str(".");
         let ns = item_name(&self.parser, e.node);
         out.push_str(ns.name.as_str());
+        if self.mir_cur_subst.len() > 0 {
+            // Deterministic instantiation suffix, stage 0's
+            // `symbol_for`: distinct tuples get distinct symbols.
+            out.push_str("__");
+            let mut ai = 0;
+            while ai < self.mir_cur_subst.len() {
+                if ai > 0 {
+                    out.push_str("_");
+                }
+                let r = self.mir_ty_text(&self.mir_cur_subst[ai].ty);
+                out.push_str(mangle_ty_text(r.as_str()).as_str());
+                ai = ai + 1;
+            }
+        }
         out
     }
 
@@ -15607,6 +15772,86 @@ impl Checker {
         let f = self.mir_empty_fn();
         self.mir_fns.push(f);
         self.mir_std_slot_entry.push(0 - 1);
+        slot
+    }
+
+    /// Infer a generic callee's instantiation from concrete argument
+    /// types (stage 0's `instantiate_call` + `unify_mir`), returning
+    /// one binding per scope name in order (unbound = error, as stage
+    /// 0's `MirTy::Error`).
+    fn mir_infer_subst(
+        &self,
+        entry: int,
+        formals: &Vec<Ty>,
+        arg_tys: &Vec<Ty>,
+        ret_template: &Ty,
+        expected: &Ty,
+    ) -> Vec<SubstEntry> {
+        let mut found: Vec<SubstEntry> = Vec::new();
+        let mut i = 0;
+        while i < formals.len() && i < arg_tys.len() {
+            collect_subst(&formals[i], &arg_tys[i], &mut found);
+            i = i + 1;
+        }
+        if expected.kind != TY_ERROR {
+            collect_subst(ret_template, expected, &mut found);
+        }
+        let names = clone_strings(&self.mir_entry_generics[entry]);
+        let mut out: Vec<SubstEntry> = Vec::new();
+        let mut k = 0;
+        while k < names.len() {
+            let mut bound = ty_error();
+            let mut j = 0;
+            while j < found.len() {
+                if str_eq(found[j].name.as_str(), names[k].as_str()) {
+                    bound = ty_clone(&found[j].ty);
+                }
+                j = j + 1;
+            }
+            out.push(SubstEntry {
+                name: names[k].to_string(),
+                ty: bound,
+            });
+            k = k + 1;
+        }
+        out
+    }
+
+    /// Slot of `entry` instantiated at `subs` (scope order), queuing
+    /// a new instance on first use. Instances lower in the slot-order
+    /// pass like other synthetic slots.
+    fn mir_instance_slot(&mut self, entry: int, subs: &Vec<SubstEntry>) -> int {
+        let mut key: string = int_str(entry);
+        let mut i = 0;
+        while i < subs.len() {
+            key.push_str("|");
+            key.push_str(subs[i].name.as_str());
+            key.push_str("=");
+            let t = self.mir_ty_text(&subs[i].ty);
+            key.push_str(t.as_str());
+            i = i + 1;
+        }
+        let mut j = 0;
+        while j < self.mir_inst_keys.len() {
+            if str_eq(self.mir_inst_keys[j].as_str(), key.as_str()) {
+                return self.mir_inst_slots[j];
+            }
+            j = j + 1;
+        }
+        let slot = self.mir_new_synth_slot();
+        self.mir_inst_keys.push(key);
+        self.mir_inst_entries.push(entry);
+        self.mir_inst_slots.push(slot);
+        let mut copy: Vec<SubstEntry> = Vec::new();
+        i = 0;
+        while i < subs.len() {
+            copy.push(SubstEntry {
+                name: subs[i].name.to_string(),
+                ty: ty_clone(&subs[i].ty),
+            });
+            i = i + 1;
+        }
+        self.mir_inst_subs.push(copy);
         slot
     }
 
@@ -17523,8 +17768,8 @@ impl Checker {
             is_extern: false,
             calls: calls,
         };
-        let slot = if self.mir_dup_slot >= 0 {
-            self.mir_dup_slot
+        let slot = if self.mir_slot_override >= 0 {
+            self.mir_slot_override
         } else if entry_idx >= 0 && entry_idx < self.mir_fn_map.len() {
             self.mir_fn_map[entry_idx]
         } else {
@@ -17543,12 +17788,12 @@ impl Checker {
     fn mir_collect_std_fns(&mut self, node: int, mod_idx: int, owner_name: &str, owner_generic: bool, in_extern: bool, in_impl: bool) -> () {
         let kind = self.parser.node_kind(node);
         if kind == crate::nodes::N_FN {
-            let generic = generic_param_count(&self.parser, node) > 0;
             let has_block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK) >= 0;
             let is_extern = has_direct_token(&self.parser, node, crate::tokens::T_KW_EXTERN);
-            if !generic && !owner_generic && (has_block || is_extern || in_extern) {
+            if !owner_generic && (has_block || is_extern || in_extern) {
                 let ns = item_name(&self.parser, node);
                 if ns.name.len() > 0 {
+                    let scope_names = generic_param_names(&self.parser, node);
                     self.fns.push(FnEntry {
                         node: node,
                         module: mod_idx,
@@ -17558,6 +17803,7 @@ impl Checker {
                         trait_name: "".to_string(),
                         is_trait_decl: false,
                     });
+                    self.mir_entry_generics.push(scope_names);
                     // Normal (non-self) param tys + ret, resolved
                     // against this module while its parser is live.
                     let all_tys = self.fn_param_tys(mod_idx, node);
@@ -17705,11 +17951,16 @@ impl Checker {
         }
         self.mir_fns = Vec::new();
         self.mir_std_slot_entry = Vec::new();
+        self.mir_inst_entries = Vec::new();
+        self.mir_inst_slots = Vec::new();
+        self.mir_inst_subs = Vec::new();
+        self.mir_inst_keys = Vec::new();
+        self.mir_cur_subst = Vec::new();
         let mut slot_entries: Vec<int> = Vec::new();
         let mut f = 0;
         while f < root_fn_count {
             let e_node = self.fns[f].node;
-            let generic = generic_param_count(&self.parser, e_node) > 0;
+            let generic = self.mir_entry_generics[f].len() > 0;
             let block = first_child_of_kind(&self.parser, e_node, crate::nodes::N_BLOCK);
             if !generic && block >= 0 && !self.fns[f].is_trait_decl {
                 self.mir_fn_map[f] = slot_entries.len();
@@ -17725,7 +17976,7 @@ impl Checker {
         self.mir_thunk_slots = Vec::new();
         self.mir_dup_entries = Vec::new();
         self.mir_dup_slots = Vec::new();
-        self.mir_dup_slot = 0 - 1;
+        self.mir_slot_override = 0 - 1;
         self.mir_closure_jobs = Vec::new();
         let mut si = 0;
         while si < slot_entries.len() {
@@ -17740,9 +17991,11 @@ impl Checker {
         // when reachable.
         let mut sentry = root_fn_count;
         while sentry < self.fns.len() {
-            self.mir_fn_map[sentry] = self.mir_fns.len();
-            self.mir_fns.push(self.mir_empty_fn());
-            self.mir_std_slot_entry.push(sentry);
+            if self.mir_entry_generics[sentry].len() == 0 {
+                self.mir_fn_map[sentry] = self.mir_fns.len();
+                self.mir_fns.push(self.mir_empty_fn());
+                self.mir_std_slot_entry.push(sentry);
+            }
             sentry = sentry + 1;
         }
         let mut slot = 0;
@@ -17824,12 +18077,39 @@ impl Checker {
             while dup_idx < self.mir_dup_entries.len() {
                 if self.mir_dup_slots[dup_idx] == cur_slot {
                     let dentry = self.mir_dup_entries[dup_idx];
-                    self.mir_dup_slot = cur_slot;
+                    self.mir_slot_override = cur_slot;
                     self.mir_lower_function(dentry);
-                    self.mir_dup_slot = 0 - 1;
+                    self.mir_slot_override = 0 - 1;
                     handled = true;
                 }
                 dup_idx = dup_idx + 1;
+            }
+            if !handled {
+                let mut ii = 0;
+                while ii < self.mir_inst_slots.len() {
+                    if self.mir_inst_slots[ii] == cur_slot {
+                        let ientry = self.mir_inst_entries[ii];
+                        let imod = self.fns[ientry].module;
+                        let is_std_mod = imod >= 0 && imod < self.mods.len() && self.mods[imod].is_std;
+                        if is_std_mod {
+                            let isrc = self.mods[imod].src.to_string();
+                            self.parser = mir_parse_src(isrc.as_str());
+                            self.mir_cur_std_mod = imod;
+                        }
+                        let isubs = clone_subs(&self.mir_inst_subs[ii]);
+                        self.mir_cur_subst = isubs;
+                        self.mir_slot_override = cur_slot;
+                        self.mir_lower_function(ientry);
+                        self.mir_slot_override = 0 - 1;
+                        self.mir_cur_subst = Vec::new();
+                        if is_std_mod {
+                            self.mir_cur_std_mod = 0 - 1;
+                            self.parser = mir_parse_src_bytes(&self.mir_root_src);
+                        }
+                        handled = true;
+                    }
+                    ii = ii + 1;
+                }
             }
             if !handled {
                 let mut job_idx = 0;
@@ -19934,7 +20214,7 @@ pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
         mir_thunk_slots: Vec::new(),
         mir_dup_entries: Vec::new(),
         mir_dup_slots: Vec::new(),
-        mir_dup_slot: 0 - 1,
+        mir_slot_override: 0 - 1,
         mir_closure_jobs: Vec::new(),
         mir_sig_nodes: Vec::new(),
         mir_sig_tys: Vec::new(),
@@ -19952,6 +20232,12 @@ pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
         mir_std_self_kinds: Vec::new(),
         mir_std_asyncs: Vec::new(),
         mir_cur_std_mod: 0 - 1,
+        mir_entry_generics: Vec::new(),
+        mir_inst_entries: Vec::new(),
+        mir_inst_slots: Vec::new(),
+        mir_inst_subs: Vec::new(),
+        mir_inst_keys: Vec::new(),
+        mir_cur_subst: Vec::new(),
     };
     checker.mir_root_src.extend(text.bytes());
     checker.mir_needed_stems = mir_needed_std_stems(&checker.mods, text);
@@ -20016,7 +20302,7 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_thunk_slots: Vec::new(),
         mir_dup_entries: Vec::new(),
         mir_dup_slots: Vec::new(),
-        mir_dup_slot: 0 - 1,
+        mir_slot_override: 0 - 1,
         mir_closure_jobs: Vec::new(),
         mir_sig_nodes: Vec::new(),
         mir_sig_tys: Vec::new(),
@@ -20034,6 +20320,12 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_std_self_kinds: Vec::new(),
         mir_std_asyncs: Vec::new(),
         mir_cur_std_mod: 0 - 1,
+        mir_entry_generics: Vec::new(),
+        mir_inst_entries: Vec::new(),
+        mir_inst_slots: Vec::new(),
+        mir_inst_subs: Vec::new(),
+        mir_inst_keys: Vec::new(),
+        mir_cur_subst: Vec::new(),
     };
     checker.run();
     checker.finish(path);

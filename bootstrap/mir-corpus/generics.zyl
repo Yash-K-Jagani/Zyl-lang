@@ -1,0 +1,38 @@
+// Generic free functions: monomorphized on demand from call sites,
+// exactly like stage 0's `instance_for`. Each instantiation gets its
+// own slot in encounter order, a `__<mangled args>` symbol suffix,
+// and concrete parameter/local types (nested generic calls infer
+// through the caller's already-concrete arguments).
+
+fn id<T>(x: T) -> T {
+    x
+}
+
+fn pair<A, B>(a: A, b: B) -> (A, B) {
+    (a, b)
+}
+
+fn bump<T>(p: &mut T, v: T) -> T {
+    let old = *p;
+    *p = v;
+    old
+}
+
+fn twice<T>(x: T) -> T {
+    id(id(x))
+}
+
+fn main() -> () {
+    print(id(1));
+    print(id("hi"));
+    print(twice(3));
+    let mut n = 4;
+    print(bump(&mut n, 7));
+    print(n);
+    let mut s = "aa";
+    print(bump(&mut s, "bb"));
+    print(s);
+    let p = pair(1, "two");
+    print(p.0);
+    print(p.1);
+}

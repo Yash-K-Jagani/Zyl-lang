@@ -706,6 +706,35 @@ stage 0's drop-on-assign native codegen. `tests/std` matches go
 from twenty-four files to twenty-nine (`env`, `read_line`, `io`,
 `json`, `determinism`).
 
+## Stage 1d-ii[b12] — generic instantiation (landed)
+
+Generic free fns are monomorphized on demand, mirroring stage 0's
+`instance_for`. Each entry records its type-parameter names at
+registration (`mir_entry_generics`, scope order) and seeding skips
+non-empty ones, like stage 0's `fn_is_generic` filter. At a call
+site whose callee is generic, the arguments lower against the
+caller-instantiated formal types, the callee's *template*
+signature (read with the current substitution cleared, as
+stage 0's `mir_ty_template`) is unified with the concrete
+argument locals (`mir_infer_subst`, stage 0's `unify_mir`), and
+`mir_instance_slot` reserves a synthetic slot keyed on
+`(entry, scope-order bindings)` so identical tuples share one
+instance. Instance bodies lower in the slot-order pass with
+`mir_cur_subst` set, which
+
+- substitutes type-parameter references at resolution time
+  (`mir_subst_param_ty` in `ty_of_type_node`, stage 0's `mir_ty`),
+  so headers, locals and nested calls see concrete types, and
+- appends stage 0's `__<mangled args>` symbol suffix.
+
+`std::mem::swap::<T>` / `replace::<T>` therefore instantiate as
+`crate.std.mem.swap__int` etc.; std generic entries register but
+never take a seeded slot. The `mir_dup_slot` override became
+`mir_slot_override` since instances use it too. Generic *methods*
+and owner-generic impls keep their pre-b12 path (the next slice).
+`tests/std` matches go from twenty-nine files to thirty-one
+(`mem`, `process`).
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -714,8 +743,9 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b12] (widen the MIR corpus toward `tests/std`):
-generic instantiation (`mem` 135 lines — `swap::<T>` /
-`replace::<T>` monomorphized instances), then the remaining
-std-heavy files (`process`, `sync`, `fs`, `vec`, `set`, `deque`,
-`string`, `hash_stress`).
+Next: 1d-ii[b13] (widen the MIR corpus toward `tests/std`):
+generic *methods* and owner-generic impls (`vec` 458 lines, `set`
+478, `sync` 491, `fs` 558, `deque` 837 — generic ADT methods
+monomorphize per receiver instantiation, stage 0's owner
+`fn_scope_names` seeding), then `string`, `hash_stress`,
+`hashset_stress`, `hash`.
