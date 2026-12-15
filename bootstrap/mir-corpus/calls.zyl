@@ -1,0 +1,40 @@
+struct Counter { n: int }
+
+impl Counter {
+    fn bump(&mut self) -> int {
+        self.n += 1;
+        self.n
+    }
+
+    fn get(&self) -> int {
+        self.n
+    }
+
+    fn reset(self) -> int {
+        0
+    }
+}
+
+fn inc(x: int) -> int {
+    x + 1
+}
+
+fn make(x: int) -> Result<int, int> {
+    if x > 100 { Result::Err(x) } else { Result::Ok(x + 1) }
+}
+
+fn unwrap_make(x: int) -> Result<int, int> {
+    let v = make(x)?;
+    Result::Ok(v)
+}
+
+fn main() -> () {
+    let r = unwrap_make(1);
+    let _ignored = r;
+    let mut c = Counter { n: inc(41) };
+    print(c.bump());
+    print(c.get());
+    print(inc(inc(1)));
+    eprint(c.reset());
+    print("\n");
+}

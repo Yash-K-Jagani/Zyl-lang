@@ -2,9 +2,9 @@
 
 **Status:** started 2026-12-13. Stages 1a (lexer), 1b (parser), 1c-i
 (name resolution), 1c-ii[a] (signature diagnostics), 1c-ii[b1] (first
-body type checking slice) and 1c-ii[b2] (calls, fields, methods,
-patterns) landed with differential gates. Stages 1d–1f and the stage-2
-fixpoint are open.
+body type checking slice), 1c-ii[b2] (calls, fields, methods,
+patterns) and 1d-i (MIR lowering, core subset) landed with
+differential gates. Stages 1d-ii–1f and the stage-2 fixpoint are open.
 
 ## Terms
 
@@ -34,7 +34,9 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1c-ii[a] | Signature diagnostics (`E2004`, `E2013`–`E2016`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_signature_matches_stage0`) |
 | 1c-ii[b1] | Body type checking I (`E2001`–`E2003`, `E2005`, `E2007`–`E2009`, `E2017`, `E2021`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_body1_matches_stage0`) |
 | 1c-ii[b2] | Body type checking II (`E2006`, `E2009`, `E2010`–`E2012`, `E2019`, `E7003`, `E8001`–`E8005`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_body2_matches_stage0`) |
-| 1d | MIR lowering | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
+| 1d-i | MIR lowering, core subset (`bootstrap/mir-corpus`) | MIR text equality with stage 0's `--emit=mir` on `bootstrap/mir-corpus` (`bootstrap_mir_matches_stage0`) |
+| 1d-ii+ | MIR lowering, remaining constructs | MIR text equality widened corpus by corpus toward `tests/std` |
+| 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -299,6 +301,79 @@ Deliberate stage-1c-ii[b2] limits (miss, never a false diagnostic):
 - Exhaustiveness treats an ADT's declared variant list as complete
   and folds duplicate literal keys by text.
 
+## Stage 1d-i — MIR lowering, core subset (landed)
+
+`sema.zyl` now carries a port of stage 0's `FnBuilder` and core
+`lower_*` walks from `crates/zyl-mir/src/lower.rs`: locals, blocks and
+statements are allocated in exactly stage 0's traversal order, places
+are arena handles, and statements are stored as rendered text (stage
+0's `Display` forms). `bootstrap/src/mir_dump.zyl` prints the same
+text `zyl build --emit=mir` prints for a program (ADT header, then the
+functions reachable from `main`). A text-level port of
+`crates/zyl-mir/src/ranges.rs` runs after lowering and flips
+`checked` off at the arithmetic sites the interval analysis proves
+cannot overflow, exactly as stage 0's elision pass does.
+
+The gate (`bootstrap_mir_matches_stage0`) requires byte equality with
+stage 0's `--emit=mir` output over `bootstrap/mir-corpus` (arith,
+calls, control, strings, structs). Expectations are computed by
+stage 0 at test time; no files are checked in.
+
+One stage-0 codegen bug surfaced and is worked around, not fixed,
+here: `to_string()` on a `&str` receiver (a `&str` parameter, or a
+string field reached through a reference) returns garbage in native
+codegen. Stage 1 therefore clones strings through `copy_str`
+(explicit byte copy) wherever the receiver would be a `&str` — notably
+`ty_clone` and the elision parser. Worth a stage-0 fix in its own
+right.
+
+Deliberate stage-1d-i limits (miss, never a false divergence on the
+corpus; unsupported constructs fall back to stage 0's error-unit
+shape and record `mir_unsupported`):
+
+- No `match` lowering (pattern tests), no closures or fn values, no
+  generic instantiation (generic fns are not seeded; calls to them
+  fall back), no trait operator overloads, trait methods or `dyn`
+  dispatch/vtables, no async/spawn, no arena blocks or `new_in`
+  arena allocations, no contract emission (`requires`/`ensures`/
+  `invariant` clauses are skipped), no extern fn seeding, no
+  forced Drop/`Error::message` instances, and no
+  `ZYL_UNCHECKED` force-unchecked mode.
+- Method calls cover inherent non-generic methods, the string
+  intrinsic set (`len`, `is_empty`, `as_str`, `push`, `push_str`,
+  `chars`, `bytes`, `split`, `trim`, `find`, `replace`; not `parse`),
+  primitive `to_string` and wrapping/saturating arithmetic,
+  `to_owned`/`into_owned`, and the container intrinsics `len`,
+  `is_empty`, `get`, `push`, `pop`, `clear`, `extend`, `iter`, `sort`
+  (no comparator fn), `Vec::new`/`Map::new`. Not covered: `windows`/
+  `chunks`, `map`/`filter`/`fold`/`sort_by`, `sort` with an `Ord`
+  comparator fn, `Map` methods beyond `new`, sync/atomic/channel/Rc
+  methods, `&array`→`&[T]` slice unsizing, `Box<dyn …>` casts.
+- `for` covers place/array/slice/range iteration; other iterables
+  take the generic length path. `if`/`while`-`let` patterns are not
+  bound (the test expression still lowers).
+- Types render without the `@trait_id` on `dyn`, and type parameters
+  render by name outside ADT-declared field templates (`$i` only
+  there), pending generic instantiation.
+- The elision pass runs on rendered text in an i64 interval domain:
+  `i128`/`u128` types never prove, div/rem/shift/bitwise evaluation
+  is conservative (full range) outside the div/rem proven rule, and
+  multiplication overflow is judged against a conservative bound.
+  It flips exactly the site stage 0 flips on the corpus
+  (`Result::Ok(x + 1)` under `x > 100`). Sweeps run in reverse
+  postorder rather than stage 0's id order (same least fixpoint;
+  widening is the only order-sensitive part and the corpus sites are
+  insensitive) because id order needs one sweep per statement on
+  sequential code, and unbounded sweep counts overflow the native
+  stack in the stage-1 binary. Else-if chains lower iteratively
+  (descend recording merges/results, then unwind) for the same
+  reason — stage 0 recursion is exact but generated ladders like
+  `nodes.zyl`'s `node_name` overflowed at depth ~50. Elision scratch
+  state is hoisted out of the sweep loops for the same stack
+  reason. Very large inputs (`bootstrap/src/sema.zyl` itself) are
+  slow (minutes) rather than wrong: the text-level transfer re-parses
+  every statement per sweep.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -307,4 +382,5 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d (MIR lowering).
+Next: 1d-ii (widen the MIR corpus toward `tests/std`: match,
+closures, generics, traits, in slice order).

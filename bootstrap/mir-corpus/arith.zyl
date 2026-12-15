@@ -1,0 +1,29 @@
+fn calc(a: int, b: int) -> int {
+    let mut x = a + b;
+    x -= b;
+    x *= a;
+    -x
+}
+
+fn both(a: bool, b: bool) -> bool {
+    a && b || !a
+}
+
+fn cmp(a: int, b: int) -> bool {
+    a < b == true
+}
+
+fn cast_it(v: int) -> u8 {
+    v as u8
+}
+
+fn main() -> () {
+    let r = calc(10, 3);
+    print(r);
+    print("\n");
+    print(-r);
+    print(both(true, false));
+    print(cmp(r, r + 1));
+    print(cast_it(r));
+    print("\n");
+}

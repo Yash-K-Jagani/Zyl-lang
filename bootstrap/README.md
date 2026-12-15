@@ -19,11 +19,17 @@ The self-hosted Zyl compiler, written in Zyl.
 - `src/check_dump.zyl` — prints a canonical diagnostic dump
   (`--std <dir>` mounts `<dir>/*.zyl` as `std::<stem>`; `--only=<codes>`
   filters to the given codes, a two-letter entry being a prefix).
+- `src/sema.zyl` also carries the stage-1d-i MIR lowering (a port of
+  stage 0's `FnBuilder` core walks plus the range-elision pass),
+  differentially gated against stage 0's `--emit=mir` over
+  `mir-corpus/`.
+- `src/mir_dump.zyl` — stage 1d-i: prints MIR text for each input,
+  byte-identical to stage 0's `zyl build --emit=mir` on the corpus.
 - The plan, the slice ladder and the stage-1 limits live in
   `docs/plans/2026-12-13-self-hosting-bootstrap.md`.
-- Stages 1a, 1b, 1c-i, 1c-ii[a], 1c-ii[b1] and 1c-ii[b2] are
+- Stages 1a, 1b, 1c-i, 1c-ii[a], 1c-ii[b1], 1c-ii[b2] and 1d-i are
   differentially gated by `cargo test -p zyl-driver --test bootstrap`
-  (six gates).
+  (seven gates).
 
 Run one front end directly on one file (native; stage 0 compiles and
 executes it):
@@ -32,6 +38,7 @@ executes it):
 zyl run --engine=native bootstrap/src/lexer.zyl -- tests/std/sync.zyl
 zyl run --engine=native bootstrap/src/parse_dump.zyl -- tests/std/sync.zyl
 zyl run --engine=native bootstrap/src/check_dump.zyl -- --std crates/zyl-stdlib/src tests/std/sync.zyl
+zyl run --engine=native bootstrap/src/mir_dump.zyl -- bootstrap/mir-corpus/calls.zyl
 ```
 
 The lexer prints `@@ <path>` followed by `Kind<TAB>start<TAB>end` per

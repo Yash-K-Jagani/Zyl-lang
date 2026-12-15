@@ -1,0 +1,29 @@
+// The stage-1 MIR front end (stage 1d-i of the self-hosting bootstrap).
+//
+// Usage: mir-dump <file>...
+//
+// For every input this prints the MIR text the stage-1 lowering in
+// `sema.zyl` produces — the same text stage 0 prints for
+// `zyl build --emit=mir` (reachable-from-`main` slice, ADT header
+// included). `crates/zyl-driver/tests/bootstrap.rs` requires byte
+// equality over `bootstrap/mir-corpus`.
+//
+// Native-only by construction: reading files uses `std::io`.
+mod tokens;
+mod nodes;
+mod parser;
+mod sema;
+
+fn main() -> () {
+    let args = std::env::args();
+    let mut i = 1;
+    while i < args.len() {
+        match std::io::read_file(args[i].as_str()) {
+            Result::Ok(text) => {
+                sema::mir_file(text.as_str());
+            },
+            Result::Err(_code) => {},
+        }
+        i = i + 1;
+    }
+}

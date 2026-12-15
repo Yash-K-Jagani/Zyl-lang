@@ -490,3 +490,61 @@ fn bootstrap_body2_matches_stage0() {
         },
     );
 }
+
+/// Stage 1d-i: the MIR lowering written in Zyl must render byte-identical
+/// MIR text to stage 0's `--emit=mir` over the core corpus in
+/// `bootstrap/mir-corpus` (the slice the stage-1d-i limits in
+/// `docs/plans/2026-12-13-self-hosting-bootstrap.md` describe).
+#[test]
+fn bootstrap_mir_matches_stage0() {
+    if !bootstrap_gate_available() {
+        return;
+    }
+    let exe = build_bootstrap("bootstrap/src/mir_dump.zyl", "mir-dump");
+
+    let corpus_root = repo_root().join("bootstrap/mir-corpus");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&corpus_root)
+        .unwrap_or_else(|error| panic!("read_dir {}: {error}", corpus_root.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "zyl"))
+        .collect();
+    files.sort();
+    assert!(
+        files.len() >= 5,
+        "bootstrap/mir-corpus unexpectedly small: {} files",
+        files.len()
+    );
+
+    let mut expected = String::new();
+    for path in &files {
+        let outcome = zyl_driver::run::build_path(
+            path,
+            zyl_driver::run::EmitMode::Mir,
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_error| panic!("stage-0 --emit=mir failed on {}", path.display()));
+        assert_eq!(
+            outcome.exit_code, 0,
+            "stage-0 --emit=mir failed on {}:\n{}",
+            path.display(),
+            outcome.stderr
+        );
+        let text = outcome
+            .stdout
+            .unwrap_or_else(|| panic!("stage-0 --emit=mir produced no output on {}", path.display()));
+        assert!(!text.is_empty(), "empty stage-0 MIR for {}", path.display());
+        expected.push_str(&text);
+    }
+
+    let args: Vec<String> = files.iter().map(|path| path.display().to_string()).collect();
+    let actual = run_bootstrap_args(&exe, &args);
+
+    if actual != expected {
+        report_mismatch("mir", &expected, &actual, "zyl-bootstrap-mir-debug");
+    }
+}

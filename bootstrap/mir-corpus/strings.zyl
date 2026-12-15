@@ -1,0 +1,34 @@
+fn seed() -> int {
+    10
+}
+
+fn main() -> () {
+    let mut s = "hello";
+    s.push('!');
+    s.push_str(" world");
+    print(s.len());
+    print(s.is_empty());
+    let t = s.replace("world", "zyl");
+    print(t);
+    print(s.trim());
+    print(s.as_str());
+    let parts = s.split(" ");
+    print(parts.len());
+    print(parts[0]);
+    let cs = s.chars();
+    print(cs.len());
+    print(cs[0]);
+    let bs = s.bytes();
+    print(bs.len());
+    let v: Vec<int> = Vec::new();
+    v.push(seed());
+    v.push(seed() + 1);
+    print(v.len());
+    print(v[0]);
+    let popped = v.pop();
+    let _popped_keep = popped;
+    let got = v.get(0);
+    let _got_keep = got;
+    print("n=${s.len()}!");
+    print("\n");
+}
