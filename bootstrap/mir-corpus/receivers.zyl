@@ -1,0 +1,41 @@
+// Typed receivers: `self: &P` / `self: &mut P` spell the receiver
+// type instead of the `&self` shorthand. The param kind must follow
+// the resolved type (stage 0's `resolve_param`), or call sites pass
+// the pointee by value where the signature expects a pointer.
+
+struct P {
+    v: int,
+}
+
+impl P {
+    fn bump(self: &P) -> P {
+        P { v: self.v + 1 }
+    }
+    fn get(self: &P) -> int {
+        self.v
+    }
+    fn touch(self: &mut P) -> () {
+        self.v = self.v + 10;
+    }
+    fn bumped(self: &P) -> P {
+        self.bump()
+    }
+    fn same(self: &Self) -> int {
+        self.v
+    }
+    fn grow(self: &mut Self) -> () {
+        self.v = self.v + 100;
+    }
+}
+
+fn main() -> () {
+    let p = P { v: 1 };
+    print(p.get());
+    print(p.bump().get());
+    print(p.bumped().get());
+    print(p.same());
+    let mut m = P { v: 2 };
+    m.touch();
+    m.grow();
+    print(m.get());
+}

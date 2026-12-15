@@ -31,7 +31,7 @@ The self-hosted Zyl compiler, written in Zyl.
   captures; stage 1d-ii[b7]: `Vec` adapter intrinsics; stage
   1d-ii[b8]: async lowering and the poll transform; stage
   1d-ii[b11]: std fn body lowering; stage 1d-ii[b12]: generic
-  instantiation), differentially gated
+  instantiation; stage 1d-ii[b13]: typed receivers), differentially gated
   against stage 0's `--emit=mir` over `mir-corpus/`.
 - `src/mir_dump.zyl` — stage 1d: prints MIR text for each input,
   byte-identical to stage 0's `zyl build --emit=mir` on the corpus.
@@ -40,9 +40,9 @@ The self-hosted Zyl compiler, written in Zyl.
 - Stages 1a, 1b, 1c-i, 1c-ii[a], 1c-ii[b1], 1c-ii[b2], 1d-i,
   1d-ii[a], 1d-ii[b1], 1d-ii[b2], 1d-ii[b3], 1d-ii[b4] and
   1d-ii[b5], 1d-ii[b6], 1d-ii[b7], 1d-ii[b8], 1d-ii[b9] and
-  1d-ii[b10] and 1d-ii[b11] and 1d-ii[b12] are differentially gated by
+  1d-ii[b10], 1d-ii[b11], 1d-ii[b12] and 1d-ii[b13] are differentially gated by
   `cargo test -p zyl-driver --test bootstrap` (seven gates; the
-  last fourteen extend the MIR gate's corpus, now eighteen
+  last fifteen extend the MIR gate's corpus, now nineteen
   files).
 
 Run one front end directly on one file (native; stage 0 compiles and

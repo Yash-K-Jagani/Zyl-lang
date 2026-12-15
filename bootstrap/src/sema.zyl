@@ -14586,6 +14586,15 @@ impl Checker {
                     }
                     return MPK_SELF_REF;
                 }
+                // `self: &T` / `self: &mut T`: the `&` lives in the
+                // type node, so read the kind off the resolved type.
+                let ty_node = self.first_type_child(params[i]);
+                if ty_node >= 0 && self.parser.node_kind(ty_node) == crate::nodes::N_REF_TYPE {
+                    if has_direct_token(&self.parser, ty_node, crate::tokens::T_KW_MUT) {
+                        return MPK_SELF_MUT_REF;
+                    }
+                    return MPK_SELF_REF;
+                }
                 return MPK_SELF_VALUE;
             }
             i = i + 1;
@@ -17689,6 +17698,21 @@ impl Checker {
                             } else {
                                 kind = MPK_SELF_REF;
                                 ty = self.mir_ref_ty(&owner_ty, false);
+                            }
+                        } else if ty.kind == TY_REF {
+                            // `self: &T` / `self: &mut T` spell the
+                            // receiver type instead of using the
+                            // shorthand; the kind follows the
+                            // resolved type (stage 0's
+                            // `resolve_param`).
+                            let mutable = ty.mutable;
+                            kind = if mutable {
+                                MPK_SELF_MUT_REF
+                            } else {
+                                MPK_SELF_REF
+                            };
+                            if ty.args.len() > 0 && ty.args[0].kind == TY_PARAM && str_eq(ty.args[0].name.as_str(), "Self") {
+                                ty = self.mir_ref_ty(&owner_ty, mutable);
                             }
                         } else {
                             kind = MPK_SELF_VALUE;

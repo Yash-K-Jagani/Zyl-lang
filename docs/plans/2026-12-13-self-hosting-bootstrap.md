@@ -735,6 +735,24 @@ and owner-generic impls keep their pre-b12 path (the next slice).
 `tests/std` matches go from twenty-nine files to thirty-one
 (`mem`, `process`).
 
+## Stage 1d-ii[b13] — typed receivers (landed)
+
+`self: &P` / `self: &mut P` (and the `&Self` / `&mut Self`
+spellings) put the `&` inside the parameter's type node, so the
+direct-token receiver probe missed it and the value branch
+overwrote the declared type with the pointee: the signature
+printed `self: P`, the body dropped the receiver, and call sites
+passed a `P` by value where stage 0 passes a pointer. Stage 0
+derives the kind from the *resolved* type
+(`resolve_param`: a `Ty::Ref` receiver becomes
+`SelfRef`/`SelfMutRef`), which is now mirrored in both
+`mir_lower_function` (with `&Self` mapped to the owner type) and
+`mir_self_kind_of` for cached std entries. Receiver reborrows in
+chain bodies (`self.bump()` from `&self`) line up once the kind
+is right. Corpus: `mir-corpus/receivers.zyl`; `method_chains`
+now matches byte for byte, taking `tests/std` to thirty-two
+matching files.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -743,9 +761,10 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b13] (widen the MIR corpus toward `tests/std`):
+Next: 1d-ii[b14] (widen the MIR corpus toward `tests/std`):
 generic *methods* and owner-generic impls (`vec` 458 lines, `set`
 478, `sync` 491, `fs` 558, `deque` 837 — generic ADT methods
 monomorphize per receiver instantiation, stage 0's owner
-`fn_scope_names` seeding), then `string`, `hash_stress`,
+`fn_scope_names` seeding, with the receiver's `Adt<int>` arguments
+as the owner binding), then `string`, `hash_stress`,
 `hashset_stress`, `hash`.
