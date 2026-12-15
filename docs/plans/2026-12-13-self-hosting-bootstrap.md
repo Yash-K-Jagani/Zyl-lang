@@ -9,7 +9,8 @@ fidelity), 1d-ii[b2] (prelude `Map` intrinsics) and 1d-ii[b3]
 (`Ord` sort dispatch and arena blocks) and 1d-ii[b4] (fn values and
 closures) and 1d-ii[b5] (operator overloads, inferred closure
 signatures, primitive `to_string`) and 1d-ii[b6] (mutable closure
-captures) landed with differential gates. Stages 1d-ii[b7]–1f and the
+captures) and 1d-ii[b7] (`Vec` adapter intrinsics) landed with
+differential gates. Stages 1d-ii[b8]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -48,6 +49,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b4] | Fn values and closures (`bootstrap/mir-corpus/closures.zyl`) | Same gate; another `tests/std` file matches |
 | 1d-ii[b5] | Operator overloads, inferred closure signatures, primitive `to_string` (`bootstrap/mir-corpus/{operators,to_strings}.zyl`) | Same gate; two more `tests/std` files match |
 | 1d-ii[b6] | Mutable closure captures (`bootstrap/mir-corpus/closures.zyl`, extended) | Same gate; another `tests/std` file matches |
+| 1d-ii[b7] | `Vec` adapter intrinsics (`bootstrap/mir-corpus/adapters.zyl`) | Same gate; another `tests/std` file matches |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -332,7 +334,7 @@ stage 0's `--emit=mir` output over `bootstrap/mir-corpus` (arith,
 calls, control, strings, structs, plus patterns from 1d-ii[a],
 literals/elision from 1d-ii[b1], maps from 1d-ii[b2],
 traits/arenas from 1d-ii[b3], closures from 1d-ii[b4] and
-operators/to_strings from 1d-ii[b5]).
+operators/to_strings from 1d-ii[b5] and adapters from 1d-ii[b7]).
 Expectations are computed by stage 0 at test time; no files are
 checked in.
 
@@ -373,9 +375,10 @@ still holds:
   `to_owned`/`into_owned`, and the container intrinsics `len`,
   `is_empty`, `get`, `push`, `pop`, `clear`, `extend`, `iter`, `sort`
   (plain, or `vec_sort_cmp` through a non-generic user `Ord::cmp`,
-  1d-ii[b3]), `Vec::new`/`Map::new`, and the `Map` methods
-  `insert`/`get`/`contains`/`remove` (1d-ii[b2]). Not covered:
-  `windows`/`chunks`, `map`/`filter`/`fold`/`sort_by`, `sort` with a
+  1d-ii[b3]), `Vec::new`/`Map::new`, the `Map` methods
+  `insert`/`get`/`contains`/`remove` (1d-ii[b2]), and the `Vec`
+  adapters `map`/`filter`/`fold`/`sort_by` over closures
+  (1d-ii[b7]). Not covered: `windows`/`chunks`, `sort` with a
   generic or default `Ord::cmp`, sync/atomic/channel/Rc methods,
   `&array`→`&[T]` slice unsizing, `Box<dyn …>` casts.
 - `for` covers place/array/slice/range iteration; other iterables
@@ -592,6 +595,18 @@ a doubly-nested `&mut` capture; `tests/std` matches go from
 sixteen files to seventeen (`closures`), and `spawn_env_drop`
 narrows from 215 to 140 lines.
 
+## Stage 1d-ii[b7] — `Vec` adapter intrinsics (landed)
+
+`map`/`filter`/`fold`/`sort_by` lower as stage 0's intrinsic arms:
+the closure argument lowers with no expected type (its recorded
+signature supplies the rest), `map`'s result element is the
+closure's return type, `filter` keeps the receiver Vec type,
+`fold`'s accumulator type is the init's type, and `sort_by`
+returns unit. `bootstrap/mir-corpus/adapters.zyl` pins all four,
+including a capturing `map` closure and a `map` to `string`
+(the gate now runs fifteen files); `tests/std` matches go from
+seventeen files to eighteen (`higher`), with no regressions.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -600,8 +615,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b7] (widen the MIR corpus toward `tests/std`): the
-`Vec` adapter intrinsics over closures (`higher`, 145 lines —
-`map`/`filter`/`fold`/`sort_by` are contained `mir_lower_intrinsic_method`
-arms), then async (`async_many`, 109 — a state-machine subsystem
-of its own) and generic instantiation.
+Next: 1d-ii[b8] (widen the MIR corpus toward `tests/std`): async
+(`async_many`, 109 lines — a state-machine subsystem of its own:
+poll-state splitting, nursery intrinsics), then generic
+instantiation.

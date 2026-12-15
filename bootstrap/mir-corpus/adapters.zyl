@@ -1,0 +1,73 @@
+// Vec adapter intrinsics over closures: `map` (result element is
+// the closure's return type), `filter` (same Vec type), `fold`
+// (accumulator type from the init), `sort_by` (unit, comparator
+// closure). Capturing closures work as arguments too.
+
+fn mapped() -> Vec<int> {
+    let mut v: Vec<int> = Vec::new();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.map(|x: int| x * 2)
+}
+
+fn scaled(factor: int) -> Vec<int> {
+    let mut v: Vec<int> = Vec::new();
+    v.push(1);
+    v.push(2);
+    v.map(|x: int| x * factor)
+}
+
+fn labels() -> Vec<string> {
+    let mut v: Vec<int> = Vec::new();
+    v.push(7);
+    v.push(8);
+    v.map(|x: int| x.to_string())
+}
+
+fn filtered() -> Vec<int> {
+    let mut v: Vec<int> = Vec::new();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.push(4);
+    v.filter(|x: int| x % 2 == 0)
+}
+
+fn folded() -> int {
+    let mut v: Vec<int> = Vec::new();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.fold(100, |acc: int, x: int| acc + x)
+}
+
+fn sorted_by_len() -> string {
+    let mut words: Vec<string> = Vec::new();
+    words.push("pear");
+    words.push("fig");
+    words.push("plum");
+    words.sort_by(|a: string, b: string| {
+        if a.len() < b.len() { 0 - 1 } else if a.len() > b.len() { 1 } else { 0 }
+    });
+    words[0]
+}
+
+fn descending() -> int {
+    let mut v: Vec<int> = Vec::new();
+    v.push(3);
+    v.push(1);
+    v.push(2);
+    v.sort_by(|a: int, b: int| b - a);
+    v[0] * 10 + v[2]
+}
+
+fn main() -> () {
+    print(mapped()[2]);
+    print(scaled(10)[1]);
+    print(labels()[0]);
+    print(filtered().len());
+    print(folded());
+    print(sorted_by_len());
+    print(descending());
+}
