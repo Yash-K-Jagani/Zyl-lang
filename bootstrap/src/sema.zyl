@@ -62,6 +62,13 @@ pub struct ModInfo {
     is_std: bool,
     items: Vec<ItemDef>,
     item_nodes: Vec<int>,
+    // Per-item rendered ADT text (`struct N { ... }` / `enum N { ... }`)
+    // captured at std-mount time (the std parsers are discarded after
+    // mounting); parallel to `items`, "" elsewhere.
+    adt_texts: Vec<string>,
+    // Source text for std modules ("" elsewhere): used to compute the
+    // referenced-std closure for the MIR ADT header.
+    src: string,
 }
 
 struct NameSpan {
@@ -346,6 +353,9 @@ struct Checker {
     mir_sig_nodes: Vec<int>,
     mir_sig_tys: Vec<Ty>,
     mir_capture_refs: Vec<string>,
+    mir_needed_stems: Vec<string>,
+    mir_poll_slots: Vec<int>,
+    mir_poll_texts: Vec<string>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -1636,6 +1646,8 @@ fn clone_mod(m: &ModInfo) -> ModInfo {
         is_std: m.is_std,
         items: clone_items(&m.items),
         item_nodes: clone_ints(&m.item_nodes),
+        adt_texts: clone_strings(&m.adt_texts),
+        src: copy_str(m.src.as_str()),
     }
 }
 
@@ -1658,6 +1670,334 @@ fn push_item(mod_info: &mut ModInfo, def: ItemDef) -> () {
         i = i + 1;
     }
     mod_info.items.push(def);
+    mod_info.adt_texts.push("".to_string());
+}
+
+/// First child of `node` that is a type node, or -1.
+fn first_ty_child(parser: &crate::parser::Parser, node: int) -> int {
+    let kids = child_nodes(parser, node);
+    let mut i = 0;
+    while i < kids.len() {
+        if is_type_kind(parser.node_kind(kids[i])) {
+            return kids[i];
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+/// Stage-0 MirTy display text for a type node, computed syntactically
+/// at std-mount time (generic params render `$i`).
+fn std_ty_text(parser: &crate::parser::Parser, node: int, onames: &Vec<string>) -> string {
+    let kind = parser.node_kind(node);
+    if kind == crate::nodes::N_UNIT_TYPE {
+        return "()".to_string();
+    }
+    if kind == crate::nodes::N_TUPLE_TYPE {
+        let kids = child_nodes(parser, node);
+        let mut out: string = "(".to_string();
+        let mut first = true;
+        let mut i = 0;
+        while i < kids.len() {
+            if is_type_kind(parser.node_kind(kids[i])) {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                let t = std_ty_text(parser, kids[i], onames);
+                out.push_str(t.as_str());
+            }
+            i = i + 1;
+        }
+        out.push_str(")");
+        return out;
+    }
+    if kind == crate::nodes::N_FN_TYPE {
+        let kids = child_nodes(parser, node);
+        let mut tys: Vec<string> = Vec::new();
+        let mut i = 0;
+        while i < kids.len() {
+            if is_type_kind(parser.node_kind(kids[i])) {
+                tys.push(std_ty_text(parser, kids[i], onames));
+            }
+            i = i + 1;
+        }
+        if tys.len() == 0 {
+            return "_".to_string();
+        }
+        let mut out: string = "fn(".to_string();
+        let mut j = 0;
+        while j + 1 < tys.len() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(tys[j].as_str());
+            j = j + 1;
+        }
+        out.push_str(") -> ");
+        out.push_str(tys[tys.len() - 1].as_str());
+        return out;
+    }
+    if kind == crate::nodes::N_REF_TYPE {
+        let inner_node = first_ty_child(parser, node);
+        let inner = if inner_node >= 0 {
+            std_ty_text(parser, inner_node, onames)
+        } else {
+            "_".to_string()
+        };
+        let mutable = has_direct_token(parser, node, crate::tokens::T_KW_MUT);
+        let mut out: string = "".to_string();
+        if has_direct_token(parser, node, crate::tokens::T_STAR) {
+            out = "*mut ".to_string();
+            if !mutable {
+                out = "*const ".to_string();
+            }
+        } else if mutable {
+            out = "&mut ".to_string();
+        } else {
+            out = "&".to_string();
+        }
+        out.push_str(inner.as_str());
+        return out;
+    }
+    if kind == crate::nodes::N_SLICE_TYPE {
+        let inner_node = first_ty_child(parser, node);
+        let inner = if inner_node >= 0 {
+            std_ty_text(parser, inner_node, onames)
+        } else {
+            "_".to_string()
+        };
+        let mut out: string = "[".to_string();
+        out.push_str(inner.as_str());
+        out.push_str("]");
+        return out;
+    }
+    if kind == crate::nodes::N_ARRAY_TYPE {
+        let kids = child_nodes(parser, node);
+        let elem = if kids.len() > 0 {
+            std_ty_text(parser, kids[0], onames)
+        } else {
+            "_".to_string()
+        };
+        let mut len_text: string = "_".to_string();
+        let count = parser.node_children(node);
+        let mut i = 0;
+        while i < count {
+            let el = parser.node_child(node, i);
+            if el >= 0 && parser.token_kind(el) == crate::tokens::T_INT {
+                len_text = parser.token_text(el);
+            }
+            i = i + 1;
+        }
+        let mut out: string = "[".to_string();
+        out.push_str(elem.as_str());
+        out.push_str("; ");
+        out.push_str(len_text.as_str());
+        out.push_str("]");
+        return out;
+    }
+    if kind == crate::nodes::N_DYN_TYPE {
+        let path_node = first_child_of_kind(parser, node, crate::nodes::N_PATH_TYPE);
+        if path_node >= 0 {
+            let segs = segment_tokens(parser, path_node);
+            if segs.len() > 0 {
+                return segs[segs.len() - 1].name.to_string();
+            }
+        }
+        return "_".to_string();
+    }
+    if kind == crate::nodes::N_PATH_TYPE {
+        let segs = segment_tokens(parser, node);
+        if segs.len() == 0 {
+            return "_".to_string();
+        }
+        let last = segs[segs.len() - 1].name.to_string();
+        if segs.len() == 1 {
+            let mut oi = 0;
+            while oi < onames.len() {
+                if str_eq(onames[oi].as_str(), last.as_str()) {
+                    let mut out: string = "$".to_string();
+                    out.push_str(int_str(oi).as_str());
+                    return out;
+                }
+                oi = oi + 1;
+            }
+            if is_primitive_name(last.as_str()) && child_nodes(parser, node).len() == 0 {
+                return canonical_primitive(last.as_str());
+            }
+        }
+        let gnode = first_child_of_kind(parser, node, crate::nodes::N_GENERIC_ARGS);
+        let kids = if gnode >= 0 {
+            child_nodes(parser, gnode)
+        } else {
+            child_nodes(parser, node)
+        };
+        let mut args: Vec<string> = Vec::new();
+        let mut i = 0;
+        while i < kids.len() {
+            if is_type_kind(parser.node_kind(kids[i])) {
+                args.push(std_ty_text(parser, kids[i], onames));
+            }
+            i = i + 1;
+        }
+        let mut out: string = last.to_string();
+        if args.len() > 0 {
+            out.push_str("<");
+            let mut j = 0;
+            while j < args.len() {
+                if j > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(args[j].as_str());
+                j = j + 1;
+            }
+            out.push_str(">");
+        }
+        return out;
+    }
+    "_".to_string()
+}
+
+/// Rendered `struct N { ... }` / `enum N { ... }` text for one ADT
+/// declaration node (stage 0's ADT header body), for std mounting.
+fn std_adt_render(parser: &crate::parser::Parser, node: int, onames: &Vec<string>, generic_count: int) -> string {
+    let is_struct = parser.node_kind(node) == crate::nodes::N_STRUCT;
+    let mut out: string = "".to_string();
+    if is_struct {
+        out = "struct ".to_string();
+    } else {
+        out = "enum ".to_string();
+    }
+    out.push_str(int_str(generic_count).as_str());
+    out.push_str(" { ");
+    if is_struct {
+        let list = first_child_of_kind(parser, node, crate::nodes::N_FIELD_LIST);
+        if list >= 0 {
+            let fields = child_nodes(parser, list);
+            let mut first = true;
+            let mut i = 0;
+            while i < fields.len() {
+                let f = fields[i];
+                if parser.node_kind(f) == crate::nodes::N_STRUCT_FIELD {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    let named = has_direct_token(parser, f, crate::tokens::T_COLON);
+                    if named {
+                        let fname = first_ident(parser, f).name;
+                        out.push_str(fname.as_str());
+                        out.push_str(": ");
+                    }
+                    let ty_node = first_ty_child(parser, f);
+                    if ty_node >= 0 {
+                        let t = std_ty_text(parser, ty_node, onames);
+                        out.push_str(t.as_str());
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    } else {
+        let kids = child_nodes(parser, node);
+        let mut first_v = true;
+        let mut vi = 0;
+        while vi < kids.len() {
+            let v = kids[vi];
+            if parser.node_kind(v) == crate::nodes::N_VARIANT {
+                if !first_v {
+                    out.push_str(", ");
+                }
+                first_v = false;
+                let vname = first_ident(parser, v).name;
+                out.push_str(vname.as_str());
+                let list = first_child_of_kind(parser, v, crate::nodes::N_FIELD_LIST);
+                let mut named = false;
+                if list >= 0 {
+                    let fields0 = child_nodes(parser, list);
+                    let mut fi0 = 0;
+                    while fi0 < fields0.len() {
+                        if parser.node_kind(fields0[fi0]) == crate::nodes::N_STRUCT_FIELD && has_direct_token(parser, fields0[fi0], crate::tokens::T_COLON) {
+                            named = true;
+                        }
+                        fi0 = fi0 + 1;
+                    }
+                }
+                if list >= 0 && named {
+                    out.push_str(" { ");
+                    let fields = child_nodes(parser, list);
+                    let mut first_f = true;
+                    let mut fi = 0;
+                    while fi < fields.len() {
+                        let f = fields[fi];
+                        if parser.node_kind(f) == crate::nodes::N_STRUCT_FIELD {
+                            if !first_f {
+                                out.push_str(", ");
+                            }
+                            first_f = false;
+                            let fname = first_ident(parser, f).name;
+                            out.push_str(fname.as_str());
+                            out.push_str(": ");
+                            let ty_node = first_ty_child(parser, f);
+                            if ty_node >= 0 {
+                                let t = std_ty_text(parser, ty_node, onames);
+                                out.push_str(t.as_str());
+                            }
+                        }
+                        fi = fi + 1;
+                    }
+                    out.push_str(" }");
+                } else if list >= 0 {
+                    // Positional payload in a field list: `(...)`.
+                    out.push_str("(");
+                    let fields = child_nodes(parser, list);
+                    let mut first_f = true;
+                    let mut fi = 0;
+                    while fi < fields.len() {
+                        let f = fields[fi];
+                        if parser.node_kind(f) == crate::nodes::N_STRUCT_FIELD {
+                            if !first_f {
+                                out.push_str(", ");
+                            }
+                            first_f = false;
+                            let ty_node = first_ty_child(parser, f);
+                            if ty_node >= 0 {
+                                let t = std_ty_text(parser, ty_node, onames);
+                                out.push_str(t.as_str());
+                            }
+                        }
+                        fi = fi + 1;
+                    }
+                    out.push_str(")");
+                } else {
+                    let vkids = child_nodes(parser, v);
+                    let mut tys: Vec<string> = Vec::new();
+                    let mut fi = 0;
+                    while fi < vkids.len() {
+                        if is_type_kind(parser.node_kind(vkids[fi])) {
+                            tys.push(std_ty_text(parser, vkids[fi], onames));
+                        }
+                        fi = fi + 1;
+                    }
+                    if tys.len() > 0 {
+                        out.push_str("(");
+                        let mut fj = 0;
+                        while fj < tys.len() {
+                            if fj > 0 {
+                                out.push_str(", ");
+                            }
+                            out.push_str(tys[fj].as_str());
+                            fj = fj + 1;
+                        }
+                        out.push_str(")");
+                    }
+                }
+            }
+            vi = vi + 1;
+        }
+    }
+    out.push_str(" }");
+    out
 }
 
 fn collect_variants(parser: &crate::parser::Parser, node: int) -> Vec<string> {
@@ -2042,7 +2382,16 @@ fn collect_std_container(
         } else if kind == crate::nodes::N_STRUCT || kind == crate::nodes::N_ENUM {
             let def = make_item(parser, node, K_ADT);
             if def.name.len() > 0 {
+                let gc = def.generic_count;
                 push_item(&mut mods[m], def);
+                // Capture the rendered ADT header body now (this
+                // parser is discarded after mounting).
+                let last = mods[m].adt_texts.len();
+                if last > 0 {
+                    let onames = generic_param_names(parser, node);
+                    let text = std_adt_render(parser, node, &onames, gc);
+                    mods[m].adt_texts[last - 1] = text;
+                }
             }
         } else if kind == crate::nodes::N_TYPE_ALIAS {
             let def = make_item(parser, node, K_ALIAS);
@@ -2085,6 +2434,8 @@ fn collect_std_container(
                 is_std: true,
                 items: Vec::new(),
                 item_nodes: Vec::new(),
+                adt_texts: Vec::new(),
+                src: "".to_string(),
             });
             let def = ItemDef {
                 name: ns.name,
@@ -2158,6 +2509,23 @@ fn collect_std_container(
             }
         }
     }
+    // Rendered ADT header bodies for MIR output (std parsers are
+    // discarded after mounting, so capture the text now).
+    let mut ai = 0;
+    while ai < mods[m].items.len() {
+        if mods[m].items[ai].kind == K_ADT && ai < mods[m].item_nodes.len() {
+            let anode = mods[m].item_nodes[ai];
+            if anode >= 0 {
+                let onames = generic_param_names(parser, anode);
+                let gc = mods[m].items[ai].generic_count;
+                let text = std_adt_render(parser, anode, &onames, gc);
+                if ai < mods[m].adt_texts.len() {
+                    mods[m].adt_texts[ai] = text;
+                }
+            }
+        }
+        ai = ai + 1;
+    }
 }
 
 fn is_zyl_name(name: &str) -> bool {
@@ -2200,6 +2568,8 @@ pub fn mount_std(dir: &str) -> Vec<ModInfo> {
         is_std: true,
         items: Vec::new(),
         item_nodes: Vec::new(),
+        adt_texts: Vec::new(),
+        src: "".to_string(),
     });
     let names = match crate::std::fs::read_dir(dir) {
         Result::Ok(v) => v,
@@ -2232,6 +2602,8 @@ pub fn mount_std(dir: &str) -> Vec<ModInfo> {
             is_std: true,
             items: Vec::new(),
             item_nodes: Vec::new(),
+            adt_texts: Vec::new(),
+            src: copy_str(text.as_str()),
         });
         collect_std_container(&parsed, parsed.root(), &mut mods, child);
         let def = ItemDef {
@@ -2280,6 +2652,8 @@ fn build_input_container(
                 is_std: false,
                 items: Vec::new(),
                 item_nodes: Vec::new(),
+                adt_texts: Vec::new(),
+                src: "".to_string(),
             });
             let def = ItemDef {
                 name: ns.name,
@@ -2318,6 +2692,8 @@ fn build_input(mods: &mut Vec<ModInfo>, parser: &crate::parser::Parser) -> int {
         is_std: false,
         items: Vec::new(),
         item_nodes: Vec::new(),
+        adt_texts: Vec::new(),
+        src: "".to_string(),
     });
     if root > 0 {
         let def = ItemDef {
@@ -12701,6 +13077,160 @@ impl Checker {
         self.mir_unit_local()
     }
 
+    /// Whether `entry_idx` was declared `async` (contextual keyword:
+    /// an `async` identifier token before `fn`).
+    fn mir_fn_is_async(&self, entry_idx: int) -> bool {
+        if entry_idx < 0 || entry_idx >= self.fns.len() {
+            return false;
+        }
+        let node = self.fns[entry_idx].node;
+        let count = self.parser.node_children(node);
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            if el >= 0 {
+                if self.parser.token_kind(el) == crate::tokens::T_KW_FN {
+                    return false;
+                }
+                let tt = self.parser.token_text(el);
+                if str_eq(tt.as_str(), "async") {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Parameter names of a function entry (binding patterns unwrap
+    /// to their identifier).
+    fn mir_param_names_of(&self, entry_idx: int) -> Vec<string> {
+        let mut out: Vec<string> = Vec::new();
+        let node = self.fns[entry_idx].node;
+        let list = first_child_of_kind(&self.parser, node, crate::nodes::N_PARAM_LIST);
+        if list >= 0 {
+            let params = child_nodes(&self.parser, list);
+            let mut i = 0;
+            while i < params.len() {
+                let p = params[i];
+                if self.parser.node_kind(p) == crate::nodes::N_PARAM {
+                    let mut ns = param_name(&self.parser, p);
+                    if ns.name.len() == 0 {
+                        let pat = self.mir_first_pattern_child(p);
+                        if pat >= 0 && self.parser.node_kind(pat) == crate::nodes::N_BINDING_PATTERN {
+                            ns = first_ident(&self.parser, pat);
+                        }
+                    }
+                    out.push(copy_str(ns.name.as_str()));
+                }
+                i = i + 1;
+            }
+        }
+        out
+    }
+
+    /// Whether the owned captures can be claimed by a spawn (all
+    /// moved or unnamed temps), claiming them when so (stage 0's
+    /// `claim_spawn_env`).
+    fn mir_claim_captures(&mut self, caps: &Vec<int>) -> bool {
+        let mut owned: Vec<int> = Vec::new();
+        let mut i = 0;
+        while i < caps.len() {
+            let c = caps[i];
+            if c >= 0 && c < self.mir_locals.len() && self.mir_locals[c].ty.kind != TY_REF {
+                owned.push(c);
+            }
+            i = i + 1;
+        }
+        let mut claimable = true;
+        let mut j = 0;
+        while j < owned.len() {
+            let c = owned[j];
+            if !self.mir_int_contains(&self.mir_moved, c) && self.mir_locals[c].name.len() > 0 {
+                claimable = false;
+            }
+            j = j + 1;
+        }
+        if claimable {
+            let mut k = 0;
+            while k < owned.len() {
+                if !self.mir_int_contains(&self.mir_moved, owned[k]) {
+                    self.mir_moved.push(owned[k]);
+                }
+                k = k + 1;
+            }
+        }
+        claimable
+    }
+
+    /// Build the synthetic closure instance for an async call:
+    /// the async fn's parameters become captures, the body is the
+    /// async fn's own (stage 0's `async_closure_local`).
+    fn mir_async_closure_local(&mut self, entry: int, ret_ty: &Ty, capture_locals: &Vec<int>) -> int {
+        let names = self.mir_param_names_of(entry);
+        let mut capture_tys: Vec<Ty> = Vec::new();
+        let mut i = 0;
+        while i < capture_locals.len() {
+            capture_tys.push(self.mir_local_ty(capture_locals[i]));
+            i = i + 1;
+        }
+        let slot_hint = self.mir_fns.len();
+        let parent_symbol = if self.mir_current_entry >= 0 {
+            self.mir_symbol_for(self.mir_current_entry)
+        } else {
+            "crate".to_string()
+        };
+        let mut symbol: string = parent_symbol.to_string();
+        symbol.push_str(".$async");
+        symbol.push_str(int_str(slot_hint).as_str());
+        let slot = self.mir_new_synth_slot();
+        let empty_names: Vec<string> = Vec::new();
+        let empty_tys: Vec<Ty> = Vec::new();
+        let rt = ty_clone(ret_ty);
+        self.mir_closure_jobs.push(MirClosureJob {
+            node: self.fns[entry].node,
+            module: self.fns[entry].module,
+            parent_entry: self.mir_current_entry,
+            slot: slot,
+            symbol: symbol,
+            captures: names,
+            capture_tys: capture_tys,
+            param_names: empty_names,
+            param_tys: empty_tys,
+            ret: rt,
+        });
+        self.mir_calls.push(slot);
+        let mut text: string = "make_closure(".to_string();
+        text.push_str(int_str(slot).as_str());
+        let mut ci = 0;
+        while ci < capture_locals.len() {
+            text.push_str(", _");
+            text.push_str(int_str(capture_locals[ci]).as_str());
+            ci = ci + 1;
+        }
+        text.push_str(")");
+        let mut fty = ty_make(TY_FN, "", "");
+        fty.args.push(ty_clone(ret_ty));
+        self.mir_assign_new(&fty, text.as_str())
+    }
+
+    /// An async free call spawns its body as a closure and returns
+    /// the join handle (stage 0's `spawn_async_call`).
+    fn mir_spawn_async_call(&mut self, entry: int, ret_ty: &Ty, arg_locals: &Vec<int>) -> int {
+        let closure = self.mir_async_closure_local(entry, ret_ty, arg_locals);
+        let env_drop = self.mir_claim_captures(arg_locals);
+        let mut text: string = "thread_spawn(_".to_string();
+        text.push_str(int_str(closure).as_str());
+        if env_drop {
+            text.push_str(", env_drop");
+        }
+        text.push_str(")");
+        let mut oa: Vec<Ty> = Vec::new();
+        oa.push(ty_clone(ret_ty));
+        let ty = self.mir_prelude_ty("JoinHandle", oa);
+        self.mir_assign_new(&ty, text.as_str())
+    }
+
     fn mir_lower_call(&mut self, m: int, node: int, expected: &Ty) -> int {
         let kids = child_nodes(&self.parser, node);
         if kids.len() == 0 {
@@ -12788,6 +13318,39 @@ impl Checker {
                     return self.mir_assign_new(&w, text.as_str());
                 }
             }
+            if segs.len() >= 2 {
+                let last_name = segs[segs.len() - 1].name.to_string();
+                let prev_name = segs[segs.len() - 2].name.to_string();
+                if str_eq(last_name.as_str(), "new") && str_eq(prev_name.as_str(), "Nursery") {
+                    let elem = if expected.kind == TY_ADT && str_eq(expected.name.as_str(), "Nursery") && expected.args.len() > 0 {
+                        ty_clone(&expected.args[0])
+                    } else {
+                        ty_error()
+                    };
+                    let whole = if expected.kind == TY_ADT && str_eq(expected.name.as_str(), "Nursery") && expected.args.len() > 0 {
+                        ty_clone(expected)
+                    } else {
+                        let mut a: Vec<Ty> = Vec::new();
+                        a.push(ty_error());
+                        self.mir_prelude_ty("Nursery", a)
+                    };
+                    let et = self.mir_ty_text(&elem);
+                    let mut text: string = "nursery_new(".to_string();
+                    text.push_str(et.as_str());
+                    text.push_str(")");
+                    let w = ty_clone(&whole);
+                    return self.mir_assign_new(&w, text.as_str());
+                }
+                if str_eq(last_name.as_str(), "sleep_ms") {
+                    let ity = self.mir_int_ty();
+                    let arg_local = self.mir_lower_arg0(m, &args, &ity);
+                    let ut = ty_unit();
+                    let mut text: string = "sleep_ms(_".to_string();
+                    text.push_str(int_str(arg_local).as_str());
+                    text.push_str(")");
+                    return self.mir_assign_new(&ut, text.as_str());
+                }
+            }
             if segs.len() == 1 {
                 let name = segs[0].name.to_string();
                 let b = self.mir_lookup(name.as_str());
@@ -12849,6 +13412,13 @@ impl Checker {
                     return self.mir_error_unit();
                 }
                 let ret_ty = self.fn_ret_ty(em, enode);
+                // Async free call: spawn the body as a closure
+                // capturing the arguments (stage 0's stage-1 path).
+                if self.mir_fn_is_async(entry) && !self.fns[entry].is_method {
+                    let rt2 = ty_clone(&ret_ty);
+                    let al = clone_ints(&arg_locals);
+                    return self.mir_spawn_async_call(entry, &rt2, &al);
+                }
                 self.mir_calls.push(slot);
                 let mut callee_text: string = "@".to_string();
                 callee_text.push_str(int_str(slot).as_str());
@@ -12958,6 +13528,20 @@ impl Checker {
             return self.mir_lower_call(m, node, expected);
         }
         if kind == crate::nodes::N_FIELD_EXPR || kind == crate::nodes::N_INDEX {
+            if kind == crate::nodes::N_FIELD_EXPR {
+                let fname = self.field_token_of(node).name;
+                if str_eq(fname.as_str(), "await") {
+                    let kids = child_nodes(&self.parser, node);
+                    if kids.len() > 0 {
+                        let recv_ty = self.mir_place_ty_of_expr(m, kids[0]);
+                        let deref_recv = mir_deref_ty(&recv_ty);
+                        if deref_recv.kind == TY_ADT && str_eq(deref_recv.name.as_str(), "JoinHandle") {
+                            let dr = ty_clone(&deref_recv);
+                            return self.mir_lower_join_handle(m, kids[0], &dr);
+                        }
+                    }
+                }
+            }
             let place = self.mir_lower_place(m, node);
             if place >= 0 {
                 let ty = self.mir_place_ty(place);
@@ -13795,6 +14379,13 @@ impl Checker {
         if is_container && intrinsic_names {
             return self.mir_lower_intrinsic_method(m, recv_node, &fname, &deref_recv, args);
         }
+        // Thread/nursery surface (stage 0's intrinsic method arms).
+        if str_eq(adt_name.as_str(), "Nursery") && (str_eq(fname.as_str(), "spawn_async") || str_eq(fname.as_str(), "spawn") || str_eq(fname.as_str(), "join_all") || str_eq(fname.as_str(), "cancel") || str_eq(fname.as_str(), "is_cancelled")) {
+            return self.mir_lower_nursery_method(m, recv_node, &fname, &deref_recv, args);
+        }
+        if str_eq(adt_name.as_str(), "JoinHandle") && (str_eq(fname.as_str(), "join") || str_eq(fname.as_str(), "await")) {
+            return self.mir_lower_join_handle(m, recv_node, &deref_recv);
+        }
         if deref_recv.kind == TY_DYN {
             if self.mir_unsupported.len() == 0 {
                 self.mir_unsupported = "dyn method calls".to_string();
@@ -13968,6 +14559,180 @@ impl Checker {
         };
         let ns = first_ident(&self.parser, target);
         self.mir_arena_handle(ns.name.as_str())
+    }
+
+    /// Receiver place for nursery/handle methods (the intrinsic
+    /// place walk: unbox, peel refs/Box).
+    fn mir_recv_place(&mut self, m: int, recv_node: int) -> int {
+        let mut place = self.mir_lower_place(m, recv_node);
+        if place < 0 {
+            let et = ty_error();
+            let local = self.mir_lower_expr(m, recv_node, &et);
+            place = self.mir_place_local(local);
+        }
+        place = self.mir_unboxed_place(place);
+        loop {
+            let pty = self.mir_place_ty(place);
+            let peel_box = pty.kind == TY_ADT && str_eq(pty.name.as_str(), "Box") && pty.args.len() == 1 && pty.args[0].kind != TY_DYN;
+            if pty.kind == TY_REF || peel_box {
+                place = self.mir_place_deref(place);
+            } else {
+                break;
+            }
+        }
+        place
+    }
+
+    /// Claim check for a closure local by scanning the emitted
+    /// `make_closure` statement for its capture locals (stage 0's
+    /// `claim_spawn_env` over builder statements).
+    fn mir_claim_for_closure(&mut self, closure_local: int) -> bool {
+        let mut caps: Vec<int> = Vec::new();
+        let mut prefix: string = "_".to_string();
+        prefix.push_str(int_str(closure_local).as_str());
+        prefix.push_str(" = make_closure(");
+        let mut bi = 0;
+        while bi < self.mir_blocks.len() {
+            let mut si = 0;
+            while si < self.mir_blocks[bi].stmts.len() {
+                let stmt = self.mir_blocks[bi].stmts[si].to_string();
+                if stmt.len() > prefix.len() && str_eq(mir_slice_str(stmt.as_str(), 0, prefix.len()).as_str(), prefix.as_str()) {
+                    let b = stmt.bytes();
+                    let mut i = prefix.len();
+                    while i < b.len() {
+                        if b[i] == 95 {
+                            let parsed = self.mir_parse_digits(stmt.as_str(), i + 1);
+                            if parsed[2] == 1 {
+                                caps.push(parsed[0]);
+                                i = parsed[1];
+                                continue;
+                            }
+                        }
+                        i = i + 1;
+                    }
+                    return self.mir_claim_captures(&caps);
+                }
+                si = si + 1;
+            }
+            bi = bi + 1;
+        }
+        false
+    }
+
+    /// `JoinHandle::join` / `.await`: `thread_join(place)` typed by
+    /// the handle's element type.
+    fn mir_lower_join_handle(&mut self, m: int, recv_node: int, deref_recv: &Ty) -> int {
+        let place = self.mir_recv_place(m, recv_node);
+        let pt = self.mir_place_text(place);
+        let elem_ty = if deref_recv.args.len() > 0 {
+            ty_clone(&deref_recv.args[0])
+        } else {
+            ty_error()
+        };
+        let mut text: string = "thread_join(".to_string();
+        text.push_str(pt.as_str());
+        text.push_str(")");
+        let et = ty_clone(&elem_ty);
+        self.mir_assign_new(&et, text.as_str())
+    }
+
+    /// Nursery surface: `spawn_async` over a direct async call,
+    /// `spawn` over a closure, `join_all`, `cancel`, `is_cancelled`.
+    fn mir_lower_nursery_method(&mut self, m: int, recv_node: int, fname: &str, deref_recv: &Ty, args: &Vec<int>) -> int {
+        let place = self.mir_recv_place(m, recv_node);
+        let pt = self.mir_place_text(place);
+        let elem_ty = if deref_recv.args.len() > 0 {
+            ty_clone(&deref_recv.args[0])
+        } else {
+            ty_error()
+        };
+        if str_eq(fname, "spawn_async") {
+            // Direct async call argument: build its closure and
+            // register it with the nursery (stage 0's arm).
+            let mut entry = 0 - 1;
+            let mut call_args: Vec<int> = Vec::new();
+            if args.len() > 0 && self.parser.node_kind(args[0]) == crate::nodes::N_CALL {
+                let kids = child_nodes(&self.parser, args[0]);
+                if kids.len() > 0 && self.parser.node_kind(kids[0]) == crate::nodes::N_PATH_EXPR {
+                    let segs = segment_tokens(&self.parser, kids[0]);
+                    let e = self.mir_resolve_fn_entry(m, &segs);
+                    if e >= 0 && self.mir_fn_is_async(e) && !self.fns[e].is_method {
+                        entry = e;
+                        let mut ci = 1;
+                        while ci < kids.len() {
+                            call_args.push(kids[ci]);
+                            ci = ci + 1;
+                        }
+                    }
+                }
+            }
+            if entry >= 0 {
+                let mut capture_locals: Vec<int> = Vec::new();
+                let mut ci = 0;
+                while ci < call_args.len() {
+                    let et = ty_error();
+                    capture_locals.push(self.mir_lower_expr(m, call_args[ci], &et));
+                    ci = ci + 1;
+                }
+                let et2 = ty_clone(&elem_ty);
+                let closure = self.mir_async_closure_local(entry, &et2, &capture_locals);
+                let env_drop = self.mir_claim_captures(&capture_locals);
+                let ut = ty_unit();
+                let mut text: string = "nursery_spawn(".to_string();
+                text.push_str(pt.as_str());
+                text.push_str(", _");
+                text.push_str(int_str(closure).as_str());
+                if env_drop {
+                    text.push_str(", env_drop");
+                }
+                text.push_str(")");
+                self.mir_assign_new(&ut, text.as_str());
+                return self.mir_unit_local();
+            }
+            if args.len() > 0 {
+                let et = ty_error();
+                self.mir_lower_expr(m, args[0], &et);
+            }
+            return self.mir_unit_local();
+        }
+        if str_eq(fname, "spawn") {
+            let closure = self.mir_lower_arg0(m, args, &ty_error());
+            let env_drop = self.mir_claim_for_closure(closure);
+            let ut = ty_unit();
+            let mut text: string = "nursery_spawn(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(", _");
+            text.push_str(int_str(closure).as_str());
+            if env_drop {
+                text.push_str(", env_drop");
+            }
+            text.push_str(")");
+            self.mir_assign_new(&ut, text.as_str());
+            return self.mir_unit_local();
+        }
+        if str_eq(fname, "join_all") {
+            let mut oa: Vec<Ty> = Vec::new();
+            oa.push(elem_ty);
+            let ty = self.mir_prelude_ty("Vec", oa);
+            let mut text: string = "nursery_join_all(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ty, text.as_str());
+        }
+        if str_eq(fname, "cancel") {
+            let ut = ty_unit();
+            let mut text: string = "nursery_cancel(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(")");
+            self.mir_assign_new(&ut, text.as_str());
+            return self.mir_unit_local();
+        }
+        // is_cancelled
+        let bt = ty_bool_t();
+        let mut text: string = "nursery_is_cancelled(".to_string();
+        text.push_str(pt.as_str());
+        text.push_str(")");
+        self.mir_assign_new(&bt, text.as_str())
     }
 
     fn mir_lower_intrinsic_method(&mut self, m: int, recv_node: int, fname: &str, deref_recv: &Ty, args: &Vec<int>) -> int {
@@ -15035,6 +15800,1114 @@ impl Checker {
         }
     }
 
+    /// All `_N` local references in a statement/terminator text,
+    /// skipping string literals (stage 1's textual `stmt_use_def`).
+    fn mir_scan_refs(&self, text: &str, out: &mut Vec<int>) -> () {
+        let b = text.bytes();
+        let mut in_str = false;
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i] as int;
+            if c == 34 {
+                in_str = !in_str;
+                i = i + 1;
+                continue;
+            }
+            if !in_str && c == 95 && i + 1 < b.len() && b[i + 1] >= 48 && b[i + 1] <= 57 {
+                let parsed = self.mir_parse_digits(text, i + 1);
+                if parsed[2] == 1 {
+                    let id = parsed[0];
+                    let mut seen = false;
+                    let mut k = 0;
+                    while k < out.len() {
+                        if out[k] == id {
+                            seen = true;
+                        }
+                        k = k + 1;
+                    }
+                    if !seen {
+                        out.push(id);
+                    }
+                    i = parsed[1];
+                    continue;
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    /// `[def_local]` for a plain-local assignment, else empty; uses
+    /// go to `uses` (rhs only for plain dests, whole stmt otherwise).
+    fn mir_stmt_use_def(&self, text: &str, uses: &mut Vec<int>, defs: &mut Vec<int>) -> () {
+        let b = text.bytes();
+        let mut eq_pos = 0 - 1;
+        if b.len() > 5 && b[0] == 95 {
+            let parsed = self.mir_parse_digits(text, 1);
+            if parsed[2] == 1 && parsed[1] + 3 <= b.len() && b[parsed[1]] == 32 && b[parsed[1] + 1] == 61 && b[parsed[1] + 2] == 32 {
+                defs.push(parsed[0]);
+                eq_pos = parsed[1] + 3;
+            }
+        }
+        if eq_pos >= 0 {
+            let rhs = mir_slice_str(text, eq_pos, text.len());
+            self.mir_scan_refs(rhs.as_str(), uses);
+        } else {
+            self.mir_scan_refs(text, uses);
+        }
+    }
+
+    fn mir_text_contains(&self, text: &str, needle: &str) -> bool {
+        let b = text.bytes();
+        let n = needle.bytes();
+        if n.len() == 0 || n.len() > b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i + n.len() <= b.len() {
+            let mut ok = true;
+            let mut k = 0;
+            while k < n.len() {
+                if b[i + k] != n[k] {
+                    ok = false;
+                }
+                k = k + 1;
+            }
+            if ok {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Split a terminator text on `", "` boundaries.
+    fn mir_split_commas(&self, text: &str) -> Vec<string> {
+        let mut out: Vec<string> = Vec::new();
+        let b = text.bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i + 1 < b.len() {
+            if b[i] == 44 && b[i + 1] == 32 {
+                out.push(mir_slice_str(text, start, i));
+                start = i + 2;
+                i = i + 2;
+                continue;
+            }
+            i = i + 1;
+        }
+        out.push(mir_slice_str(text, start, b.len()));
+        out
+    }
+
+    /// Parse the first `_N` reference at or after `pos` in `text`.
+    fn mir_ref_at(&self, text: &str, pos: int) -> int {
+        let b = text.bytes();
+        let mut i = pos;
+        while i < b.len() {
+            if b[i] == 95 && i + 1 < b.len() && b[i + 1] >= 48 && b[i + 1] <= 57 {
+                let parsed = self.mir_parse_digits(text, i + 1);
+                if parsed[2] == 1 {
+                    return parsed[0];
+                }
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    /// Poll-transform every `$async` closure instance with suspend
+    /// sites (stage 0's `poll_transform`), after elision.
+    fn mir_poll_transform(&mut self) -> () {
+        self.mir_poll_slots = Vec::new();
+        self.mir_poll_texts = Vec::new();
+        let mut slot = 0;
+        while slot < self.mir_fns.len() {
+            let symbol = self.mir_fns[slot].symbol.to_string();
+            if self.mir_text_contains(symbol.as_str(), ".$async") {
+                self.mir_poll_transform_fn(slot);
+            }
+            slot = slot + 1;
+        }
+    }
+
+    fn mir_poll_transform_fn(&mut self, slot: int) -> () {
+        // Clone the function's blocks/locals out (the transform
+        // appends to shared state).
+        let mut orig_blocks: Vec<MBlock> = Vec::new();
+        let mut bi0 = 0;
+        while bi0 < self.mir_fns[slot].blocks.len() {
+            let b = &self.mir_fns[slot].blocks[bi0];
+            orig_blocks.push(MBlock {
+                id: b.id,
+                stmts: clone_strings(&b.stmts),
+                term: b.term.to_string(),
+                targets: clone_ints(&b.targets),
+            });
+            bi0 = bi0 + 1;
+        }
+        let mut orig_locals: Vec<MLocal> = Vec::new();
+        let mut li0 = 0;
+        while li0 < self.mir_fns[slot].locals.len() {
+            let l = &self.mir_fns[slot].locals[li0];
+            orig_locals.push(MLocal {
+                id: l.id,
+                name: l.name.to_string(),
+                ty: ty_clone(&l.ty),
+                mutable: l.mutable,
+            });
+            li0 = li0 + 1;
+        }
+        let orig_ret_text = self.mir_fns[slot].ret_text.to_string();
+        let orig_symbol = self.mir_fns[slot].symbol.to_string();
+        let nloc = orig_locals.len();
+        let nblocks = orig_blocks.len();
+        if nblocks == 0 {
+            return;
+        }
+        // Capture temps: dest local -> slot (index-1), first-seen ty.
+        let mut cap_dest: Vec<int> = Vec::new();
+        let mut cap_slot: Vec<int> = Vec::new();
+        let mut capture_count = 0;
+        let mut b_i = 0;
+        while b_i < nblocks {
+            let mut s_i = 0;
+            while s_i < orig_blocks[b_i].stmts.len() {
+                let stmt = orig_blocks[b_i].stmts[s_i].to_string();
+                if self.mir_text_contains(stmt.as_str(), "closure_cap(") {
+                    let comma = self.mir_ref_at(stmt.as_str(), 0);
+                    let _ = comma;
+                    // dest and index from the text shape
+                    // `_D = closure_cap(_0, K, [...])`.
+                    let bts = stmt.bytes();
+                    let mut cpos = 0 - 1;
+                    let mut ci = 0;
+                    while ci < bts.len() {
+                        if bts[ci] == 44 {
+                            cpos = ci;
+                            break;
+                        }
+                        ci = ci + 1;
+                    }
+                    if cpos >= 0 {
+                        let parsed = self.mir_parse_digits(stmt.as_str(), cpos + 2);
+                        if parsed[2] == 1 && parsed[0] >= 1 {
+                            let dest = self.mir_ref_at(stmt.as_str(), 0);
+                            if dest >= 0 {
+                                cap_dest.push(dest);
+                                cap_slot.push(parsed[0] - 1);
+                                if parsed[0] > capture_count {
+                                    capture_count = parsed[0];
+                                }
+                            }
+                        }
+                    }
+                }
+                s_i = s_i + 1;
+            }
+            b_i = b_i + 1;
+        }
+        // Liveness fixpoint over text statements.
+        let mut live_in: Vec<Vec<int>> = Vec::new();
+        let mut live_out: Vec<Vec<int>> = Vec::new();
+        let mut bi1 = 0;
+        while bi1 < nblocks {
+            let z1: Vec<int> = Vec::new();
+            live_in.push(z1);
+            let z2: Vec<int> = Vec::new();
+            live_out.push(z2);
+            // bool vectors sized nloc
+            let mut v1: Vec<int> = Vec::new();
+            let mut v2: Vec<int> = Vec::new();
+            let mut k1 = 0;
+            while k1 < nloc {
+                v1.push(0);
+                v2.push(0);
+                k1 = k1 + 1;
+            }
+            live_in[bi1] = v1;
+            live_out[bi1] = v2;
+            bi1 = bi1 + 1;
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut bi = nblocks;
+            while bi > 0 {
+                bi = bi - 1;
+                // out = union of succ live_in
+                let mut out_set: Vec<int> = Vec::new();
+                let mut oi = 0;
+                while oi < nloc {
+                    out_set.push(0);
+                    oi = oi + 1;
+                }
+                let mut ti = 0;
+                while ti < orig_blocks[bi].targets.len() {
+                    let t = orig_blocks[bi].targets[ti];
+                    if t >= 0 && t < nblocks {
+                        let mut k = 0;
+                        while k < nloc {
+                            if live_in[t][k] == 1 {
+                                out_set[k] = 1;
+                            }
+                            k = k + 1;
+                        }
+                    }
+                    ti = ti + 1;
+                }
+                // term uses seed the backward walk
+                let mut term_uses: Vec<int> = Vec::new();
+                self.mir_scan_refs(orig_blocks[bi].term.as_str(), &mut term_uses);
+                let mut ui = 0;
+                while ui < term_uses.len() {
+                    if term_uses[ui] >= 0 && term_uses[ui] < nloc {
+                        out_set[term_uses[ui]] = 1;
+                    }
+                    ui = ui + 1;
+                }
+                // walk stmts backward
+                let mut si = orig_blocks[bi].stmts.len();
+                while si > 0 {
+                    si = si - 1;
+                    let mut uses: Vec<int> = Vec::new();
+                    let mut defs: Vec<int> = Vec::new();
+                    self.mir_stmt_use_def(orig_blocks[bi].stmts[si].as_str(), &mut uses, &mut defs);
+                    let mut di = 0;
+                    while di < defs.len() {
+                        if defs[di] >= 0 && defs[di] < nloc {
+                            out_set[defs[di]] = 0;
+                        }
+                        di = di + 1;
+                    }
+                    let mut ui2 = 0;
+                    while ui2 < uses.len() {
+                        if uses[ui2] >= 0 && uses[ui2] < nloc {
+                            out_set[uses[ui2]] = 1;
+                        }
+                        ui2 = ui2 + 1;
+                    }
+                }
+                // out_set is the new live_in; changed iff it differs
+                // from the stored live_in (live_out is recomputed
+                // from successors below).
+                let mut k2 = 0;
+                while k2 < nloc {
+                    if out_set[k2] != live_in[bi][k2] {
+                        changed = true;
+                    }
+                    k2 = k2 + 1;
+                }
+                let mut k3 = 0;
+                while k3 < nloc {
+                    live_in[bi][k3] = out_set[k3];
+                    k3 = k3 + 1;
+                }
+                // live_out = union of succ live_in (previous iterate)
+                let mut k4 = 0;
+                while k4 < nloc {
+                    live_out[bi][k4] = 0;
+                    k4 = k4 + 1;
+                }
+                let mut ti2 = 0;
+                while ti2 < orig_blocks[bi].targets.len() {
+                    let t2 = orig_blocks[bi].targets[ti2];
+                    if t2 >= 0 && t2 < nblocks {
+                        let mut k5 = 0;
+                        while k5 < nloc {
+                            if live_in[t2][k5] == 1 {
+                                live_out[bi][k5] = 1;
+                            }
+                            k5 = k5 + 1;
+                        }
+                    }
+                    ti2 = ti2 + 1;
+                }
+            }
+        }
+        // Suspend sites (analysis order: blocks forward, stmts
+        // backward within a block).
+        let mut site_block: Vec<int> = Vec::new();
+        let mut site_stmt: Vec<int> = Vec::new();
+        let mut site_kind: Vec<int> = Vec::new();
+        let mut site_live: Vec<Vec<int>> = Vec::new();
+        let mut sb = 0;
+        while sb < nblocks {
+            let mut live: Vec<int> = Vec::new();
+            let mut li = 0;
+            while li < nloc {
+                live.push(live_out[sb][li]);
+                li = li + 1;
+            }
+            let mut term_uses2: Vec<int> = Vec::new();
+            self.mir_scan_refs(orig_blocks[sb].term.as_str(), &mut term_uses2);
+            let mut tu = 0;
+            while tu < term_uses2.len() {
+                if term_uses2[tu] >= 0 && term_uses2[tu] < nloc {
+                    live[term_uses2[tu]] = 1;
+                }
+                tu = tu + 1;
+            }
+            let mut si = orig_blocks[sb].stmts.len();
+            while si > 0 {
+                si = si - 1;
+                let stmt = orig_blocks[sb].stmts[si].to_string();
+                let mut kind = 0 - 1;
+                if self.mir_text_contains(stmt.as_str(), "sleep_ms(") {
+                    kind = 0;
+                } else if self.mir_text_contains(stmt.as_str(), "thread_join(") {
+                    kind = 1;
+                } else if self.mir_text_contains(stmt.as_str(), "chan_recv(") {
+                    kind = 2;
+                }
+                let mut uses: Vec<int> = Vec::new();
+                let mut defs: Vec<int> = Vec::new();
+                self.mir_stmt_use_def(stmt.as_str(), &mut uses, &mut defs);
+                if kind >= 0 {
+                    let mut across: Vec<int> = Vec::new();
+                    let mut ai = 0;
+                    while ai < nloc {
+                        if live[ai] == 1 {
+                            across.push(ai);
+                        }
+                        ai = ai + 1;
+                    }
+                    let mut ui3 = 0;
+                    while ui3 < uses.len() {
+                        let u = uses[ui3];
+                        if u >= 0 && u < nloc {
+                            let mut seen = false;
+                            let mut vi = 0;
+                            while vi < across.len() {
+                                if across[vi] == u {
+                                    seen = true;
+                                }
+                                vi = vi + 1;
+                            }
+                            if !seen {
+                                across.push(u);
+                            }
+                        }
+                        ui3 = ui3 + 1;
+                    }
+                    let mut di2 = 0;
+                    while di2 < defs.len() {
+                        let d = defs[di2];
+                        let mut kept: Vec<int> = Vec::new();
+                        let mut ki = 0;
+                        while ki < across.len() {
+                            if across[ki] != d {
+                                kept.push(across[ki]);
+                            }
+                            ki = ki + 1;
+                        }
+                        across = kept;
+                        di2 = di2 + 1;
+                    }
+                    // sort ascending (insertion sort, tiny sets)
+                    let mut ii = 1;
+                    while ii < across.len() {
+                        let v = across[ii];
+                        let mut jj = ii;
+                        while jj > 0 && across[jj - 1] > v {
+                            across[jj] = across[jj - 1];
+                            jj = jj - 1;
+                        }
+                        across[jj] = v;
+                        ii = ii + 1;
+                    }
+                    site_block.push(sb);
+                    site_stmt.push(si);
+                    site_kind.push(kind);
+                    site_live.push(across);
+                }
+                let mut di3 = 0;
+                while di3 < defs.len() {
+                    if defs[di3] >= 0 && defs[di3] < nloc {
+                        live[defs[di3]] = 0;
+                    }
+                    di3 = di3 + 1;
+                }
+                let mut ui4 = 0;
+                while ui4 < uses.len() {
+                    if uses[ui4] >= 0 && uses[ui4] < nloc {
+                        live[uses[ui4]] = 1;
+                    }
+                    ui4 = ui4 + 1;
+                }
+            }
+            sb = sb + 1;
+        }
+        if site_block.len() == 0 {
+            return;
+        }
+        // State layout.
+        let disc_field = capture_count;
+        let result_field = capture_count + 1;
+        let deadline_field = capture_count + 2;
+        let mut live_ids: Vec<int> = Vec::new();
+        let mut s_i2 = 0;
+        while s_i2 < site_live.len() {
+            let mut ai2 = 0;
+            while ai2 < site_live[s_i2].len() {
+                let l = site_live[s_i2][ai2];
+                if l != 0 && !self.mir_int_contains(&cap_dest, l) && !self.mir_int_contains(&live_ids, l) {
+                    live_ids.push(l);
+                }
+                ai2 = ai2 + 1;
+            }
+            s_i2 = s_i2 + 1;
+        }
+        // sort live_ids ascending
+        let mut ii2 = 1;
+        while ii2 < live_ids.len() {
+            let v2 = live_ids[ii2];
+            let mut jj2 = ii2;
+            while jj2 > 0 && live_ids[jj2 - 1] > v2 {
+                live_ids[jj2] = live_ids[jj2 - 1];
+                jj2 = jj2 - 1;
+            }
+            live_ids[jj2] = v2;
+            ii2 = ii2 + 1;
+        }
+        // Pollstate ADT text.
+        let mut fields_text: string = "struct 0 { ".to_string();
+        let mut first_f = true;
+        let mut capi = 0;
+        while capi < capture_count {
+            if !first_f {
+                fields_text.push_str(", ");
+            }
+            first_f = false;
+            fields_text.push_str("cap");
+            fields_text.push_str(int_str(capi).as_str());
+            fields_text.push_str(": ");
+            let mut cty = self.mir_int_ty();
+            let mut cdi = 0;
+            while cdi < cap_dest.len() {
+                if cap_slot[cdi] == capi && cap_dest[cdi] < orig_locals.len() {
+                    cty = ty_clone(&orig_locals[cap_dest[cdi]].ty);
+                }
+                cdi = cdi + 1;
+            }
+            let tt = self.mir_ty_text(&cty);
+            fields_text.push_str(tt.as_str());
+            capi = capi + 1;
+        }
+        fields_text.push_str(", disc: int, result: ");
+        fields_text.push_str(orig_ret_text.as_str());
+        fields_text.push_str(", deadline: int");
+        let mut lfi = 0;
+        while lfi < live_ids.len() {
+            fields_text.push_str(", l");
+            fields_text.push_str(int_str(live_ids[lfi]).as_str());
+            fields_text.push_str(": ");
+            let lt = if live_ids[lfi] < orig_locals.len() {
+                self.mir_ty_text(&orig_locals[live_ids[lfi]].ty)
+            } else {
+                "int".to_string()
+            };
+            fields_text.push_str(lt.as_str());
+            lfi = lfi + 1;
+        }
+        fields_text.push_str(" }");
+        self.mir_poll_slots.push(slot);
+        self.mir_poll_texts.push(fields_text);
+        // Fresh temps (stage 0 order: disc, ready, now, dl, sum,
+        // const0, const1), all mut.
+        let base_tmp = nloc;
+        let disc_tmp = base_tmp;
+        let ready_tmp = base_tmp + 1;
+        let now_tmp = base_tmp + 2;
+        let dl_tmp = base_tmp + 3;
+        let sum_tmp = base_tmp + 4;
+        let const0_tmp = base_tmp + 5;
+        let const1_tmp = base_tmp + 6;
+        let mut new_locals: Vec<MLocal> = Vec::new();
+        let mut nli = 0;
+        while nli < orig_locals.len() {
+            new_locals.push(MLocal {
+                id: orig_locals[nli].id,
+                name: orig_locals[nli].name.to_string(),
+                ty: ty_clone(&orig_locals[nli].ty),
+                mutable: orig_locals[nli].mutable,
+            });
+            nli = nli + 1;
+        }
+        // param0 ty -> &mut $pollstate<slot>
+        let mut state_name: string = "$pollstate".to_string();
+        state_name.push_str(int_str(slot).as_str());
+        let state_ty = {
+            let adt2 = ty_make(TY_ADT, state_name.as_str(), state_name.as_str());
+            self.mir_ref_ty(&adt2, true)
+        };
+        if new_locals.len() > 0 {
+            new_locals[0].ty = ty_clone(&state_ty);
+        }
+        let ity = self.mir_int_ty();
+        let bty = ty_bool_t();
+        new_locals.push(MLocal { id: disc_tmp, name: "".to_string(), ty: ty_clone(&ity), mutable: true });
+        new_locals.push(MLocal { id: ready_tmp, name: "".to_string(), ty: ty_clone(&bty), mutable: true });
+        new_locals.push(MLocal { id: now_tmp, name: "".to_string(), ty: ty_clone(&ity), mutable: true });
+        new_locals.push(MLocal { id: dl_tmp, name: "".to_string(), ty: ty_clone(&ity), mutable: true });
+        new_locals.push(MLocal { id: sum_tmp, name: "".to_string(), ty: ty_clone(&ity), mutable: true });
+        new_locals.push(MLocal { id: const0_tmp, name: "".to_string(), ty: ty_clone(&ity), mutable: true });
+        new_locals.push(MLocal { id: const1_tmp, name: "".to_string(), ty: ty_clone(&ity), mutable: true });
+        // Site ordinal lookup by (block_pos, stmt_idx).
+        // Block allocation: dispatch, then per block site blocks
+        // (forward) and pieces.
+        let mut new_blocks: Vec<MBlock> = Vec::new();
+        new_blocks.push(MBlock { id: 0, stmts: Vec::new(), term: "".to_string(), targets: Vec::new() });
+        let dispatch_id = 0;
+        let mut sb_check: Vec<int> = Vec::new();
+        let mut sb_first: Vec<int> = Vec::new();
+        let mut sb_setdl: Vec<int> = Vec::new();
+        let mut sb_chk: Vec<int> = Vec::new();
+        let mut sb_seg: Vec<int> = Vec::new();
+        let mut sb_store: Vec<int> = Vec::new();
+        let mut ord_i = 0;
+        while ord_i < site_block.len() {
+            sb_check.push(0 - 1);
+            sb_first.push(0 - 1);
+            sb_setdl.push(0 - 1);
+            sb_chk.push(0 - 1);
+            sb_seg.push(0 - 1);
+            sb_store.push(0 - 1);
+            ord_i = ord_i + 1;
+        }
+        let mut piece_of: Vec<Vec<int>> = Vec::new();
+        let mut bp = 0;
+        while bp < nblocks {
+            let empty_pc: Vec<int> = Vec::new();
+            piece_of.push(empty_pc);
+            bp = bp + 1;
+        }
+        let mut bp2 = 0;
+        while bp2 < nblocks {
+            // site blocks in forward stmt order
+            let mut si2 = 0;
+            while si2 < orig_blocks[bp2].stmts.len() {
+                let mut ord_found = 0 - 1;
+                let mut oi3 = 0;
+                while oi3 < site_block.len() {
+                    if site_block[oi3] == bp2 && site_stmt[oi3] == si2 {
+                        ord_found = oi3;
+                    }
+                    oi3 = oi3 + 1;
+                }
+                if ord_found >= 0 {
+                    let kind = site_kind[ord_found];
+                    sb_check[ord_found] = new_blocks.len();
+                    new_blocks.push(MBlock { id: new_blocks.len(), stmts: Vec::new(), term: "".to_string(), targets: Vec::new() });
+                    sb_first[ord_found] = new_blocks.len();
+                    new_blocks.push(MBlock { id: new_blocks.len(), stmts: Vec::new(), term: "".to_string(), targets: Vec::new() });
+                    if kind == 0 {
+                        sb_setdl[ord_found] = new_blocks.len();
+                        new_blocks.push(MBlock { id: new_blocks.len(), stmts: Vec::new(), term: "".to_string(), targets: Vec::new() });
+                        sb_chk[ord_found] = new_blocks.len();
+                        new_blocks.push(MBlock { id: new_blocks.len(), stmts: Vec::new(), term: "".to_string(), targets: Vec::new() });
+                    }
+                    sb_seg[ord_found] = new_blocks.len();
+                    new_blocks.push(MBlock { id: new_blocks.len(), stmts: Vec::new(), term: "".to_string(), targets: Vec::new() });
+                    sb_store[ord_found] = new_blocks.len();
+                    new_blocks.push(MBlock { id: new_blocks.len(), stmts: Vec::new(), term: "".to_string(), targets: Vec::new() });
+                }
+                si2 = si2 + 1;
+            }
+            let mut n_sites = 0;
+            let mut oi4 = 0;
+            while oi4 < site_block.len() {
+                if site_block[oi4] == bp2 {
+                    n_sites = n_sites + 1;
+                }
+                oi4 = oi4 + 1;
+            }
+            let mut pc = 0;
+            while pc <= n_sites {
+                piece_of[bp2].push(new_blocks.len());
+                new_blocks.push(MBlock { id: new_blocks.len(), stmts: Vec::new(), term: "".to_string(), targets: Vec::new() });
+                pc = pc + 1;
+            }
+            bp2 = bp2 + 1;
+        }
+        // Fill pieces and site blocks.
+        let mut bp3 = 0;
+        while bp3 < nblocks {
+            // suspend stmt indices ascending in this block
+            let mut sidx: Vec<int> = Vec::new();
+            let mut oi5 = 0;
+            while oi5 < site_block.len() {
+                if site_block[oi5] == bp3 {
+                    sidx.push(site_stmt[oi5]);
+                }
+                oi5 = oi5 + 1;
+            }
+            let mut ii3 = 1;
+            while ii3 < sidx.len() {
+                let v3 = sidx[ii3];
+                let mut jj3 = ii3;
+                while jj3 > 0 && sidx[jj3 - 1] > v3 {
+                    sidx[jj3] = sidx[jj3 - 1];
+                    jj3 = jj3 - 1;
+                }
+                sidx[jj3] = v3;
+                ii3 = ii3 + 1;
+            }
+            let pieces = clone_ints(&piece_of[bp3]);
+            let mut pi2 = 0;
+            while pi2 < pieces.len() {
+                let start = if pi2 == 0 { 0 } else { sidx[pi2 - 1] + 1 };
+                let end = if pi2 < sidx.len() { sidx[pi2] } else { orig_blocks[bp3].stmts.len() };
+                let mut stmts: Vec<string> = Vec::new();
+                let mut sj = start;
+                while sj < end {
+                    stmts.push(self.mir_rewrite_cap_stmt(orig_blocks[bp3].stmts[sj].as_str()));
+                    sj = sj + 1;
+                }
+                let pid = pieces[pi2];
+                if pi2 < sidx.len() {
+                    // goto first-block of the site ending this piece
+                    let mut ord_found2 = 0 - 1;
+                    let mut oi6 = 0;
+                    while oi6 < site_block.len() {
+                        if site_block[oi6] == bp3 && site_stmt[oi6] == sidx[pi2] {
+                            ord_found2 = oi6;
+                        }
+                        oi6 = oi6 + 1;
+                    }
+                    let fb = sb_first[ord_found2];
+                    let mut tg: Vec<int> = Vec::new();
+                    tg.push(fb);
+                    new_blocks[pid].stmts = stmts;
+                    new_blocks[pid].term = self.mir_goto_text(fb);
+                    new_blocks[pid].targets = tg;
+                } else {
+                    let term = orig_blocks[bp3].term.to_string();
+                    let targets = clone_ints(&orig_blocks[bp3].targets);
+                    if self.mir_text_contains(term.as_str(), "return _") {
+                        let rl = self.mir_ref_at(term.as_str(), 7);
+                        let mut store: string = "_0.".to_string();
+                        store.push_str(int_str(result_field).as_str());
+                        store.push_str(" = _");
+                        store.push_str(int_str(rl).as_str());
+                        stmts.push(store);
+                        new_blocks[pid].stmts = stmts;
+                        let mut rt_text: string = "return _".to_string();
+                        rt_text.push_str(int_str(const1_tmp).as_str());
+                        new_blocks[pid].term = rt_text;
+                        new_blocks[pid].targets = Vec::new();
+                    } else if str_eq(term.as_str(), "return") {
+                        let mut store: string = "_0.".to_string();
+                        store.push_str(int_str(result_field).as_str());
+                        store.push_str(" = const ()");
+                        stmts.push(store);
+                        new_blocks[pid].stmts = stmts;
+                        let mut rt_text: string = "return _".to_string();
+                        rt_text.push_str(int_str(const1_tmp).as_str());
+                        new_blocks[pid].term = rt_text;
+                        new_blocks[pid].targets = Vec::new();
+                    } else if self.mir_text_contains(term.as_str(), "goto ") {
+                        let t0 = if targets.len() > 0 { targets[0] } else { 0 };
+                        let mapped = if t0 >= 0 && t0 < piece_of.len() && piece_of[t0].len() > 0 { piece_of[t0][0] } else { 0 };
+                        let mut tg: Vec<int> = Vec::new();
+                        tg.push(mapped);
+                        new_blocks[pid].stmts = stmts;
+                        new_blocks[pid].term = self.mir_goto_text(mapped);
+                        new_blocks[pid].targets = tg;
+                    } else if self.mir_text_contains(term.as_str(), "switch ") {
+                        let rebuilt = self.mir_rebuild_switch(term.as_str(), &targets, &piece_of);
+                        let mut mapped_targets: Vec<int> = Vec::new();
+                        let mut mti = 0;
+                        while mti < targets.len() {
+                            let ot = targets[mti];
+                            mapped_targets.push(if ot >= 0 && ot < piece_of.len() && piece_of[ot].len() > 0 { piece_of[ot][0] } else { 0 });
+                            mti = mti + 1;
+                        }
+                        new_blocks[pid].stmts = stmts;
+                        new_blocks[pid].term = rebuilt;
+                        new_blocks[pid].targets = mapped_targets;
+                    } else {
+                        new_blocks[pid].stmts = stmts;
+                        new_blocks[pid].term = "unreachable".to_string();
+                        new_blocks[pid].targets = Vec::new();
+                    }
+                }
+                pi2 = pi2 + 1;
+            }
+            // site blocks for this orig block
+            let mut oi7 = 0;
+            while oi7 < site_block.len() {
+                if site_block[oi7] == bp3 {
+                    let kind = site_kind[oi7];
+                    let si_pos = site_stmt[oi7];
+                    let orig_stmt = orig_blocks[bp3].stmts[si_pos].to_string();
+                    // position of this site within sidx
+                    let mut kpos = 0;
+                    let mut ki2 = 0;
+                    while ki2 < sidx.len() {
+                        if sidx[ki2] == si_pos {
+                            kpos = ki2;
+                        }
+                        ki2 = ki2 + 1;
+                    }
+                    let piece_next = pieces[kpos + 1];
+                    // seg block
+                    let seg_text = if kind == 0 {
+                        let mut lhs: string = "".to_string();
+                        let bts2 = orig_stmt.bytes();
+                        let mut ei = 0;
+                        while ei + 2 < bts2.len() {
+                            if bts2[ei] == 32 && bts2[ei + 1] == 61 && bts2[ei + 2] == 32 {
+                                lhs = mir_slice_str(orig_stmt.as_str(), 0, ei);
+                                break;
+                            }
+                            ei = ei + 1;
+                        }
+                        let mut t2: string = lhs.to_string();
+                        t2.push_str(" = const ()");
+                        t2
+                    } else {
+                        self.mir_rewrite_cap_stmt(orig_stmt.as_str())
+                    };
+                    let seg_id = sb_seg[oi7];
+                    let mut seg_stmts: Vec<string> = Vec::new();
+                    seg_stmts.push(seg_text);
+                    new_blocks[seg_id].stmts = seg_stmts;
+                    new_blocks[seg_id].term = self.mir_goto_text(piece_next);
+                    let mut seg_targets: Vec<int> = Vec::new();
+                    seg_targets.push(piece_next);
+                    new_blocks[seg_id].targets = seg_targets;
+                    // store block
+                    let mut store_stmts: Vec<string> = Vec::new();
+                    let mut ai3 = 0;
+                    while ai3 < site_live[oi7].len() {
+                        let l = site_live[oi7][ai3];
+                        if l != 0 && !self.mir_int_contains(&cap_dest, l) {
+                            let mut fld = 0 - 1;
+                            let mut li3 = 0;
+                            while li3 < live_ids.len() {
+                                if live_ids[li3] == l {
+                                    fld = deadline_field + 1 + li3;
+                                }
+                                li3 = li3 + 1;
+                            }
+                            let mut st: string = "_0.".to_string();
+                            st.push_str(int_str(fld).as_str());
+                            st.push_str(" = _");
+                            st.push_str(int_str(l).as_str());
+                            store_stmts.push(st);
+                        }
+                        ai3 = ai3 + 1;
+                    }
+                    let mut disc_store: string = "_0.".to_string();
+                    disc_store.push_str(int_str(disc_field).as_str());
+                    disc_store.push_str(" = const ");
+                    disc_store.push_str(int_str(oi7 + 1).as_str());
+                    store_stmts.push(disc_store);
+                    let store_id = sb_store[oi7];
+                    new_blocks[store_id].stmts = store_stmts;
+                    let mut ret0: string = "return _".to_string();
+                    ret0.push_str(int_str(const0_tmp).as_str());
+                    new_blocks[store_id].term = ret0;
+                    new_blocks[store_id].targets = Vec::new();
+                    // check blocks
+                    let mut loads: Vec<string> = Vec::new();
+                    let mut ai4 = 0;
+                    while ai4 < site_live[oi7].len() {
+                        let l2 = site_live[oi7][ai4];
+                        if l2 != 0 {
+                            let mut fld2 = 0 - 1;
+                            let mut ci2 = 0;
+                            while ci2 < cap_dest.len() {
+                                if cap_dest[ci2] == l2 {
+                                    fld2 = cap_slot[ci2];
+                                }
+                                ci2 = ci2 + 1;
+                            }
+                            if fld2 < 0 {
+                                let mut li4 = 0;
+                                while li4 < live_ids.len() {
+                                    if live_ids[li4] == l2 {
+                                        fld2 = deadline_field + 1 + li4;
+                                    }
+                                    li4 = li4 + 1;
+                                }
+                            }
+                            let mut ld: string = "_".to_string();
+                            ld.push_str(int_str(l2).as_str());
+                            ld.push_str(" = _0.");
+                            ld.push_str(int_str(fld2).as_str());
+                            loads.push(ld);
+                        }
+                        ai4 = ai4 + 1;
+                    }
+                    if kind == 0 {
+                        let ms_local = self.mir_ref_at(orig_stmt.as_str(), self.mir_find_substr(orig_stmt.as_str(), "sleep_ms(") + 9);
+                        let mut dl_load: string = "_".to_string();
+                        dl_load.push_str(int_str(dl_tmp).as_str());
+                        dl_load.push_str(" = _0.");
+                        dl_load.push_str(int_str(deadline_field).as_str());
+                        let mut check_stmts = clone_strings(&loads);
+                        check_stmts.push(dl_load.to_string());
+                        let check_id = sb_check[oi7];
+                        new_blocks[check_id].stmts = check_stmts;
+                        new_blocks[check_id].term = self.mir_switch2_text(dl_tmp, 0, sb_setdl[oi7], sb_chk[oi7]);
+                        let mut sw_targets: Vec<int> = Vec::new();
+                        sw_targets.push(sb_setdl[oi7]);
+                        sw_targets.push(sb_chk[oi7]);
+                        new_blocks[check_id].targets = clone_ints(&sw_targets);
+                        let first_id = sb_first[oi7];
+                        let mut first_stmts: Vec<string> = Vec::new();
+                        first_stmts.push(dl_load);
+                        new_blocks[first_id].stmts = first_stmts;
+                        new_blocks[first_id].term = self.mir_switch2_text(dl_tmp, 0, sb_setdl[oi7], sb_chk[oi7]);
+                        new_blocks[first_id].targets = sw_targets;
+                        let setdl_id = sb_setdl[oi7];
+                        let mut s1: string = "_".to_string();
+                        s1.push_str(int_str(now_tmp).as_str());
+                        s1.push_str(" = now_ms()");
+                        let mut s2: string = "_".to_string();
+                        s2.push_str(int_str(sum_tmp).as_str());
+                        s2.push_str(" = + _");
+                        s2.push_str(int_str(now_tmp).as_str());
+                        s2.push_str(", _");
+                        s2.push_str(int_str(ms_local).as_str());
+                        let mut s3: string = "_0.".to_string();
+                        s3.push_str(int_str(deadline_field).as_str());
+                        s3.push_str(" = _");
+                        s3.push_str(int_str(sum_tmp).as_str());
+                        let mut setdl_stmts: Vec<string> = Vec::new();
+                        setdl_stmts.push(s1);
+                        setdl_stmts.push(s2);
+                        setdl_stmts.push(s3);
+                        new_blocks[setdl_id].stmts = setdl_stmts;
+                        new_blocks[setdl_id].term = self.mir_goto_text(store_id);
+                        let mut setdl_targets: Vec<int> = Vec::new();
+                        setdl_targets.push(store_id);
+                        new_blocks[setdl_id].targets = setdl_targets;
+                        let chk_id = sb_chk[oi7];
+                        let mut c1: string = "_".to_string();
+                        c1.push_str(int_str(now_tmp).as_str());
+                        c1.push_str(" = now_ms()");
+                        let mut c2: string = "_".to_string();
+                        c2.push_str(int_str(ready_tmp).as_str());
+                        c2.push_str(" = >= _");
+                        c2.push_str(int_str(now_tmp).as_str());
+                        c2.push_str(", _");
+                        c2.push_str(int_str(dl_tmp).as_str());
+                        let mut chk_stmts: Vec<string> = Vec::new();
+                        chk_stmts.push(c1);
+                        chk_stmts.push(c2);
+                        new_blocks[chk_id].stmts = chk_stmts;
+                        new_blocks[chk_id].term = self.mir_switch2_text(ready_tmp, 1, seg_id, store_id);
+                        let mut chk_targets: Vec<int> = Vec::new();
+                        chk_targets.push(seg_id);
+                        chk_targets.push(store_id);
+                        new_blocks[chk_id].targets = chk_targets;
+                    } else {
+                        // probe text from the original statement
+                        let handle_pos = self.mir_find_substr(orig_stmt.as_str(), "(");
+                        let probe_head = if kind == 1 { "try_join" } else { "try_recv" };
+                        let mut probe: string = "_".to_string();
+                        probe.push_str(int_str(ready_tmp).as_str());
+                        probe.push_str(" = ");
+                        probe.push_str(probe_head.as_str());
+                        probe.push_str(mir_slice_str(orig_stmt.as_str(), handle_pos, orig_stmt.len()).as_str());
+                        let check_stmts2 = clone_strings(&loads);
+                        let mut check_stmts3 = check_stmts2;
+                        check_stmts3.push(probe.to_string());
+                        let check_id2 = sb_check[oi7];
+                        new_blocks[check_id2].stmts = check_stmts3;
+                        new_blocks[check_id2].term = self.mir_switch2_text(ready_tmp, 1, seg_id, store_id);
+                        let mut probe_targets: Vec<int> = Vec::new();
+                        probe_targets.push(seg_id);
+                        probe_targets.push(store_id);
+                        new_blocks[check_id2].targets = clone_ints(&probe_targets);
+                        let first_id2 = sb_first[oi7];
+                        let mut first_stmts2: Vec<string> = Vec::new();
+                        first_stmts2.push(probe);
+                        new_blocks[first_id2].stmts = first_stmts2;
+                        new_blocks[first_id2].term = self.mir_switch2_text(ready_tmp, 1, seg_id, store_id);
+                        new_blocks[first_id2].targets = probe_targets;
+                    }
+                }
+                oi7 = oi7 + 1;
+            }
+            bp3 = bp3 + 1;
+        }
+        // Dispatch entry block.
+        {
+            let entry_piece = piece_of[0][0];
+            let mut dstmts: Vec<string> = Vec::new();
+            let mut d1: string = "_".to_string();
+            d1.push_str(int_str(const0_tmp).as_str());
+            d1.push_str(" = const 0");
+            dstmts.push(d1);
+            let mut d2: string = "_".to_string();
+            d2.push_str(int_str(const1_tmp).as_str());
+            d2.push_str(" = const 1");
+            dstmts.push(d2);
+            let mut d3: string = "_".to_string();
+            d3.push_str(int_str(disc_tmp).as_str());
+            d3.push_str(" = _0.");
+            d3.push_str(int_str(disc_field).as_str());
+            dstmts.push(d3);
+            new_blocks[dispatch_id].stmts = dstmts;
+            let mut targets: Vec<int> = Vec::new();
+            targets.push(entry_piece);
+            let mut term: string = "switch _".to_string();
+            term.push_str(int_str(disc_tmp).as_str());
+            term.push_str(", 0 -> bb");
+            term.push_str(int_str(entry_piece).as_str());
+            let mut gi = 0;
+            while gi < site_block.len() {
+                targets.push(sb_check[gi]);
+                term.push_str(", ");
+                term.push_str(int_str(gi + 1).as_str());
+                term.push_str(" -> bb");
+                term.push_str(int_str(sb_check[gi]).as_str());
+                gi = gi + 1;
+            }
+            term.push_str(", default -> bb");
+            term.push_str(int_str(entry_piece).as_str());
+            targets.push(entry_piece);
+            new_blocks[dispatch_id].term = term;
+            new_blocks[dispatch_id].targets = targets;
+        }
+        // Write back.
+        let mut param_texts = clone_strings(&self.mir_fns[slot].param_texts);
+        if param_texts.len() > 0 {
+            let mut pt0: string = "$closure: &mut ".to_string();
+            pt0.push_str(state_name.as_str());
+            param_texts[0] = pt0;
+        }
+        let calls = clone_ints(&self.mir_fns[slot].calls);
+        let mut symbol2: string = orig_symbol.to_string();
+        symbol2.push_str("#poll");
+        self.mir_fns[slot] = MirFnOut {
+            entry: self.mir_fns[slot].entry,
+            symbol: symbol2,
+            param_texts: param_texts,
+            ret_text: "int".to_string(),
+            locals: new_locals,
+            blocks: new_blocks,
+            is_extern: false,
+            calls: calls,
+        };
+    }
+
+    /// Rewrite a `closure_cap` assign to a state-field read.
+    fn mir_rewrite_cap_stmt(&self, stmt: &str) -> string {
+        let pos = self.mir_find_substr(stmt, "closure_cap(");
+        if pos < 0 {
+            return copy_str(stmt);
+        }
+        let b = stmt.bytes();
+        let mut eq_pos = 0 - 1;
+        let mut i = 0;
+        while i + 2 < b.len() {
+            if b[i] == 32 && b[i + 1] == 61 && b[i + 2] == 32 {
+                eq_pos = i;
+                break;
+            }
+            i = i + 1;
+        }
+        if eq_pos < 0 {
+            return copy_str(stmt);
+        }
+        let mut cpos = 0 - 1;
+        let mut j = pos;
+        while j < b.len() {
+            if b[j] == 44 {
+                cpos = j;
+                break;
+            }
+            j = j + 1;
+        }
+        if cpos < 0 {
+            return copy_str(stmt);
+        }
+        let parsed = self.mir_parse_digits(stmt, cpos + 2);
+        if parsed[2] == 0 || parsed[0] < 1 {
+            return copy_str(stmt);
+        }
+        let mut out: string = mir_slice_str(stmt, 0, eq_pos);
+        out.push_str(" = _0.");
+        out.push_str(int_str(parsed[0] - 1).as_str());
+        out
+    }
+
+    fn mir_goto_text(&self, target: int) -> string {
+        let mut out: string = "goto bb".to_string();
+        out.push_str(int_str(target).as_str());
+        out
+    }
+
+    /// `switch _V, <case> -> bbA, default -> bbB` for one case.
+    fn mir_switch2_text(&self, value: int, case: int, case_target: int, default_target: int) -> string {
+        let mut out: string = "switch _".to_string();
+        out.push_str(int_str(value).as_str());
+        out.push_str(", ");
+        out.push_str(int_str(case).as_str());
+        out.push_str(" -> bb");
+        out.push_str(int_str(case_target).as_str());
+        out.push_str(", default -> bb");
+        out.push_str(int_str(default_target).as_str());
+        out
+    }
+
+    fn mir_find_substr(&self, text: &str, needle: &str) -> int {
+        let b = text.bytes();
+        let n = needle.bytes();
+        if n.len() == 0 || n.len() > b.len() {
+            return 0 - 1;
+        }
+        let mut i = 0;
+        while i + n.len() <= b.len() {
+            let mut ok = true;
+            let mut k = 0;
+            while k < n.len() {
+                if b[i + k] != n[k] {
+                    ok = false;
+                }
+                k = k + 1;
+            }
+            if ok {
+                return i;
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    /// Rebuild a switch terminator with targets remapped through
+    /// `piece_of` (first piece of each original target).
+    fn mir_rebuild_switch(&self, term: &str, targets: &Vec<int>, piece_of: &Vec<Vec<int>>) -> string {
+        let parts = self.mir_split_commas(term);
+        let mut out: string = parts[0].to_string();
+        let mut seg_i = 1;
+        while seg_i < parts.len() {
+            let seg = parts[seg_i].to_string();
+            let orig_t = if seg_i - 1 < targets.len() { targets[seg_i - 1] } else { 0 };
+            let new_t = if orig_t >= 0 && orig_t < piece_of.len() && piece_of[orig_t].len() > 0 {
+                piece_of[orig_t][0]
+            } else {
+                0
+            };
+            let arrow = self.mir_find_substr(seg.as_str(), " -> ");
+            let head = if arrow >= 0 {
+                mir_slice_str(seg.as_str(), 0, arrow)
+            } else {
+                copy_str(seg.as_str())
+            };
+            out.push_str(", ");
+            out.push_str(head.as_str());
+            out.push_str(" -> bb");
+            out.push_str(int_str(new_t).as_str());
+            seg_i = seg_i + 1;
+        }
+        out
+    }
+
     fn mir_lower_function(&mut self, entry_idx: int) -> () {
         let m = self.fns[entry_idx].module;
         let node = self.fns[entry_idx].node;
@@ -15283,6 +17156,7 @@ impl Checker {
             cur_slot = cur_slot + 1;
         }
         self.mir_elide();
+        self.mir_poll_transform();
     }
 
     // -- range elision (stage 1d-i step 2) --------------------------------
@@ -16948,15 +18822,79 @@ impl Checker {
         out.push_str("adt 5 Box prelude opaque 1\n");
         out.push_str("adt 6 ArenaVec prelude opaque 1\n");
         let mut adt_id = 7;
-        let mut i = 0;
-        while i < self.mods[self.root].items.len() {
-            if self.mods[self.root].items[i].kind == K_ADT {
-                let line = self.mir_render_adt_line(i, adt_id);
-                out.push_str(line.as_str());
-                out.push_str("\n");
-                adt_id = adt_id + 1;
+        // ADT declarations in registration order: referenced std
+        // modules first (in stage 0's `sources()` order, rendering
+        // their captured header text), then the root module's own.
+        let mut stem_order: Vec<string> = Vec::new();
+        stem_order.push("io".to_string());
+        stem_order.push("json".to_string());
+        stem_order.push("mem".to_string());
+        stem_order.push("sync".to_string());
+        stem_order.push("thread".to_string());
+        stem_order.push("rc".to_string());
+        stem_order.push("set".to_string());
+        stem_order.push("deque".to_string());
+        stem_order.push("env".to_string());
+        stem_order.push("fs".to_string());
+        stem_order.push("process".to_string());
+        stem_order.push("hash".to_string());
+        let mut soi = 0;
+        while soi < stem_order.len() {
+            let stem = stem_order[soi].to_string();
+            if self.mir_names_contains(&self.mir_needed_stems, stem.as_str()) {
+                let mut mi = 0;
+                while mi < self.mods.len() {
+                    if self.mods[mi].is_std && self.mods[mi].path.len() >= 2 && str_eq(self.mods[mi].path[1].as_str(), stem.as_str()) {
+                        let mut i = 0;
+                        while i < self.mods[mi].items.len() {
+                            if self.mods[mi].items[i].kind == K_ADT && i < self.mods[mi].adt_texts.len() && self.mods[mi].adt_texts[i].len() > 0 {
+                                let disp = self.module_display(mi);
+                                let mut line: string = "adt ".to_string();
+                                line.push_str(int_str(adt_id).as_str());
+                                line.push_str(" ");
+                                line.push_str(self.mods[mi].items[i].name.as_str());
+                                line.push_str(" ");
+                                line.push_str(disp.as_str());
+                                line.push_str(" ");
+                                line.push_str(self.mods[mi].adt_texts[i].as_str());
+                                out.push_str(line.as_str());
+                                out.push_str("\n");
+                                adt_id = adt_id + 1;
+                            }
+                            i = i + 1;
+                        }
+                    }
+                    mi = mi + 1;
+                }
             }
-            i = i + 1;
+            soi = soi + 1;
+        }
+        {
+            let mut i = 0;
+            while i < self.mods[self.root].items.len() {
+                if self.mods[self.root].items[i].kind == K_ADT {
+                    let line = self.mir_render_adt_line(i, adt_id);
+                    out.push_str(line.as_str());
+                    out.push_str("\n");
+                    adt_id = adt_id + 1;
+                }
+                i = i + 1;
+            }
+        }
+        // Poll-state ADTs synthesized by the async transform come
+        // after all declared ADTs (stage 0 appends them likewise).
+        let mut poll_i = 0;
+        while poll_i < self.mir_poll_slots.len() {
+            let mut line: string = "adt ".to_string();
+            line.push_str(int_str(adt_id).as_str());
+            line.push_str(" $pollstate");
+            line.push_str(int_str(self.mir_poll_slots[poll_i]).as_str());
+            line.push_str(" crate ");
+            line.push_str(self.mir_poll_texts[poll_i].as_str());
+            out.push_str(line.as_str());
+            out.push_str("\n");
+            adt_id = adt_id + 1;
+            poll_i = poll_i + 1;
         }
         let entry_slot = self.mir_entry_slot();
         let mut keep: Vec<bool> = Vec::new();
@@ -17019,7 +18957,165 @@ impl Checker {
 /// Lower one in-memory file to MIR text and print it (stage 1d-i front
 /// end entry, used by `bootstrap/src/mir_dump.zyl`).
 pub fn mir_file(text: &str) -> () {
-    let mut mods: Vec<ModInfo> = Vec::new();
+    let empty: Vec<ModInfo> = Vec::new();
+    mir_file_std(&empty, text)
+}
+
+fn mir_is_ident_byte(b: int) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+/// Whether `text` references `std::<stem>` (word-boundary `std`,
+/// optional blanks around `::`), or `*` for `std::*`.
+fn mir_text_has_std_ref(text: &str, stem: &str) -> bool {
+    let b = text.bytes();
+    let sb = stem.bytes();
+    let mut i = 0;
+    while i + 3 <= b.len() {
+        if b[i] == 115 && b[i + 1] == 116 && b[i + 2] == 100 && (i == 0 || !mir_is_ident_byte(b[i - 1] as int)) && (i + 3 >= b.len() || !mir_is_ident_byte(b[i + 3] as int)) {
+            let mut j = i + 3;
+            while j < b.len() && (b[j] == 32 || b[j] == 9) {
+                j = j + 1;
+            }
+            if j + 1 < b.len() && b[j] == 58 && b[j + 1] == 58 {
+                j = j + 2;
+                while j < b.len() && (b[j] == 32 || b[j] == 9) {
+                    j = j + 1;
+                }
+                if j < b.len() && b[j] == 42 {
+                    return true;
+                }
+                let mut ok = j + sb.len() <= b.len();
+                let mut k = 0;
+                while ok && k < sb.len() {
+                    if b[j + k] != sb[k] {
+                        ok = false;
+                    }
+                    k = k + 1;
+                }
+                if ok && (j + sb.len() >= b.len() || !mir_is_ident_byte(b[j + sb.len()] as int)) {
+                    return true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Stage 0's `std_scan().all`: a `std::` chain that runs into a
+/// wildcard, a turbofish (`::<`), or another non-identifier makes
+/// the whole std library referenced.
+fn mir_std_chain_all(text: &str) -> bool {
+    let b = text.bytes();
+    let mut i = 0;
+    while i + 3 <= b.len() {
+        if !(b[i] == 115 && b[i + 1] == 116 && b[i + 2] == 100 && (i == 0 || !mir_is_ident_byte(b[i - 1] as int)) && (i + 3 >= b.len() || !mir_is_ident_byte(b[i + 3] as int))) {
+            i = i + 1;
+            continue;
+        }
+        let mut j = i + 3;
+        let mut saw_path = false;
+        let mut chain_len = 0;
+        loop {
+            let mut k = j;
+            while k < b.len() && (b[k] == 32 || b[k] == 9) {
+                k = k + 1;
+            }
+            if !(k + 1 < b.len() && b[k] == 58 && b[k + 1] == 58) {
+                break;
+            }
+            saw_path = true;
+            let mut m = k + 2;
+            while m < b.len() && (b[m] == 32 || b[m] == 9) {
+                m = m + 1;
+            }
+            if m < b.len() && b[m] == 42 {
+                return true;
+            }
+            let start = m;
+            while m < b.len() && mir_is_ident_byte(b[m] as int) {
+                m = m + 1;
+            }
+            if m == start {
+                return true;
+            }
+            chain_len = chain_len + 1;
+            j = m;
+        }
+        if saw_path && chain_len == 0 {
+            return true;
+        }
+        if j > i + 3 {
+            i = j;
+        } else {
+            i = i + 3;
+        }
+    }
+    false
+}
+
+/// The transitive closure of referenced std module stems (stage 0
+/// mounts only referenced std modules): scan the root text, then
+/// the sources of the modules it pulls in.
+fn mir_needed_std_stems(mods: &Vec<ModInfo>, root_text: &str) -> Vec<string> {
+    let mut stems_all: Vec<string> = Vec::new();
+    let mut mi = 0;
+    while mi < mods.len() {
+        if mods[mi].is_std && mods[mi].path.len() >= 2 && str_eq(mods[mi].path[0].as_str(), "std") {
+            stems_all.push(mods[mi].path[1].to_string());
+        }
+        mi = mi + 1;
+    }
+    if mir_std_chain_all(root_text) {
+        return stems_all;
+    }
+    let mut needed: Vec<string> = Vec::new();
+    let mut texts: Vec<string> = Vec::new();
+    texts.push(copy_str(root_text));
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut ti = 0;
+        while ti < texts.len() {
+            if mir_std_chain_all(texts[ti].as_str()) {
+                return stems_all;
+            }
+            let mut si = 0;
+            while si < stems_all.len() {
+                let stem = stems_all[si].to_string();
+                let mut present = false;
+                let mut ni = 0;
+                while ni < needed.len() {
+                    if str_eq(needed[ni].as_str(), stem.as_str()) {
+                        present = true;
+                    }
+                    ni = ni + 1;
+                }
+                if !present && mir_text_has_std_ref(texts[ti].as_str(), stem.as_str()) {
+                    needed.push(copy_str(stem.as_str()));
+                    changed = true;
+                    let mut mj = 0;
+                    while mj < mods.len() {
+                        if mods[mj].is_std && mods[mj].path.len() >= 2 && str_eq(mods[mj].path[1].as_str(), stem.as_str()) {
+                            texts.push(copy_str(mods[mj].src.as_str()));
+                        }
+                        mj = mj + 1;
+                    }
+                }
+                si = si + 1;
+            }
+            ti = ti + 1;
+        }
+    }
+    needed
+}
+
+/// Lower one in-memory file with std declarations mounted (the
+/// std modules' parsers were discarded at mount time; their ADT
+/// header text was captured then).
+pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
+    let mut mods = clone_mods(std_mods);
     let mut bytes: Vec<u8> = Vec::new();
     bytes.extend(text.bytes());
     let mut parsed = crate::parser::Parser::from_bytes(bytes);
@@ -17066,7 +19162,11 @@ pub fn mir_file(text: &str) -> () {
         mir_sig_nodes: Vec::new(),
         mir_sig_tys: Vec::new(),
         mir_capture_refs: Vec::new(),
+        mir_needed_stems: Vec::new(),
+        mir_poll_slots: Vec::new(),
+        mir_poll_texts: Vec::new(),
     };
+    checker.mir_needed_stems = mir_needed_std_stems(&checker.mods, text);
     checker.run();
     let out = checker.mir_run();
     print(out);
@@ -17133,6 +19233,9 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_sig_nodes: Vec::new(),
         mir_sig_tys: Vec::new(),
         mir_capture_refs: Vec::new(),
+        mir_needed_stems: Vec::new(),
+        mir_poll_slots: Vec::new(),
+        mir_poll_texts: Vec::new(),
     };
     checker.run();
     checker.finish(path);

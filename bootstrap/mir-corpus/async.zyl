@@ -1,0 +1,45 @@
+// Async stage 1 + poll transform: async calls spawn their body as
+// a `$async` closure over the arguments; suspend sites
+// (`sleep_ms`, `thread_join`) split the body into a poll state
+// machine (`#poll` over a `$pollstate` struct). Nursery spawns
+// register the closure directly.
+
+async fn nap(x: int) -> int {
+    std::thread::sleep_ms(5);
+    x + 1
+}
+
+async fn twonaps(x: int) -> int {
+    let mut total = x;
+    std::thread::sleep_ms(1);
+    total = total + 10;
+    std::thread::sleep_ms(2);
+    total
+}
+
+async fn instant(x: int) -> int {
+    x * 3
+}
+
+fn joined() -> int {
+    let h = nap(41);
+    h.await
+}
+
+fn nursed() -> int {
+    let mut n: std::thread::Nursery<int> = std::thread::Nursery::new();
+    n.spawn_async(nap(1));
+    n.spawn_async(twonaps(2));
+    let results = n.join_all();
+    results[0] + results[1]
+}
+
+fn main() -> () {
+    print(joined());
+    print("\n");
+    print(nursed());
+    print("\n");
+    let h2 = instant(7);
+    print(h2.await);
+    print("\n");
+}

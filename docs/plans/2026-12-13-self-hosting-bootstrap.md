@@ -9,8 +9,9 @@ fidelity), 1d-ii[b2] (prelude `Map` intrinsics) and 1d-ii[b3]
 (`Ord` sort dispatch and arena blocks) and 1d-ii[b4] (fn values and
 closures) and 1d-ii[b5] (operator overloads, inferred closure
 signatures, primitive `to_string`) and 1d-ii[b6] (mutable closure
-captures) and 1d-ii[b7] (`Vec` adapter intrinsics) landed with
-differential gates. Stages 1d-ii[b8]–1f and the
+captures), 1d-ii[b7] (`Vec` adapter intrinsics) and 1d-ii[b8]
+(async lowering and the poll transform) landed with differential
+gates. Stages 1d-ii[b9]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -50,6 +51,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b5] | Operator overloads, inferred closure signatures, primitive `to_string` (`bootstrap/mir-corpus/{operators,to_strings}.zyl`) | Same gate; two more `tests/std` files match |
 | 1d-ii[b6] | Mutable closure captures (`bootstrap/mir-corpus/closures.zyl`, extended) | Same gate; another `tests/std` file matches |
 | 1d-ii[b7] | `Vec` adapter intrinsics (`bootstrap/mir-corpus/adapters.zyl`) | Same gate; another `tests/std` file matches |
+| 1d-ii[b8] | Async lowering and poll transform (`bootstrap/mir-corpus/async.zyl`) | Same gate (now `--std`-mounted); more `tests/std` files match |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -334,7 +336,8 @@ stage 0's `--emit=mir` output over `bootstrap/mir-corpus` (arith,
 calls, control, strings, structs, plus patterns from 1d-ii[a],
 literals/elision from 1d-ii[b1], maps from 1d-ii[b2],
 traits/arenas from 1d-ii[b3], closures from 1d-ii[b4] and
-operators/to_strings from 1d-ii[b5] and adapters from 1d-ii[b7]).
+operators/to_strings from 1d-ii[b5], adapters from 1d-ii[b7] and
+async from 1d-ii[b8]; the gate mounts `--std` for both sides).
 Expectations are computed by stage 0 at test time; no files are
 checked in.
 
@@ -356,7 +359,7 @@ still holds:
   generic instantiation (generic fns are not seeded; calls to them
   fall back), no trait *methods* beyond the `Ord::cmp` sort
   comparator (1d-ii[b3]) and the operator traits (1d-ii[b5]), and
-  no `dyn` dispatch/vtables, no async/spawn, no contract emission
+  no `dyn` dispatch/vtables, no contract emission
   (`requires`/`ensures`/`invariant` clauses are skipped), no extern
   fn seeding, no forced Drop/`Error::message` instances, and no
   `ZYL_UNCHECKED` force-unchecked mode. Arena blocks and `new_in`
@@ -607,6 +610,35 @@ including a capturing `map` closure and a `map` to `string`
 (the gate now runs fifteen files); `tests/std` matches go from
 seventeen files to eighteen (`higher`), with no regressions.
 
+## Stage 1d-ii[b8] — async lowering and the poll transform (landed)
+
+Async calls spawn their body as a synthetic `$async` closure
+instance over the arguments (parameters become captures), exactly
+as stage 0's `spawn_async_call`; nursery `spawn_async` over a
+direct async call registers that closure with `nursery_spawn`.
+The poll transform is a text-level port of `suspend.rs` over the
+lowered MIR: statement-text liveness finds locals live across
+each suspend site (`sleep_ms`, `thread_join`, `chan_recv`),
+blocks split into pieces plus check/first/setdl/chk/seg/store
+blocks per site, live locals park in a synthesized `$pollstate`
+struct ADT, and the function becomes `#poll` returning the
+discriminant int. It runs after elision, as in stage 0.
+
+Supporting work: `mir_dump` (and the MIR gate) gained `--std`
+mounting. Std ADT header lines are captured syntactically at
+mount time and rendered for referenced modules only (stage 0's
+transitive `std::` scan, including its wildcard/turbofish
+"all modules" rule), in `sources()` order. Nursery/thread
+surface landed with it: `nursery_new`, `nursery_spawn`
+(`spawn`/`spawn_async` with env-drop claiming), `nursery_join_all`,
+`nursery_cancel`/`is_cancelled`, `thread_spawn`, `thread_join`
+(`JoinHandle::join`/`.await`), `sleep_ms`.
+`bootstrap/mir-corpus/async.zyl` pins two-suspend and
+no-suspend async fns, await joins and nursery flows (the gate
+now runs sixteen files); `tests/std` matches go from eighteen
+files to twenty-one (`async_many`, `async_nursery`, `sleep`),
+and `spawn_env_drop` narrows to 33 lines.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -615,7 +647,8 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b8] (widen the MIR corpus toward `tests/std`): async
-(`async_many`, 109 lines — a state-machine subsystem of its own:
-poll-state splitting, nursery intrinsics), then generic
-instantiation.
+Next: 1d-ii[b9] (widen the MIR corpus toward `tests/std`). The
+re-survey orders the remaining near-misses by diff size:
+`spawn_env_drop` (33 lines — spawn env-drop claiming details),
+then `async`/`async_poll` (153/165 — channels and nested awaits),
+then generic instantiation.

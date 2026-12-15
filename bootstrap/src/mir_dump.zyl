@@ -1,7 +1,7 @@
-// The stage-1 MIR front end (stages 1d-i and 1d-ii[a] of the
+// The stage-1 MIR front end (stages 1d-i and later of the
 // self-hosting bootstrap).
 //
-// Usage: mir-dump <file>...
+// Usage: mir-dump [--std <dir>] <file>...
 //
 // For every input this prints the MIR text the stage-1 lowering in
 // `sema.zyl` produces — the same text stage 0 prints for
@@ -9,22 +9,60 @@
 // included). `crates/zyl-driver/tests/bootstrap.rs` requires byte
 // equality over `bootstrap/mir-corpus`.
 //
+// `--std <dir>` mounts the declarations of every `<dir>/*.zyl` as
+// `std::<stem>` (the ADT header then includes the std declarations,
+// as stage 0's does).
+//
 // Native-only by construction: reading files uses `std::io`.
 mod tokens;
 mod nodes;
 mod parser;
 mod sema;
 
+fn arg_eq(a: &str, b: &str) -> bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
 fn main() -> () {
     let args = std::env::args();
+    let mut std_dir: string = "".to_string();
+    let mut files: Vec<string> = Vec::new();
     let mut i = 1;
     while i < args.len() {
-        match std::io::read_file(args[i].as_str()) {
+        if arg_eq(&args[i], "--std") {
+            i = i + 1;
+            if i < args.len() {
+                std_dir = args[i].to_string();
+            }
+        } else {
+            files.push(args[i].to_string());
+        }
+        i = i + 1;
+    }
+    let mut std_mods: Vec<sema::ModInfo> = Vec::new();
+    if std_dir.len() > 0 {
+        std_mods = sema::mount_std(std_dir.as_str());
+    }
+    let mut f = 0;
+    while f < files.len() {
+        match std::io::read_file(files[f].as_str()) {
             Result::Ok(text) => {
-                sema::mir_file(text.as_str());
+                sema::mir_file_std(&std_mods, text.as_str());
             },
             Result::Err(_code) => {},
         }
-        i = i + 1;
+        f = f + 1;
     }
 }

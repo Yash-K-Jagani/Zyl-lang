@@ -541,7 +541,12 @@ fn bootstrap_mir_matches_stage0() {
         expected.push_str(&text);
     }
 
-    let args: Vec<String> = files.iter().map(|path| path.display().to_string()).collect();
+    let std_dir = repo_root().join("crates/zyl-stdlib/src");
+    let mut args: Vec<String> = vec![
+        "--std".to_string(),
+        std_dir.display().to_string(),
+    ];
+    args.extend(files.iter().map(|path| path.display().to_string()));
     let actual = run_bootstrap_args(&exe, &args);
 
     if actual != expected {
