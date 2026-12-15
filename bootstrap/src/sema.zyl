@@ -343,6 +343,8 @@ struct Checker {
     mir_dup_slots: Vec<int>,
     mir_dup_slot: int,
     mir_closure_jobs: Vec<MirClosureJob>,
+    mir_sig_nodes: Vec<int>,
+    mir_sig_tys: Vec<Ty>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -6542,6 +6544,12 @@ impl Checker {
         param_tys.push(body_ty);
         let mut t = ty_make(TY_FN, "", "");
         t.args = param_tys;
+        // Recorded for MIR lowering (stage 0's `closure_tys`): the
+        // inferred signature for closures whose expected type does
+        // not determine it (unannotated lets).
+        let recorded = ty_clone(&t);
+        self.mir_sig_nodes.push(node);
+        self.mir_sig_tys.push(recorded);
         t
     }
 
@@ -11614,6 +11622,41 @@ impl Checker {
         let current = self.mir_copy_place(place, &tt2);
         let tt3 = ty_clone(&target_ty);
         let rhs = self.mir_lower_expr(m, rhs_node, &tt3);
+        // Compound assignment through an operator trait (`v += w`,
+        // stage 0's `lower_assignment`): call the impl on the copied
+        // current value, then store the result back.
+        let mut cop_trait: string = "".to_string();
+        let mut cop_method: string = "".to_string();
+        if op_kind == crate::tokens::T_PLUS_EQ {
+            cop_trait = "Add".to_string();
+            cop_method = "add".to_string();
+        } else if op_kind == crate::tokens::T_MINUS_EQ {
+            cop_trait = "Sub".to_string();
+            cop_method = "sub".to_string();
+        } else if op_kind == crate::tokens::T_STAR_EQ {
+            cop_trait = "Mul".to_string();
+            cop_method = "mul".to_string();
+        } else if op_kind == crate::tokens::T_SLASH_EQ {
+            cop_trait = "Div".to_string();
+            cop_method = "div".to_string();
+        } else if op_kind == crate::tokens::T_PERCENT_EQ {
+            cop_trait = "Rem".to_string();
+            cop_method = "rem".to_string();
+        }
+        if cop_trait.len() > 0 {
+            let target_deref = mir_deref_ty(&target_ty);
+            let entry = self.mir_trait_op_entry(&target_deref, cop_trait.as_str(), cop_method.as_str());
+            if entry >= 0 {
+                let mut oargs: Vec<int> = Vec::new();
+                oargs.push(rhs);
+                let tt5 = ty_clone(&target_ty);
+                let computed = self.mir_call_operator(entry, current, &oargs, &tt5);
+                let mut vt3: string = "_".to_string();
+                vt3.push_str(int_str(computed).as_str());
+                self.mir_emit(place, vt3.as_str());
+                return self.mir_unit_local();
+            }
+        }
         let mut base_kind = crate::tokens::T_PLUS;
         if op_kind == crate::tokens::T_MINUS_EQ {
             base_kind = crate::tokens::T_MINUS;
@@ -11650,6 +11693,121 @@ impl Checker {
         vt2.push_str(int_str(computed).as_str());
         self.mir_emit(place, vt2.as_str());
         self.mir_unit_local()
+    }
+
+    /// Entry of the user trait impl method `trait_name::method` for
+    /// an ADT receiver (stage 0's `resolve_operator`), when it has a
+    /// seeded slot; generic or default impls are misses (-1).
+    fn mir_trait_op_entry(&self, recv_deref: &Ty, trait_name: &str, method: &str) -> int {
+        if recv_deref.kind != TY_ADT {
+            return 0 - 1;
+        }
+        let loc = self.adt_of_ty(recv_deref);
+        if loc[0] < 0 {
+            return 0 - 1;
+        }
+        let adt_name = self.mods[loc[0]].items[loc[1]].name.to_string();
+        let mut i = 0;
+        while i < self.fns.len() {
+            let entry = &self.fns[i];
+            if entry.is_method && !entry.is_trait_decl && entry.owner_mod == loc[0] && str_eq(entry.owner_name.as_str(), adt_name.as_str()) && str_eq(entry.trait_name.as_str(), trait_name) {
+                let ns = item_name(&self.parser, entry.node);
+                if str_eq(ns.name.as_str(), method) {
+                    if i < self.mir_fn_map.len() && self.mir_fn_map[i] >= 0 {
+                        return i;
+                    }
+                    return 0 - 1;
+                }
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    /// Receiver argument for an operator call (stage 0's
+    /// `operator_receiver_arg`): by-value passes through, `&self` /
+    /// `&mut self` reborrows the receiver place (retracting the
+    /// just-emitted copy when it is the last statement).
+    fn mir_operator_recv_arg(&mut self, m: int, recv_node: int, recv_local: int, self_kind: int) -> int {
+        if self_kind != MPK_SELF_REF && self_kind != MPK_SELF_MUT_REF {
+            return recv_local;
+        }
+        let rty = self.mir_local_ty(recv_local);
+        if rty.kind == TY_REF {
+            return recv_local;
+        }
+        let place = self.mir_lower_place(m, recv_node);
+        if place >= 0 {
+            let inner = self.mir_place_ty(place);
+            if inner.kind != TY_REF {
+                let last_idx = self.mir_blocks[self.mir_current].stmts.len();
+                if last_idx > 0 {
+                    let last_text = self.mir_blocks[self.mir_current].stmts[last_idx - 1].to_string();
+                    let mut prefix: string = "_".to_string();
+                    prefix.push_str(int_str(recv_local).as_str());
+                    prefix.push_str(" = _");
+                    let mut self_ref: string = "_".to_string();
+                    self_ref.push_str(int_str(recv_local).as_str());
+                    self_ref.push_str(" = _");
+                    self_ref.push_str(int_str(recv_local).as_str());
+                    if last_text.len() > prefix.len() && str_eq(mir_slice_str(last_text.as_str(), 0, prefix.len()).as_str(), prefix.as_str()) && !str_eq(last_text.as_str(), self_ref.as_str()) {
+                        self.mir_blocks[self.mir_current].stmts.pop();
+                    }
+                }
+                let mutable = self_kind == MPK_SELF_MUT_REF;
+                let ty = self.mir_ref_ty(&inner, mutable);
+                let mut text: string = "&".to_string();
+                if mutable {
+                    text = "&mut ".to_string();
+                }
+                let pt = self.mir_place_text(place);
+                text.push_str(pt.as_str());
+                return self.mir_assign_new(&ty, text.as_str());
+            }
+        }
+        recv_local
+    }
+
+    /// Argument for a `&T`/`&mut T` operator parameter (stage 0's
+    /// `operator_ref_arg`): reborrow the argument place when it is
+    /// not already a reference.
+    fn mir_operator_ref_arg(&mut self, m: int, node: int, mutable: bool) -> int {
+        let place = self.mir_lower_place(m, node);
+        if place >= 0 {
+            let inner = self.mir_place_ty(place);
+            if inner.kind != TY_REF {
+                let ty = self.mir_ref_ty(&inner, mutable);
+                let mut text: string = "&".to_string();
+                if mutable {
+                    text = "&mut ".to_string();
+                }
+                let pt = self.mir_place_text(place);
+                text.push_str(pt.as_str());
+                return self.mir_assign_new(&ty, text.as_str());
+            }
+        }
+        let et = ty_error();
+        self.mir_lower_expr(m, node, &et)
+    }
+
+    /// Emit a direct call to an operator impl `entry` with receiver
+    /// `recv_arg` and remaining `args`, typed `ret_ty` (stage 0's
+    /// non-generic `call_operator`).
+    fn mir_call_operator(&mut self, entry: int, recv_arg: int, args: &Vec<int>, ret_ty: &Ty) -> int {
+        let slot = self.mir_fn_map[entry];
+        self.mir_calls.push(slot);
+        let mut all_args: Vec<int> = Vec::new();
+        all_args.push(recv_arg);
+        let mut i = 0;
+        while i < args.len() {
+            all_args.push(args[i]);
+            i = i + 1;
+        }
+        let mut callee: string = "@".to_string();
+        callee.push_str(int_str(slot).as_str());
+        let text = self.mir_call_text(callee.as_str(), &all_args);
+        let rt = ty_clone(ret_ty);
+        self.mir_assign_new(&rt, text.as_str())
     }
 
     fn mir_lower_binary(&mut self, m: int, node: int, expected: &Ty) -> int {
@@ -11697,7 +11855,84 @@ impl Checker {
         let lhs = self.mir_lower_expr(m, lhs_node, &et);
         let lhs_ty = self.mir_local_ty(lhs);
         let lhs_deref = mir_deref_ty(&lhs_ty);
-        if lhs_deref.kind == TY_ADT && self.adt_of_ty(&lhs_deref)[0] >= 0 && self.mir_unsupported.len() == 0 {
+        // Operator traits (stage 0's `lower_binary` dispatch): an ADT
+        // receiver with a user impl calls it directly instead of the
+        // primitive binary op. Eq/Ne and the Ord comparisons shape
+        // their results around the call.
+        let mut op_trait: string = "".to_string();
+        let mut op_method: string = "".to_string();
+        if op_kind == crate::tokens::T_PLUS {
+            op_trait = "Add".to_string();
+            op_method = "add".to_string();
+        } else if op_kind == crate::tokens::T_MINUS {
+            op_trait = "Sub".to_string();
+            op_method = "sub".to_string();
+        } else if op_kind == crate::tokens::T_STAR {
+            op_trait = "Mul".to_string();
+            op_method = "mul".to_string();
+        } else if op_kind == crate::tokens::T_SLASH {
+            op_trait = "Div".to_string();
+            op_method = "div".to_string();
+        } else if op_kind == crate::tokens::T_PERCENT {
+            op_trait = "Rem".to_string();
+            op_method = "rem".to_string();
+        } else if op_kind == crate::tokens::T_EQ_EQ || op_kind == crate::tokens::T_BANG_EQ {
+            op_trait = "Eq".to_string();
+            op_method = "eq".to_string();
+        } else if op_kind == crate::tokens::T_LT || op_kind == crate::tokens::T_LT_EQ || op_kind == crate::tokens::T_GT || op_kind == crate::tokens::T_GT_EQ {
+            op_trait = "Ord".to_string();
+            op_method = "cmp".to_string();
+        }
+        let mut dispatched = false;
+        if op_trait.len() > 0 && lhs_deref.kind == TY_ADT {
+            let entry = self.mir_trait_op_entry(&lhs_deref, op_trait.as_str(), op_method.as_str());
+            if entry >= 0 {
+                dispatched = true;
+                let self_kind = self.mir_self_kind_of(self.fns[entry].node);
+                let recv_arg = self.mir_operator_recv_arg(m, lhs_node, lhs, self_kind);
+                let ptys = self.mir_fn_normal_param_tys(entry);
+                let rhs_arg = if ptys.len() > 0 && ptys[0].kind == TY_REF {
+                    let mutable = ptys[0].mutable;
+                    self.mir_operator_ref_arg(m, rhs_node, mutable)
+                } else if ptys.len() > 0 {
+                    let t = ty_clone(&ptys[0]);
+                    self.mir_lower_expr(m, rhs_node, &t)
+                } else {
+                    let et2 = ty_error();
+                    self.mir_lower_expr(m, rhs_node, &et2)
+                };
+                let mut oargs: Vec<int> = Vec::new();
+                oargs.push(rhs_arg);
+                if op_kind == crate::tokens::T_EQ_EQ || op_kind == crate::tokens::T_BANG_EQ {
+                    let bt = ty_bool_t();
+                    let eq = self.mir_call_operator(entry, recv_arg, &oargs, &bt);
+                    if op_kind == crate::tokens::T_EQ_EQ {
+                        return eq;
+                    }
+                    let bt2 = ty_bool_t();
+                    let mut text: string = "!_".to_string();
+                    text.push_str(int_str(eq).as_str());
+                    return self.mir_assign_new(&bt2, text.as_str());
+                }
+                if op_kind == crate::tokens::T_LT || op_kind == crate::tokens::T_LT_EQ || op_kind == crate::tokens::T_GT || op_kind == crate::tokens::T_GT_EQ {
+                    let ity = self.mir_int_ty();
+                    let cmp = self.mir_call_operator(entry, recv_arg, &oargs, &ity);
+                    let ity2 = self.mir_int_ty();
+                    let zero = self.mir_int_local(0, &ity2);
+                    let bt = ty_bool_t();
+                    let sym = self.mir_binop_symbol(op_kind);
+                    let mut text: string = sym.to_string();
+                    text.push_str(" _");
+                    text.push_str(int_str(cmp).as_str());
+                    text.push_str(", _");
+                    text.push_str(int_str(zero).as_str());
+                    return self.mir_assign_new(&bt, text.as_str());
+                }
+                let rt = ty_clone(&lhs_ty);
+                return self.mir_call_operator(entry, recv_arg, &oargs, &rt);
+            }
+        }
+        if !dispatched && lhs_deref.kind == TY_ADT && self.adt_of_ty(&lhs_deref)[0] >= 0 && self.mir_unsupported.len() == 0 {
             self.mir_unsupported = "operator trait calls".to_string();
         }
         let raw_ptr_cmp = (op_kind == crate::tokens::T_EQ_EQ || op_kind == crate::tokens::T_BANG_EQ) && lhs_ty.kind == TY_RAWPTR;
@@ -11837,6 +12072,17 @@ impl Checker {
         let et = ty_clone(expected);
         let operand = self.mir_lower_expr(m, operand_node, &et);
         let ty = self.mir_local_ty(operand);
+        if op_kind == crate::tokens::T_MINUS {
+            let deref_ty = mir_deref_ty(&ty);
+            let entry = self.mir_trait_op_entry(&deref_ty, "Neg", "neg");
+            if entry >= 0 {
+                let self_kind = self.mir_self_kind_of(self.fns[entry].node);
+                let recv_arg = self.mir_operator_recv_arg(m, operand_node, operand, self_kind);
+                let no_args: Vec<int> = Vec::new();
+                let rt = ty_clone(&ty);
+                return self.mir_call_operator(entry, recv_arg, &no_args, &rt);
+            }
+        }
         let sym = if op_kind == crate::tokens::T_MINUS {
             "-"
         } else {
@@ -13337,7 +13583,7 @@ impl Checker {
             let it = ty_clone(&inner);
             return self.mir_assign_new(&it, text.as_str());
         }
-        if str_eq(fname.as_str(), "to_string") && deref_recv.kind == TY_PRIM && (self.mir_is_integral_ty(&deref_recv) || ty_is_float_ty(&deref_recv) || deref_recv.kind == TY_BOOL) {
+        if str_eq(fname.as_str(), "to_string") && (deref_recv.kind == TY_BOOL || (deref_recv.kind == TY_PRIM && (self.mir_is_integral_ty(&deref_recv) || ty_is_float_ty(&deref_recv)))) {
             let mut i = 0;
             while i < args.len() {
                 let et = ty_error();
@@ -14399,10 +14645,24 @@ impl Checker {
         }
     }
 
+    /// The checker-inferred signature of a closure literal
+    /// (stage 0's `closure_tys`), or the error type when unrecorded.
+    fn mir_closure_sig(&self, node: int) -> Ty {
+        let mut i = 0;
+        while i < self.mir_sig_nodes.len() {
+            if self.mir_sig_nodes[i] == node {
+                return ty_clone(&self.mir_sig_tys[i]);
+            }
+            i = i + 1;
+        }
+        ty_error()
+    }
+
     /// Lower a closure literal: reserve its slot, record the
     /// deferred body job, and emit `make_closure(slot, caps...)`.
     /// Mutable by-value captures are not modelled yet (miss).
     fn mir_lower_closure(&mut self, m: int, node: int, expected: &Ty) -> int {
+        let sig = self.mir_closure_sig(node);
         let mut param_names: Vec<string> = Vec::new();
         let mut param_tys: Vec<Ty> = Vec::new();
         let mut unsupported = false;
@@ -14429,6 +14689,8 @@ impl Checker {
                     let ty_node = self.first_type_child(p);
                     let ty = if ty_node >= 0 {
                         self.ty_of_type_node(m, ty_node)
+                    } else if sig.kind == TY_FN && j + 1 < sig.args.len() && sig.args[j].kind != TY_ERROR {
+                        ty_clone(&sig.args[j])
                     } else if expected.kind == TY_FN && j + 1 < expected.args.len() {
                         ty_clone(&expected.args[j])
                     } else {
@@ -14479,7 +14741,9 @@ impl Checker {
             }
             return self.mir_error_unit();
         }
-        let ret = if expected.kind == TY_FN && expected.args.len() > 0 {
+        let ret = if sig.kind == TY_FN && sig.args.len() > 0 && sig.args[sig.args.len() - 1].kind != TY_ERROR {
+            ty_clone(&sig.args[sig.args.len() - 1])
+        } else if expected.kind == TY_FN && expected.args.len() > 0 {
             ty_clone(&expected.args[expected.args.len() - 1])
         } else {
             ty_error()
@@ -14518,6 +14782,10 @@ impl Checker {
         text.push_str(")");
         let ty = if expected.kind == TY_FN {
             ty_clone(expected)
+        } else if sig.kind == TY_FN {
+            // Fresh clone: `sig` borrows nothing (owned), but the
+            // job above moved `param_tys`, so rebuild from the sig.
+            ty_clone(&sig)
         } else {
             let mut t = ty_make(TY_FN, "", "");
             let mut pi = 0;
@@ -15034,7 +15302,10 @@ impl Checker {
         // [found, value]: parse the unsigned decimal of a `const` rhs,
         // sign-extending per the destination type like stage 0.
         let parsed = self.mir_parse_digits(text, 6);
-        if parsed[2] == 0 {
+        // The whole rhs must be digits: `const 2.5` (a float) parses
+        // a leading `2` but is not an integer constant (stage 0's
+        // `const_int_value` only accepts `Constant::Int`).
+        if parsed[2] == 0 || parsed[1] != text.len() {
             let mut out: Vec<int> = Vec::new();
             out.push(0);
             out.push(0);
@@ -16679,6 +16950,8 @@ pub fn mir_file(text: &str) -> () {
         mir_dup_slots: Vec::new(),
         mir_dup_slot: 0 - 1,
         mir_closure_jobs: Vec::new(),
+        mir_sig_nodes: Vec::new(),
+        mir_sig_tys: Vec::new(),
     };
     checker.run();
     let out = checker.mir_run();
@@ -16743,6 +17016,8 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_dup_slots: Vec::new(),
         mir_dup_slot: 0 - 1,
         mir_closure_jobs: Vec::new(),
+        mir_sig_nodes: Vec::new(),
+        mir_sig_tys: Vec::new(),
     };
     checker.run();
     checker.finish(path);

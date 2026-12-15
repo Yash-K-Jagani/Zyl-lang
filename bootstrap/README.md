@@ -25,17 +25,19 @@ The self-hosted Zyl compiler, written in Zyl.
   inference; stage 1d-ii[b1]: exact wide-integer literals and
   `len`/escape-flag interval analysis; stage 1d-ii[b2]: prelude
   `Map` intrinsics; stage 1d-ii[b3]: `Ord` sort dispatch and arena
-  blocks; stage 1d-ii[b4]: fn values and closures), differentially
-  gated against stage 0's `--emit=mir` over `mir-corpus/`.
+  blocks; stage 1d-ii[b4]: fn values and closures; stage
+  1d-ii[b5]: operator overloads, inferred closure signatures,
+  primitive `to_string`), differentially gated against stage 0's
+  `--emit=mir` over `mir-corpus/`.
 - `src/mir_dump.zyl` — stage 1d: prints MIR text for each input,
   byte-identical to stage 0's `zyl build --emit=mir` on the corpus.
 - The plan, the slice ladder and the stage-1 limits live in
   `docs/plans/2026-12-13-self-hosting-bootstrap.md`.
 - Stages 1a, 1b, 1c-i, 1c-ii[a], 1c-ii[b1], 1c-ii[b2], 1d-i,
-  1d-ii[a], 1d-ii[b1], 1d-ii[b2], 1d-ii[b3] and 1d-ii[b4] are
-  differentially gated by `cargo test -p zyl-driver --test bootstrap`
-  (seven gates; the last six extend the MIR gate's corpus, now
-  twelve files).
+  1d-ii[a], 1d-ii[b1], 1d-ii[b2], 1d-ii[b3], 1d-ii[b4] and
+  1d-ii[b5] are differentially gated by
+  `cargo test -p zyl-driver --test bootstrap` (seven gates; the
+  last seven extend the MIR gate's corpus, now fourteen files).
 
 Run one front end directly on one file (native; stage 0 compiles and
 executes it):

@@ -1,0 +1,95 @@
+// Trait operator overloads: binary and compound operators on an
+// ADT dispatch to the user impls (`Add`/`Sub`/`Mul`/`Div`/`Rem`/
+// `Neg` by value, `Eq`/`Ord` by reference with a `&` rhs), with
+// `!=` and the Ord comparisons shaped around the call.
+
+struct Vec2 {
+    x: int,
+    y: int,
+}
+
+impl Add for Vec2 {
+    fn add(self, other: Vec2) -> Vec2 {
+        Vec2 { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+impl Sub for Vec2 {
+    fn sub(self, other: Vec2) -> Vec2 {
+        Vec2 { x: self.x - other.x, y: self.y - other.y }
+    }
+}
+
+impl Mul for Vec2 {
+    fn mul(self, other: Vec2) -> Vec2 {
+        Vec2 { x: self.x * other.x, y: self.y * other.y }
+    }
+}
+
+impl Div for Vec2 {
+    fn div(self, other: Vec2) -> Vec2 {
+        Vec2 { x: self.x / other.x, y: self.y / other.y }
+    }
+}
+
+impl Rem for Vec2 {
+    fn rem(self, other: Vec2) -> Vec2 {
+        Vec2 { x: self.x % other.x, y: self.y % other.y }
+    }
+}
+
+impl Neg for Vec2 {
+    fn neg(self) -> Vec2 {
+        Vec2 { x: 0 - self.x, y: 0 - self.y }
+    }
+}
+
+impl Eq for Vec2 {
+    fn eq(&self, other: &Vec2) -> bool {
+        self.x == other.x && self.y == other.y
+    }
+}
+
+impl Ord for Vec2 {
+    fn cmp(&self, other: &Vec2) -> int {
+        self.x - other.x
+    }
+}
+
+struct Holder {
+    item: Vec2,
+}
+
+fn arith() -> int {
+    let a = Vec2 { x: 10, y: 20 };
+    let b = Vec2 { x: 1, y: 2 };
+    let s = a + b;
+    let d = s - b;
+    let m = d * b;
+    let q = m / b;
+    let r = q % b;
+    let n = -r;
+    n.x + n.y
+}
+
+fn compare() -> bool {
+    let a = Vec2 { x: 1, y: 2 };
+    let b = Vec2 { x: 2, y: 2 };
+    let c = Vec2 { x: 1, y: 2 };
+    a == c && a != b && a < b && a <= c && b > a && b >= a
+}
+
+fn compound() -> int {
+    let mut v = Vec2 { x: 1, y: 1 };
+    v += Vec2 { x: 10, y: 10 };
+    v -= Vec2 { x: 1, y: 1 };
+    let mut h = Holder { item: Vec2 { x: 5, y: 5 } };
+    h.item += Vec2 { x: 1, y: 2 };
+    v.x + h.item.y
+}
+
+fn main() -> () {
+    print(arith());
+    print(compare());
+    print(compound());
+}

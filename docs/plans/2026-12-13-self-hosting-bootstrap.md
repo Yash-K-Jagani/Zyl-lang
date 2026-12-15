@@ -7,7 +7,9 @@ patterns), 1d-i (MIR lowering, core subset), 1d-ii[a] (`match` and
 pattern lowering), 1d-ii[b1] (constants and interval-analysis
 fidelity), 1d-ii[b2] (prelude `Map` intrinsics) and 1d-ii[b3]
 (`Ord` sort dispatch and arena blocks) and 1d-ii[b4] (fn values and
-closures) landed with differential gates. Stages 1d-ii[b5]–1f and the
+closures) and 1d-ii[b5] (operator overloads, inferred closure
+signatures, primitive `to_string`) landed with differential gates.
+Stages 1d-ii[b6]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -44,6 +46,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b2] | Prelude `Map` intrinsics (`bootstrap/mir-corpus/maps.zyl`) | Same gate; another `tests/std` file matches |
 | 1d-ii[b3] | `Ord` sort dispatch and arena blocks (`bootstrap/mir-corpus/{traits,arenas}.zyl`) | Same gate; three more `tests/std` files match |
 | 1d-ii[b4] | Fn values and closures (`bootstrap/mir-corpus/closures.zyl`) | Same gate; another `tests/std` file matches |
+| 1d-ii[b5] | Operator overloads, inferred closure signatures, primitive `to_string` (`bootstrap/mir-corpus/{operators,to_strings}.zyl`) | Same gate; two more `tests/std` files match |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -327,7 +330,8 @@ The gate (`bootstrap_mir_matches_stage0`) requires byte equality with
 stage 0's `--emit=mir` output over `bootstrap/mir-corpus` (arith,
 calls, control, strings, structs, plus patterns from 1d-ii[a],
 literals/elision from 1d-ii[b1], maps from 1d-ii[b2],
-traits/arenas from 1d-ii[b3] and closures from 1d-ii[b4]).
+traits/arenas from 1d-ii[b3], closures from 1d-ii[b4] and
+operators/to_strings from 1d-ii[b5]).
 Expectations are computed by stage 0 at test time; no files are
 checked in.
 
@@ -347,17 +351,20 @@ still holds:
 
 - No
   generic instantiation (generic fns are not seeded; calls to them
-  fall back), no trait operator overloads, trait methods beyond the
-  `Ord::cmp` sort comparator (1d-ii[b3]) or `dyn` dispatch/vtables,
-  no async/spawn, no contract emission (`requires`/`ensures`/
-  `invariant` clauses are skipped), no extern fn seeding, no
-  forced Drop/`Error::message` instances, and no
+  fall back), no trait *methods* beyond the `Ord::cmp` sort
+  comparator (1d-ii[b3]) and the operator traits (1d-ii[b5]), and
+  no `dyn` dispatch/vtables, no async/spawn, no contract emission
+  (`requires`/`ensures`/`invariant` clauses are skipped), no extern
+  fn seeding, no forced Drop/`Error::message` instances, and no
   `ZYL_UNCHECKED` force-unchecked mode. Arena blocks and `new_in`
   allocations (including `ArenaVec::new_in`) left this list in
   1d-ii[b3]; fn values and closures (fn-item thunks over duplicate
   instances, lambda-lifted captures) left it in 1d-ii[b4], except
   mutable by-value captures and generic/method fn items as values,
-  which stay misses.
+  which stay misses; operator overloads (`Add`/`Sub`/`Mul`/`Div`/
+  `Rem`/`Neg`/`Eq`/`Ord`, binary, compound and unary, non-generic
+  impls) and checker-inferred closure signatures left it in
+  1d-ii[b5].
 - Method calls cover inherent non-generic methods, the string
   intrinsic set (`len`, `is_empty`, `as_str`, `push`, `push_str`,
   `chars`, `bytes`, `split`, `trim`, `find`, `replace`; not `parse`),
@@ -544,6 +551,28 @@ two-capture order and a closure returned from a function (the gate
 now runs twelve files); `tests/std` matches go from thirteen files
 to fourteen (`fnptr`), and `param_drop` narrows from 77 to 34 lines.
 
+## Stage 1d-ii[b5] — operator overloads, inferred closure signatures, primitive `to_string` (landed)
+
+Binary, compound and unary operators on an ADT receiver dispatch
+to the user trait impl (stage 0's `resolve_operator`): the impl
+entry is found by owner and trait, `&self`/`&mut self` receivers
+reborrow the place (retracting the just-emitted copy), `&` rhs
+parameters reborrow theirs, and results shape as stage 0 does —
+`!=` negates the `eq` call (`!_N`), Ord comparisons compare the
+`cmp` call against a `const 0`, arithmetic returns `lhs_ty`.
+Generic or default-method impls stay plain-binary misses. The
+checker now records each closure's inferred signature
+(`ty_closure`'s computed `[params..., body]`, stage 0's
+`closure_tys`) so unannotated closure lets type their MIR locals
+and captures. Primitive `to_string` now covers `bool` receivers
+(kind `TY_BOOL`, outside the `TY_PRIM` gate), and the elision
+const parser requires the whole rhs to be digits so `const 2.5`
+is not an integer constant — float arithmetic keeps `checked`,
+as stage 0. `bootstrap/mir-corpus/operators.zyl` (446 lines) and
+`to_strings.zyl` pin all of it (the gate now runs fourteen files);
+`tests/std` matches go from fourteen files to sixteen (`param_drop`,
+`fmt`), with no regressions.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -552,8 +581,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b5] (widen the MIR corpus toward `tests/std`). The
-re-survey orders the remaining near-misses by diff size: trait
-operator overloads and inferred closure signatures (`param_drop`,
-34 lines), primitive `to_string` (`fmt`, 80), then async
-(`async_many`, 109) and generic instantiation.
+Next: 1d-ii[b6] (widen the MIR corpus toward `tests/std`). The
+re-survey orders the remaining near-misses by diff size: closures
+with mutable captures (`closures`, 104 lines), then async
+(`async_many`, 109), `higher` (145) and generic instantiation.
