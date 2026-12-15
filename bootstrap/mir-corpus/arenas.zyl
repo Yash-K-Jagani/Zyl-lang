@@ -1,0 +1,66 @@
+// Arena blocks: `arena name { ... }` creates a `*mut u8` handle,
+// binds the name for `ArenaVec::new_in(&name)` and
+// `new_in(&name, value)`, and frees wholesale at block exit.
+
+fn built() -> int {
+    let mut total = 0;
+    arena ar {
+        let mut av: ArenaVec<int> = ArenaVec::new_in(&ar);
+        av.push(10);
+        av.push(20);
+        match av.get(1) {
+            Option::Some(v) => total = total + *v,
+            Option::None => total = total + 1,
+        }
+    }
+    total
+}
+
+fn allocated() -> int {
+    let mut total = 0;
+    arena heap {
+        let slot = new_in(&heap, 7);
+        total = total + *slot;
+        let pair = new_in(&heap, 30);
+        total = total + *pair;
+        *pair = *slot + 1;
+    }
+    total + 1
+}
+
+fn nested() -> int {
+    let mut total = 0;
+    arena outer {
+        let mut a: ArenaVec<int> = ArenaVec::new_in(&outer);
+        a.push(1);
+        arena inner {
+            let mut b: ArenaVec<int> = ArenaVec::new_in(&inner);
+            b.push(2);
+            match b.get(0) {
+                Option::Some(v) => total = total + *v,
+                Option::None => total = total + 10,
+            }
+        }
+        match a.get(0) {
+            Option::Some(v) => total = total + *v,
+            Option::None => total = total + 100,
+        }
+    }
+    total
+}
+
+fn valued() -> int {
+    let answer = arena bag {
+        let mut av: ArenaVec<int> = ArenaVec::new_in(&bag);
+        av.push(40);
+        42
+    };
+    answer
+}
+
+fn main() -> () {
+    print(built());
+    print(allocated());
+    print(nested());
+    print(valued());
+}

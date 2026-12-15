@@ -5,8 +5,9 @@
 body type checking slice), 1c-ii[b2] (calls, fields, methods,
 patterns), 1d-i (MIR lowering, core subset), 1d-ii[a] (`match` and
 pattern lowering), 1d-ii[b1] (constants and interval-analysis
-fidelity) and 1d-ii[b2] (prelude `Map` intrinsics) landed with
-differential gates. Stages 1d-ii[b3]–1f and the
+fidelity), 1d-ii[b2] (prelude `Map` intrinsics) and 1d-ii[b3]
+(`Ord` sort dispatch and arena blocks) landed with differential
+gates. Stages 1d-ii[b4]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -41,6 +42,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[a] | `match` and pattern lowering (`bootstrap/mir-corpus/patterns.zyl`) | Same gate, widened corpus |
 | 1d-ii[b1] | Constants and interval-analysis fidelity (`bootstrap/mir-corpus/{literals,elision}.zyl`) | Same gate; three more `tests/std` files match |
 | 1d-ii[b2] | Prelude `Map` intrinsics (`bootstrap/mir-corpus/maps.zyl`) | Same gate; another `tests/std` file matches |
+| 1d-ii[b3] | `Ord` sort dispatch and arena blocks (`bootstrap/mir-corpus/{traits,arenas}.zyl`) | Same gate; three more `tests/std` files match |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -323,7 +325,8 @@ cannot overflow, exactly as stage 0's elision pass does.
 The gate (`bootstrap_mir_matches_stage0`) requires byte equality with
 stage 0's `--emit=mir` output over `bootstrap/mir-corpus` (arith,
 calls, control, strings, structs, plus patterns from 1d-ii[a],
-literals/elision from 1d-ii[b1] and maps from 1d-ii[b2]).
+literals/elision from 1d-ii[b1], maps from 1d-ii[b2] and
+traits/arenas from 1d-ii[b3]).
 Expectations are computed by stage 0 at test time; no files are
 checked in.
 
@@ -343,23 +346,26 @@ still holds:
 
 - No closures or fn values, no
   generic instantiation (generic fns are not seeded; calls to them
-  fall back), no trait operator overloads, trait methods or `dyn`
-  dispatch/vtables, no async/spawn, no arena blocks or `new_in`
-  arena allocations, no contract emission (`requires`/`ensures`/
+  fall back), no trait operator overloads, trait methods beyond the
+  `Ord::cmp` sort comparator (1d-ii[b3]) or `dyn` dispatch/vtables,
+  no async/spawn, no contract emission (`requires`/`ensures`/
   `invariant` clauses are skipped), no extern fn seeding, no
   forced Drop/`Error::message` instances, and no
-  `ZYL_UNCHECKED` force-unchecked mode.
+  `ZYL_UNCHECKED` force-unchecked mode. Arena blocks and `new_in`
+  allocations (including `ArenaVec::new_in`) left this list in
+  1d-ii[b3].
 - Method calls cover inherent non-generic methods, the string
   intrinsic set (`len`, `is_empty`, `as_str`, `push`, `push_str`,
   `chars`, `bytes`, `split`, `trim`, `find`, `replace`; not `parse`),
   primitive `to_string` and wrapping/saturating arithmetic,
   `to_owned`/`into_owned`, and the container intrinsics `len`,
   `is_empty`, `get`, `push`, `pop`, `clear`, `extend`, `iter`, `sort`
-  (no comparator fn), `Vec::new`/`Map::new`, and the `Map` methods
+  (plain, or `vec_sort_cmp` through a non-generic user `Ord::cmp`,
+  1d-ii[b3]), `Vec::new`/`Map::new`, and the `Map` methods
   `insert`/`get`/`contains`/`remove` (1d-ii[b2]). Not covered:
-  `windows`/`chunks`, `map`/`filter`/`fold`/`sort_by`, `sort` with an
-  `Ord` comparator fn, sync/atomic/channel/Rc methods, `&array`→`&[T]`
-  slice unsizing, `Box<dyn …>` casts.
+  `windows`/`chunks`, `map`/`filter`/`fold`/`sort_by`, `sort` with a
+  generic or default `Ord::cmp`, sync/atomic/channel/Rc methods,
+  `&array`→`&[T]` slice unsizing, `Box<dyn …>` casts.
 - `for` covers place/array/slice/range iteration; other iterables
   take the generic length path. `if`/`while`-`let` conditions still
   record `mir_unsupported`: stage 0's *checker* rejects every
@@ -484,6 +490,29 @@ matching. `bootstrap/mir-corpus/maps.zyl` pins all four methods plus
 `len`/`is_empty` (the gate now runs nine files); `tests/std` matches
 go from nine files to ten, with no regressions.
 
+## Stage 1d-ii[b3] — `Ord` sort dispatch and arena blocks (landed)
+
+`Vec::sort` over an ADT element with a user `Ord` impl now emits
+`vec_sort_cmp(place, slot)` (stage 0's `resolve_operator(elem,
+"Ord", "cmp")`): the `cmp` entry is found by owner module/name and
+trait, its seeded slot is recorded as a call so the impl method is
+reachable and printed, and the comparator text carries the slot.
+Primitive/string elements keep plain `vec_sort`; a generic or
+default-method `cmp` has no seeded slot and stays a plain-sort miss.
+(`tests/std/sort.zyl` now matches; stage 0 rejects sorting an ADT
+without `Ord` with `E3013`, so the plain arm is unreachable there.)
+
+Arena blocks lower as stage 0 does: a `*mut u8` handle
+(`arena_new`), the block with the arena name bound on a per-function
+stack, block scope drops, then `free_arena`. `ArenaVec::new_in(&name)`
+resolves the handle by name (`arena_vec_new(_H, E)`) and the free
+intrinsic `new_in(&name, value)` lowers to `arena_alloc(_H, _V)` typed
+`&mut T`; an unbound name keeps the previous fallback. The arena
+statement left the unsupported list. `bootstrap/mir-corpus/traits.zyl`
+and `arenas.zyl` pin both (the gate now runs eleven files);
+`tests/std` matches go from ten files to thirteen (`sort`,
+`vec_drop`, and the whole `arena_vec` file), with no regressions.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -492,7 +521,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b3] (widen the MIR corpus toward `tests/std`). The
-re-survey orders the remaining near-misses by diff size: trait impl
-methods (`sort`, 14 lines), arena blocks (`vec_drop`, 36), fn values
-(`fnptr`, 62) — then closures, generic instantiation and async.
+Next: 1d-ii[b4] (widen the MIR corpus toward `tests/std`). The
+re-survey orders the remaining near-misses by diff size: fn values
+and closures (`fnptr`, 62 lines — fn-item thunks and lambda-lifted
+captures), then generic instantiation and async.

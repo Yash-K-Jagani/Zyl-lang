@@ -1,0 +1,53 @@
+// Trait impl methods as sort comparators: an ADT with a user
+// `Ord::cmp` sorts via `vec_sort_cmp(place, slot)`; primitives and
+// strings sort plain. An inherent `cmp` (no `Ord` impl) is not a
+// comparator — stage 0 rejects sorting such an ADT (`E3013`).
+
+struct Score {
+    points: int,
+}
+
+impl Ord for Score {
+    fn cmp(&self, other: &Score) -> int {
+        self.points - other.points
+    }
+}
+
+struct Label {
+    text: string,
+}
+
+impl Label {
+    fn cmp(&self, other: &Label) -> int {
+        self.text.len() - other.text.len()
+    }
+}
+
+fn ordered() -> int {
+    let mut scores: Vec<Score> = Vec::new();
+    scores.push(Score { points: 30 });
+    scores.push(Score { points: 10 });
+    scores.push(Score { points: 20 });
+    scores.sort();
+    scores[0].points + scores[2].points
+}
+
+fn plain() -> int {
+    let mut labels: Vec<Label> = Vec::new();
+    labels.push(Label { text: "b" });
+    labels.push(Label { text: "a" });
+    let mut words: Vec<string> = Vec::new();
+    words.push("pear");
+    words.push("apple");
+    words.sort();
+    let mut nums: Vec<int> = Vec::new();
+    nums.push(3);
+    nums.push(1);
+    nums.sort();
+    nums[0] + labels.len()
+}
+
+fn main() -> () {
+    print(ordered());
+    print(plain());
+}

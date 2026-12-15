@@ -317,6 +317,8 @@ struct Checker {
     mir_fns: Vec<MirFnOut>,
     mir_calls: Vec<int>,
     mir_unsupported: string,
+    mir_arena_names: Vec<string>,
+    mir_arena_handles: Vec<int>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -12310,6 +12312,34 @@ impl Checker {
             let text = self.mir_call_text("read_line_raw", &no_args);
             return self.mir_assign_new(&ty, text.as_str());
         }
+        if str_eq(name, "new_in") {
+            // `new_in(&arena, value)`: the first argument names the
+            // arena (stage 0 resolves the handle by name); the value
+            // is copied in and the result is `&mut` to its type.
+            let mut handle = 0 - 1;
+            if args.len() > 0 {
+                handle = self.mir_arena_arg_handle(args[0]);
+            }
+            let mut value = 0 - 1;
+            if args.len() > 1 {
+                let et = ty_error();
+                value = self.mir_lower_expr(m, args[1], &et);
+            }
+            if value < 0 {
+                value = self.mir_unit_local();
+            }
+            if handle >= 0 {
+                let inner = self.mir_local_ty(value);
+                let ty = self.mir_ref_ty(&inner, true);
+                let mut text: string = "arena_alloc(_".to_string();
+                text.push_str(int_str(handle).as_str());
+                text.push_str(", _");
+                text.push_str(int_str(value).as_str());
+                text.push_str(")");
+                return self.mir_assign_new(&ty, text.as_str());
+            }
+            return self.mir_unit_local();
+        }
         if str_eq(name, "read_ints") {
             let ty = self.mir_slice_ty(&self.mir_int_ty());
             let no_args: Vec<int> = Vec::new();
@@ -12405,6 +12435,36 @@ impl Checker {
                 text.push_str(")");
                 let w = ty_clone(&whole);
                 return self.mir_assign_new(&w, text.as_str());
+            }
+            if segs.len() == 2 && str_eq(segs[0].name.as_str(), "ArenaVec") && str_eq(segs[1].name.as_str(), "new_in") {
+                // Intrinsic `ArenaVec::new_in(&arena)`: the handle is
+                // resolved by name from the arena stack (stage 0).
+                let mut handle = 0 - 1;
+                if args.len() > 0 {
+                    handle = self.mir_arena_arg_handle(args[0]);
+                }
+                if handle >= 0 {
+                    let whole = if expected.kind == TY_ADT && str_eq(expected.name.as_str(), "ArenaVec") && expected.args.len() > 0 {
+                        ty_clone(expected)
+                    } else {
+                        let mut a: Vec<Ty> = Vec::new();
+                        a.push(ty_error());
+                        self.mir_prelude_ty("ArenaVec", a)
+                    };
+                    let elem = if whole.args.len() > 0 {
+                        ty_clone(&whole.args[0])
+                    } else {
+                        ty_error()
+                    };
+                    let et = self.mir_ty_text(&elem);
+                    let mut text: string = "arena_vec_new(_".to_string();
+                    text.push_str(int_str(handle).as_str());
+                    text.push_str(", ");
+                    text.push_str(et.as_str());
+                    text.push_str(")");
+                    let w = ty_clone(&whole);
+                    return self.mir_assign_new(&w, text.as_str());
+                }
             }
             if segs.len() == 1 {
                 let name = segs[0].name.to_string();
@@ -12651,13 +12711,41 @@ impl Checker {
         if kind == crate::nodes::N_MATCH {
             return self.mir_lower_match(m, node, expected);
         }
-        if kind == crate::nodes::N_CLOSURE || kind == crate::nodes::N_ARENA_BLOCK {
+        if kind == crate::nodes::N_ARENA_BLOCK {
+            // `arena name { ... }`: create the handle, lower the block
+            // with the name bound, then free everything wholesale
+            // (stage 0's `ArenaBlock` / `Stmt::FreeArena`).
+            let mut hargs: Vec<Ty> = Vec::new();
+            hargs.push(ty_prim("u8"));
+            let mut hty = ty_make(TY_RAWPTR, "", "");
+            hty.args = hargs;
+            hty.mutable = true;
+            let handle = self.mir_assign_new(&hty, "arena_new");
+            let ns = first_ident(&self.parser, node);
+            let aname = ns.name.to_string();
+            self.mir_arena_names.push(copy_str(aname.as_str()));
+            self.mir_arena_handles.push(handle);
+            let block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK);
+            let result = if block >= 0 {
+                let et = ty_clone(expected);
+                self.mir_lower_block(m, block, &et)
+            } else {
+                self.mir_unit_local()
+            };
+            if self.mir_arena_names.len() > 0 {
+                self.mir_arena_names.pop();
+                self.mir_arena_handles.pop();
+            }
+            if !self.mir_terminated() {
+                let mut text: string = "free_arena _".to_string();
+                text.push_str(int_str(handle).as_str());
+                self.mir_push_stmt(text.as_str());
+            }
+            return result;
+        }
+        if kind == crate::nodes::N_CLOSURE {
             if self.mir_unsupported.len() == 0 {
-                if kind == crate::nodes::N_CLOSURE {
-                    self.mir_unsupported = "closure lowering".to_string();
-                } else {
-                    self.mir_unsupported = "arena blocks".to_string();
-                }
+                self.mir_unsupported = "closure lowering".to_string();
             }
             return self.mir_error_unit();
         }
@@ -13507,6 +13595,62 @@ impl Checker {
         self.mir_assign_new(&rt, text.as_str())
     }
 
+    /// The MIR slot of the user `Ord::cmp` impl for an ADT element
+    /// type, or -1: stage 0's `resolve_operator(elem, "Ord", "cmp")`
+    /// for `Vec::sort`. A generic or default-method `cmp` has no
+    /// seeded slot (-1) and stays a plain `vec_sort` miss.
+    fn mir_ord_cmp_slot(&self, elem: &Ty) -> int {
+        if elem.kind != TY_ADT {
+            return 0 - 1;
+        }
+        let loc = self.adt_of_ty(elem);
+        if loc[0] < 0 {
+            return 0 - 1;
+        }
+        let adt_name = self.mods[loc[0]].items[loc[1]].name.to_string();
+        let mut i = 0;
+        while i < self.fns.len() {
+            let entry = &self.fns[i];
+            if entry.is_method && !entry.is_trait_decl && entry.owner_mod == loc[0] && str_eq(entry.owner_name.as_str(), adt_name.as_str()) && str_eq(entry.trait_name.as_str(), "Ord") {
+                let ns = item_name(&self.parser, entry.node);
+                if str_eq(ns.name.as_str(), "cmp") {
+                    if i < self.mir_fn_map.len() {
+                        return self.mir_fn_map[i];
+                    }
+                    return 0 - 1;
+                }
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    /// Innermost enclosing arena handle bound to `name`, or -1
+    /// (stage 0's arena-stack lookup by name).
+    fn mir_arena_handle(&self, name: &str) -> int {
+        let mut i = self.mir_arena_names.len();
+        while i > 0 {
+            i = i - 1;
+            if str_eq(self.mir_arena_names[i].as_str(), name) {
+                return self.mir_arena_handles[i];
+            }
+        }
+        0 - 1
+    }
+
+    /// Handle for an arena argument node (`&name`): descend to the
+    /// first child node, take its first identifier, look it up.
+    fn mir_arena_arg_handle(&self, arg: int) -> int {
+        let kids = child_nodes(&self.parser, arg);
+        let target = if kids.len() > 0 {
+            kids[0]
+        } else {
+            arg
+        };
+        let ns = first_ident(&self.parser, target);
+        self.mir_arena_handle(ns.name.as_str())
+    }
+
     fn mir_lower_intrinsic_method(&mut self, m: int, recv_node: int, fname: &str, deref_recv: &Ty, args: &Vec<int>) -> int {
         let adt_name = deref_recv.name.to_string();
         let is_arena_vec = str_eq(adt_name.as_str(), "ArenaVec");
@@ -13830,8 +13974,21 @@ impl Checker {
         }
         if str_eq(fname, "sort") && str_eq(adt_name.as_str(), "Vec") {
             let ty = ty_unit();
+            // An ADT element with a user `Ord` impl sorts through its
+            // `cmp` (`vec_sort_cmp(place, slot)`, stage 0); anything
+            // else is the plain `vec_sort`. The slot is recorded as a
+            // call so the impl method stays reachable and is printed.
+            let cmp_slot = self.mir_ord_cmp_slot(&elem_ty);
             let mut text: string = "vec_sort(".to_string();
+            if cmp_slot >= 0 {
+                self.mir_calls.push(cmp_slot);
+                text = "vec_sort_cmp(".to_string();
+            }
             text.push_str(pt.as_str());
+            if cmp_slot >= 0 {
+                text.push_str(", ");
+                text.push_str(int_str(cmp_slot).as_str());
+            }
             text.push_str(")");
             self.mir_assign_new(&ty, text.as_str());
             return self.mir_unit_local();
@@ -13869,6 +14026,8 @@ impl Checker {
         self.mir_moved = Vec::new();
         self.mir_moved_places = Vec::new();
         self.mir_calls = Vec::new();
+        self.mir_arena_names = Vec::new();
+        self.mir_arena_handles = Vec::new();
         self.mir_unchecked = false;
     }
 
@@ -15828,6 +15987,8 @@ pub fn mir_file(text: &str) -> () {
         mir_fns: Vec::new(),
         mir_calls: Vec::new(),
         mir_unsupported: "".to_string(),
+        mir_arena_names: Vec::new(),
+        mir_arena_handles: Vec::new(),
     };
     checker.run();
     let out = checker.mir_run();
@@ -15883,6 +16044,8 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_fns: Vec::new(),
         mir_calls: Vec::new(),
         mir_unsupported: "".to_string(),
+        mir_arena_names: Vec::new(),
+        mir_arena_handles: Vec::new(),
     };
     checker.run();
     checker.finish(path);
