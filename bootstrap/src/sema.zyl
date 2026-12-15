@@ -13383,7 +13383,7 @@ impl Checker {
         } else {
             "".to_string()
         };
-        let intrinsic_names = str_eq(fname.as_str(), "len") || str_eq(fname.as_str(), "is_empty") || str_eq(fname.as_str(), "get") || str_eq(fname.as_str(), "push") || str_eq(fname.as_str(), "pop") || str_eq(fname.as_str(), "clear") || str_eq(fname.as_str(), "extend") || str_eq(fname.as_str(), "iter") || str_eq(fname.as_str(), "sort");
+        let intrinsic_names = str_eq(fname.as_str(), "len") || str_eq(fname.as_str(), "is_empty") || str_eq(fname.as_str(), "get") || str_eq(fname.as_str(), "insert") || str_eq(fname.as_str(), "contains") || str_eq(fname.as_str(), "remove") || str_eq(fname.as_str(), "push") || str_eq(fname.as_str(), "pop") || str_eq(fname.as_str(), "clear") || str_eq(fname.as_str(), "extend") || str_eq(fname.as_str(), "iter") || str_eq(fname.as_str(), "sort");
         let is_container = str_eq(adt_name.as_str(), "Vec") || str_eq(adt_name.as_str(), "ArenaVec") || str_eq(adt_name.as_str(), "Map");
         if is_container && intrinsic_names {
             return self.mir_lower_intrinsic_method(m, recv_node, &fname, &deref_recv, args);
@@ -13573,6 +13573,145 @@ impl Checker {
             text.push_str(pt.as_str());
             text.push_str(", _");
             text.push_str(int_str(index_local).as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ty, text.as_str());
+        }
+        if str_eq(adt_name.as_str(), "Map") && str_eq(fname, "insert") {
+            let key_ty = if deref_recv.args.len() > 0 {
+                ty_clone(&deref_recv.args[0])
+            } else {
+                ty_error()
+            };
+            let val_ty = if deref_recv.args.len() > 1 {
+                ty_clone(&deref_recv.args[1])
+            } else {
+                ty_error()
+            };
+            let kt = ty_clone(&key_ty);
+            let key_local = self.mir_lower_arg0(m, args, &kt);
+            let value_local = if args.len() > 1 {
+                let vt = ty_clone(&val_ty);
+                self.mir_lower_expr(m, args[1], &vt)
+            } else {
+                self.mir_unit_local()
+            };
+            let mut i = 2;
+            while i < args.len() {
+                let et = ty_error();
+                self.mir_lower_expr(m, args[i], &et);
+                i = i + 1;
+            }
+            let mut oa: Vec<Ty> = Vec::new();
+            oa.push(val_ty);
+            let ty = self.mir_prelude_ty("Option", oa);
+            let mut text: string = "map_insert(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(", _");
+            text.push_str(int_str(key_local).as_str());
+            text.push_str(", _");
+            text.push_str(int_str(value_local).as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ty, text.as_str());
+        }
+        if str_eq(adt_name.as_str(), "Map") && str_eq(fname, "get") {
+            let key_ty = if deref_recv.args.len() > 0 {
+                ty_clone(&deref_recv.args[0])
+            } else {
+                ty_error()
+            };
+            let val_ty = if deref_recv.args.len() > 1 {
+                ty_clone(&deref_recv.args[1])
+            } else {
+                ty_error()
+            };
+            let kt = ty_clone(&key_ty);
+            let key_local = self.mir_lower_arg0(m, args, &kt);
+            let mut i = 1;
+            while i < args.len() {
+                let et = ty_error();
+                self.mir_lower_expr(m, args[i], &et);
+                i = i + 1;
+            }
+            let ref_val = self.mir_ref_ty(&val_ty, false);
+            let mut oa: Vec<Ty> = Vec::new();
+            oa.push(ref_val);
+            let ty = self.mir_prelude_ty("Option", oa);
+            let mut text: string = "map_get(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(", _");
+            text.push_str(int_str(key_local).as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ty, text.as_str());
+        }
+        if str_eq(adt_name.as_str(), "Map") && str_eq(fname, "contains") {
+            let key_ty = if deref_recv.args.len() > 0 {
+                ty_clone(&deref_recv.args[0])
+            } else {
+                ty_error()
+            };
+            let val_ty = if deref_recv.args.len() > 1 {
+                ty_clone(&deref_recv.args[1])
+            } else {
+                ty_error()
+            };
+            let kt = ty_clone(&key_ty);
+            let key_local = self.mir_lower_arg0(m, args, &kt);
+            let mut i = 1;
+            while i < args.len() {
+                let et = ty_error();
+                self.mir_lower_expr(m, args[i], &et);
+                i = i + 1;
+            }
+            // Stage 0 types the probe `Option<V>` here (not
+            // `Option<&V>` as `get` is), and tests the tag against 0.
+            let mut oa: Vec<Ty> = Vec::new();
+            oa.push(val_ty);
+            let opt_ty = self.mir_prelude_ty("Option", oa);
+            let mut gtext: string = "map_get(".to_string();
+            gtext.push_str(pt.as_str());
+            gtext.push_str(", _");
+            gtext.push_str(int_str(key_local).as_str());
+            gtext.push_str(")");
+            let got = self.mir_assign_new(&opt_ty, gtext.as_str());
+            let ut = ty_prim("u8");
+            let mut ttext: string = "tag _".to_string();
+            ttext.push_str(int_str(got).as_str());
+            let tag = self.mir_assign_new(&ut, ttext.as_str());
+            let ut2 = ty_prim("u8");
+            let zero = self.mir_int_local(0, &ut2);
+            let bt = ty_bool_t();
+            let mut text: string = "== _".to_string();
+            text.push_str(int_str(tag).as_str());
+            text.push_str(", _");
+            text.push_str(int_str(zero).as_str());
+            return self.mir_assign_new(&bt, text.as_str());
+        }
+        if str_eq(adt_name.as_str(), "Map") && str_eq(fname, "remove") {
+            let key_ty = if deref_recv.args.len() > 0 {
+                ty_clone(&deref_recv.args[0])
+            } else {
+                ty_error()
+            };
+            let val_ty = if deref_recv.args.len() > 1 {
+                ty_clone(&deref_recv.args[1])
+            } else {
+                ty_error()
+            };
+            let kt = ty_clone(&key_ty);
+            let key_local = self.mir_lower_arg0(m, args, &kt);
+            let mut i = 1;
+            while i < args.len() {
+                let et = ty_error();
+                self.mir_lower_expr(m, args[i], &et);
+                i = i + 1;
+            }
+            let mut oa: Vec<Ty> = Vec::new();
+            oa.push(val_ty);
+            let ty = self.mir_prelude_ty("Option", oa);
+            let mut text: string = "map_remove(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(", _");
+            text.push_str(int_str(key_local).as_str());
             text.push_str(")");
             return self.mir_assign_new(&ty, text.as_str());
         }

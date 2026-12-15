@@ -1,0 +1,52 @@
+// Prelude Map intrinsics: `insert`/`get`/`remove` return `Option`,
+// `contains` probes and tests the tag, and `len`/`is_empty` work on
+// the map place.
+
+fn counts() -> int {
+    let mut m: Map<string, int> = Map::new();
+    m.insert("a", 1);
+    m.insert("b", 2);
+    m.len() + (if m.is_empty() { 100 } else { 0 })
+}
+
+fn probes() -> bool {
+    let mut m: Map<int, string> = Map::new();
+    m.insert(1, "one");
+    m.contains(1) && m.contains(2)
+}
+
+fn removals() -> int {
+    let mut m: Map<string, int> = Map::new();
+    m.insert("x", 7);
+    match m.remove("x") {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn lookups() -> int {
+    let mut m: Map<string, int> = Map::new();
+    m.insert("a", 10);
+    m.insert("a", 20);
+    match m.insert("a", 30) {
+        Option::Some(old) => old,
+        Option::None => 0,
+    }
+}
+
+fn derefed() -> int {
+    let mut m: Map<int, int> = Map::new();
+    m.insert(3, 33);
+    match m.get(3) {
+        Option::Some(v) => *v,
+        Option::None => 0,
+    }
+}
+
+fn main() -> () {
+    print(counts());
+    print(probes());
+    print(removals());
+    print(lookups());
+    print(derefed());
+}

@@ -4,8 +4,9 @@
 (name resolution), 1c-ii[a] (signature diagnostics), 1c-ii[b1] (first
 body type checking slice), 1c-ii[b2] (calls, fields, methods,
 patterns), 1d-i (MIR lowering, core subset), 1d-ii[a] (`match` and
-pattern lowering) and 1d-ii[b1] (constants and interval-analysis
-fidelity) landed with differential gates. Stages 1d-ii[b2]–1f and the
+pattern lowering), 1d-ii[b1] (constants and interval-analysis
+fidelity) and 1d-ii[b2] (prelude `Map` intrinsics) landed with
+differential gates. Stages 1d-ii[b3]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -39,6 +40,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-i | MIR lowering, core subset (`bootstrap/mir-corpus`) | MIR text equality with stage 0's `--emit=mir` on `bootstrap/mir-corpus` (`bootstrap_mir_matches_stage0`) |
 | 1d-ii[a] | `match` and pattern lowering (`bootstrap/mir-corpus/patterns.zyl`) | Same gate, widened corpus |
 | 1d-ii[b1] | Constants and interval-analysis fidelity (`bootstrap/mir-corpus/{literals,elision}.zyl`) | Same gate; three more `tests/std` files match |
+| 1d-ii[b2] | Prelude `Map` intrinsics (`bootstrap/mir-corpus/maps.zyl`) | Same gate; another `tests/std` file matches |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -320,8 +322,8 @@ cannot overflow, exactly as stage 0's elision pass does.
 
 The gate (`bootstrap_mir_matches_stage0`) requires byte equality with
 stage 0's `--emit=mir` output over `bootstrap/mir-corpus` (arith,
-calls, control, strings, structs, plus patterns from 1d-ii[a] and
-literals/elision from 1d-ii[b1]).
+calls, control, strings, structs, plus patterns from 1d-ii[a],
+literals/elision from 1d-ii[b1] and maps from 1d-ii[b2]).
 Expectations are computed by stage 0 at test time; no files are
 checked in.
 
@@ -353,10 +355,11 @@ still holds:
   primitive `to_string` and wrapping/saturating arithmetic,
   `to_owned`/`into_owned`, and the container intrinsics `len`,
   `is_empty`, `get`, `push`, `pop`, `clear`, `extend`, `iter`, `sort`
-  (no comparator fn), `Vec::new`/`Map::new`. Not covered: `windows`/
-  `chunks`, `map`/`filter`/`fold`/`sort_by`, `sort` with an `Ord`
-  comparator fn, `Map` methods beyond `new`, sync/atomic/channel/Rc
-  methods, `&array`→`&[T]` slice unsizing, `Box<dyn …>` casts.
+  (no comparator fn), `Vec::new`/`Map::new`, and the `Map` methods
+  `insert`/`get`/`contains`/`remove` (1d-ii[b2]). Not covered:
+  `windows`/`chunks`, `map`/`filter`/`fold`/`sort_by`, `sort` with an
+  `Ord` comparator fn, sync/atomic/channel/Rc methods, `&array`→`&[T]`
+  slice unsizing, `Box<dyn …>` casts.
 - `for` covers place/array/slice/range iteration; other iterables
   take the generic length path. `if`/`while`-`let` conditions still
   record `mir_unsupported`: stage 0's *checker* rejects every
@@ -467,6 +470,20 @@ pinned by `bootstrap/mir-corpus/literals.zyl` and
   does, instead of a merely clamped narrower one. `pointer.zyl` now
   matches. `Mul` still treats an escape as unmodelled.
 
+## Stage 1d-ii[b2] — prelude `Map` intrinsics (landed)
+
+`Map::insert`/`get`/`contains`/`remove` now lower through the existing
+container-intrinsic dispatch, with the key/value types taken from the
+receiver ADT's type arguments (`Map<K, V>` → `Option<V>` for
+`insert`/`remove`, `Option<&V>` for `get`). `contains` follows stage 0
+exactly: a `map_get` probe typed `Option<V>` (not `Option<&V>`), a
+`tag` read, and an `==` against `0` (`u8`). Before this slice those
+calls fell back to the error-unit shape, which is what kept
+`tests/std/map.zyl` and the `Map` calls in `vec_drop.zyl` from
+matching. `bootstrap/mir-corpus/maps.zyl` pins all four methods plus
+`len`/`is_empty` (the gate now runs nine files); `tests/std` matches
+go from nine files to ten, with no regressions.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -475,7 +492,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b2] (widen the MIR corpus toward `tests/std`: the survey
-orders the remaining work as prelude container intrinsics (`Map`
-`insert`/`get`/`remove`), then fn values/closures, then generic
-instantiation and trait dispatch).
+Next: 1d-ii[b3] (widen the MIR corpus toward `tests/std`). The
+re-survey orders the remaining near-misses by diff size: trait impl
+methods (`sort`, 14 lines), arena blocks (`vec_drop`, 36), fn values
+(`fnptr`, 62) — then closures, generic instantiation and async.
