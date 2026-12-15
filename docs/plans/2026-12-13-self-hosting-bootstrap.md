@@ -11,7 +11,8 @@ closures) and 1d-ii[b5] (operator overloads, inferred closure
 signatures, primitive `to_string`) and 1d-ii[b6] (mutable closure
 captures), 1d-ii[b7] (`Vec` adapter intrinsics) and 1d-ii[b8]
 (async lowering and the poll transform) landed with differential
-gates. Stages 1d-ii[b9]–1f and the
+gates. Stage 1d-ii[b9] (spawn env-drop fidelity) also landed.
+Stages 1d-ii[b10]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -52,6 +53,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b6] | Mutable closure captures (`bootstrap/mir-corpus/closures.zyl`, extended) | Same gate; another `tests/std` file matches |
 | 1d-ii[b7] | `Vec` adapter intrinsics (`bootstrap/mir-corpus/adapters.zyl`) | Same gate; another `tests/std` file matches |
 | 1d-ii[b8] | Async lowering and poll transform (`bootstrap/mir-corpus/async.zyl`) | Same gate (now `--std`-mounted); more `tests/std` files match |
+| 1d-ii[b9] | Spawn env-drop fidelity (root-before-std ADT order, `thread::spawn`, await on async calls, container `len`/`is_empty` checker tys) | Same gate; another `tests/std` file matches |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -639,6 +641,23 @@ now runs sixteen files); `tests/std` matches go from eighteen
 files to twenty-one (`async_many`, `async_nursery`, `sleep`),
 and `spawn_env_drop` narrows to 33 lines.
 
+## Stage 1d-ii[b9] — spawn env-drop fidelity (landed)
+
+`std::thread::spawn(closure)` lowers to `thread_spawn` with
+env-drop claiming over the emitted `make_closure` statement;
+`.await` on a direct async call resolves through the synthetic
+handle type. The ADT header order is registration order: root
+module ADTs (and inline modules) before std modules — stage 0
+registers the root module first. The checker's `ty_method_call`
+now types container `len`/`is_empty` (`Vec`/`ArenaVec`/`Map`,
+Box-unwrapped) instead of error, which also fixes recorded
+closure signatures whose bodies return those calls; a two-pass
+MIR job fixup remains as a backstop for signatures still recorded
+with an error return (re-lowering with the body's tail type and
+patching enclosing `fn(...) -> _`/`JoinHandle<_>` locals).
+`tests/std` matches go from twenty-one files to twenty-two
+(`spawn_env_drop`), with no regressions.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -647,8 +666,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b9] (widen the MIR corpus toward `tests/std`). The
-re-survey orders the remaining near-misses by diff size:
-`spawn_env_drop` (33 lines — spawn env-drop claiming details),
-then `async`/`async_poll` (153/165 — channels and nested awaits),
-then generic instantiation.
+Next: 1d-ii[b10] (widen the MIR corpus toward `tests/std`). The
+re-survey orders the remaining near-misses by diff size: `async`
+(145 lines — seeded-slot numbering around Drop impls plus
+channels), `async_poll` (165), then generic instantiation.

@@ -303,6 +303,7 @@ struct MirClosureJob {
     module: int,
     parent_entry: int,
     slot: int,
+    enc_slot: int,
     symbol: string,
     captures: Vec<string>,
     capture_tys: Vec<Ty>,
@@ -7481,13 +7482,23 @@ impl Checker {
         } else {
             ty_clone(&recv_ty)
         };
-        if str_eq(fname.as_str(), "len") {
-            let is_len_recv = deref.kind == TY_ARRAY || deref.kind == TY_SLICE || (deref.kind == TY_PRIM && (str_eq(deref.name.as_str(), "str") || str_eq(deref.name.as_str(), "string")));
+        if str_eq(fname.as_str(), "len") || str_eq(fname.as_str(), "is_empty") {
+            // Container receivers (stage 0's intrinsic Vec/Map/ArenaVec
+            // specs): len -> int, is_empty -> bool. Box unwraps once.
+            let mut eff = ty_clone(&deref);
+            if eff.kind == TY_ADT && str_eq(eff.name.as_str(), "Box") && eff.args.len() > 0 {
+                eff = ty_clone(&eff.args[0]);
+            }
+            let is_container_recv = eff.kind == TY_ADT && (str_eq(eff.name.as_str(), "Vec") || str_eq(eff.name.as_str(), "ArenaVec") || str_eq(eff.name.as_str(), "Map"));
+            let is_len_recv = deref.kind == TY_ARRAY || deref.kind == TY_SLICE || (deref.kind == TY_PRIM && (str_eq(deref.name.as_str(), "str") || str_eq(deref.name.as_str(), "string"))) || is_container_recv;
             if is_len_recv {
                 if args.len() > 0 {
                     self.arity_diag_plural(0, args.len(), ft.start, ft.end, "here", false);
                 }
                 self.walk_args(m, args, env);
+                if str_eq(fname.as_str(), "is_empty") {
+                    return ty_bool_t();
+                }
                 return ty_prim("int");
             }
         }
@@ -13077,6 +13088,18 @@ impl Checker {
         self.mir_unit_local()
     }
 
+    /// Slot of the function currently being lowered (the duplicate
+    /// slot while lowering a fn-item dup instance).
+    fn mir_enc_slot(&self) -> int {
+        if self.mir_dup_slot >= 0 {
+            return self.mir_dup_slot;
+        }
+        if self.mir_current_entry >= 0 && self.mir_current_entry < self.mir_fn_map.len() {
+            return self.mir_fn_map[self.mir_current_entry];
+        }
+        0 - 1
+    }
+
     /// Whether `entry_idx` was declared `async` (contextual keyword:
     /// an `async` identifier token before `fn`).
     fn mir_fn_is_async(&self, entry_idx: int) -> bool {
@@ -13192,6 +13215,7 @@ impl Checker {
             module: self.fns[entry].module,
             parent_entry: self.mir_current_entry,
             slot: slot,
+            enc_slot: self.mir_enc_slot(),
             symbol: symbol,
             captures: names,
             capture_tys: capture_tys,
@@ -13340,6 +13364,28 @@ impl Checker {
                     text.push_str(")");
                     let w = ty_clone(&whole);
                     return self.mir_assign_new(&w, text.as_str());
+                }
+                if str_eq(last_name.as_str(), "spawn") && str_eq(prev_name.as_str(), "thread") {
+                    // `std::thread::spawn(closure)`: thread_spawn over
+                    // the closure local (stage 0's intrinsic arm).
+                    let closure = self.mir_lower_arg0(m, &args, &ty_error());
+                    let cty = self.mir_local_ty(closure);
+                    let elem_ty = if cty.kind == TY_FN && cty.args.len() > 0 {
+                        ty_clone(&cty.args[cty.args.len() - 1])
+                    } else {
+                        ty_error()
+                    };
+                    let env_drop = self.mir_claim_for_closure(closure);
+                    let mut text: string = "thread_spawn(_".to_string();
+                    text.push_str(int_str(closure).as_str());
+                    if env_drop {
+                        text.push_str(", env_drop");
+                    }
+                    text.push_str(")");
+                    let mut oa: Vec<Ty> = Vec::new();
+                    oa.push(elem_ty);
+                    let ty = self.mir_prelude_ty("JoinHandle", oa);
+                    return self.mir_assign_new(&ty, text.as_str());
                 }
                 if str_eq(last_name.as_str(), "sleep_ms") {
                     let ity = self.mir_int_ty();
@@ -13534,7 +13580,24 @@ impl Checker {
                     let kids = child_nodes(&self.parser, node);
                     if kids.len() > 0 {
                         let recv_ty = self.mir_place_ty_of_expr(m, kids[0]);
-                        let deref_recv = mir_deref_ty(&recv_ty);
+                        let mut deref_recv = mir_deref_ty(&recv_ty);
+                        // `.await` on a direct async call: the operand
+                        // type is the synthetic handle, not the fn ret.
+                        if !(deref_recv.kind == TY_ADT && str_eq(deref_recv.name.as_str(), "JoinHandle")) && self.parser.node_kind(kids[0]) == crate::nodes::N_CALL {
+                            let ck = child_nodes(&self.parser, kids[0]);
+                            if ck.len() > 0 && self.parser.node_kind(ck[0]) == crate::nodes::N_PATH_EXPR {
+                                let segs = segment_tokens(&self.parser, ck[0]);
+                                let entry = self.mir_resolve_fn_entry(m, &segs);
+                                if entry >= 0 && self.mir_fn_is_async(entry) && !self.fns[entry].is_method {
+                                    let em = self.fns[entry].module;
+                                    let enode = self.fns[entry].node;
+                                    let ret = self.fn_ret_ty(em, enode);
+                                    let mut oa: Vec<Ty> = Vec::new();
+                                    oa.push(ret);
+                                    deref_recv = self.mir_prelude_ty("JoinHandle", oa);
+                                }
+                            }
+                        }
                         if deref_recv.kind == TY_ADT && str_eq(deref_recv.name.as_str(), "JoinHandle") {
                             let dr = ty_clone(&deref_recv);
                             return self.mir_lower_join_handle(m, kids[0], &dr);
@@ -15489,12 +15552,14 @@ impl Checker {
     /// The checker-inferred signature of a closure literal
     /// (stage 0's `closure_tys`), or the error type when unrecorded.
     fn mir_closure_sig(&self, node: int) -> Ty {
-        let mut i = 0;
-        while i < self.mir_sig_nodes.len() {
+        // Last recording wins (stage 0's map insert overwrites):
+        // earlier checking passes may record a less-inferred sig.
+        let mut i = self.mir_sig_nodes.len();
+        while i > 0 {
+            i = i - 1;
             if self.mir_sig_nodes[i] == node {
                 return ty_clone(&self.mir_sig_tys[i]);
             }
-            i = i + 1;
         }
         ty_error()
     }
@@ -15613,6 +15678,7 @@ impl Checker {
             module: m,
             parent_entry: self.mir_current_entry,
             slot: slot,
+            enc_slot: self.mir_enc_slot(),
             symbol: symbol,
             captures: captures,
             capture_tys: capture_tys,
@@ -15652,7 +15718,88 @@ impl Checker {
     /// Lower one deferred closure body into its reserved slot:
     /// `$closure` param, `closure_cap` extraction per capture (the
     /// environment owns them, so no scope drops), params, body.
+    /// Lower a closure job; when the recorded signature's return
+    /// type is missing (error) but the lowered body tail has a
+    /// concrete type, re-lower with it and patch the enclosing
+    /// function's `fn(...) -> _` / `JoinHandle<_>` locals.
     fn mir_lower_closure_job(&mut self, m: int, node: int, parent_entry: int, slot: int, symbol: &str, captures: &Vec<string>, capture_tys: &Vec<Ty>, param_names: &Vec<string>, param_tys: &Vec<Ty>, ret: &Ty) -> () {
+        let jobs_before = self.mir_closure_jobs.len();
+        self.mir_lower_closure_job_inner(m, node, parent_entry, slot, symbol, captures, capture_tys, param_names, param_tys, ret);
+        if ret.kind != TY_ERROR || self.mir_closure_jobs.len() != jobs_before {
+            return;
+        }
+        let tail_ty = self.mir_job_tail_ty(slot);
+        if tail_ty.kind == TY_ERROR {
+            return;
+        }
+        self.mir_lower_closure_job_inner(m, node, parent_entry, slot, symbol, captures, capture_tys, param_names, param_tys, &tail_ty);
+        // Patch enclosing-function locals typed from the bad ret.
+        let mut enc_slot = 0 - 1;
+        let mut ji = 0;
+        while ji < self.mir_closure_jobs.len() {
+            if self.mir_closure_jobs[ji].slot == slot {
+                enc_slot = self.mir_closure_jobs[ji].enc_slot;
+            }
+            ji = ji + 1;
+        }
+        if enc_slot >= 0 && enc_slot < self.mir_fns.len() {
+            let mut li = 0;
+            while li < self.mir_fns[enc_slot].locals.len() {
+                let lty = ty_clone(&self.mir_fns[enc_slot].locals[li].ty);
+                let mut patched = false;
+                if lty.kind == TY_FN && lty.args.len() > 0 && lty.args[lty.args.len() - 1].kind == TY_ERROR {
+                    let mut na: Vec<Ty> = Vec::new();
+                    let mut ai = 0;
+                    while ai + 1 < lty.args.len() {
+                        na.push(ty_clone(&lty.args[ai]));
+                        ai = ai + 1;
+                    }
+                    na.push(ty_clone(&tail_ty));
+                    let mut nt = ty_clone(&lty);
+                    nt.args = na;
+                    self.mir_fns[enc_slot].locals[li].ty = nt;
+                    patched = true;
+                }
+                if lty.kind == TY_ADT && str_eq(lty.name.as_str(), "JoinHandle") && lty.args.len() > 0 && lty.args[0].kind == TY_ERROR {
+                    let mut na2: Vec<Ty> = Vec::new();
+                    na2.push(ty_clone(&tail_ty));
+                    let mut ai2 = 1;
+                    while ai2 < lty.args.len() {
+                        na2.push(ty_clone(&lty.args[ai2]));
+                        ai2 = ai2 + 1;
+                    }
+                    let mut nt2 = ty_clone(&lty);
+                    nt2.args = na2;
+                    self.mir_fns[enc_slot].locals[li].ty = nt2;
+                    patched = true;
+                }
+                let _ = patched;
+                li = li + 1;
+            }
+        }
+    }
+
+    /// Type of the fallthrough return local of a lowered closure
+    /// job (last `return _N` terminator), or error.
+    fn mir_job_tail_ty(&self, slot: int) -> Ty {
+        if slot < 0 || slot >= self.mir_fns.len() {
+            return ty_error();
+        }
+        let mut bi = self.mir_fns[slot].blocks.len();
+        while bi > 0 {
+            bi = bi - 1;
+            let term = self.mir_fns[slot].blocks[bi].term.to_string();
+            if self.mir_text_contains(term.as_str(), "return _") {
+                let rl = self.mir_ref_at(term.as_str(), 7);
+                if rl >= 0 && rl < self.mir_fns[slot].locals.len() {
+                    return ty_clone(&self.mir_fns[slot].locals[rl].ty);
+                }
+            }
+        }
+        ty_error()
+    }
+
+    fn mir_lower_closure_job_inner(&mut self, m: int, node: int, parent_entry: int, slot: int, symbol: &str, captures: &Vec<string>, capture_tys: &Vec<Ty>, param_names: &Vec<string>, param_tys: &Vec<Ty>, ret: &Ty) -> () {
         self.mir_reset_builder();
         // `mir_current_entry` deliberately not updated: stage 0
         // only sets its current fn in function bodies, so closures
@@ -18822,9 +18969,48 @@ impl Checker {
         out.push_str("adt 5 Box prelude opaque 1\n");
         out.push_str("adt 6 ArenaVec prelude opaque 1\n");
         let mut adt_id = 7;
-        // ADT declarations in registration order: referenced std
-        // modules first (in stage 0's `sources()` order, rendering
-        // their captured header text), then the root module's own.
+        // ADT declarations in registration order: the root module
+        // first, then inline modules, then referenced std modules
+        // (in stage 0's `sources()` order, rendering their captured
+        // header text).
+        {
+            let mut i = 0;
+            while i < self.mods[self.root].items.len() {
+                if self.mods[self.root].items[i].kind == K_ADT {
+                    let line = self.mir_render_adt_line(i, adt_id);
+                    out.push_str(line.as_str());
+                    out.push_str("\n");
+                    adt_id = adt_id + 1;
+                }
+                i = i + 1;
+            }
+        }
+        {
+            let mut mi = 0;
+            while mi < self.mods.len() {
+                if self.mods[mi].is_std && !(self.mods[mi].path.len() >= 1 && str_eq(self.mods[mi].path[0].as_str(), "std")) {
+                    let mut i = 0;
+                    while i < self.mods[mi].items.len() {
+                        if self.mods[mi].items[i].kind == K_ADT && i < self.mods[mi].adt_texts.len() && self.mods[mi].adt_texts[i].len() > 0 {
+                            let disp = self.module_display(mi);
+                            let mut line: string = "adt ".to_string();
+                            line.push_str(int_str(adt_id).as_str());
+                            line.push_str(" ");
+                            line.push_str(self.mods[mi].items[i].name.as_str());
+                            line.push_str(" ");
+                            line.push_str(disp.as_str());
+                            line.push_str(" ");
+                            line.push_str(self.mods[mi].adt_texts[i].as_str());
+                            out.push_str(line.as_str());
+                            out.push_str("\n");
+                            adt_id = adt_id + 1;
+                        }
+                        i = i + 1;
+                    }
+                }
+                mi = mi + 1;
+            }
+        }
         let mut stem_order: Vec<string> = Vec::new();
         stem_order.push("io".to_string());
         stem_order.push("json".to_string());
@@ -18868,18 +19054,6 @@ impl Checker {
                 }
             }
             soi = soi + 1;
-        }
-        {
-            let mut i = 0;
-            while i < self.mods[self.root].items.len() {
-                if self.mods[self.root].items[i].kind == K_ADT {
-                    let line = self.mir_render_adt_line(i, adt_id);
-                    out.push_str(line.as_str());
-                    out.push_str("\n");
-                    adt_id = adt_id + 1;
-                }
-                i = i + 1;
-            }
         }
         // Poll-state ADTs synthesized by the async transform come
         // after all declared ADTs (stage 0 appends them likewise).
