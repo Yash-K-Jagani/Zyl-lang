@@ -33,6 +33,30 @@ fn two_caps() -> int {
     apply(|v: int| v * a + b, 10)
 }
 
+fn bumped() -> int {
+    let mut count = 0;
+    let bump = |step: int| {
+        count = count + step;
+        count += 1;
+        count
+    };
+    print(bump(5));
+    print(bump(3));
+    count
+}
+
+fn nested_mut() -> int {
+    let mut total = 10;
+    let outer = |unit: int| {
+        let inner = |v: int| {
+            total = total + v * unit;
+        };
+        inner(2);
+        total
+    };
+    outer(3)
+}
+
 fn main() -> () {
     print(apply(inc, 41));
     print("\n");
@@ -51,5 +75,9 @@ fn main() -> () {
     print(shadowed());
     print("\n");
     print(two_caps());
+    print("\n");
+    print(bumped());
+    print("\n");
+    print(nested_mut());
     print("\n");
 }

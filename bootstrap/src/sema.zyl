@@ -345,6 +345,7 @@ struct Checker {
     mir_closure_jobs: Vec<MirClosureJob>,
     mir_sig_nodes: Vec<int>,
     mir_sig_tys: Vec<Ty>,
+    mir_capture_refs: Vec<string>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -10520,6 +10521,12 @@ impl Checker {
             if segs.len() == 1 {
                 let b = self.mir_lookup(segs[0].name.as_str());
                 if b.local >= 0 {
+                    // A `&mut` capture's place is the deref of its
+                    // local (stage 0's `capture_refs`).
+                    if b.ty.kind == TY_REF && b.ty.mutable && self.mir_names_contains(&self.mir_capture_refs, segs[0].name.as_str()) {
+                        let lp = self.mir_place_local(b.local);
+                        return self.mir_place_deref(lp);
+                    }
                     return self.mir_place_local(b.local);
                 }
             }
@@ -11155,6 +11162,14 @@ impl Checker {
                     if !self.mir_int_contains(&self.mir_moved, b.local) {
                         self.mir_moved.push(b.local);
                     }
+                }
+                // A `&mut` capture reads through the deref
+                // (stage 0's `capture_refs`).
+                if b.ty.kind == TY_REF && b.ty.mutable && b.ty.args.len() > 0 && self.mir_names_contains(&self.mir_capture_refs, name.as_str()) {
+                    let lp = self.mir_place_local(b.local);
+                    let dp = self.mir_place_deref(lp);
+                    let inner = ty_clone(&b.ty.args[0]);
+                    return self.mir_copy_place(dp, &inner);
                 }
                 let place = self.mir_place_local(b.local);
                 let bt = ty_clone(&b.ty);
@@ -14726,11 +14741,20 @@ impl Checker {
                 let b = self.mir_lookup(uname.as_str());
                 if b.local >= 0 {
                     if b.mutable && b.ty.kind != TY_REF {
-                        unsupported = true;
+                        // Mutable captures of plain values go by
+                        // `&mut` so writes reach the caller (stage 0).
+                        let rty = self.mir_ref_ty(&b.ty, true);
+                        let mut text: string = "&mut _".to_string();
+                        text.push_str(int_str(b.local).as_str());
+                        let temp = self.mir_assign_new(&rty, text.as_str());
+                        captures.push(copy_str(uname.as_str()));
+                        capture_tys.push(ty_clone(&rty));
+                        capture_locals.push(temp);
+                    } else {
+                        captures.push(copy_str(uname.as_str()));
+                        capture_tys.push(ty_clone(&b.ty));
+                        capture_locals.push(b.local);
                     }
-                    captures.push(copy_str(uname.as_str()));
-                    capture_tys.push(ty_clone(&b.ty));
-                    capture_locals.push(b.local);
                 }
             }
             ui = ui + 1;
@@ -14804,7 +14828,10 @@ impl Checker {
     /// environment owns them, so no scope drops), params, body.
     fn mir_lower_closure_job(&mut self, m: int, node: int, parent_entry: int, slot: int, symbol: &str, captures: &Vec<string>, capture_tys: &Vec<Ty>, param_names: &Vec<string>, param_tys: &Vec<Ty>, ret: &Ty) -> () {
         self.mir_reset_builder();
-        self.mir_current_entry = parent_entry;
+        // `mir_current_entry` deliberately not updated: stage 0
+        // only sets its current fn in function bodies, so closures
+        // encountered inside a closure body take the symbol of the
+        // last lowered function.
         let rt = ty_clone(ret);
         self.mir_ret = ty_clone(&rt);
         let obj_ty = self.mir_obj_ty();
@@ -14856,6 +14883,16 @@ impl Checker {
             }
             self.mir_scope_locals[0] = kept;
         }
+        // `&mut` captures read/write through the deref in the body
+        // (stage 0's `capture_refs`, saved/restored per closure).
+        let saved_refs_len = self.mir_capture_refs.len();
+        let mut ri = 0;
+        while ri < captures.len() {
+            if capture_tys[ri].kind == TY_REF && capture_tys[ri].mutable {
+                self.mir_capture_refs.push(captures[ri].to_string());
+            }
+            ri = ri + 1;
+        }
         let mut pj = 0;
         while pj < param_names.len() {
             let pty = ty_clone(&param_tys[pj]);
@@ -14893,6 +14930,9 @@ impl Checker {
             text.push_str(int_str(tail).as_str());
             let no_targets: Vec<int> = Vec::new();
             self.mir_terminate(text.as_str(), &no_targets);
+        }
+        while self.mir_capture_refs.len() > saved_refs_len {
+            self.mir_capture_refs.pop();
         }
         let mut locals: Vec<MLocal> = Vec::new();
         let mut li = 0;
@@ -15130,44 +15170,56 @@ impl Checker {
             self.mir_lower_function(entry);
             slot = slot + 1;
         }
-        // Duplicate instances for fn items used as values (stage 0's
-        // seeded instances are invisible to `instance_for`): lowered
-        // copies at their reserved slots. May append more while
-        // lowering (a dup body may itself mention a fn item).
-        let mut dup_idx = 0;
-        while dup_idx < self.mir_dup_entries.len() {
-            let dentry = self.mir_dup_entries[dup_idx];
-            self.mir_dup_slot = self.mir_dup_slots[dup_idx];
-            self.mir_lower_function(dentry);
-            self.mir_dup_slot = 0 - 1;
-            dup_idx = dup_idx + 1;
-        }
-        // Deferred closure bodies (jobs may append while lowering,
-        // for closures nested inside closures).
-        let mut job_idx = 0;
-        while job_idx < self.mir_closure_jobs.len() {
-            let node = self.mir_closure_jobs[job_idx].node;
-            let module = self.mir_closure_jobs[job_idx].module;
-            let parent_entry = self.mir_closure_jobs[job_idx].parent_entry;
-            let cslot = self.mir_closure_jobs[job_idx].slot;
-            let symbol = self.mir_closure_jobs[job_idx].symbol.to_string();
-            let captures = clone_strings(&self.mir_closure_jobs[job_idx].captures);
-            let mut capture_tys: Vec<Ty> = Vec::new();
-            let mut ci = 0;
-            while ci < self.mir_closure_jobs[job_idx].capture_tys.len() {
-                capture_tys.push(ty_clone(&self.mir_closure_jobs[job_idx].capture_tys[ci]));
-                ci = ci + 1;
+        // Synthetic instances in slot order (stage 0's lowering
+        // cursor): duplicate fn-item instances and deferred closure
+        // bodies interleaved by slot, so `mir_current_entry` — the
+        // symbol parent for closures encountered inside closure
+        // bodies — is the last function instance lowered, as stage
+        // 0's `current_fn` is. May append more while lowering.
+        let mut cur_slot = slot_entries.len();
+        while cur_slot < self.mir_fns.len() {
+            let mut handled = false;
+            let mut dup_idx = 0;
+            while dup_idx < self.mir_dup_entries.len() {
+                if self.mir_dup_slots[dup_idx] == cur_slot {
+                    let dentry = self.mir_dup_entries[dup_idx];
+                    self.mir_dup_slot = cur_slot;
+                    self.mir_lower_function(dentry);
+                    self.mir_dup_slot = 0 - 1;
+                    handled = true;
+                }
+                dup_idx = dup_idx + 1;
             }
-            let param_names = clone_strings(&self.mir_closure_jobs[job_idx].param_names);
-            let mut param_tys: Vec<Ty> = Vec::new();
-            let mut pi = 0;
-            while pi < self.mir_closure_jobs[job_idx].param_tys.len() {
-                param_tys.push(ty_clone(&self.mir_closure_jobs[job_idx].param_tys[pi]));
-                pi = pi + 1;
+            if !handled {
+                let mut job_idx = 0;
+                while job_idx < self.mir_closure_jobs.len() {
+                    if self.mir_closure_jobs[job_idx].slot == cur_slot {
+                        let node = self.mir_closure_jobs[job_idx].node;
+                        let module = self.mir_closure_jobs[job_idx].module;
+                        let parent_entry = self.mir_closure_jobs[job_idx].parent_entry;
+                        let cslot = self.mir_closure_jobs[job_idx].slot;
+                        let symbol = self.mir_closure_jobs[job_idx].symbol.to_string();
+                        let captures = clone_strings(&self.mir_closure_jobs[job_idx].captures);
+                        let mut capture_tys: Vec<Ty> = Vec::new();
+                        let mut ci = 0;
+                        while ci < self.mir_closure_jobs[job_idx].capture_tys.len() {
+                            capture_tys.push(ty_clone(&self.mir_closure_jobs[job_idx].capture_tys[ci]));
+                            ci = ci + 1;
+                        }
+                        let param_names = clone_strings(&self.mir_closure_jobs[job_idx].param_names);
+                        let mut param_tys: Vec<Ty> = Vec::new();
+                        let mut pi = 0;
+                        while pi < self.mir_closure_jobs[job_idx].param_tys.len() {
+                            param_tys.push(ty_clone(&self.mir_closure_jobs[job_idx].param_tys[pi]));
+                            pi = pi + 1;
+                        }
+                        let ret = ty_clone(&self.mir_closure_jobs[job_idx].ret);
+                        self.mir_lower_closure_job(module, node, parent_entry, cslot, symbol.as_str(), &captures, &capture_tys, &param_names, &param_tys, &ret);
+                    }
+                    job_idx = job_idx + 1;
+                }
             }
-            let ret = ty_clone(&self.mir_closure_jobs[job_idx].ret);
-            self.mir_lower_closure_job(module, node, parent_entry, cslot, symbol.as_str(), &captures, &capture_tys, &param_names, &param_tys, &ret);
-            job_idx = job_idx + 1;
+            cur_slot = cur_slot + 1;
         }
         self.mir_elide();
     }
@@ -16952,6 +17004,7 @@ pub fn mir_file(text: &str) -> () {
         mir_closure_jobs: Vec::new(),
         mir_sig_nodes: Vec::new(),
         mir_sig_tys: Vec::new(),
+        mir_capture_refs: Vec::new(),
     };
     checker.run();
     let out = checker.mir_run();
@@ -17018,6 +17071,7 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_closure_jobs: Vec::new(),
         mir_sig_nodes: Vec::new(),
         mir_sig_tys: Vec::new(),
+        mir_capture_refs: Vec::new(),
     };
     checker.run();
     checker.finish(path);

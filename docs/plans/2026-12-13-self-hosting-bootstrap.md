@@ -8,8 +8,8 @@ pattern lowering), 1d-ii[b1] (constants and interval-analysis
 fidelity), 1d-ii[b2] (prelude `Map` intrinsics) and 1d-ii[b3]
 (`Ord` sort dispatch and arena blocks) and 1d-ii[b4] (fn values and
 closures) and 1d-ii[b5] (operator overloads, inferred closure
-signatures, primitive `to_string`) landed with differential gates.
-Stages 1d-ii[b6]–1f and the
+signatures, primitive `to_string`) and 1d-ii[b6] (mutable closure
+captures) landed with differential gates. Stages 1d-ii[b7]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -47,6 +47,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b3] | `Ord` sort dispatch and arena blocks (`bootstrap/mir-corpus/{traits,arenas}.zyl`) | Same gate; three more `tests/std` files match |
 | 1d-ii[b4] | Fn values and closures (`bootstrap/mir-corpus/closures.zyl`) | Same gate; another `tests/std` file matches |
 | 1d-ii[b5] | Operator overloads, inferred closure signatures, primitive `to_string` (`bootstrap/mir-corpus/{operators,to_strings}.zyl`) | Same gate; two more `tests/std` files match |
+| 1d-ii[b6] | Mutable closure captures (`bootstrap/mir-corpus/closures.zyl`, extended) | Same gate; another `tests/std` file matches |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -360,8 +361,8 @@ still holds:
   allocations (including `ArenaVec::new_in`) left this list in
   1d-ii[b3]; fn values and closures (fn-item thunks over duplicate
   instances, lambda-lifted captures) left it in 1d-ii[b4], except
-  mutable by-value captures and generic/method fn items as values,
-  which stay misses; operator overloads (`Add`/`Sub`/`Mul`/`Div`/
+  generic/method fn items as values, which stay misses (mutable
+  captures landed in 1d-ii[b6]); operator overloads (`Add`/`Sub`/`Mul`/`Div`/
   `Rem`/`Neg`/`Eq`/`Ord`, binary, compound and unary, non-generic
   impls) and checker-inferred closure signatures left it in
   1d-ii[b5].
@@ -542,8 +543,8 @@ mutable references as-is — extracted in the body with
 into locals removed from scope drops (the environment owns them).
 Bodies lower deferred, after the seeded functions, into the slot
 reserved at the encounter (`make_closure(slot, caps...)`).
-Mutable by-value captures (stage 0's `&mut` temp) and
-generic/method fn items as values stay `mir_unsupported` misses, as
+Mutable by-value captures landed in 1d-ii[b6]; generic/method fn
+items as values stay `mir_unsupported` misses, as
 do closure signatures stage 1 must infer for unannotated lets
 (stage 0 records them in the checker). `bootstrap/mir-corpus/closures.zyl`
 pins thunk dedup, plain and capturing closures, shadowing,
@@ -573,6 +574,24 @@ as stage 0. `bootstrap/mir-corpus/operators.zyl` (446 lines) and
 `tests/std` matches go from fourteen files to sixteen (`param_drop`,
 `fmt`), with no regressions.
 
+## Stage 1d-ii[b6] — mutable closure captures (landed)
+
+Mutable by-value captures go by `&mut` exactly as stage 0: at the
+encounter a `&mut _local` temp is created and captured (typed
+`&mut T`); in the body the capture binding is a `capture_ref`, so
+its place is the deref of the capture local — reads copy
+`*_cap`, writes store through it, compound assignment included.
+Nested closures capture the `&mut` binding as-is. Synthetic
+instances (duplicates and closure bodies) now lower in one
+slot-ordered pass, matching stage 0's cursor: `current_fn` for
+symbol purposes is the last *function* instance lowered, so a
+closure nested in a closure body is named after that function,
+not its lexical parent. `bootstrap/mir-corpus/closures.zyl`
+gains a counter closure (`count = count + step; count += 1`) and
+a doubly-nested `&mut` capture; `tests/std` matches go from
+sixteen files to seventeen (`closures`), and `spawn_env_drop`
+narrows from 215 to 140 lines.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -581,7 +600,8 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b6] (widen the MIR corpus toward `tests/std`). The
-re-survey orders the remaining near-misses by diff size: closures
-with mutable captures (`closures`, 104 lines), then async
-(`async_many`, 109), `higher` (145) and generic instantiation.
+Next: 1d-ii[b7] (widen the MIR corpus toward `tests/std`): the
+`Vec` adapter intrinsics over closures (`higher`, 145 lines —
+`map`/`filter`/`fold`/`sort_by` are contained `mir_lower_intrinsic_method`
+arms), then async (`async_many`, 109 — a state-machine subsystem
+of its own) and generic instantiation.
