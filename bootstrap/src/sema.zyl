@@ -287,6 +287,23 @@ struct MirFnOut {
     calls: Vec<int>,
 }
 
+/// A closure encounter deferred to after the seeded functions: the
+/// body lowers (lambda-lifted) once the enclosing function is done,
+/// into the slot reserved at the encounter (stage 0's
+/// `instance_for_closure`).
+struct MirClosureJob {
+    node: int,
+    module: int,
+    parent_entry: int,
+    slot: int,
+    symbol: string,
+    captures: Vec<string>,
+    capture_tys: Vec<Ty>,
+    param_names: Vec<string>,
+    param_tys: Vec<Ty>,
+    ret: Ty,
+}
+
 struct Checker {
     parser: crate::parser::Parser,
     mods: Vec<ModInfo>,
@@ -319,6 +336,13 @@ struct Checker {
     mir_unsupported: string,
     mir_arena_names: Vec<string>,
     mir_arena_handles: Vec<int>,
+    mir_current_entry: int,
+    mir_thunk_targets: Vec<int>,
+    mir_thunk_slots: Vec<int>,
+    mir_dup_entries: Vec<int>,
+    mir_dup_slots: Vec<int>,
+    mir_dup_slot: int,
+    mir_closure_jobs: Vec<MirClosureJob>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -11142,6 +11166,25 @@ impl Checker {
                     return local;
                 }
             }
+            // A fn item used as a value materializes through its
+            // forwarding thunk (`make_closure(thunk)`, stage 0).
+            let entry = self.find_fn_entry(m, name.as_str());
+            if entry >= 0 {
+                let tslot = self.mir_thunk_slot(entry);
+                if tslot >= 0 {
+                    self.mir_calls.push(tslot);
+                    let ty = if expected.kind == TY_FN {
+                        ty_clone(expected)
+                    } else {
+                        self.mir_fn_ty_of(entry)
+                    };
+                    let mut text: string = "make_closure(".to_string();
+                    text.push_str(int_str(tslot).as_str());
+                    text.push_str(")");
+                    let t2 = ty_clone(&ty);
+                    return self.mir_assign_new(&t2, text.as_str());
+                }
+            }
             let rv = self.mir_resolve_variant(m, &segs);
             if rv[0] == 1 {
                 let et = ty_clone(expected);
@@ -11153,6 +11196,24 @@ impl Checker {
         if rv[0] == 1 {
             let et = ty_clone(expected);
             return self.mir_variant_no_payload(rv[1], rv[2], rv[3], &et);
+        }
+        // Qualified fn item as a value (`mod::f`): same thunk path.
+        let qentry = self.mir_resolve_fn_entry(m, &segs);
+        if qentry >= 0 {
+            let tslot = self.mir_thunk_slot(qentry);
+            if tslot >= 0 {
+                self.mir_calls.push(tslot);
+                let ty = if expected.kind == TY_FN {
+                    ty_clone(expected)
+                } else {
+                    self.mir_fn_ty_of(qentry)
+                };
+                let mut text: string = "make_closure(".to_string();
+                text.push_str(int_str(tslot).as_str());
+                text.push_str(")");
+                let t2 = ty_clone(&ty);
+                return self.mir_assign_new(&t2, text.as_str());
+            }
         }
         // Qualified const `Config::LIMIT` (in-module approximation).
         let last = segs[segs.len() - 1].name.to_string();
@@ -12744,10 +12805,7 @@ impl Checker {
             return result;
         }
         if kind == crate::nodes::N_CLOSURE {
-            if self.mir_unsupported.len() == 0 {
-                self.mir_unsupported = "closure lowering".to_string();
-            }
-            return self.mir_error_unit();
+            return self.mir_lower_closure(m, node, expected);
         }
         self.mir_error_unit()
     }
@@ -14049,6 +14107,565 @@ impl Checker {
         out
     }
 
+    fn mir_empty_fn(&self) -> MirFnOut {
+        let ep: Vec<string> = Vec::new();
+        let el: Vec<MLocal> = Vec::new();
+        let eb: Vec<MBlock> = Vec::new();
+        let ec: Vec<int> = Vec::new();
+        MirFnOut {
+            entry: 0 - 1,
+            symbol: "".to_string(),
+            param_texts: ep,
+            ret_text: "".to_string(),
+            locals: el,
+            blocks: eb,
+            is_extern: false,
+            calls: ec,
+        }
+    }
+
+    /// Reserve the next synthetic slot (fn-item thunk or closure),
+    /// stage 0's `functions.len()` at the encounter.
+    fn mir_new_synth_slot(&mut self) -> int {
+        let slot = self.mir_fns.len();
+        let f = self.mir_empty_fn();
+        self.mir_fns.push(f);
+        slot
+    }
+
+    /// The closure-object handle type: `*const ()`.
+    fn mir_obj_ty(&self) -> Ty {
+        let mut args: Vec<Ty> = Vec::new();
+        args.push(ty_unit());
+        let mut t = ty_make(TY_RAWPTR, "", "");
+        t.args = args;
+        t.mutable = false;
+        t
+    }
+
+    /// The `fn` type of a seeded free function from its signature:
+    /// `[param tys..., ret]` (stage 0's `sig`-derived `MirTy::Fn`).
+    fn mir_fn_ty_of(&self, entry_idx: int) -> Ty {
+        let em = self.fns[entry_idx].module;
+        let enode = self.fns[entry_idx].node;
+        let mut t = ty_make(TY_FN, "", "");
+        let ptys = self.mir_fn_normal_param_tys(entry_idx);
+        let mut i = 0;
+        while i < ptys.len() {
+            t.args.push(ty_clone(&ptys[i]));
+            i = i + 1;
+        }
+        t.args.push(self.fn_ret_ty(em, enode));
+        t
+    }
+
+    /// Slot of the fn-item thunk forwarding to `entry_idx`'s target
+    /// (created and deduped on first use), or -1 when the target has
+    /// no seeded slot or is a method.
+    fn mir_thunk_slot(&mut self, entry_idx: int) -> int {
+        if entry_idx < 0 || entry_idx >= self.mir_fn_map.len() {
+            return 0 - 1;
+        }
+        if self.mir_fn_map[entry_idx] < 0 || self.fns[entry_idx].is_method {
+            return 0 - 1;
+        }
+        let mut i = 0;
+        while i < self.mir_thunk_targets.len() {
+            if self.mir_thunk_targets[i] == entry_idx {
+                return self.mir_thunk_slots[i];
+            }
+            i = i + 1;
+        }
+        // The target instance: stage 0's seeding never enters the
+        // instance table, so the fn-item path always appends a fresh
+        // duplicate instance (lowered later) and thunks forward to it.
+        let mut target = 0 - 1;
+        let mut di = 0;
+        while di < self.mir_dup_entries.len() {
+            if self.mir_dup_entries[di] == entry_idx {
+                target = self.mir_dup_slots[di];
+            }
+            di = di + 1;
+        }
+        if target < 0 {
+            target = self.mir_new_synth_slot();
+            self.mir_dup_entries.push(entry_idx);
+            self.mir_dup_slots.push(target);
+        }
+        let slot = self.mir_new_synth_slot();
+        self.mir_thunk_targets.push(entry_idx);
+        self.mir_thunk_slots.push(slot);
+        let m = self.fns[entry_idx].module;
+        let node = self.fns[entry_idx].node;
+        let ret_ty = self.fn_ret_ty(m, node);
+        let obj_ty = self.mir_obj_ty();
+        let mut locals: Vec<MLocal> = Vec::new();
+        let mut param_texts: Vec<string> = Vec::new();
+        locals.push(MLocal {
+            id: 0,
+            name: "$closure".to_string(),
+            ty: ty_clone(&obj_ty),
+            mutable: false,
+        });
+        param_texts.push("$closure: *const ()".to_string());
+        let mut arg_texts: string = "".to_string();
+        let list = first_child_of_kind(&self.parser, node, crate::nodes::N_PARAM_LIST);
+        if list >= 0 {
+            let params = child_nodes(&self.parser, list);
+            let mut pi = 0;
+            while pi < params.len() {
+                let p = params[pi];
+                if self.parser.node_kind(p) == crate::nodes::N_PARAM {
+                    let ns = param_name(&self.parser, p);
+                    let ty_node = self.first_type_child(p);
+                    let ty = if ty_node >= 0 {
+                        self.ty_of_type_node(m, ty_node)
+                    } else {
+                        ty_error()
+                    };
+                    let id = locals.len();
+                    locals.push(MLocal {
+                        id: id,
+                        name: copy_str(ns.name.as_str()),
+                        ty: ty_clone(&ty),
+                        mutable: false,
+                    });
+                    let tt = self.mir_ty_text(&ty);
+                    let mut ptext: string = copy_str(ns.name.as_str());
+                    ptext.push_str(": ");
+                    ptext.push_str(tt.as_str());
+                    param_texts.push(ptext);
+                    if arg_texts.len() > 0 {
+                        arg_texts.push_str(", ");
+                    }
+                    arg_texts.push_str("_");
+                    arg_texts.push_str(int_str(id).as_str());
+                }
+                pi = pi + 1;
+            }
+        }
+        let ret_id = locals.len();
+        locals.push(MLocal {
+            id: ret_id,
+            name: "".to_string(),
+            ty: ty_clone(&ret_ty),
+            mutable: false,
+        });
+        let mut stmt: string = "_".to_string();
+        stmt.push_str(int_str(ret_id).as_str());
+        stmt.push_str(" = call @");
+        stmt.push_str(int_str(target).as_str());
+        stmt.push_str("(");
+        stmt.push_str(arg_texts.as_str());
+        stmt.push_str(")");
+        let mut stmts: Vec<string> = Vec::new();
+        stmts.push(stmt);
+        let mut no_targets: Vec<int> = Vec::new();
+        let mut term: string = "return _".to_string();
+        term.push_str(int_str(ret_id).as_str());
+        let mut blocks: Vec<MBlock> = Vec::new();
+        blocks.push(MBlock {
+            id: 0,
+            stmts: stmts,
+            term: term,
+            targets: no_targets,
+        });
+        let sym = self.mir_symbol_for(entry_idx);
+        let mut symbol: string = sym.to_string();
+        symbol.push_str("$fnthunk");
+        symbol.push_str(int_str(target).as_str());
+        let ret_text = self.mir_ty_text(&ret_ty);
+        let mut calls: Vec<int> = Vec::new();
+        calls.push(target);
+        self.mir_fns[slot] = MirFnOut {
+            entry: 0 - 1,
+            symbol: symbol,
+            param_texts: param_texts,
+            ret_text: ret_text,
+            locals: locals,
+            blocks: blocks,
+            is_extern: false,
+            calls: calls,
+        };
+        slot
+    }
+
+    fn mir_names_contains(&self, names: &Vec<string>, name: &str) -> bool {
+        let mut i = 0;
+        while i < names.len() {
+            if str_eq(names[i].as_str(), name) {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Single-segment path uses under `node`, in first-use order,
+    /// not descending into a path (stage 0's `collect_path_uses`).
+    fn mir_collect_path_uses(&self, node: int, out: &mut Vec<string>) -> () {
+        if self.parser.node_kind(node) == crate::nodes::N_PATH_EXPR {
+            let segs = segment_tokens(&self.parser, node);
+            if segs.len() == 1 {
+                out.push(segs[0].name.to_string());
+                return;
+            }
+        }
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            self.mir_collect_path_uses(kids[i], out);
+            i = i + 1;
+        }
+    }
+
+    /// Names bound by a pattern (stage 0's
+    /// `collect_pattern_bindings`).
+    fn mir_collect_pattern_bindings(&self, pattern: int, out: &mut Vec<string>) -> () {
+        if self.parser.node_kind(pattern) == crate::nodes::N_BINDING_PATTERN {
+            let ns = first_ident(&self.parser, pattern);
+            if ns.name.len() > 0 {
+                let mut seen = false;
+                let mut si = 0;
+                while si < out.len() {
+                    if str_eq(out[si].as_str(), ns.name.as_str()) {
+                        seen = true;
+                    }
+                    si = si + 1;
+                }
+                if !seen {
+                    out.push(ns.name.to_string());
+                }
+            }
+            return;
+        }
+        let kids = child_nodes(&self.parser, pattern);
+        let mut i = 0;
+        while i < kids.len() {
+            self.mir_collect_pattern_bindings(kids[i], out);
+            i = i + 1;
+        }
+    }
+
+    /// First child that is not a type node (a let's/for's pattern).
+    fn mir_first_pattern_child(&self, node: int) -> int {
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            if !is_type_kind(self.parser.node_kind(kids[i])) {
+                return kids[i];
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    /// Every name bound inside `node` (lets, match arms, loop
+    /// variables, nested closure params): these shadow captures
+    /// (stage 0's `collect_bound_names`).
+    fn mir_collect_bound_names(&self, node: int, out: &mut Vec<string>) -> () {
+        let kind = self.parser.node_kind(node);
+        if kind == crate::nodes::N_LET_STMT {
+            let pat = self.mir_first_pattern_child(node);
+            if pat >= 0 {
+                self.mir_collect_pattern_bindings(pat, out);
+            }
+        } else if kind == crate::nodes::N_MATCH_ARM || kind == crate::nodes::N_FOR {
+            let kids = child_nodes(&self.parser, node);
+            if kids.len() > 0 {
+                self.mir_collect_pattern_bindings(kids[0], out);
+            }
+        } else if kind == crate::nodes::N_CLOSURE {
+            let list = first_child_of_kind(&self.parser, node, crate::nodes::N_PARAM_LIST);
+            if list >= 0 {
+                let params = child_nodes(&self.parser, list);
+                let mut i = 0;
+                while i < params.len() {
+                    if self.parser.node_kind(params[i]) == crate::nodes::N_PARAM {
+                        let pat = self.mir_first_pattern_child(params[i]);
+                        if pat >= 0 {
+                            self.mir_collect_pattern_bindings(pat, out);
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            self.mir_collect_bound_names(kids[i], out);
+            i = i + 1;
+        }
+    }
+
+    /// Lower a closure literal: reserve its slot, record the
+    /// deferred body job, and emit `make_closure(slot, caps...)`.
+    /// Mutable by-value captures are not modelled yet (miss).
+    fn mir_lower_closure(&mut self, m: int, node: int, expected: &Ty) -> int {
+        let mut param_names: Vec<string> = Vec::new();
+        let mut param_tys: Vec<Ty> = Vec::new();
+        let mut unsupported = false;
+        let list = first_child_of_kind(&self.parser, node, crate::nodes::N_PARAM_LIST);
+        if list >= 0 {
+            let params = child_nodes(&self.parser, list);
+            let mut j = 0;
+            let mut i = 0;
+            while i < params.len() {
+                let p = params[i];
+                if self.parser.node_kind(p) == crate::nodes::N_PARAM {
+                    let mut ns = param_name(&self.parser, p);
+                    if ns.name.len() == 0 {
+                        // Closure params wrap the name in a binding
+                        // pattern; a richer pattern is not modelled.
+                        let pat = self.mir_first_pattern_child(p);
+                        if pat >= 0 && self.parser.node_kind(pat) == crate::nodes::N_BINDING_PATTERN && child_nodes(&self.parser, pat).len() == 0 {
+                            ns = first_ident(&self.parser, pat);
+                        }
+                    }
+                    if ns.name.len() == 0 {
+                        unsupported = true;
+                    }
+                    let ty_node = self.first_type_child(p);
+                    let ty = if ty_node >= 0 {
+                        self.ty_of_type_node(m, ty_node)
+                    } else if expected.kind == TY_FN && j + 1 < expected.args.len() {
+                        ty_clone(&expected.args[j])
+                    } else {
+                        ty_error()
+                    };
+                    param_names.push(copy_str(ns.name.as_str()));
+                    param_tys.push(ty);
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+        }
+        let mut bound: Vec<string> = Vec::new();
+        let mut bi = 0;
+        while bi < param_names.len() {
+            if !self.mir_names_contains(&bound, param_names[bi].as_str()) {
+                bound.push(param_names[bi].to_string());
+            }
+            bi = bi + 1;
+        }
+        self.mir_collect_bound_names(node, &mut bound);
+        let mut uses: Vec<string> = Vec::new();
+        self.mir_collect_path_uses(node, &mut uses);
+        let mut seen: Vec<string> = Vec::new();
+        let mut captures: Vec<string> = Vec::new();
+        let mut capture_tys: Vec<Ty> = Vec::new();
+        let mut capture_locals: Vec<int> = Vec::new();
+        let mut ui = 0;
+        while ui < uses.len() {
+            let uname = uses[ui].to_string();
+            if !self.mir_names_contains(&bound, uname.as_str()) && !self.mir_names_contains(&seen, uname.as_str()) {
+                seen.push(copy_str(uname.as_str()));
+                let b = self.mir_lookup(uname.as_str());
+                if b.local >= 0 {
+                    if b.mutable && b.ty.kind != TY_REF {
+                        unsupported = true;
+                    }
+                    captures.push(copy_str(uname.as_str()));
+                    capture_tys.push(ty_clone(&b.ty));
+                    capture_locals.push(b.local);
+                }
+            }
+            ui = ui + 1;
+        }
+        if unsupported {
+            if self.mir_unsupported.len() == 0 {
+                self.mir_unsupported = "closure lowering".to_string();
+            }
+            return self.mir_error_unit();
+        }
+        let ret = if expected.kind == TY_FN && expected.args.len() > 0 {
+            ty_clone(&expected.args[expected.args.len() - 1])
+        } else {
+            ty_error()
+        };
+        let slot_hint = self.mir_fns.len();
+        let parent_symbol = if self.mir_current_entry >= 0 {
+            self.mir_symbol_for(self.mir_current_entry)
+        } else {
+            "crate".to_string()
+        };
+        let mut symbol: string = parent_symbol.to_string();
+        symbol.push_str(".$closure");
+        symbol.push_str(int_str(slot_hint).as_str());
+        let slot = self.mir_new_synth_slot();
+        self.mir_closure_jobs.push(MirClosureJob {
+            node: node,
+            module: m,
+            parent_entry: self.mir_current_entry,
+            slot: slot,
+            symbol: symbol,
+            captures: captures,
+            capture_tys: capture_tys,
+            param_names: param_names,
+            param_tys: param_tys,
+            ret: ty_clone(&ret),
+        });
+        self.mir_calls.push(slot);
+        let mut text: string = "make_closure(".to_string();
+        text.push_str(int_str(slot).as_str());
+        let mut ci = 0;
+        while ci < capture_locals.len() {
+            text.push_str(", _");
+            text.push_str(int_str(capture_locals[ci]).as_str());
+            ci = ci + 1;
+        }
+        text.push_str(")");
+        let ty = if expected.kind == TY_FN {
+            ty_clone(expected)
+        } else {
+            let mut t = ty_make(TY_FN, "", "");
+            let mut pi = 0;
+            while pi < self.mir_closure_jobs[self.mir_closure_jobs.len() - 1].param_tys.len() {
+                t.args.push(ty_clone(&self.mir_closure_jobs[self.mir_closure_jobs.len() - 1].param_tys[pi]));
+                pi = pi + 1;
+            }
+            t.args.push(ty_clone(&ret));
+            t
+        };
+        self.mir_assign_new(&ty, text.as_str())
+    }
+
+    /// Lower one deferred closure body into its reserved slot:
+    /// `$closure` param, `closure_cap` extraction per capture (the
+    /// environment owns them, so no scope drops), params, body.
+    fn mir_lower_closure_job(&mut self, m: int, node: int, parent_entry: int, slot: int, symbol: &str, captures: &Vec<string>, capture_tys: &Vec<Ty>, param_names: &Vec<string>, param_tys: &Vec<Ty>, ret: &Ty) -> () {
+        self.mir_reset_builder();
+        self.mir_current_entry = parent_entry;
+        let rt = ty_clone(ret);
+        self.mir_ret = ty_clone(&rt);
+        let obj_ty = self.mir_obj_ty();
+        self.mir_new_local("$closure", &obj_ty, false);
+        let mut param_texts: Vec<string> = Vec::new();
+        param_texts.push("$closure: *const ()".to_string());
+        // The fields list in each `closure_cap`: the closure's own
+        // fn type first, then every capture type.
+        let mut fnty = ty_make(TY_FN, "", "");
+        fnty.args.push(ty_clone(&obj_ty));
+        let mut pi = 0;
+        while pi < param_tys.len() {
+            fnty.args.push(ty_clone(&param_tys[pi]));
+            pi = pi + 1;
+        }
+        fnty.args.push(ty_clone(&rt));
+        let fnty_text = self.mir_ty_text(&fnty);
+        let mut capture_ids: Vec<int> = Vec::new();
+        let mut ci = 0;
+        while ci < captures.len() {
+            let cty = ty_clone(&capture_tys[ci]);
+            let mut text: string = "closure_cap(_0, ".to_string();
+            text.push_str(int_str(ci + 1).as_str());
+            text.push_str(", [");
+            text.push_str(fnty_text.as_str());
+            let mut fi = 0;
+            while fi < capture_tys.len() {
+                text.push_str(", ");
+                let ft = self.mir_ty_text(&capture_tys[fi]);
+                text.push_str(ft.as_str());
+                fi = fi + 1;
+            }
+            text.push_str("])");
+            let local = self.mir_assign_new(&cty, text.as_str());
+            let mutable = cty.kind == TY_REF && cty.mutable;
+            self.mir_bind(captures[ci].as_str(), local, &cty, mutable);
+            capture_ids.push(local);
+            ci = ci + 1;
+        }
+        if self.mir_scope_locals.len() > 0 {
+            let base = clone_ints(&self.mir_scope_locals[0]);
+            let mut kept: Vec<int> = Vec::new();
+            let mut ki = 0;
+            while ki < base.len() {
+                if !self.mir_int_contains(&capture_ids, base[ki]) {
+                    kept.push(base[ki]);
+                }
+                ki = ki + 1;
+            }
+            self.mir_scope_locals[0] = kept;
+        }
+        let mut pj = 0;
+        while pj < param_names.len() {
+            let pty = ty_clone(&param_tys[pj]);
+            let local = self.mir_new_local(param_names[pj].as_str(), &pty, false);
+            self.mir_bind(param_names[pj].as_str(), local, &pty, false);
+            let tt = self.mir_ty_text(&pty);
+            let mut ptext: string = copy_str(param_names[pj].as_str());
+            ptext.push_str(": ");
+            ptext.push_str(tt.as_str());
+            param_texts.push(ptext);
+            pj = pj + 1;
+        }
+        let kids = child_nodes(&self.parser, node);
+        let mut body = 0 - 1;
+        let mut bi = kids.len();
+        while bi > 0 {
+            bi = bi - 1;
+            if self.parser.node_kind(kids[bi]) != crate::nodes::N_PARAM_LIST {
+                body = kids[bi];
+                break;
+            }
+        }
+        let tail = if body >= 0 && self.parser.node_kind(body) == crate::nodes::N_BLOCK {
+            let rt2 = ty_clone(&rt);
+            self.mir_lower_block(m, body, &rt2)
+        } else if body >= 0 {
+            let rt2 = ty_clone(&rt);
+            self.mir_lower_expr(m, body, &rt2)
+        } else {
+            self.mir_unit_local()
+        };
+        if !self.mir_terminated() && self.mir_reachable_from_entry(self.mir_current) {
+            self.mir_emit_all_scope_drops();
+            let mut text: string = "return _".to_string();
+            text.push_str(int_str(tail).as_str());
+            let no_targets: Vec<int> = Vec::new();
+            self.mir_terminate(text.as_str(), &no_targets);
+        }
+        let mut locals: Vec<MLocal> = Vec::new();
+        let mut li = 0;
+        while li < self.mir_locals.len() {
+            let l = &self.mir_locals[li];
+            locals.push(MLocal {
+                id: l.id,
+                name: l.name.to_string(),
+                ty: ty_clone(&l.ty),
+                mutable: l.mutable,
+            });
+            li = li + 1;
+        }
+        let mut blocks: Vec<MBlock> = Vec::new();
+        let mut bj = 0;
+        while bj < self.mir_blocks.len() {
+            let b = &self.mir_blocks[bj];
+            blocks.push(MBlock {
+                id: b.id,
+                stmts: clone_strings(&b.stmts),
+                term: b.term.to_string(),
+                targets: clone_ints(&b.targets),
+            });
+            bj = bj + 1;
+        }
+        let calls = clone_ints(&self.mir_calls);
+        let ret_text = self.mir_ty_text(&rt);
+        if slot >= 0 && slot < self.mir_fns.len() {
+            self.mir_fns[slot] = MirFnOut {
+                entry: parent_entry,
+                symbol: copy_str(symbol),
+                param_texts: param_texts,
+                ret_text: ret_text,
+                locals: locals,
+                blocks: blocks,
+                is_extern: false,
+                calls: calls,
+            };
+        }
+    }
+
     fn mir_lower_function(&mut self, entry_idx: int) -> () {
         let m = self.fns[entry_idx].module;
         let node = self.fns[entry_idx].node;
@@ -14056,6 +14673,7 @@ impl Checker {
         let owner_mod = self.fns[entry_idx].owner_mod;
         let owner_name = self.fns[entry_idx].owner_name.to_string();
         self.mir_reset_builder();
+        self.mir_current_entry = entry_idx;
         let mut owner_item = 0 - 1;
         let mut onames: Vec<string> = Vec::new();
         if is_method && owner_name.len() > 0 && owner_mod >= 0 {
@@ -14189,7 +14807,18 @@ impl Checker {
             is_extern: false,
             calls: calls,
         };
-        self.mir_fns.push(out_fn);
+        let slot = if self.mir_dup_slot >= 0 {
+            self.mir_dup_slot
+        } else if entry_idx >= 0 && entry_idx < self.mir_fn_map.len() {
+            self.mir_fn_map[entry_idx]
+        } else {
+            0 - 1
+        };
+        if slot >= 0 && slot < self.mir_fns.len() {
+            self.mir_fns[slot] = out_fn;
+        } else {
+            self.mir_fns.push(out_fn);
+        }
     }
 
     fn mir_lower_all(&mut self) -> () {
@@ -14212,11 +14841,65 @@ impl Checker {
             }
             f = f + 1;
         }
+        // Placeholder slots for the seeded functions: synthetic
+        // fns (fn-item thunks, lambda-lifted closures) append after
+        // them during lowering, in encounter order, exactly like
+        // stage 0's `functions` vector.
+        self.mir_thunk_targets = Vec::new();
+        self.mir_thunk_slots = Vec::new();
+        self.mir_dup_entries = Vec::new();
+        self.mir_dup_slots = Vec::new();
+        self.mir_dup_slot = 0 - 1;
+        self.mir_closure_jobs = Vec::new();
+        let mut si = 0;
+        while si < slot_entries.len() {
+            self.mir_fns.push(self.mir_empty_fn());
+            si = si + 1;
+        }
         let mut slot = 0;
         while slot < slot_entries.len() {
             let entry = slot_entries[slot];
             self.mir_lower_function(entry);
             slot = slot + 1;
+        }
+        // Duplicate instances for fn items used as values (stage 0's
+        // seeded instances are invisible to `instance_for`): lowered
+        // copies at their reserved slots. May append more while
+        // lowering (a dup body may itself mention a fn item).
+        let mut dup_idx = 0;
+        while dup_idx < self.mir_dup_entries.len() {
+            let dentry = self.mir_dup_entries[dup_idx];
+            self.mir_dup_slot = self.mir_dup_slots[dup_idx];
+            self.mir_lower_function(dentry);
+            self.mir_dup_slot = 0 - 1;
+            dup_idx = dup_idx + 1;
+        }
+        // Deferred closure bodies (jobs may append while lowering,
+        // for closures nested inside closures).
+        let mut job_idx = 0;
+        while job_idx < self.mir_closure_jobs.len() {
+            let node = self.mir_closure_jobs[job_idx].node;
+            let module = self.mir_closure_jobs[job_idx].module;
+            let parent_entry = self.mir_closure_jobs[job_idx].parent_entry;
+            let cslot = self.mir_closure_jobs[job_idx].slot;
+            let symbol = self.mir_closure_jobs[job_idx].symbol.to_string();
+            let captures = clone_strings(&self.mir_closure_jobs[job_idx].captures);
+            let mut capture_tys: Vec<Ty> = Vec::new();
+            let mut ci = 0;
+            while ci < self.mir_closure_jobs[job_idx].capture_tys.len() {
+                capture_tys.push(ty_clone(&self.mir_closure_jobs[job_idx].capture_tys[ci]));
+                ci = ci + 1;
+            }
+            let param_names = clone_strings(&self.mir_closure_jobs[job_idx].param_names);
+            let mut param_tys: Vec<Ty> = Vec::new();
+            let mut pi = 0;
+            while pi < self.mir_closure_jobs[job_idx].param_tys.len() {
+                param_tys.push(ty_clone(&self.mir_closure_jobs[job_idx].param_tys[pi]));
+                pi = pi + 1;
+            }
+            let ret = ty_clone(&self.mir_closure_jobs[job_idx].ret);
+            self.mir_lower_closure_job(module, node, parent_entry, cslot, symbol.as_str(), &captures, &capture_tys, &param_names, &param_tys, &ret);
+            job_idx = job_idx + 1;
         }
         self.mir_elide();
     }
@@ -15989,6 +16672,13 @@ pub fn mir_file(text: &str) -> () {
         mir_unsupported: "".to_string(),
         mir_arena_names: Vec::new(),
         mir_arena_handles: Vec::new(),
+        mir_current_entry: 0 - 1,
+        mir_thunk_targets: Vec::new(),
+        mir_thunk_slots: Vec::new(),
+        mir_dup_entries: Vec::new(),
+        mir_dup_slots: Vec::new(),
+        mir_dup_slot: 0 - 1,
+        mir_closure_jobs: Vec::new(),
     };
     checker.run();
     let out = checker.mir_run();
@@ -16046,6 +16736,13 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_unsupported: "".to_string(),
         mir_arena_names: Vec::new(),
         mir_arena_handles: Vec::new(),
+        mir_current_entry: 0 - 1,
+        mir_thunk_targets: Vec::new(),
+        mir_thunk_slots: Vec::new(),
+        mir_dup_entries: Vec::new(),
+        mir_dup_slots: Vec::new(),
+        mir_dup_slot: 0 - 1,
+        mir_closure_jobs: Vec::new(),
     };
     checker.run();
     checker.finish(path);
