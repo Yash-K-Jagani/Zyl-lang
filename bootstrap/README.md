@@ -22,16 +22,17 @@ The self-hosted Zyl compiler, written in Zyl.
 - `src/sema.zyl` also carries the MIR lowering (stage 1d-i: a port of
   stage 0's `FnBuilder` core walks plus the range-elision pass;
   stage 1d-ii[a]: `match`, pattern tests and variant-argument
-  inference), differentially gated against stage 0's `--emit=mir`
-  over `mir-corpus/`.
+  inference; stage 1d-ii[b1]: exact wide-integer literals and
+  `len`/escape-flag interval analysis), differentially gated against
+  stage 0's `--emit=mir` over `mir-corpus/`.
 - `src/mir_dump.zyl` — stage 1d: prints MIR text for each input,
   byte-identical to stage 0's `zyl build --emit=mir` on the corpus.
 - The plan, the slice ladder and the stage-1 limits live in
   `docs/plans/2026-12-13-self-hosting-bootstrap.md`.
-- Stages 1a, 1b, 1c-i, 1c-ii[a], 1c-ii[b1], 1c-ii[b2], 1d-i and
-  1d-ii[a] are differentially gated by
-  `cargo test -p zyl-driver --test bootstrap` (seven gates; 1d-ii[a]
-  extends the MIR gate's corpus).
+- Stages 1a, 1b, 1c-i, 1c-ii[a], 1c-ii[b1], 1c-ii[b2], 1d-i,
+  1d-ii[a] and 1d-ii[b1] are differentially gated by
+  `cargo test -p zyl-driver --test bootstrap` (seven gates; the last
+  three extend the MIR gate's corpus, now eight files).
 
 Run one front end directly on one file (native; stage 0 compiles and
 executes it):

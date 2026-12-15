@@ -1,0 +1,47 @@
+// Integer literal constants as stage 0 renders them: unsigned decimal,
+// masked to the literal's type, at every width — `int::MAX` and a `u64`
+// past it keep all digits; `u8`/`i8` mask.
+
+const U64_MAX: u64 = 18446744073709551615;
+const U64_HEX: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+const INT_MAX: int = 9223372036854775807;
+const BYTE_MAX: u8 = 0xFF;
+const SMALL_MAX: u16 = 0o177777;
+const FNV: u64 = 14695981039346656037;
+
+fn wide(v: u64) -> u64 {
+    let mask: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mixed = (v ^ mask) * 6364136223846793005;
+    mixed + 1442695040888963407
+}
+
+fn narrow() -> int {
+    let b: u8 = 255;
+    let s: u16 = 65535;
+    let i: i8 = -100;
+    let j: i32 = 2147483647;
+    (b as int) + (s as int) + (i as int) + (j as int)
+}
+
+fn stringy(c: char) -> int {
+    match c {
+        'x' => 1,
+        '9' => 9,
+        _ => 0,
+    }
+}
+
+fn main() -> () {
+    print(U64_MAX);
+    print(U64_HEX);
+    print(INT_MAX);
+    print(BYTE_MAX);
+    print(SMALL_MAX);
+    print(FNV);
+    print(wide(U64_MAX));
+    print(wide(1));
+    print(narrow());
+    print(stringy('x'));
+    print(stringy('9'));
+    print(stringy('q'));
+}

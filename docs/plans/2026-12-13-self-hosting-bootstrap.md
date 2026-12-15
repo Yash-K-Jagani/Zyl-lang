@@ -3,9 +3,10 @@
 **Status:** started 2026-12-13. Stages 1a (lexer), 1b (parser), 1c-i
 (name resolution), 1c-ii[a] (signature diagnostics), 1c-ii[b1] (first
 body type checking slice), 1c-ii[b2] (calls, fields, methods,
-patterns), 1d-i (MIR lowering, core subset) and 1d-ii[a] (`match` and
-pattern lowering) landed with differential gates. Stages 1d-ii[b]–1f
-and the stage-2 fixpoint are open.
+patterns), 1d-i (MIR lowering, core subset), 1d-ii[a] (`match` and
+pattern lowering) and 1d-ii[b1] (constants and interval-analysis
+fidelity) landed with differential gates. Stages 1d-ii[b2]–1f and the
+stage-2 fixpoint are open.
 
 ## Terms
 
@@ -37,6 +38,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1c-ii[b2] | Body type checking II (`E2006`, `E2009`, `E2010`–`E2012`, `E2019`, `E7003`, `E8001`–`E8005`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_body2_matches_stage0`) |
 | 1d-i | MIR lowering, core subset (`bootstrap/mir-corpus`) | MIR text equality with stage 0's `--emit=mir` on `bootstrap/mir-corpus` (`bootstrap_mir_matches_stage0`) |
 | 1d-ii[a] | `match` and pattern lowering (`bootstrap/mir-corpus/patterns.zyl`) | Same gate, widened corpus |
+| 1d-ii[b1] | Constants and interval-analysis fidelity (`bootstrap/mir-corpus/{literals,elision}.zyl`) | Same gate; three more `tests/std` files match |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -318,7 +320,8 @@ cannot overflow, exactly as stage 0's elision pass does.
 
 The gate (`bootstrap_mir_matches_stage0`) requires byte equality with
 stage 0's `--emit=mir` output over `bootstrap/mir-corpus` (arith,
-calls, control, strings, structs, plus patterns from 1d-ii[a]).
+calls, control, strings, structs, plus patterns from 1d-ii[a] and
+literals/elision from 1d-ii[b1]).
 Expectations are computed by stage 0 at test time; no files are
 checked in.
 
@@ -364,10 +367,16 @@ still holds:
 - Types render without the `@trait_id` on `dyn`, and type parameters
   render by name outside ADT-declared field templates (`$i` only
   there), pending generic instantiation.
-- The elision pass runs on rendered text in an i64 interval domain:
-  `i128`/`u128` types never prove, div/rem/shift/bitwise evaluation
-  is conservative (full range) outside the div/rem proven rule, and
-  multiplication overflow is judged against a conservative bound.
+- The elision pass runs on rendered text in an i64 interval domain
+  (stage 0's `i128` domain is emulated by saturating `Add`/`Sub`
+  endpoints and flagging the ones that escape: an escaped result still
+  narrows like stage 0's clamp, while an escaped *wrapping* result
+  falls back to the full range). `i128`/`u128` *types* never prove,
+  div/rem/shift/bitwise evaluation is conservative (full range)
+  outside the div/rem proven rule, `len` of an array local is its
+  declared count and every other `len` is `[0, MAX]`, and
+  multiplication that escapes the interval domain is left unmodelled
+  (a miss, never an over-approximation).
   It flips exactly the site stage 0 flips on the corpus
   (`Result::Ok(x + 1)` under `x > 100`). Sweeps run in reverse
   postorder rather than stage 0's id order (same least fixpoint;
@@ -425,6 +434,39 @@ passed where `&Option<int>` is expected previously lowered as
 type arguments are solved from the arguments when the expected type
 does not determine them.
 
+## Stage 1d-ii[b1] — constants and interval-analysis fidelity (landed)
+
+A survey of `tests/std` against stage 1 showed three files differing by
+two lines and nothing else; all three were stage-1 bugs, now fixed and
+pinned by `bootstrap/mir-corpus/literals.zyl` and
+`bootstrap/mir-corpus/elision.zyl` (the gate now runs eight files).
+
+- **Wide integer literals.** MIR renders a literal from its digits, and
+  the two integer-constant sites ran the value through `int`
+  (`i64`), so `let big: int = 9223372036854775807;` printed
+  `92233720368547758` — stage 1 silently compiled a different program.
+  The literals now render through the checker's existing
+  arbitrary-precision decimal conversion, so `int::MAX`, `u64::MAX`
+  and the `u64` constants in `zyl-stdlib/src/hash.zyl` keep every
+  digit. `parse_int_literal` (array lengths, small pattern bounds) also
+  accumulated in `int` via a guard that stopped ten times too early and
+  reported nothing; it accumulates exactly in `u64` and reports
+  overflow instead of truncating.
+- **`len` in the interval transfer.** Stage 0's `Rvalue::Len` on a
+  local of array type is the declared count, which is what bounds a
+  `while i < bytes.len()` counter. The stage-1 transfer had no `len`
+  case, so the counter stayed full-range and `i += 1` kept its
+  `checked`. `consts.zyl` now matches.
+- **Escaping the interval domain.** Stage 0 computes interval math in
+  `i128` and then clamps to the operand type, so a checked `p + 3`
+  gives `[MIN+3, MAX]` and proves a later `p - 1` safe. The stage-1
+  domain is `i64` and treated any escape as unmodelled. `Add`/`Sub`
+  now saturate and flag the escaping side, which keeps the narrowing
+  (and keeps "escaped" from ever reading as "in range"); an escaped
+  *wrapping* result now falls back to the full type range, as stage 0
+  does, instead of a merely clamped narrower one. `pointer.zyl` now
+  matches. `Mul` still treats an escape as unmodelled.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -433,5 +475,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b] (widen the MIR corpus toward `tests/std`: closures,
-generics, traits, async, in slice order).
+Next: 1d-ii[b2] (widen the MIR corpus toward `tests/std`: the survey
+orders the remaining work as prelude container intrinsics (`Map`
+`insert`/`get`/`remove`), then fn values/closures, then generic
+instantiation and trait dispatch).
