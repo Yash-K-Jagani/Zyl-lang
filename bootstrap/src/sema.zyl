@@ -9919,6 +9919,533 @@ impl Checker {
         }
     }
 
+    /// First literal token of a pattern: stage 0's
+    /// `literal_pattern_constant` scan, which walks the pattern's direct
+    /// elements and returns on the first literal-bearing token.
+    fn mir_pattern_literal_token(&self, node: int) -> int {
+        let count = self.parser.node_children(node);
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            if el >= 0 {
+                let tk = self.parser.token_kind(el);
+                if tk == crate::tokens::T_INT || tk == crate::tokens::T_FLOAT || tk == crate::tokens::T_CHAR || tk == crate::tokens::T_STR || tk == crate::tokens::T_RAW_STR || tk == crate::tokens::T_BYTE_STR || tk == crate::tokens::T_KW_TRUE || tk == crate::tokens::T_KW_FALSE {
+                    return el;
+                }
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    /// Materialize a pattern literal as a constant local (stage 0's
+    /// `pattern_const`): an integer bound takes the scrutinee's type so
+    /// a `u8` scrutinee compares against a `u8` constant.
+    fn mir_pattern_const(&mut self, tok: int, scrut_ty: &Ty) -> int {
+        let tk = self.parser.token_kind(tok);
+        let text = self.parser.token_text(tok);
+        if tk == crate::tokens::T_INT {
+            let ty = if self.mir_is_integral_ty(scrut_ty) {
+                ty_clone(scrut_ty)
+            } else {
+                self.mir_int_ty()
+            };
+            let parsed = parse_int_literal(text.as_str());
+            return self.mir_int_local(parsed[1], &ty);
+        }
+        if tk == crate::tokens::T_FLOAT {
+            let v = parse_float_text(text.as_str());
+            let mut t: string = "const ".to_string();
+            let r = mir_float_render(v);
+            t.push_str(r.as_str());
+            let ty = ty_prim("float");
+            return self.mir_assign_new(&ty, t.as_str());
+        }
+        if tk == crate::tokens::T_CHAR {
+            let b = text.bytes();
+            let body = mir_slice_str(text.as_str(), 1, b.len() - 1);
+            let decoded = mir_decode_escapes(body.as_str());
+            let r = mir_char_render(decoded.as_str());
+            let ty = self.mir_char_ty();
+            return self.mir_const_local(r.as_str(), &ty);
+        }
+        if tk == crate::tokens::T_STR || tk == crate::tokens::T_RAW_STR || tk == crate::tokens::T_BYTE_STR {
+            let decoded = mir_decode_string_token(text.as_str(), tk);
+            let dbg = mir_debug_str(decoded.as_str());
+            let ty = self.mir_string_ty();
+            return self.mir_const_local(dbg.as_str(), &ty);
+        }
+        if tk == crate::tokens::T_KW_TRUE {
+            return self.mir_bool_local(true);
+        }
+        self.mir_bool_local(false)
+    }
+
+    /// Comparison rvalue for a pattern test: always unchecked (stage 0
+    /// passes `checked: false`), result type `bool`.
+    fn mir_pattern_cmp(&mut self, value: int, constant: int, sym: &str) -> int {
+        let mut text: string = copy_str(sym);
+        text.push_str(" _");
+        text.push_str(int_str(value).as_str());
+        text.push_str(", _");
+        text.push_str(int_str(constant).as_str());
+        let bt = ty_bool_t();
+        self.mir_assign_new(&bt, text.as_str())
+    }
+
+    fn mir_lower_pattern_test(&mut self, m: int, pattern: int, place: int, ty: &Ty, success: int, failure: int) -> () {
+        let kind = self.parser.node_kind(pattern);
+        if kind == crate::nodes::N_WILDCARD_PATTERN || kind == crate::nodes::N_BINDING_PATTERN {
+            // `name @ sub` tests the subpattern.
+            if kind == crate::nodes::N_BINDING_PATTERN {
+                let kids = child_nodes(&self.parser, pattern);
+                if kids.len() > 0 {
+                    let pp = place;
+                    let tt = ty_clone(ty);
+                    self.mir_lower_pattern_test(m, kids[0], pp, &tt, success, failure);
+                    return;
+                }
+            }
+            self.mir_goto(success);
+            return;
+        }
+        if kind == crate::nodes::N_OR_PATTERN {
+            let alts = child_nodes(&self.parser, pattern);
+            let mut i = 0;
+            while i < alts.len() {
+                let is_last = i + 1 == alts.len();
+                let next_failure = if is_last {
+                    failure
+                } else {
+                    self.mir_new_block()
+                };
+                let pp = place;
+                let tt = ty_clone(ty);
+                self.mir_lower_pattern_test(m, alts[i], pp, &tt, success, next_failure);
+                self.mir_current = next_failure;
+                i = i + 1;
+            }
+            return;
+        }
+        if kind == crate::nodes::N_LITERAL_PATTERN {
+            let tok = self.mir_pattern_literal_token(pattern);
+            if tok < 0 {
+                self.mir_goto(success);
+                return;
+            }
+            let tt = ty_clone(ty);
+            let value = self.mir_copy_place(place, &tt);
+            let constant = self.mir_pattern_const(tok, &tt);
+            let cmp = self.mir_pattern_cmp(value, constant, "==");
+            let mut cases: Vec<int> = Vec::new();
+            cases.push(1);
+            let mut ct: Vec<int> = Vec::new();
+            ct.push(success);
+            self.mir_terminate_switch(cmp, &cases, &ct, failure);
+            return;
+        }
+        if kind == crate::nodes::N_RANGE_PATTERN {
+            self.mir_lower_range_test(m, pattern, place, ty, success, failure);
+            return;
+        }
+        if kind == crate::nodes::N_TUPLE_PATTERN {
+            let kids = child_nodes(&self.parser, pattern);
+            let d = mir_deref_ty(ty);
+            let mut elem_tys: Vec<Ty> = Vec::new();
+            let mut i = 0;
+            while i < kids.len() {
+                if d.kind == TY_TUPLE && i < d.args.len() {
+                    elem_tys.push(ty_clone(&d.args[i]));
+                } else if (d.kind == TY_ARRAY || d.kind == TY_SLICE) && d.args.len() > 0 {
+                    elem_tys.push(ty_clone(&d.args[0]));
+                } else {
+                    elem_tys.push(ty_error());
+                }
+                i = i + 1;
+            }
+            if kids.len() == 0 {
+                self.mir_goto(success);
+                return;
+            }
+            let mut index = kids.len();
+            while index > 0 {
+                index = index - 1;
+                let next = if index == 0 {
+                    success
+                } else {
+                    self.mir_new_block()
+                };
+                let fp = self.mir_place_field(place, index);
+                let et = ty_clone(&elem_tys[index]);
+                self.mir_lower_pattern_test(m, kids[index], fp, &et, next, failure);
+                self.mir_current = next;
+            }
+            return;
+        }
+        if kind == crate::nodes::N_PATTERN || kind == crate::nodes::N_PATH_EXPR || kind == crate::nodes::N_STRUCT_PATTERN {
+            if has_direct_token(&self.parser, pattern, crate::tokens::T_AMP) {
+                let kids = child_nodes(&self.parser, pattern);
+                let mut inner = pattern;
+                if kids.len() > 0 {
+                    inner = kids[kids.len() - 1];
+                }
+                let dp = self.mir_place_deref(place);
+                let inner_ty = mir_deref_ty(ty);
+                self.mir_lower_pattern_test(m, inner, dp, &inner_ty, success, failure);
+                return;
+            }
+            self.mir_lower_path_pattern_test(m, pattern, place, ty, success, failure);
+            return;
+        }
+        self.mir_goto(success);
+    }
+
+    fn mir_lower_range_test(&mut self, m: int, pattern: int, place: int, ty: &Ty, success: int, failure: int) -> () {
+        let inclusive = has_direct_token(&self.parser, pattern, crate::tokens::T_DOT_DOT_EQ);
+        let kids = child_nodes(&self.parser, pattern);
+        let tt = ty_clone(ty);
+        let value = self.mir_copy_place(place, &tt);
+        let mut bounds: Vec<int> = Vec::new();
+        let mut syms: Vec<string> = Vec::new();
+        if kids.len() > 0 {
+            let tok = self.mir_pattern_literal_token(kids[0]);
+            if tok >= 0 {
+                syms.push(">=".to_string());
+                bounds.push(self.mir_pattern_const(tok, &tt));
+            }
+        }
+        if kids.len() > 1 {
+            let last = kids[kids.len() - 1];
+            let tok = self.mir_pattern_literal_token(last);
+            if tok >= 0 {
+                if inclusive {
+                    syms.push("<=".to_string());
+                } else {
+                    syms.push("<".to_string());
+                }
+                bounds.push(self.mir_pattern_const(tok, &tt));
+            }
+        }
+        if bounds.len() == 0 {
+            self.mir_goto(success);
+            return;
+        }
+        // Chain in stage 0's order: the end test targets `success` and
+        // the start test lands in the block created after it. Stage 0
+        // updates `current` before using it as the target, so the start
+        // test is emitted into a block that loops to itself and is
+        // unreachable from the entry — reproduced here for byte parity
+        // (see the 1d-ii notes in the plan).
+        let mut current = success;
+        let mut i = bounds.len();
+        while i > 0 {
+            i = i - 1;
+            let cmp = self.mir_pattern_cmp(value, bounds[i], syms[i].as_str());
+            let mut cases: Vec<int> = Vec::new();
+            cases.push(1);
+            let mut ct: Vec<int> = Vec::new();
+            ct.push(current);
+            self.mir_terminate_switch(cmp, &cases, &ct, failure);
+            let entry = self.mir_new_block();
+            current = entry;
+            self.mir_current = entry;
+        }
+    }
+
+    fn mir_lower_path_pattern_test(&mut self, m: int, pattern: int, place: int, ty: &Ty, success: int, failure: int) -> () {
+        let mut path_node = pattern;
+        let pk = self.parser.node_kind(pattern);
+        if pk == crate::nodes::N_PATTERN || pk == crate::nodes::N_STRUCT_PATTERN {
+            let f = first_child_of_kind(&self.parser, pattern, crate::nodes::N_PATH_EXPR);
+            if f >= 0 {
+                path_node = f;
+            }
+        }
+        let segs = segment_tokens(&self.parser, path_node);
+        if segs.len() == 0 {
+            self.mir_goto(success);
+            return;
+        }
+        let mut payload_nodes: Vec<int> = Vec::new();
+        if pk == crate::nodes::N_PATTERN || pk == crate::nodes::N_STRUCT_PATTERN {
+            let kids = child_nodes(&self.parser, pattern);
+            let mut i = 0;
+            while i < kids.len() {
+                if kids[i] != path_node {
+                    payload_nodes.push(kids[i]);
+                }
+                i = i + 1;
+            }
+        }
+        let rv = self.mir_resolve_variant(m, &segs);
+        if rv[0] == 1 {
+            let root = self.mir_place_root(place);
+            let u8t = self.mir_u8_ty();
+            let mut tag_text: string = "tag _".to_string();
+            tag_text.push_str(int_str(root).as_str());
+            let tag = self.mir_assign_new(&u8t, tag_text.as_str());
+            if payload_nodes.len() == 0 {
+                let mut cases: Vec<int> = Vec::new();
+                cases.push(rv[3]);
+                let mut ct: Vec<int> = Vec::new();
+                ct.push(success);
+                self.mir_terminate_switch(tag, &cases, &ct, failure);
+                return;
+            }
+            let payload_block = self.mir_new_block();
+            let mut cases: Vec<int> = Vec::new();
+            cases.push(rv[3]);
+            let mut ct: Vec<int> = Vec::new();
+            ct.push(payload_block);
+            self.mir_terminate_switch(tag, &cases, &ct, failure);
+            self.mir_current = payload_block;
+            let tt = ty_clone(ty);
+            let field_tys = self.mir_variant_field_tys(&rv, &tt);
+            let mut named = false;
+            let mut i = 0;
+            while i < payload_nodes.len() {
+                if self.parser.node_kind(payload_nodes[i]) == crate::nodes::N_FIELD_INIT {
+                    named = true;
+                }
+                i = i + 1;
+            }
+            if named {
+                let mut fields: Vec<FieldInfo> = Vec::new();
+                if rv[1] >= 0 {
+                    let variants = clone_strings(&self.mods[rv[1]].items[rv[2]].variants);
+                    if rv[3] >= 0 && rv[3] < variants.len() {
+                        let vname = variants[rv[3]].to_string();
+                        fields = self.variant_named_fields(rv[1], rv[2], vname.as_str());
+                    }
+                }
+                let ft = clone_tys(&field_tys);
+                self.mir_test_named_fields(m, &payload_nodes, &fields, &ft, root, true, rv[3], success, failure);
+                return;
+            }
+            let mut index = payload_nodes.len();
+            while index > 0 {
+                index = index - 1;
+                let payload_ty = if index < field_tys.len() {
+                    ty_clone(&field_tys[index])
+                } else {
+                    ty_error()
+                };
+                let mut p_text: string = "payload _".to_string();
+                p_text.push_str(int_str(root).as_str());
+                p_text.push_str(".");
+                p_text.push_str(int_str(rv[3]).as_str());
+                p_text.push_str(".");
+                p_text.push_str(int_str(index).as_str());
+                let pt = ty_clone(&payload_ty);
+                let payload_local = self.mir_assign_new(&pt, p_text.as_str());
+                let next = if index == 0 {
+                    success
+                } else {
+                    self.mir_new_block()
+                };
+                let pp = self.mir_place_local(payload_local);
+                let et = ty_clone(&payload_ty);
+                self.mir_lower_pattern_test(m, payload_nodes[index], pp, &et, next, failure);
+                self.mir_current = next;
+            }
+            return;
+        }
+        let ra = self.mir_resolve_adt(m, &segs);
+        if ra[0] >= 0 {
+            let fields = self.adt_fields(ra[0], ra[1]);
+            let args = self.mir_whole_args(ty, ra[0], ra[1]);
+            let mut field_tys: Vec<Ty> = Vec::new();
+            let mut i = 0;
+            while i < fields.len() {
+                let fty = ty_clone(&fields[i].ty);
+                field_tys.push(self.subst_adt_params(ra[0], ra[1], &args, &fty));
+                i = i + 1;
+            }
+            let root = self.mir_place_root(place);
+            let ft = clone_tys(&field_tys);
+            self.mir_test_named_fields(m, &payload_nodes, &fields, &ft, root, false, 0, success, failure);
+            return;
+        }
+        self.mir_goto(success);
+    }
+
+    fn mir_test_named_fields(&mut self, m: int, payload_nodes: &Vec<int>, fields: &Vec<FieldInfo>, field_tys: &Vec<Ty>, root: int, is_variant: bool, variant: int, success: int, failure: int) -> () {
+        let mut pending_nodes: Vec<int> = Vec::new();
+        let mut pending_places: Vec<int> = Vec::new();
+        let mut pending_tys: Vec<Ty> = Vec::new();
+        let mut i = 0;
+        while i < payload_nodes.len() {
+            let field_node = payload_nodes[i];
+            i = i + 1;
+            if self.parser.node_kind(field_node) != crate::nodes::N_FIELD_INIT {
+                continue;
+            }
+            let ns = first_ident(&self.parser, field_node);
+            let mut idx = 0 - 1;
+            let mut j = 0;
+            while j < fields.len() {
+                if idx < 0 && str_eq(fields[j].name.as_str(), ns.name.as_str()) {
+                    idx = j;
+                }
+                j = j + 1;
+            }
+            if idx < 0 {
+                continue;
+            }
+            let field_ty = if idx < field_tys.len() {
+                ty_clone(&field_tys[idx])
+            } else {
+                ty_error()
+            };
+            let field_place = if is_variant {
+                let mut p_text: string = "payload _".to_string();
+                p_text.push_str(int_str(root).as_str());
+                p_text.push_str(".");
+                p_text.push_str(int_str(variant).as_str());
+                p_text.push_str(".");
+                p_text.push_str(int_str(idx).as_str());
+                let ft = ty_clone(&field_ty);
+                let local = self.mir_assign_new(&ft, p_text.as_str());
+                self.mir_place_local(local)
+            } else {
+                let rp = self.mir_place_local(root);
+                self.mir_place_field(rp, idx)
+            };
+            let subs = child_nodes(&self.parser, field_node);
+            if subs.len() > 0 {
+                pending_nodes.push(subs[0]);
+                pending_places.push(field_place);
+                pending_tys.push(field_ty);
+            }
+        }
+        if pending_nodes.len() == 0 {
+            self.mir_goto(success);
+            return;
+        }
+        let mut index = pending_nodes.len();
+        while index > 0 {
+            index = index - 1;
+            let next = if index == 0 {
+                success
+            } else {
+                self.mir_new_block()
+            };
+            let pnode = pending_nodes[index];
+            let pplace = pending_places[index];
+            let pty = ty_clone(&pending_tys[index]);
+            self.mir_lower_pattern_test(m, pnode, pplace, &pty, next, failure);
+            self.mir_current = next;
+        }
+    }
+
+    fn mir_lower_match(&mut self, m: int, node: int, expected: &Ty) -> int {
+        let kids = child_nodes(&self.parser, node);
+        if kids.len() == 0 {
+            return self.mir_unit_local();
+        }
+        let no_expected = ty_error();
+        let scrut = self.mir_lower_expr(m, kids[0], &no_expected);
+        let scrut_ty0 = self.mir_local_ty(scrut);
+        // Ergonomics: matching `&Enum` tests through a deref copy but
+        // binds payload references into the original scrutinee place.
+        let mut test_place = self.mir_place_local(scrut);
+        let mut bind_place = test_place;
+        let mut bind_ty = ty_clone(&scrut_ty0);
+        let mut by_ref = false;
+        let mut bind_mutable = false;
+        if scrut_ty0.kind == TY_REF && scrut_ty0.args.len() > 0 && scrut_ty0.args[0].kind == TY_ADT {
+            let inner = ty_clone(&scrut_ty0.args[0]);
+            let mut d_text: string = "*_".to_string();
+            d_text.push_str(int_str(scrut).as_str());
+            let inner2 = ty_clone(&inner);
+            let deref_copy = self.mir_assign_new(&inner2, d_text.as_str());
+            test_place = self.mir_place_local(deref_copy);
+            let sp = self.mir_place_local(scrut);
+            bind_place = self.mir_place_deref(sp);
+            bind_ty = inner;
+            by_ref = true;
+            bind_mutable = scrut_ty0.mutable;
+        }
+        let test_ty = ty_clone(&bind_ty);
+        let result_ty = if expected.kind == TY_ERROR {
+            ty_error()
+        } else {
+            ty_clone(expected)
+        };
+        let result = self.mir_temp(&result_ty);
+        let merge = self.mir_new_block();
+        let mut next_block = self.mir_new_block();
+        self.mir_goto(next_block);
+        let mut armi = 0;
+        while armi < kids.len() {
+            let arm = kids[armi];
+            armi = armi + 1;
+            if self.parser.node_kind(arm) != crate::nodes::N_MATCH_ARM {
+                continue;
+            }
+            let arm_kids = child_nodes(&self.parser, arm);
+            if arm_kids.len() == 0 {
+                continue;
+            }
+            let pattern = arm_kids[0];
+            let has_guard = has_direct_token(&self.parser, arm, crate::tokens::T_KW_IF);
+            let guard = if has_guard && arm_kids.len() > 1 {
+                arm_kids[1]
+            } else {
+                0 - 1
+            };
+            let body = arm_kids[arm_kids.len() - 1];
+            let body_block = self.mir_new_block();
+            let after_block = self.mir_new_block();
+            self.mir_current = next_block;
+            let tp = test_place;
+            let tt = ty_clone(&test_ty);
+            self.mir_lower_pattern_test(m, pattern, tp, &tt, body_block, after_block);
+            self.mir_current = body_block;
+            self.mir_push_scope();
+            let bp = bind_place;
+            let bt = ty_clone(&bind_ty);
+            self.mir_bind_pattern(m, pattern, bp, &bt, bind_mutable, by_ref);
+            let mut proceed = true;
+            if has_guard {
+                if guard >= 0 {
+                    let bt2 = ty_bool_t();
+                    let guard_local = self.mir_lower_expr(m, guard, &bt2);
+                    let guard_ok = self.mir_new_block();
+                    let mut cases: Vec<int> = Vec::new();
+                    cases.push(1);
+                    let mut ct: Vec<int> = Vec::new();
+                    ct.push(guard_ok);
+                    self.mir_terminate_switch(guard_local, &cases, &ct, after_block);
+                    self.mir_current = guard_ok;
+                } else {
+                    proceed = false;
+                }
+            }
+            if proceed {
+                let et = ty_clone(expected);
+                let value = self.mir_lower_expr(m, body, &et);
+                let vty = self.mir_local_ty(value);
+                self.mir_set_local_ty(result, &vty);
+                if !self.mir_terminated() {
+                    let rp = self.mir_place_local(result);
+                    let mut t: string = "_".to_string();
+                    t.push_str(int_str(value).as_str());
+                    self.mir_emit(rp, t.as_str());
+                    self.mir_goto(merge);
+                }
+            }
+            self.mir_pop_scope();
+            self.mir_current = after_block;
+            next_block = after_block;
+        }
+        self.mir_current = next_block;
+        let no_targets: Vec<int> = Vec::new();
+        self.mir_terminate("unreachable", &no_targets);
+        self.mir_current = merge;
+        result
+    }
+
     fn mir_lower_place(&mut self, m: int, node: int) -> int {
         let kind = self.parser.node_kind(node);
         if kind == crate::nodes::N_PATH_EXPR {
@@ -11453,6 +11980,30 @@ impl Checker {
         self.adt_ty(rmod, ritem, bindings)
     }
 
+    /// Payload type *templates* for a variant (stage 0's `field_template`):
+    /// a generic payload is a type parameter, so unification against the
+    /// lowered argument types can solve the ADT's type arguments when the
+    /// expected type does not (e.g. `Option::Some(3)` passed to
+    /// `&Option<int>` from a reference-taking call).
+    fn mir_variant_field_templates(&self, rmod: int, ritem: int, vidx: int) -> Vec<Ty> {
+        let names = self.mir_adt_param_names(rmod, ritem);
+        let mut out: Vec<Ty> = Vec::new();
+        if rmod == 0 - 2 {
+            if ritem == 0 && vidx == 0 && names.len() > 0 {
+                out.push(ty_make(TY_PARAM, names[0].as_str(), ""));
+            } else if ritem == 1 && vidx >= 0 && vidx < 2 && names.len() > 1 {
+                out.push(ty_make(TY_PARAM, names[vidx].as_str(), ""));
+            }
+            return out;
+        }
+        let variants = clone_strings(&self.mods[rmod].items[ritem].variants);
+        if vidx < 0 || vidx >= variants.len() {
+            return out;
+        }
+        let vname = variants[vidx].to_string();
+        self.variant_payload_tys(rmod, ritem, vname.as_str())
+    }
+
     fn mir_lower_variant_call(&mut self, m: int, rmod: int, ritem: int, vidx: int, args: &Vec<int>, expected: &Ty) -> int {
         let mut rv: Vec<int> = Vec::new();
         rv.push(1);
@@ -11476,11 +12027,12 @@ impl Checker {
             i = i + 1;
         }
         let arg_locals = self.mir_lower_arg_locals(m, args, &payload_tys);
+        let template_src = self.mir_variant_field_templates(rmod, ritem, vidx);
         let mut formals: Vec<Ty> = Vec::new();
         let mut actuals: Vec<Ty> = Vec::new();
         let mut j = 0;
-        while j < templates.len() && j < arg_locals.len() {
-            formals.push(ty_clone(&templates[j]));
+        while j < template_src.len() && j < arg_locals.len() {
+            formals.push(ty_clone(&template_src[j]));
             actuals.push(self.mir_local_ty(arg_locals[j]));
             j = j + 1;
         }
@@ -12064,11 +12616,12 @@ impl Checker {
             self.mir_unchecked = was_unchecked;
             return result;
         }
-        if kind == crate::nodes::N_MATCH || kind == crate::nodes::N_CLOSURE || kind == crate::nodes::N_ARENA_BLOCK {
+        if kind == crate::nodes::N_MATCH {
+            return self.mir_lower_match(m, node, expected);
+        }
+        if kind == crate::nodes::N_CLOSURE || kind == crate::nodes::N_ARENA_BLOCK {
             if self.mir_unsupported.len() == 0 {
-                if kind == crate::nodes::N_MATCH {
-                    self.mir_unsupported = "match lowering".to_string();
-                } else if kind == crate::nodes::N_CLOSURE {
+                if kind == crate::nodes::N_CLOSURE {
                     self.mir_unsupported = "closure lowering".to_string();
                 } else {
                     self.mir_unsupported = "arena blocks".to_string();

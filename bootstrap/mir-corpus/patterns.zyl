@@ -1,0 +1,139 @@
+// Match lowering: literal, tuple, struct, enum (positional and named
+// payloads), or-patterns, range patterns, guards, nested subpatterns,
+// `name @`, ergonomic `&Enum` matching and nested matches.
+
+enum Shape {
+    Dot,
+    Line(int),
+    Rect { w: int, h: int },
+}
+
+enum Inner {
+    A,
+    B,
+}
+
+enum Outer {
+    One(Inner),
+    Two,
+}
+
+struct Point {
+    x: int,
+    y: int,
+}
+
+fn area(s: &Shape) -> int {
+    match s {
+        Shape::Dot => 0,
+        Shape::Line(n) => *n,
+        Shape::Rect { w, h } => *w * *h,
+    }
+}
+
+fn origin(p: &Point) -> bool {
+    match p {
+        Point { x: 0, y: 0 } => true,
+        _ => false,
+    }
+}
+
+fn sum_point(p: Point) -> int {
+    match p {
+        Point { x, y } => x + y,
+    }
+}
+
+fn classify(n: int) -> string {
+    match n {
+        0 => "zero",
+        1 | 2 => "small",
+        3..=9 => "digit",
+        m => if m > 100 { "big" } else { "rest" },
+    }
+}
+
+fn pair(t: (int, int)) -> int {
+    match t {
+        (0, y) => y,
+        (x, 0) => x,
+        (x, y) => x + y,
+    }
+}
+
+fn guarded(b: bool, n: int) -> int {
+    match b {
+        true if n > 10 => n * 2,
+        true => n,
+        false => 0,
+    }
+}
+
+fn bound(o: &Option<int>) -> int {
+    match o {
+        Option::Some(v) if *v > 100 => 0 - 2,
+        Option::Some(v @ 1..=5) => *v + 1000,
+        Option::None => 0 - 1,
+    }
+}
+
+fn nested(o: Outer) -> int {
+    match o {
+        Outer::One(Inner::A) => 1,
+        Outer::Two => 3,
+        _ => 4,
+    }
+}
+
+fn inner_match(o: Outer) -> int {
+    match o {
+        Outer::One(inner) => match inner {
+            Inner::A => 10,
+            Inner::B => 20,
+        },
+        Outer::Two => 30,
+    }
+}
+
+fn literal_text(s: string, c: char) -> int {
+    match s {
+        "a" => 1,
+        _ => match c {
+            'x' => 2,
+            _ => 3,
+        },
+    }
+}
+
+fn main() -> () {
+    let dot: Shape = Shape::Dot;
+    let line: Shape = Shape::Line(7);
+    let rect: Shape = Shape::Rect { w: 3, h: 4 };
+    print(area(&dot));
+    print(area(&line));
+    print(area(&rect));
+    print(origin(&Point { x: 0, y: 0 }));
+    print(origin(&Point { x: 1, y: 0 }));
+    print(sum_point(Point { x: 2, y: 5 }));
+    print(classify(0));
+    print(classify(2));
+    print(classify(5));
+    print(classify(500));
+    print(pair((0, 9)));
+    print(pair((4, 0)));
+    print(pair((1, 2)));
+    print(guarded(true, 20));
+    print(guarded(true, 5));
+    print(guarded(false, 5));
+    print(bound(&Option::Some(3)));
+    print(bound(&Option::Some(8)));
+    print(bound(&Option::Some(200)));
+    print(bound(&Option::None));
+    print(nested(Outer::One(Inner::A)));
+    print(nested(Outer::Two));
+    print(inner_match(Outer::One(Inner::B)));
+    print(inner_match(Outer::Two));
+    print(literal_text("a", 'x'));
+    print(literal_text("b", 'x'));
+    print(literal_text("b", 'y'));
+}

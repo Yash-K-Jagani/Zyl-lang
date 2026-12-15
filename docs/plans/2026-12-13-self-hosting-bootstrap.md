@@ -3,8 +3,9 @@
 **Status:** started 2026-12-13. Stages 1a (lexer), 1b (parser), 1c-i
 (name resolution), 1c-ii[a] (signature diagnostics), 1c-ii[b1] (first
 body type checking slice), 1c-ii[b2] (calls, fields, methods,
-patterns) and 1d-i (MIR lowering, core subset) landed with
-differential gates. Stages 1d-ii–1f and the stage-2 fixpoint are open.
+patterns), 1d-i (MIR lowering, core subset) and 1d-ii[a] (`match` and
+pattern lowering) landed with differential gates. Stages 1d-ii[b]–1f
+and the stage-2 fixpoint are open.
 
 ## Terms
 
@@ -35,7 +36,8 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1c-ii[b1] | Body type checking I (`E2001`–`E2003`, `E2005`, `E2007`–`E2009`, `E2017`, `E2021`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_body1_matches_stage0`) |
 | 1c-ii[b2] | Body type checking II (`E2006`, `E2009`, `E2010`–`E2012`, `E2019`, `E7003`, `E8001`–`E8005`) | Diagnostics equality on `tests/corpus` for those codes, and none of them anywhere else or on `tests/std` (`bootstrap_body2_matches_stage0`) |
 | 1d-i | MIR lowering, core subset (`bootstrap/mir-corpus`) | MIR text equality with stage 0's `--emit=mir` on `bootstrap/mir-corpus` (`bootstrap_mir_matches_stage0`) |
-| 1d-ii+ | MIR lowering, remaining constructs | MIR text equality widened corpus by corpus toward `tests/std` |
+| 1d-ii[a] | `match` and pattern lowering (`bootstrap/mir-corpus/patterns.zyl`) | Same gate, widened corpus |
+| 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
@@ -316,8 +318,9 @@ cannot overflow, exactly as stage 0's elision pass does.
 
 The gate (`bootstrap_mir_matches_stage0`) requires byte equality with
 stage 0's `--emit=mir` output over `bootstrap/mir-corpus` (arith,
-calls, control, strings, structs). Expectations are computed by
-stage 0 at test time; no files are checked in.
+calls, control, strings, structs, plus patterns from 1d-ii[a]).
+Expectations are computed by stage 0 at test time; no files are
+checked in.
 
 One stage-0 codegen bug surfaced and is worked around, not fixed,
 here: `to_string()` on a `&str` receiver (a `&str` parameter, or a
@@ -329,9 +332,11 @@ right.
 
 Deliberate stage-1d-i limits (miss, never a false divergence on the
 corpus; unsupported constructs fall back to stage 0's error-unit
-shape and record `mir_unsupported`):
+shape and record `mir_unsupported`). `match` lowering, pattern tests
+and variant-argument inference left this list in 1d-ii[a]; the rest
+still holds:
 
-- No `match` lowering (pattern tests), no closures or fn values, no
+- No closures or fn values, no
   generic instantiation (generic fns are not seeded; calls to them
   fall back), no trait operator overloads, trait methods or `dyn`
   dispatch/vtables, no async/spawn, no arena blocks or `new_in`
@@ -350,8 +355,12 @@ shape and record `mir_unsupported`):
   comparator fn, `Map` methods beyond `new`, sync/atomic/channel/Rc
   methods, `&array`→`&[T]` slice unsizing, `Box<dyn …>` casts.
 - `for` covers place/array/slice/range iteration; other iterables
-  take the generic length path. `if`/`while`-`let` patterns are not
-  bound (the test expression still lowers).
+  take the generic length path. `if`/`while`-`let` conditions still
+  record `mir_unsupported`: stage 0's *checker* rejects every
+  let-condition with `E2007` (`condition_head` requires `bool` and
+  ignores the pattern), so its MIR let-pattern path is unreachable
+  from a program that passes checking. Revisit when the checker grows
+  let-conditions.
 - Types render without the `@trait_id` on `dyn`, and type parameters
   render by name outside ADT-declared field templates (`$i` only
   there), pending generic instantiation.
@@ -374,6 +383,48 @@ shape and record `mir_unsupported`):
   slow (minutes) rather than wrong: the text-level transfer re-parses
   every statement per sweep.
 
+## Stage 1d-ii[a] — `match` and pattern lowering (landed)
+
+`sema.zyl` gained stage 0's `lower_match` plus the test-side pattern
+walks (`lower_pattern_test`, `lower_range_test`,
+`lower_path_pattern_test`, `test_named_fields`) and the literal
+pattern constants. The lowering keeps stage 0's exact shape: one
+`body`/`after` block pair per arm, the arm failure chain built from the
+last alternative backwards, tags read with `tag`, positional payloads
+materialized with `payload`, named fields tested through
+`test_named_fields`, guards lowered after the pattern binds, and the
+exhausted arm list terminated with `unreachable`. Ergonomic `&Enum`
+scrutinees test a deref copy while payloads bind references into the
+original place, as stage 0 does.
+
+`bootstrap/mir-corpus/patterns.zyl` pins the slice: literal, tuple,
+struct, enum (positional and named payloads), or-patterns, range
+patterns, guards, nested subpatterns, `name @`, `&Enum` matching and a
+match nested in an arm body. The gate is the same
+`bootstrap_mir_matches_stage0` and the corpus now has six files.
+
+Two stage-0 findings, both reproduced rather than fixed:
+
+- **Range patterns.** `lower_range_test` builds the comparison chain
+  end-first, then sets `current = entry` *before* using `current` as
+  the next test's success target. The start-bound test therefore lands
+  in a block that only loops to itself: it is unreachable, so
+  `1..=5` accepts `0`. `patterns.zyl` contains a range arm, so the
+  gate pins the current shape; stage 1 matches block for block. Fixing
+  stage 0 (`next` must be taken before `current` moves) is a separate
+  change, after which the stage-1 port follows.
+- **`if let` / `while let`.** The checker rejects let-conditions
+  (`E2007`), so the MIR let-pattern path is dead. Stage 1 keeps the
+  `mir_unsupported` miss for it instead of porting unreachable code.
+
+The slice also fixed variant-argument inference: `Option::Some(3)`
+passed where `&Option<int>` is expected previously lowered as
+`Option<_>`. `lower_variant_call` now unifies payload *templates*
+(a generic payload is a type parameter, matching stage 0's
+`field_template`) against the lowered argument types, so the ADT's
+type arguments are solved from the arguments when the expected type
+does not determine them.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -382,5 +433,5 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii (widen the MIR corpus toward `tests/std`: match,
-closures, generics, traits, in slice order).
+Next: 1d-ii[b] (widen the MIR corpus toward `tests/std`: closures,
+generics, traits, async, in slice order).

@@ -1,4 +1,5 @@
-// The stage-1 MIR front end (stage 1d-i of the self-hosting bootstrap).
+// The stage-1 MIR front end (stages 1d-i and 1d-ii[a] of the
+// self-hosting bootstrap).
 //
 // Usage: mir-dump <file>...
 //
