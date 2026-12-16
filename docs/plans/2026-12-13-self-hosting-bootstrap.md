@@ -62,7 +62,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b11] | Std fn body lowering (`bootstrap/mir-corpus/stdlib.zyl`) | Same gate; more `tests/std` files match |
 | 1d-ii[b12] | Generic instantiation (`bootstrap/mir-corpus/generics.zyl`) | Same gate; two more `tests/std` files match |
 | 1d-ii[b13] | Typed receivers (`bootstrap/mir-corpus/receivers.zyl`) | Same gate; `method_chains` matches |
-| 1d-ii[b14] | Generic methods and owner-generic impls (`bootstrap/mir-corpus/generic_methods.zyl`) | Same gate; more `tests/std` files match |
+| 1d-ii[b14] | Generic methods and owner-generic impls (`bootstrap/mir-corpus/generic_methods.zyl`) | Same gate; `set.zyl` matches |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -793,6 +793,11 @@ Inside a generic call the expected type is a template
 `b.map(bump)` printed `U` where stage 0 prints `int` — the divergence
 the corpus caught.
 
+Corpus: `mir-corpus/generic_methods.zyl` covers an owner-generic
+`Slot<T>` (`new` via the expected type, `&self`/`&mut self`/owning
+receivers, a `map<U>` with a fn argument), a two-parameter
+`Pair<A, B>` and a free fn passed as the `map` argument.
+
 Probed against `tests/std` under a memory cap after this slice:
 `set` now matches byte for byte (thirty-three files). `deque` and
 `fs` complete but diverge narrowly — `deque` only in `checked` flags
@@ -803,7 +808,11 @@ missing slice-unsizing step (`&[u8; 4]` where stage 0 materializes
 desugaring (error-typed locals where stage 0 lowers index loops),
 and `string` still misses the `parse::<T>()` desugaring. `sync` and
 `hash` run away (allocation grows past a 400 MB cap without
-finishing in 30 s) and are not claimed.
+finishing in 30 s) and are not claimed. `hash_stress` and
+`hashset_stress` diverge before that point: the bodies of the file's
+own `impl Eq for D` / `impl std::hash::Hash for D` are never emitted
+(stage 0 registers them as fn 1 and fn 2, right after the ADT), so
+every later slot index shifts.
 
 Deliberate stage-1d-ii[b14] limits (miss, never a false divergence):
 
