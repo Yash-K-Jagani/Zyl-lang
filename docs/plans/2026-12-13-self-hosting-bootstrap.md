@@ -1010,12 +1010,40 @@ Measured with per-file dumps, unguarded: forty of the forty-one
 `string`, an elision-fidelity gap of exactly one line (measured
 pre-b19; re-verify under b20): `main`'s `j = j + 1` under
 `while j < view.len()` prints `+` in stage 0 and `checked +` in
-stage 1. Minimal replicas (literal counter, `.chars()` view,
-`&Vec<int>` bound, a second uncompared counter) keep `checked` in
-both, so the miss is not the loop shape: it is the refined lower
-bound. `mir_refine_cmp` tightens only when the lhs lower bound
-reaches the type minimum, and stage 1 keeps that local's `lo = 0`
-where stage 0's converged state evidently has `i64::MIN`.
+stage 1.
+
+The cause is stage 0's widening thresholds, not the loop (traced in
+a scratch `zyl-mir` worktree with the analysis instrumented). A
+block whose successor can reach it counts as a loop head, and that
+includes the loop *body*, because its back edge returns to the
+header. So the body is widened on every edge arrival, not just the
+header. The truthy guard refines the counter to `hi = MAX - 1`; the
+widening then snaps that up to the first collected threshold above
+the previous `hi`. With no threshold near `i64::MAX` the snap is the
+type max, `hi + 1` overflows, and the add stays checked. A single
+integer literal at or above `i64::MAX - 2` anywhere in the same
+function puts `MAX - 1` in the threshold set, the body then rests at
+`MAX - 1`, and the add elides. Probes agree: `…805`, `…806` and
+`…807` elide, `…804` and below stay checked (the snap crawls up the
+threshold list and falls off the top to `MAX`). `string`'s `main`
+collects exactly those constants from the inlined `parse::<int>()`
+overflow checks (`const 9223372036854775807`,
+`const 9223372036854775808`), which is why stage 0 elides there
+while the literal-init replicas without a parse stayed checked in
+both compilers.
+
+Stage 1 collects the same thresholds and widens at the same blocks,
+but `mir_refine_cmp`'s b18 gate (`llo == type_range(lhs).lo`)
+declines to tighten a counter that starts at a literal, so the
+refined `hi` never reaches `MAX - 1` for the body widening to keep.
+Matching `string` therefore needs the faithful refinement (always
+`hi = min(hi, r0.hi - 1)`), letting the existing snap swallow it the
+way stage 0's does, rather than another proxy. `fill`, `fnv1a` and
+`total` currently rely on the proxy, so the change has to be held
+against the whole corpus, and the sweep order needs checking too:
+the snap depends on the sequence of refined values the body sees,
+and stage 1 sweeps in reverse postorder where stage 0 uses block-id
+order.
 
 `hash_stress` matches byte for byte (90 s unguarded); the 1 GB
 guard, not the MIR, is what made it look unclaimed earlier. Cost
@@ -1034,6 +1062,7 @@ No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
 Next: 1d-ii[b20] (widen the MIR corpus toward `tests/std`):
-the one-line elision miss in `string` (the refined lower bound
-on its `j` counter); `hash_stress` needs no parity work, only a
-guard it fits under.
+the one-line elision miss in `string` — restore stage 0's faithful
+guard refinement so the body widening's threshold snap decides the
+`j` increment, instead of the `llo == type_min` proxy;
+`hash_stress` needs no parity work, only a guard it fits under.
