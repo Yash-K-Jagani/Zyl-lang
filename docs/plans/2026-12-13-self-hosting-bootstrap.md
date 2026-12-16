@@ -65,8 +65,8 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b12] | Generic instantiation (`bootstrap/mir-corpus/generics.zyl`) | Same gate; two more `tests/std` files match |
 | 1d-ii[b13] | Typed receivers (`bootstrap/mir-corpus/receivers.zyl`) | Same gate; `method_chains` matches |
 | 1d-ii[b14] | Generic methods and owner-generic impls (`bootstrap/mir-corpus/generic_methods.zyl`) | Same gate; `set.zyl` matches |
-| 1d-ii[b15] | Sync intrinsics, slice unsizing, elision fidelity (`bootstrap/mir-corpus/sync.zyl`) | Same gate; `sync`, `fs`, `hash`, `deque` match (37 `tests/std` files) |
-| 1d-ii[b16] | `Vec::windows`/`chunks` desugaring (`bootstrap/mir-corpus/adapters.zyl`, extended) | Same gate; `vec` matches (38 `tests/std` files) |
+| 1d-ii[b15] | Sync intrinsics, slice unsizing, elision fidelity (`bootstrap/mir-corpus/sync.zyl`) | Same gate; `sync`, `fs`, `hash`, `deque` match, `ref_containers` falls (36 `tests/std` files) |
+| 1d-ii[b16] | `Vec::windows`/`chunks` desugaring (`bootstrap/mir-corpus/adapters.zyl`, extended) | Same gate; `vec` matches (37 `tests/std` files) |
 | 1d-ii[b17] | `parse::<T>()` desugaring (`bootstrap/mir-corpus/strings.zyl`, extended) | Same gate; no new `tests/std` file claimed (perf) |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
@@ -851,11 +851,17 @@ Three elision-fidelity fixes fell out of probing `tests/std`:
 - Every `len` result is bounded `[0, i64::MAX]` in transfer, field
   places included (`len _0.0`); previously only plain locals were
   bounded, so `len - 1` in `Deque` instances stayed checked.
-- `<`/`<=` truthy refinement does not tighten from a domain-max
-  bound: `i < len` / `i < n` increments stay checked in stage 0's
-  output (observed on `fnv1a` and minimal loop probes) while finite
-  constant bounds elide. Our analysis proved the former; it no
-  longer does.
+- Truthy `<` refinement does bound the counter, but only when the
+  counter's incoming interval is already wide. Stage 0 elides
+  `i = i + 1` in `while i < bound` when `i` starts from a parameter,
+  an arithmetic result or a call (`fill` in
+  `tests/std/ref_containers.zyl`: `let mut i = from`) and keeps it
+  checked when `i` starts from an integer literal (`fnv1a`'s
+  `let mut i = 0`; probes with 0, 5 and -5). `i = i * 2` from 0
+  still elides, because that interval stays exact. Generalising the
+  literal case into "no tightening from a domain-max bound" switched
+  off elision stage 0 does perform and cost `ref_containers` its
+  match (one `checked +` too many in `fill`).
 
 Two smaller fidelity fixes from the same probes: primitive trait
 impls dispatch by owner name (`impl Hash for int` — stage 0 resolves
@@ -869,8 +875,12 @@ expected type, and `Vec::new`/`Map::new` fall back to the positional
 instance binding (stage 0's `mir_ty` on the template).
 
 Corpus: `mir-corpus/sync.zyl`. `tests/std` matches go from
-thirty-three to thirty-seven files (`sync`, `fs`, `hash`, `deque`),
-all verified byte-for-byte under a 400 MB–1 GB / 30–150 s guard.
+thirty-three to thirty-six files: `sync`, `fs`, `hash` and `deque`
+join, and `ref_containers` leaves. All verified byte-for-byte under
+a 400 MB–1 GB / 30–150 s guard. The losing file was not caught at
+the time — the ladder row below claimed thirty-seven — and only
+showed up in the per-file sweep after b16.
+
 Remaining known gaps: `vec` (`windows`/`chunks` desugaring),
 `string` (`parse::<T>()` desugaring), and perf — `hash` alone takes
 ~55 s and ~700 MB in `mir-dump` (seeded-std lowering plus elision
@@ -894,7 +904,8 @@ yields the empty result, as stage 0 documents.
 through to an error unit without lowering it.
 
 Corpus: `mir-corpus/adapters.zyl`, extended. `tests/std` matches
-go to thirty-eight files (`vec`).
+go to thirty-seven files (`vec` joins; `ref_containers` had already
+fallen at b15).
 
 ## Stage 1d-ii[b17] — parse desugaring (landed)
 
@@ -921,9 +932,36 @@ Two latent stage-1 defects surfaced and were fixed on the way:
 Corpus: `mir-corpus/strings.zyl`, extended with int/bool/float
 parses. A six-parse synthetic probe also matches byte-for-byte
 (43 s / 760 MB — elision over one fn with six desugarings). No new
-`tests/std` file is claimed: `string` exceeds a 1.2 GB cap in the
+`tests/std` file is claimed (the count stays at thirty-seven):
+`string` exceeds a 1.2 GB cap in the
 guarded probe purely on cost (seeded-std lowering plus elision
 sweeps re-parsing statement text). That perf work is b18.
+
+## Known gaps after 1d-ii[b17]
+
+Measured on `8c3a582`/`b1e3b85` with per-file dumps: thirty-seven of
+the forty-one `tests/std` files match byte for byte; `hashset_stress`,
+`ref_containers` and `string` diverge and `hash_stress` is unclaimed
+(it does not finish). Two of those gaps are correctness gaps, not
+cost, and survive any perf work:
+
+- Trait-bound calls inside an instantiated std body are dropped.
+  `HashMap::bucket_of<D, ()>` calls `key.hash()`; stage 0 emits
+  `_2 = &*_1` then `call @2` (D's `impl std::hash::Hash`), stage 1
+  emits `_2 = const ()` and no call, so the body's local types and
+  the slot numbering after it shift. That is why `hashset_stress`
+  diverges before any cost question: its `impl Eq for D` /
+  `impl std::hash::Hash for D` bodies are never emitted, because
+  nothing calls them. Bound dispatch has to resolve through the
+  instantiated type argument before either stress file can match
+  (`hash_stress` additionally has to get past the runaway
+  allocation before its first divergence can even be read).
+- `ref_containers` regressed at 1d-ii[b15] (see the elision bullet
+  above): stage 1 keeps `checked +` where stage 0 elides.
+
+`string` is the remaining file whose gap is cost only: the parse
+desugaring is right (b17), but seeded-std lowering plus elision over
+the desugaring still needs b18's caching to fit a sane cap.
 
 ## Why the corpus gate is honest
 
