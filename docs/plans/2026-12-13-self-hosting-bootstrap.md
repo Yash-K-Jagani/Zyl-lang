@@ -16,8 +16,9 @@ gates. Stage 1d-ii[b9] (spawn env-drop fidelity) and 1d-ii[b10]
 Stage 1d-ii[b11] (std fn body lowering), 1d-ii[b12] (generic
 instantiation), 1d-ii[b13] (typed receivers), 1d-ii[b14] (generic
 methods) and 1d-ii[b15] (sync intrinsics, slice unsizing, elision
-fidelity) and 1d-ii[b16] (vec windows/chunks) also landed.
-Stages 1d-ii[b17]–1f and the
+fidelity) and 1d-ii[b16] (vec windows/chunks) and 1d-ii[b17]
+(parse desugaring) also landed.
+Stages 1d-ii[b18]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -66,6 +67,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b14] | Generic methods and owner-generic impls (`bootstrap/mir-corpus/generic_methods.zyl`) | Same gate; `set.zyl` matches |
 | 1d-ii[b15] | Sync intrinsics, slice unsizing, elision fidelity (`bootstrap/mir-corpus/sync.zyl`) | Same gate; `sync`, `fs`, `hash`, `deque` match (37 `tests/std` files) |
 | 1d-ii[b16] | `Vec::windows`/`chunks` desugaring (`bootstrap/mir-corpus/adapters.zyl`, extended) | Same gate; `vec` matches (38 `tests/std` files) |
+| 1d-ii[b17] | `parse::<T>()` desugaring (`bootstrap/mir-corpus/strings.zyl`, extended) | Same gate; no new `tests/std` file claimed (perf) |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -894,6 +896,35 @@ through to an error unit without lowering it.
 Corpus: `mir-corpus/adapters.zyl`, extended. `tests/std` matches
 go to thirty-eight files (`vec`).
 
+## Stage 1d-ii[b17] — parse desugaring (landed)
+
+`s.parse::<T>()` lowers through `mir_lower_string_parse`, a port of
+stage 0's desugaring: the result defaults to `None`; bool packs the
+chars as base-256 digits and compares against `true`/`false`
+(len ≤ 5 guard); numeric scans char by char into an i128
+accumulator (int) or a float accumulator with a divisor (float),
+handling one leading `-`, rejecting a second `.` for floats and
+any `.` for ints, and range-checking the magnitude against
+`i64::MAX` / `|i64::MIN|` before casting to `int`.
+
+Two latent stage-1 defects surfaced and were fixed on the way:
+
+- `mir_parse_digits`' saturation check overflowed i64 on exactly
+  `9223372036854775808` (`v == 922337203685477580` with final digit
+  8): the boundary digit now saturates first (`> 7`). Standalone
+  that overflow panics cleanly; inside the elision threshold scan
+  it corrupted the heap (`0xC0000374`).
+- Two switches in the numeric arm had case/default inverted
+  (`seen_dot` at finish and float `dot_bad`); both now match
+  stage 0's `Switch` shapes.
+
+Corpus: `mir-corpus/strings.zyl`, extended with int/bool/float
+parses. A six-parse synthetic probe also matches byte-for-byte
+(43 s / 760 MB — elision over one fn with six desugarings). No new
+`tests/std` file is claimed: `string` exceeds a 1.2 GB cap in the
+guarded probe purely on cost (seeded-std lowering plus elision
+sweeps re-parsing statement text). That perf work is b18.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -902,7 +933,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b17] (widen the MIR corpus toward `tests/std`):
-the `parse::<T>()` desugaring (`string`), then elision/lowering
-perf so the stress files (`hash_stress`, `hashset_stress`) finish
-under a sane cap.
+Next: 1d-ii[b18] (lowering/elision perf): cache parsed statements
+and successor lists across elision sweeps, and stop re-parsing a
+std module for every seeded fn, so `string`, `hash_stress` and
+`hashset_stress` finish under a sane cap.

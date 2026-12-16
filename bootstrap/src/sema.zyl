@@ -14884,7 +14884,7 @@ impl Checker {
             let dt3 = ty_clone(&deref_recv);
             return self.mir_assign_new(&dt3, text.as_str());
         }
-        let string_names = str_eq(fname.as_str(), "is_empty") || str_eq(fname.as_str(), "as_str") || str_eq(fname.as_str(), "to_string") || str_eq(fname.as_str(), "push") || str_eq(fname.as_str(), "push_str") || str_eq(fname.as_str(), "chars") || str_eq(fname.as_str(), "bytes") || str_eq(fname.as_str(), "split") || str_eq(fname.as_str(), "trim") || str_eq(fname.as_str(), "find") || str_eq(fname.as_str(), "replace");
+        let string_names = str_eq(fname.as_str(), "parse") || str_eq(fname.as_str(), "is_empty") || str_eq(fname.as_str(), "as_str") || str_eq(fname.as_str(), "to_string") || str_eq(fname.as_str(), "push") || str_eq(fname.as_str(), "push_str") || str_eq(fname.as_str(), "chars") || str_eq(fname.as_str(), "bytes") || str_eq(fname.as_str(), "split") || str_eq(fname.as_str(), "trim") || str_eq(fname.as_str(), "find") || str_eq(fname.as_str(), "replace");
         if is_str_prim && string_names {
             let mut place = self.mir_lower_place(m, recv_node);
             if place < 0 {
@@ -15008,6 +15008,23 @@ impl Checker {
                 text.push_str(int_str(to).as_str());
                 text.push_str(")");
                 return self.mir_assign_new(&sty, text.as_str());
+            }
+            if str_eq(fname.as_str(), "parse") {
+                let mut target = self.mir_int_ty();
+                let ga = first_child_of_kind(&self.parser, callee, crate::nodes::N_GENERIC_ARGS);
+                if ga >= 0 {
+                    let type_kids = child_nodes(&self.parser, ga);
+                    let mut tj = 0;
+                    let mut found_t = false;
+                    while tj < type_kids.len() && !found_t {
+                        if is_type_kind(self.parser.node_kind(type_kids[tj])) {
+                            target = self.ty_of_type_node(m, type_kids[tj]);
+                            found_t = true;
+                        }
+                        tj = tj + 1;
+                    }
+                }
+                return self.mir_lower_string_parse(place, &target);
             }
             if str_eq(fname.as_str(), "to_string") {
                 let sty = self.mir_string_ty();
@@ -15821,6 +15838,552 @@ impl Checker {
         utext4.push_str(int_str(i_next).as_str());
         self.mir_emit(i_place, utext4.as_str());
         self.mir_goto(header);
+        self.mir_current = exit;
+        result
+    }
+
+    /// `Some(value)` construction for the parse desugaring.
+    fn mir_parse_some(&mut self, option_ty: &Ty, value: int) -> int {
+        let mut text: string = "variant 0.0(_".to_string();
+        text.push_str(int_str(value).as_str());
+        text.push_str(")");
+        self.mir_assign_new(option_ty, text.as_str())
+    }
+
+    /// `s.parse::<T>()` desugaring (stage 0's `lower_string_parse`):
+    /// the result defaults to `None`; malformed input leaves it
+    /// there. Bool packs chars as base-256 digits; numeric scans
+    /// char by char into an i128 accumulator / float accumulator.
+    fn mir_lower_string_parse(&mut self, place: int, target: &Ty) -> int {
+        let mut oa: Vec<Ty> = Vec::new();
+        oa.push(ty_clone(target));
+        let option_ty = self.mir_prelude_ty("Option", oa);
+        let result = self.mir_temp(&option_ty);
+        let none_local = self.mir_assign_new(&option_ty, "variant 0.1()");
+        let result_place = self.mir_place_local(result);
+        let mut ntext: string = "_".to_string();
+        ntext.push_str(int_str(none_local).as_str());
+        self.mir_emit(result_place, ntext.as_str());
+        let exit = self.mir_new_block();
+        if target.kind == TY_BOOL {
+            return self.mir_lower_parse_bool(place, &option_ty, result, exit);
+        }
+        self.mir_lower_parse_numeric(place, target, &option_ty, result, exit)
+    }
+
+    fn mir_lower_parse_bool(&mut self, place: int, option_ty: &Ty, result: int, exit: int) -> int {
+        let ity = self.mir_int_ty();
+        let bt = ty_bool_t();
+        let pt = self.mir_place_text(place);
+        let mut ctext: string = "str_chars(".to_string();
+        ctext.push_str(pt.as_str());
+        ctext.push_str(")");
+        let mut va: Vec<Ty> = Vec::new();
+        va.push(self.mir_char_ty());
+        let vec_ty = self.mir_prelude_ty("Vec", va);
+        let chars = self.mir_assign_new(&vec_ty, ctext.as_str());
+        let chars_place = self.mir_place_local(chars);
+        let cpt = self.mir_place_text(chars_place);
+        let mut lt: string = "len ".to_string();
+        lt.push_str(cpt.as_str());
+        let len_local = self.mir_assign_new(&ity, lt.as_str());
+        let code = self.mir_int_local(0, &ity);
+        let i_local = self.mir_int_local(0, &ity);
+        let one = self.mir_int_local(1, &ity);
+        let head = self.mir_new_block();
+        let body = self.mir_new_block();
+        let finish = self.mir_new_block();
+        self.mir_goto(head);
+        self.mir_current = head;
+        let mut t1: string = "< _".to_string();
+        t1.push_str(int_str(i_local).as_str());
+        t1.push_str(", _");
+        t1.push_str(int_str(len_local).as_str());
+        let in_loop = self.mir_assign_new(&bt, t1.as_str());
+        let mut cases1: Vec<int> = Vec::new();
+        cases1.push(1);
+        let mut targets1: Vec<int> = Vec::new();
+        targets1.push(body);
+        self.mir_terminate_switch(in_loop, &cases1, &targets1, finish);
+        self.mir_current = body;
+        let mut xtext: string = cpt.to_string();
+        xtext.push_str("[_");
+        xtext.push_str(int_str(i_local).as_str());
+        xtext.push_str("]");
+        let ct = self.mir_char_ty();
+        let c_local = self.mir_assign_new(&ct, xtext.as_str());
+        let mut ktext: string = "cast _".to_string();
+        ktext.push_str(int_str(c_local).as_str());
+        ktext.push_str(" as int");
+        let c_int = self.mir_assign_new(&ity, ktext.as_str());
+        let big = self.mir_int_local(256, &ity);
+        let mut mtext: string = "* _".to_string();
+        mtext.push_str(int_str(code).as_str());
+        mtext.push_str(", _");
+        mtext.push_str(int_str(big).as_str());
+        let shifted = self.mir_assign_new(&ity, mtext.as_str());
+        let mut atext: string = "+ _".to_string();
+        atext.push_str(int_str(shifted).as_str());
+        atext.push_str(", _");
+        atext.push_str(int_str(c_int).as_str());
+        let code_next = self.mir_assign_new(&ity, atext.as_str());
+        let code_place = self.mir_place_local(code);
+        let mut utext: string = "_".to_string();
+        utext.push_str(int_str(code_next).as_str());
+        self.mir_emit(code_place, utext.as_str());
+        let mut ntext2: string = "+ _".to_string();
+        ntext2.push_str(int_str(i_local).as_str());
+        ntext2.push_str(", _");
+        ntext2.push_str(int_str(one).as_str());
+        let i_next = self.mir_assign_new(&ity, ntext2.as_str());
+        let i_place = self.mir_place_local(i_local);
+        let mut utext2: string = "_".to_string();
+        utext2.push_str(int_str(i_next).as_str());
+        self.mir_emit(i_place, utext2.as_str());
+        self.mir_goto(head);
+        self.mir_current = finish;
+        let five = self.mir_int_local(5, &ity);
+        let mut lotext: string = "<= _".to_string();
+        lotext.push_str(int_str(len_local).as_str());
+        lotext.push_str(", _");
+        lotext.push_str(int_str(five).as_str());
+        let len_ok = self.mir_assign_new(&bt, lotext.as_str());
+        let check = self.mir_new_block();
+        let mut targets2: Vec<int> = Vec::new();
+        targets2.push(check);
+        self.mir_terminate_switch(len_ok, &cases1, &targets2, exit);
+        self.mir_current = check;
+        let mut pack_true = 0;
+        let tb = "true".bytes();
+        let mut pj = 0;
+        while pj < tb.len() {
+            let bv = (tb[pj]) as int;
+            pack_true = pack_true * 256 + bv;
+            pj = pj + 1;
+        }
+        let true_pack = self.mir_int_local(pack_true, &ity);
+        let mut etext: string = "== _".to_string();
+        etext.push_str(int_str(code).as_str());
+        etext.push_str(", _");
+        etext.push_str(int_str(true_pack).as_str());
+        let is_true = self.mir_assign_new(&bt, etext.as_str());
+        let true_block = self.mir_new_block();
+        let false_check = self.mir_new_block();
+        let mut targets3: Vec<int> = Vec::new();
+        targets3.push(true_block);
+        self.mir_terminate_switch(is_true, &cases1, &targets3, false_check);
+        self.mir_current = true_block;
+        let tv = self.mir_assign_new(&bt, "const true");
+        let some_local = self.mir_parse_some(option_ty, tv);
+        let result_place = self.mir_place_local(result);
+        let mut utext3: string = "_".to_string();
+        utext3.push_str(int_str(some_local).as_str());
+        self.mir_emit(result_place, utext3.as_str());
+        self.mir_goto(exit);
+        self.mir_current = false_check;
+        let mut pack_false = 0;
+        let fb2 = "false".bytes();
+        let mut pj2 = 0;
+        while pj2 < fb2.len() {
+            let bv2 = (fb2[pj2]) as int;
+            pack_false = pack_false * 256 + bv2;
+            pj2 = pj2 + 1;
+        }
+        let false_pack = self.mir_int_local(pack_false, &ity);
+        let mut etext2: string = "== _".to_string();
+        etext2.push_str(int_str(code).as_str());
+        etext2.push_str(", _");
+        etext2.push_str(int_str(false_pack).as_str());
+        let is_false = self.mir_assign_new(&bt, etext2.as_str());
+        let false_block = self.mir_new_block();
+        let mut targets4: Vec<int> = Vec::new();
+        targets4.push(false_block);
+        self.mir_terminate_switch(is_false, &cases1, &targets4, exit);
+        self.mir_current = false_block;
+        let fv = self.mir_assign_new(&bt, "const false");
+        let some_local2 = self.mir_parse_some(option_ty, fv);
+        let mut utext4: string = "_".to_string();
+        utext4.push_str(int_str(some_local2).as_str());
+        self.mir_emit(result_place, utext4.as_str());
+        self.mir_goto(exit);
+        self.mir_current = exit;
+        result
+    }
+
+    fn mir_lower_parse_numeric(&mut self, place: int, target: &Ty, option_ty: &Ty, result: int, exit: int) -> int {
+        let ity = self.mir_int_ty();
+        let bt = ty_bool_t();
+        let i128ty = ty_prim("i128");
+        let float_ty = ty_prim("float");
+        let ct = self.mir_char_ty();
+        let pt = self.mir_place_text(place);
+        let mut ctext: string = "str_chars(".to_string();
+        ctext.push_str(pt.as_str());
+        ctext.push_str(")");
+        let mut va: Vec<Ty> = Vec::new();
+        va.push(self.mir_char_ty());
+        let vec_ty = self.mir_prelude_ty("Vec", va);
+        let chars = self.mir_assign_new(&vec_ty, ctext.as_str());
+        let chars_place = self.mir_place_local(chars);
+        let cpt = self.mir_place_text(chars_place);
+        let mut lt: string = "len ".to_string();
+        lt.push_str(cpt.as_str());
+        let len_local = self.mir_assign_new(&ity, lt.as_str());
+        let zero = self.mir_int_local(0, &ity);
+        let one = self.mir_int_local(1, &ity);
+        let i_local = self.mir_int_local(0, &ity);
+        let neg = self.mir_temp(&bt);
+        let f_local = self.mir_assign_new(&bt, "const false");
+        let neg_place = self.mir_place_local(neg);
+        let mut uf: string = "_".to_string();
+        uf.push_str(int_str(f_local).as_str());
+        self.mir_emit(neg_place, uf.as_str());
+        let valid = self.mir_temp(&bt);
+        let tru_init = self.mir_assign_new(&bt, "const true");
+        let valid_place = self.mir_place_local(valid);
+        let mut ut: string = "_".to_string();
+        ut.push_str(int_str(tru_init).as_str());
+        self.mir_emit(valid_place, ut.as_str());
+        let seen_dot = self.mir_temp(&bt);
+        let seen_dot_place = self.mir_place_local(seen_dot);
+        self.mir_emit(seen_dot_place, uf.as_str());
+        let acc = self.mir_int_local(0, &i128ty);
+        let acc_place = self.mir_place_local(acc);
+        let facc = self.mir_temp(&float_ty);
+        let facc_place = self.mir_place_local(facc);
+        let f0 = self.mir_assign_new(&float_ty, "const 0.0");
+        let mut uf0: string = "_".to_string();
+        uf0.push_str(int_str(f0).as_str());
+        self.mir_emit(facc_place, uf0.as_str());
+        let fdiv = self.mir_temp(&float_ty);
+        let fdiv_place = self.mir_place_local(fdiv);
+        let f1 = self.mir_assign_new(&float_ty, "const 10.0");
+        let mut uf1: string = "_".to_string();
+        uf1.push_str(int_str(f1).as_str());
+        self.mir_emit(fdiv_place, uf1.as_str());
+        let digits = self.mir_int_local(0, &ity);
+        let digits_place = self.mir_place_local(digits);
+        let tru = self.mir_assign_new(&bt, "const true");
+        let tru_text: string = "_".to_string();
+        let mut tru_use: string = "_".to_string();
+        tru_use.push_str(int_str(tru).as_str());
+        let loop_head = self.mir_new_block();
+        let finish = self.mir_new_block();
+        self.mir_goto(loop_head);
+        self.mir_current = loop_head;
+        let body = self.mir_new_block();
+        let mut t1: string = "< _".to_string();
+        t1.push_str(int_str(i_local).as_str());
+        t1.push_str(", _");
+        t1.push_str(int_str(len_local).as_str());
+        let in_loop = self.mir_assign_new(&bt, t1.as_str());
+        let mut cases1: Vec<int> = Vec::new();
+        cases1.push(1);
+        let mut targets_b: Vec<int> = Vec::new();
+        targets_b.push(body);
+        self.mir_terminate_switch(in_loop, &cases1, &targets_b, finish);
+        self.mir_current = body;
+        let mut xtext: string = cpt.to_string();
+        xtext.push_str("[_");
+        xtext.push_str(int_str(i_local).as_str());
+        xtext.push_str("]");
+        let c_local = self.mir_assign_new(&ct, xtext.as_str());
+        let next_block = self.mir_new_block();
+        let digit_check = self.mir_new_block();
+        let sign_check = self.mir_new_block();
+        let set_neg_block = self.mir_new_block();
+        let mut t2: string = "== _".to_string();
+        t2.push_str(int_str(i_local).as_str());
+        t2.push_str(", _");
+        t2.push_str(int_str(zero).as_str());
+        let at_start = self.mir_assign_new(&bt, t2.as_str());
+        let mut targets_s: Vec<int> = Vec::new();
+        targets_s.push(sign_check);
+        self.mir_terminate_switch(at_start, &cases1, &targets_s, digit_check);
+        self.mir_current = sign_check;
+        let minus = self.mir_assign_new(&ct, "const '-'");
+        let mut t3: string = "== _".to_string();
+        t3.push_str(int_str(c_local).as_str());
+        t3.push_str(", _");
+        t3.push_str(int_str(minus).as_str());
+        let is_minus = self.mir_assign_new(&bt, t3.as_str());
+        let mut targets_sn: Vec<int> = Vec::new();
+        targets_sn.push(set_neg_block);
+        self.mir_terminate_switch(is_minus, &cases1, &targets_sn, digit_check);
+        self.mir_current = set_neg_block;
+        self.mir_emit(neg_place, tru_use.as_str());
+        self.mir_goto(next_block);
+        self.mir_current = digit_check;
+        let mut ktext: string = "cast _".to_string();
+        ktext.push_str(int_str(c_local).as_str());
+        ktext.push_str(" as int");
+        let c_int = self.mir_assign_new(&ity, ktext.as_str());
+        let zero_c = self.mir_int_local(48, &ity);
+        let digit_block = self.mir_new_block();
+        let dot_block = self.mir_new_block();
+        let invalid_block = self.mir_new_block();
+        let mut t4: string = ">= _".to_string();
+        t4.push_str(int_str(c_int).as_str());
+        t4.push_str(", _");
+        t4.push_str(int_str(zero_c).as_str());
+        let ge_zero = self.mir_assign_new(&bt, t4.as_str());
+        let mut targets_d: Vec<int> = Vec::new();
+        targets_d.push(digit_block);
+        self.mir_terminate_switch(ge_zero, &cases1, &targets_d, dot_block);
+        self.mir_current = digit_block;
+        let nine = self.mir_int_local(57, &ity);
+        let mut t5: string = "<= _".to_string();
+        t5.push_str(int_str(c_int).as_str());
+        t5.push_str(", _");
+        t5.push_str(int_str(nine).as_str());
+        let le_nine = self.mir_assign_new(&bt, t5.as_str());
+        let digit_body = self.mir_new_block();
+        let mut targets_db: Vec<int> = Vec::new();
+        targets_db.push(digit_body);
+        self.mir_terminate_switch(le_nine, &cases1, &targets_db, invalid_block);
+        self.mir_current = digit_body;
+        let forty_eight = self.mir_int_local(48, &ity);
+        let mut t6: string = "- _".to_string();
+        t6.push_str(int_str(c_int).as_str());
+        t6.push_str(", _");
+        t6.push_str(int_str(forty_eight).as_str());
+        let dv = self.mir_assign_new(&ity, t6.as_str());
+        let mut ktext2: string = "cast _".to_string();
+        ktext2.push_str(int_str(dv).as_str());
+        ktext2.push_str(" as i128");
+        let dv128 = self.mir_assign_new(&i128ty, ktext2.as_str());
+        let ten128 = self.mir_int_local(10, &i128ty);
+        let mut t7: string = "* _".to_string();
+        t7.push_str(int_str(acc).as_str());
+        t7.push_str(", _");
+        t7.push_str(int_str(ten128).as_str());
+        let acc_mul = self.mir_assign_new(&i128ty, t7.as_str());
+        let mut t8: string = "+ _".to_string();
+        t8.push_str(int_str(acc_mul).as_str());
+        t8.push_str(", _");
+        t8.push_str(int_str(dv128).as_str());
+        let acc_next = self.mir_assign_new(&i128ty, t8.as_str());
+        let mut uacc: string = "_".to_string();
+        uacc.push_str(int_str(acc_next).as_str());
+        self.mir_emit(acc_place, uacc.as_str());
+        let mut ktext3: string = "cast _".to_string();
+        ktext3.push_str(int_str(dv).as_str());
+        ktext3.push_str(" as float");
+        let dv_f = self.mir_assign_new(&float_ty, ktext3.as_str());
+        let ten_f = self.mir_assign_new(&float_ty, "const 10.0");
+        let mut t9: string = "* _".to_string();
+        t9.push_str(int_str(facc).as_str());
+        t9.push_str(", _");
+        t9.push_str(int_str(ten_f).as_str());
+        let facc_mul = self.mir_assign_new(&float_ty, t9.as_str());
+        let mut t10: string = "+ _".to_string();
+        t10.push_str(int_str(facc_mul).as_str());
+        t10.push_str(", _");
+        t10.push_str(int_str(dv_f).as_str());
+        let facc_next = self.mir_assign_new(&float_ty, t10.as_str());
+        let frac_block = self.mir_new_block();
+        let int_block = self.mir_new_block();
+        let after_frac = self.mir_new_block();
+        let mut targets_f: Vec<int> = Vec::new();
+        targets_f.push(frac_block);
+        self.mir_terminate_switch(seen_dot, &cases1, &targets_f, int_block);
+        self.mir_current = frac_block;
+        let mut t11: string = "/ _".to_string();
+        t11.push_str(int_str(dv_f).as_str());
+        t11.push_str(", _");
+        t11.push_str(int_str(fdiv).as_str());
+        let frac_part = self.mir_assign_new(&float_ty, t11.as_str());
+        let mut t12: string = "+ _".to_string();
+        t12.push_str(int_str(facc).as_str());
+        t12.push_str(", _");
+        t12.push_str(int_str(frac_part).as_str());
+        let facc_frac = self.mir_assign_new(&float_ty, t12.as_str());
+        let mut uff: string = "_".to_string();
+        uff.push_str(int_str(facc_frac).as_str());
+        self.mir_emit(facc_place, uff.as_str());
+        let mut t13: string = "* _".to_string();
+        t13.push_str(int_str(fdiv).as_str());
+        t13.push_str(", _");
+        t13.push_str(int_str(ten_f).as_str());
+        let fdiv_next = self.mir_assign_new(&float_ty, t13.as_str());
+        let mut ufd: string = "_".to_string();
+        ufd.push_str(int_str(fdiv_next).as_str());
+        self.mir_emit(fdiv_place, ufd.as_str());
+        self.mir_goto(after_frac);
+        self.mir_current = int_block;
+        let mut ufn: string = "_".to_string();
+        ufn.push_str(int_str(facc_next).as_str());
+        self.mir_emit(facc_place, ufn.as_str());
+        self.mir_goto(after_frac);
+        self.mir_current = after_frac;
+        let mut t14: string = "+ _".to_string();
+        t14.push_str(int_str(digits).as_str());
+        t14.push_str(", _");
+        t14.push_str(int_str(one).as_str());
+        let digits_next = self.mir_assign_new(&ity, t14.as_str());
+        let mut udig: string = "_".to_string();
+        udig.push_str(int_str(digits_next).as_str());
+        self.mir_emit(digits_place, udig.as_str());
+        self.mir_goto(next_block);
+        self.mir_current = dot_block;
+        let dot_c = self.mir_assign_new(&ct, "const '.'");
+        let mut t15: string = "== _".to_string();
+        t15.push_str(int_str(c_local).as_str());
+        t15.push_str(", _");
+        t15.push_str(int_str(dot_c).as_str());
+        let is_dot = self.mir_assign_new(&bt, t15.as_str());
+        let dot_ok_block = self.mir_new_block();
+        let mut targets_dot: Vec<int> = Vec::new();
+        targets_dot.push(dot_ok_block);
+        self.mir_terminate_switch(is_dot, &cases1, &targets_dot, invalid_block);
+        self.mir_current = dot_ok_block;
+        let is_float_target = target.kind == TY_PRIM && str_eq(target.name.as_str(), "float");
+        if is_float_target {
+            let dot_bad = self.mir_new_block();
+            let set_dot = self.mir_new_block();
+            let mut targets_sd: Vec<int> = Vec::new();
+            targets_sd.push(dot_bad);
+            self.mir_terminate_switch(seen_dot, &cases1, &targets_sd, set_dot);
+            self.mir_current = set_dot;
+            self.mir_emit(seen_dot_place, tru_use.as_str());
+            self.mir_goto(next_block);
+            self.mir_current = dot_bad;
+            self.mir_goto(invalid_block);
+        } else {
+            self.mir_goto(invalid_block);
+        }
+        self.mir_current = invalid_block;
+        self.mir_emit(valid_place, uf.as_str());
+        self.mir_goto(next_block);
+        self.mir_current = next_block;
+        let mut t16: string = "+ _".to_string();
+        t16.push_str(int_str(i_local).as_str());
+        t16.push_str(", _");
+        t16.push_str(int_str(one).as_str());
+        let i_next = self.mir_assign_new(&ity, t16.as_str());
+        let i_place = self.mir_place_local(i_local);
+        let mut ui: string = "_".to_string();
+        ui.push_str(int_str(i_next).as_str());
+        self.mir_emit(i_place, ui.as_str());
+        self.mir_goto(loop_head);
+        self.mir_current = finish;
+        let fin_valid = self.mir_new_block();
+        let mut targets_v: Vec<int> = Vec::new();
+        targets_v.push(fin_valid);
+        self.mir_terminate_switch(valid, &cases1, &targets_v, exit);
+        self.mir_current = fin_valid;
+        let has_digits = self.mir_new_block();
+        let mut t17: string = "> _".to_string();
+        t17.push_str(int_str(digits).as_str());
+        t17.push_str(", _");
+        t17.push_str(int_str(zero).as_str());
+        let digits_ok = self.mir_assign_new(&bt, t17.as_str());
+        let mut targets_hd: Vec<int> = Vec::new();
+        targets_hd.push(has_digits);
+        self.mir_terminate_switch(digits_ok, &cases1, &targets_hd, exit);
+        self.mir_current = has_digits;
+        let result_place = self.mir_place_local(result);
+        if is_float_target {
+            let negated = self.mir_new_block();
+            let joined = self.mir_new_block();
+            let fval = self.mir_temp(&float_ty);
+            let fval_place = self.mir_place_local(fval);
+            let mut targets_n: Vec<int> = Vec::new();
+            targets_n.push(negated);
+            self.mir_terminate_switch(neg, &cases1, &targets_n, joined);
+            self.mir_current = joined;
+            let mut ufv: string = "_".to_string();
+            ufv.push_str(int_str(facc).as_str());
+            self.mir_emit(fval_place, ufv.as_str());
+            self.mir_goto(exit);
+            self.mir_current = negated;
+            let zero_f = self.mir_assign_new(&float_ty, "const 0.0");
+            let mut t18: string = "- _".to_string();
+            t18.push_str(int_str(zero_f).as_str());
+            t18.push_str(", _");
+            t18.push_str(int_str(facc).as_str());
+            let neg_f = self.mir_assign_new(&float_ty, t18.as_str());
+            let mut ufv2: string = "_".to_string();
+            ufv2.push_str(int_str(neg_f).as_str());
+            self.mir_emit(fval_place, ufv2.as_str());
+            self.mir_goto(exit);
+            self.mir_current = exit;
+            let some_local = self.mir_parse_some(option_ty, fval);
+            let mut us: string = "_".to_string();
+            us.push_str(int_str(some_local).as_str());
+            self.mir_emit(result_place, us.as_str());
+            return result;
+        }
+        let no_dot = self.mir_new_block();
+        let mut targets_nd: Vec<int> = Vec::new();
+        targets_nd.push(exit);
+        self.mir_terminate_switch(seen_dot, &cases1, &targets_nd, no_dot);
+        self.mir_current = no_dot;
+        let limit = self.mir_temp(&i128ty);
+        let limit_place = self.mir_place_local(limit);
+        let big_limit = self.mir_int_literal_local("9223372036854775808", &i128ty);
+        let small_limit = self.mir_int_literal_local("9223372036854775807", &i128ty);
+        let neg_block = self.mir_new_block();
+        let join_limit = self.mir_new_block();
+        let mut targets_lm: Vec<int> = Vec::new();
+        targets_lm.push(neg_block);
+        self.mir_terminate_switch(neg, &cases1, &targets_lm, join_limit);
+        self.mir_current = join_limit;
+        let mut ul1: string = "_".to_string();
+        ul1.push_str(int_str(small_limit).as_str());
+        self.mir_emit(limit_place, ul1.as_str());
+        let range_block = self.mir_new_block();
+        self.mir_goto(range_block);
+        self.mir_current = neg_block;
+        let mut ul2: string = "_".to_string();
+        ul2.push_str(int_str(big_limit).as_str());
+        self.mir_emit(limit_place, ul2.as_str());
+        self.mir_goto(range_block);
+        self.mir_current = range_block;
+        let mut t19: string = "<= _".to_string();
+        t19.push_str(int_str(acc).as_str());
+        t19.push_str(", _");
+        t19.push_str(int_str(limit).as_str());
+        let in_range = self.mir_assign_new(&bt, t19.as_str());
+        let some_block = self.mir_new_block();
+        let mut targets_sb: Vec<int> = Vec::new();
+        targets_sb.push(some_block);
+        self.mir_terminate_switch(in_range, &cases1, &targets_sb, exit);
+        self.mir_current = some_block;
+        let negated2 = self.mir_new_block();
+        let pos_block = self.mir_new_block();
+        let joined2 = self.mir_new_block();
+        let val128 = self.mir_temp(&i128ty);
+        let val128_place = self.mir_place_local(val128);
+        let mut targets_ng: Vec<int> = Vec::new();
+        targets_ng.push(negated2);
+        self.mir_terminate_switch(neg, &cases1, &targets_ng, pos_block);
+        self.mir_current = negated2;
+        let zero128 = self.mir_int_local(0, &i128ty);
+        let mut t20: string = "- _".to_string();
+        t20.push_str(int_str(zero128).as_str());
+        t20.push_str(", _");
+        t20.push_str(int_str(acc).as_str());
+        let neg_acc = self.mir_assign_new(&i128ty, t20.as_str());
+        let mut uv1: string = "_".to_string();
+        uv1.push_str(int_str(neg_acc).as_str());
+        self.mir_emit(val128_place, uv1.as_str());
+        self.mir_goto(joined2);
+        self.mir_current = pos_block;
+        let mut uv2: string = "_".to_string();
+        uv2.push_str(int_str(acc).as_str());
+        self.mir_emit(val128_place, uv2.as_str());
+        self.mir_goto(joined2);
+        self.mir_current = joined2;
+        let mut ktext4: string = "cast _".to_string();
+        ktext4.push_str(int_str(val128).as_str());
+        ktext4.push_str(" as int");
+        let val_i64 = self.mir_assign_new(&ity, ktext4.as_str());
+        let some_local2 = self.mir_parse_some(option_ty, val_i64);
+        let mut us2: string = "_".to_string();
+        us2.push_str(int_str(some_local2).as_str());
+        self.mir_emit(result_place, us2.as_str());
+        self.mir_goto(exit);
         self.mir_current = exit;
         result
     }
@@ -18963,10 +19526,14 @@ impl Checker {
         while i < b.len() && b[i] >= 48 && b[i] <= 57 {
             ok = true;
             if !big {
-                if v > 922337203685477580 {
+                // Saturate before the multiply would overflow i64:
+                // `922337203685477580 * 10 + 8` already overflows, so
+                // the boundary digit matters (i64::MAX ends in 7).
+                let digit = (b[i] - 48) as int;
+                if v > 922337203685477580 || (v == 922337203685477580 && digit > 7) {
                     big = true;
                 } else {
-                    v = v * 10 + (b[i] - 48) as int;
+                    v = v * 10 + digit;
                 }
             }
             i = i + 1;
