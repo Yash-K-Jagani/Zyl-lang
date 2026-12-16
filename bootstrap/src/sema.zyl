@@ -381,6 +381,7 @@ struct Checker {
     mir_cur_selfs: Vec<Ty>,
     mir_el_parts: Vec<Vec<Vec<string>>>,
     mir_el_bins: Vec<Vec<Vec<int>>>,
+    mir_el_ranges: Vec<Vec<int>>,
     mir_entry_names: Vec<string>,
 }
 
@@ -19493,9 +19494,9 @@ impl Checker {
     }
 
     fn mir_type_range(&self, t: &Ty) -> Vec<int> {
-        let mut d = ty_clone(t);
+        let mut d: &Ty = t;
         while (d.kind == TY_REF || d.kind == TY_RAWPTR) && d.args.len() > 0 {
-            d = ty_clone(&d.args[0]);
+            d = &d.args[0];
         }
         let mut out: Vec<int> = Vec::new();
         if d.kind == TY_BOOL {
@@ -20268,7 +20269,7 @@ impl Checker {
                 while ti < taken.len() {
                     let root = taken[ti];
                     if root >= 0 && root < f.locals.len() {
-                        let range = self.mir_type_range(&f.locals[root].ty);
+                        let range = &self.mir_el_ranges[root];
                         state[root * 2] = range[0];
                         state[root * 2 + 1] = range[1];
                     }
@@ -20297,7 +20298,7 @@ impl Checker {
                 let rlo = state[bb * 2];
                 let rhi = state[bb * 2 + 1];
                 if record && bin[0] == 1 && dest_local >= 0 && dest_local < f.locals.len() {
-                    let range = self.mir_type_range(&f.locals[dest_local].ty);
+                    let range = &self.mir_el_ranges[dest_local];
                     let mut proved = false;
                     if op <= 2 {
                         let raw = self.mir_raw_math(op, llo, lhi, rlo, rhi);
@@ -20325,7 +20326,7 @@ impl Checker {
                     // no usable interval: stage 0 falls back to the full
                     // range, so a merely clamped one must not narrow it.
                     if bin[0] == 0 && dest_local >= 0 && dest_local < f.locals.len() {
-                        let range = self.mir_type_range(&f.locals[dest_local].ty);
+                        let range = &self.mir_el_ranges[dest_local];
                         if raw[2] == 1 || raw[3] == 1 || raw[0] < range[0] || raw[1] > range[1] {
                             lo = range[0];
                             hi = range[1];
@@ -20509,7 +20510,7 @@ impl Checker {
                         lo = blo;
                         hi = bhi;
                         if dest_local >= 0 && dest_local < f.locals.len() {
-                            let range2 = self.mir_type_range(&f.locals[dest_local].ty);
+                            let range2 = &self.mir_el_ranges[dest_local];
                             if bin[0] == 1 {
                                 if lo < range2[0] {
                                     lo = range2[0];
@@ -20619,8 +20620,8 @@ impl Checker {
                 }
             }
             if dest_local >= 0 && dest_local < f.locals.len() {
-                let range = self.mir_type_range(&f.locals[dest_local].ty);
-                let cl = self.mir_iv_clamp(lo, hi, &range);
+                let range = &self.mir_el_ranges[dest_local];
+                let cl = self.mir_iv_clamp(lo, hi, range);
                 state[dest_local * 2] = cl[0];
                 state[dest_local * 2 + 1] = cl[1];
                 if is_use {
@@ -20638,7 +20639,7 @@ impl Checker {
             } else {
                 let root = self.mir_place_root_of_text(dest.as_str());
                 if root >= 0 && root < f.locals.len() {
-                    let range = self.mir_type_range(&f.locals[root].ty);
+                    let range = &self.mir_el_ranges[root];
                     state[root * 2] = range[0];
                     state[root * 2 + 1] = range[1];
                 }
@@ -20738,6 +20739,20 @@ impl Checker {
         let nblocks = self.mir_fns[slot].blocks.len();
         if nlocals == 0 || nblocks == 0 {
             return;
+        }
+        // Per-local type ranges, hoisted out of the sweep: the widen
+        // loop asks for a local's range once per successor per block
+        // per sweep, so computing it on demand re-derives the same two
+        // ints millions of times (`string`'s `main`: 556 locals x
+        // 216 blocks x 34 sweeps). Stage 0 reads `type_range` as a
+        // copy type and never notices; this was ~85% of elision cost
+        // before the cache (93 s -> 9 s on that file).
+        self.mir_el_ranges = Vec::new();
+        let mut lr = 0;
+        while lr < nlocals {
+            let r = self.mir_type_range(&self.mir_fns[slot].locals[lr].ty);
+            self.mir_el_ranges.push(r);
+            lr = lr + 1;
         }
         let f = &self.mir_fns[slot];
         let taken = self.mir_taken_roots(f);
@@ -20941,9 +20956,8 @@ impl Checker {
             let mut top: Vec<int> = Vec::new();
             let mut li2 = 0;
             while li2 < nlocals {
-                let range = self.mir_type_range(&self.mir_fns[slot].locals[li2].ty);
-                top.push(range[0]);
-                top.push(range[1]);
+                top.push(self.mir_el_ranges[li2][0]);
+                top.push(self.mir_el_ranges[li2][1]);
                 li2 = li2 + 1;
             }
             let mut tpi = 0;
@@ -21099,7 +21113,7 @@ impl Checker {
                                     let nlo2 = refined[li3 * 2];
                                     let nhi2 = refined[li3 * 2 + 1];
                                     if loop_heads[succ] {
-                                        let range = self.mir_type_range(&self.mir_fns[slot].locals[li3].ty);
+                                        let range = &self.mir_el_ranges[li3];
                                         let mut wlo = olo;
                                         let mut whi = ohi;
                                         if nlo2 < olo {
@@ -21869,6 +21883,7 @@ pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
         mir_cur_selfs: Vec::new(),
         mir_el_parts: Vec::new(),
         mir_el_bins: Vec::new(),
+        mir_el_ranges: Vec::new(),
         mir_entry_names: Vec::new(),
     };
     checker.mir_root_src.extend(text.bytes());
@@ -21962,6 +21977,7 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_cur_selfs: Vec::new(),
         mir_el_parts: Vec::new(),
         mir_el_bins: Vec::new(),
+        mir_el_ranges: Vec::new(),
         mir_entry_names: Vec::new(),
     };
     checker.run();

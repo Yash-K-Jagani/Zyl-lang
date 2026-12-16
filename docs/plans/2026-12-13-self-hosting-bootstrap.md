@@ -19,8 +19,8 @@ methods) and 1d-ii[b15] (sync intrinsics, slice unsizing, elision
 fidelity) and 1d-ii[b16] (vec windows/chunks) and 1d-ii[b17]
 (parse desugaring) and 1d-ii[b18] (lowering/elision perf) and
 1d-ii[b19] (trait-bound dispatch) and 1d-ii[b20] (elision
-fidelity) also landed.
-Stages 1d-ii[b21]–1f and the
+fidelity) and 1d-ii[b21] (elision perf) also landed.
+Stages 1d-ii[b22]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -73,6 +73,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b18] | Lowering/elision perf (std parser cache, elision parse/successor caches) | Same gate (113 s); no new `tests/std` file claimed (perf) |
 | 1d-ii[b19] | Trait-bound dispatch through instantiated type arguments (`bootstrap/mir-corpus/bounds.zyl`) | Same gate; `hashset_stress` matches (40 `tests/std` files) |
 | 1d-ii[b20] | Elision fidelity: faithful guard refinement, saturated thresholds | Same gate; `string` matches (41 `tests/std` files) |
+| 1d-ii[b21] | Elision perf: per-function local-range cache, allocation-free `mir_type_range` | Same gate (173 s, from 327 s); no new `tests/std` file claimed (perf) |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -1059,14 +1060,59 @@ No corpus file is sensitive to that today; a file where the two
 orders hand the body blocks different arrival orders would show up as
 first-dump divergence, which is what the gate reports.
 
-## Remaining work after 1d-ii[b20]
+## Stage 1d-ii[b21] — elision perf (landed)
 
-No `tests/std` file diverges any more. What is left is cost: those
-three files exceed a 1 GB guard because sweep count × widening
-thresholds dominates. A transfer hot-loop rewrite was tried and
-reverted (no measurable gain); the lever is convergence speed, which
-must stay widening-compatible with stage 0 to keep the proven sets
-identical. A guard for the sweep has to fit them, not the reverse.
+Measured before changing anything, because the gate cannot see cost.
+Stage 0 compiles `string.zyl` to MIR in 1.26 s; stage 1's dump of the
+same file took 141 s. Instrumented sweep counts (scratch worktree, one
+`TRACE blocks locals sweeps` line per elided function) showed stage 1
+doing *less* work than stage 0: `main` runs 34 sweeps over 7 344
+block-transfers where stage 0 runs 81 sweeps over 17 496. Per
+block-transfer that is 12.7 ms against 72 µs — a 176× constant factor,
+not an algorithmic one, so "convergence speed" was the wrong lever.
+
+The factor was `mir_type_range`, called inside the widen loop once per
+local per successor per block per sweep. It began with `ty_clone(t)`,
+a deep type copy, and returned a fresh `Vec<int>`; `string`'s `main`
+has 556 locals, so one sweep asked for the same 556 ranges 216 times —
+about 4.1 M calls over the fixpoint. Stage 0 reads `type_range` as a
+copy type (`Interval`), which is why it never pays this. Hoisting
+the call out of the loop was the whole difference: dropping the type
+clone took the file from 93 s to 61 s, and reading the cached range
+instead took it to 9 s. No other invariant of the sweep changed.
+
+Two fixes in `sema.zyl`:
+
+- `mir_elide_fn` fills `mir_el_ranges` (one `Vec<int>` per local) once,
+  before the fixpoint, and the widen loop, the `top` state build and
+  every in-sweep `mir_type_range` call site read that cache. The ranges
+  depend only on the function's local types, so the value is identical
+  to the old per-call computation.
+- `mir_type_range` walks ref layers by reference instead of
+  `ty_clone`-ing each one.
+
+Per-file sweep, unguarded: forty-one of forty-one match, worst case
+`hash_stress` 9.1 s (from 151 s), then `hashset_stress` 8.0 s
+(58 s), `string` 7.3 s (141 s), `vec` 5.2 s (56 s). Peak working set,
+sampled while the process ran: `string` 68 MB, `hashset_stress`
+100 MB, `hash_stress` 99 MB. The gate inherits the gain: 7/7 in
+173 s, down from 327 s at b20.
+
+The earlier ledger line that these three files "exceed a 1 GB guard"
+does not reproduce as a memory ceiling: b20's peak on
+`hashset_stress` was 512 MB, and b21's is 100 MB, so most of that
+peak was the per-call allocation this slice removed. What did exceed
+any practical bound was time.
+
+## Remaining work after 1d-ii[b21]
+
+No `tests/std` file diverges, and no `tests/std` file is slow any
+more (worst case 8.7 s against stage 0's 0.7 s). The rest of the
+elision cost is the per-statement work in the sweep (text slicing and
+part clones that the b18 cache stores but then clones out of again)
+and the per-block state copies; both are now worth revisiting only
+if a corpus file regresses, since per-block-transfer cost is 1.1 ms
+against stage 0's 72 µs (15×) rather than 176×.
 
 ## Why the corpus gate is honest
 
@@ -1076,7 +1122,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b21] (widen the MIR corpus toward `tests/std`):
-convergence perf so `hash_stress`, `string` and `hashset_stress`
-fit a 1 GB guard; then the remaining MIR constructs (closures,
-generics, traits, async) toward stage 1e.
+Next: 1d-ii[b22] (widen the MIR corpus toward `tests/std`):
+the remaining MIR constructs (closures, generics, traits, async)
+toward stage 1e; the per-file cost gap is closed and needs no
+slice of its own unless a corpus file regresses.
