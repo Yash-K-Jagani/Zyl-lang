@@ -17,9 +17,9 @@ Stage 1d-ii[b11] (std fn body lowering), 1d-ii[b12] (generic
 instantiation), 1d-ii[b13] (typed receivers), 1d-ii[b14] (generic
 methods) and 1d-ii[b15] (sync intrinsics, slice unsizing, elision
 fidelity) and 1d-ii[b16] (vec windows/chunks) and 1d-ii[b17]
-(parse desugaring) and 1d-ii[b18] (lowering/elision perf) also
-landed.
-Stages 1d-ii[b19]–1f and the
+(parse desugaring) and 1d-ii[b18] (lowering/elision perf) and
+1d-ii[b19] (trait-bound dispatch) also landed.
+Stages 1d-ii[b20]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -70,6 +70,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b16] | `Vec::windows`/`chunks` desugaring (`bootstrap/mir-corpus/adapters.zyl`, extended) | Same gate; `vec` matches (37 `tests/std` files) |
 | 1d-ii[b17] | `parse::<T>()` desugaring (`bootstrap/mir-corpus/strings.zyl`, extended) | Same gate; no new `tests/std` file claimed (perf) |
 | 1d-ii[b18] | Lowering/elision perf (std parser cache, elision parse/successor caches) | Same gate (113 s); no new `tests/std` file claimed (perf) |
+| 1d-ii[b19] | Trait-bound dispatch through instantiated type arguments (`bootstrap/mir-corpus/bounds.zyl`) | Same gate; `hashset_stress` matches (39 `tests/std` files) |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -964,40 +965,63 @@ first case (`llo == type_range(lhs).lo`), which matches stage 0 on
 `ref_containers` matches again (38 of 41 files under the 1 GB guard;
 39 unguarded, see the gap section).
 
-## Known gaps after 1d-ii[b18]
+## Stage 1d-ii[b19] — trait-bound dispatch (landed)
 
-Measured with per-file dumps, unguarded: thirty-nine of the forty-one
-`tests/std` files match byte for byte, and each of the two remaining
-files misses by exactly one line.
+Calls on instantiated type arguments (`key.hash()`, `== *key`
+inside `HashMap<K, V>` bodies instantiated at `K = D`) resolve to
+the concrete type's own impls in the module that declared them.
+The failure was parser-relative name/signature reads: during a std
+body's lowering the live parser is the std module's tree, so entry
+names and signatures read through it for root-module entries
+(`impl Hash for D`) produced garbage and the calls fell through to
+error units.
 
-- Trait-bound calls inside an instantiated std body are dropped.
-  `HashMap::bucket_of<D, ()>` calls `key.hash()`; stage 0 emits
-  `_2 = &*_1` then `call @2` (D's `impl std::hash::Hash`), stage 1
-  emits `_2 = const ()` and no call, so the body's local types and
-  the slot numbering after it shift. That is why `hashset_stress`
-  diverges: its `impl Eq for D` / `impl std::hash::Hash for D`
-  bodies are never emitted, because nothing calls them. Bound
-  dispatch has to resolve through the instantiated type argument
-  before it can match.
-- `string` is an elision-fidelity gap, not a cost gap. Unguarded it
-  lowers in 103 s and differs on one line: `main`'s `j = j + 1`
-  under `while j < view.len()` (bb23) prints `+` in stage 0 and
-  `checked +` in stage 1. Minimal replicas (literal counter,
-  `.chars()` view, `&Vec<int>` bound, a second uncompared counter)
-  keep `checked` in both, so the miss is not the loop shape: it is
-  the refined lower bound. `mir_refine_cmp` tightens only when the
-  lhs lower bound reaches the type minimum, and stage 1 keeps
-  `_81`'s `lo = 0` where stage 0's converged state evidently has
-  `i64::MIN`.
-- `hash_stress` is no longer a gap. Unguarded it lowers in 90 s and
-  matches stage 0 byte for byte (2 984 lines, 63 969 bytes). The
-  1 GB guard, not the MIR, is what made it look unclaimed; the cost
-  note stands for the guard only.
+Fixes, all in `sema.zyl`:
 
-b18's caching left both files over a 1 GB guard (103 s and 90 s
-unguarded here). Sweep count × widening thresholds, not parsing,
-dominates; a transfer hot-loop rewrite was tried and reverted (no
-measurable gain), and the remaining lever stays convergence speed,
+- `mir_entry_names` caches every fn entry's name at registration
+  (root names filled in `mir_register_std_fns` while the root
+  parser is live; std names at collect time). `mir_entry_name`,
+  `find_method` (via it), `find_fn_entry`,
+  `mir_resolve_fn_entry`, `mir_trait_op_entry` and the `Ord` cmp
+  search read the cache, falling back to the live parser only
+  before MIR registration (checker passes), where it is correct.
+- Cross-module signature reads ensure the entry's own parser:
+  the generic method arm computes self-kind/templates/return
+  under `mir_ensure_parser(entry.module)` and restores the
+  caller's parser before lowering receiver/arguments;
+  `mir_place_ty_of_expr` does the same for method returns; the
+  binary/compound/unary operator paths do the same for
+  self-kind and parameter types (so `Eq::eq` receivers reborrow
+  (`&place`, `&*_key`) instead of passing the by-value copy).
+- Elision transfer now evaluates Div/Rem/Shl/Shr/bitops with
+  stage 0's bounded intervals (divisor corners, remainder
+  magnitude bound, in-range shift corners, bitop sign rules)
+  instead of the full range. That is what proves
+  `sum = (sum * 31 + key) % 1000003` re-bounds `sum` each
+  iteration, eliding the `sum + 1` in `hashset_stress` main.
+
+Corpus: `mir-corpus/bounds.zyl`. `tests/std` matches go to
+forty files (`hashset_stress`).
+
+## Known gaps after 1d-ii[b19]
+
+Measured with per-file dumps, unguarded: forty of the forty-one
+`tests/std` files match byte for byte. The remaining file is
+`string`, an elision-fidelity gap of exactly one line (measured
+pre-b19; re-verify under b20): `main`'s `j = j + 1` under
+`while j < view.len()` prints `+` in stage 0 and `checked +` in
+stage 1. Minimal replicas (literal counter, `.chars()` view,
+`&Vec<int>` bound, a second uncompared counter) keep `checked` in
+both, so the miss is not the loop shape: it is the refined lower
+bound. `mir_refine_cmp` tightens only when the lhs lower bound
+reaches the type minimum, and stage 1 keeps that local's `lo = 0`
+where stage 0's converged state evidently has `i64::MIN`.
+
+`hash_stress` matches byte for byte (90 s unguarded); the 1 GB
+guard, not the MIR, is what made it look unclaimed earlier. Cost
+stands for the guard only: sweep count × widening thresholds
+dominates, a transfer hot-loop rewrite was tried and reverted (no
+measurable gain), and the remaining lever is convergence speed,
 which must remain widening-compatible with stage 0 to keep proven
 sets identical.
 
@@ -1009,7 +1033,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b19] (widen the MIR corpus toward `tests/std`):
-trait-bound dispatch through instantiated type arguments
-(`hashset_stress`), then the one-line elision miss in `string`; 
-`hash_stress` needs no parity work, only a guard it fits under.
+Next: 1d-ii[b20] (widen the MIR corpus toward `tests/std`):
+the one-line elision miss in `string` (the refined lower bound
+on its `j` counter); `hash_stress` needs no parity work, only a
+guard it fits under.

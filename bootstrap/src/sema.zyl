@@ -381,6 +381,7 @@ struct Checker {
     mir_cur_selfs: Vec<Ty>,
     mir_el_parts: Vec<Vec<Vec<string>>>,
     mir_el_bins: Vec<Vec<Vec<int>>>,
+    mir_entry_names: Vec<string>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -5413,8 +5414,8 @@ impl Checker {
         while i < self.fns.len() {
             let entry = &self.fns[i];
             if entry.module == m && !entry.is_method {
-                let ns = item_name(&self.parser, entry.node);
-                if str_eq(ns.name.as_str(), name) {
+                let ns_name = self.mir_entry_name(i);
+                if str_eq(ns_name.as_str(), name) {
                     return i;
                 }
             }
@@ -10345,8 +10346,8 @@ impl Checker {
             while i < self.fns.len() {
                 let e = &self.fns[i];
                 if e.is_method && !e.is_trait_decl && e.owner_mod == m && str_eq(e.owner_name.as_str(), owner.as_str()) {
-                    let ns = item_name(&self.parser, e.node);
-                    if str_eq(ns.name.as_str(), name.as_str()) {
+                    let ns_name = self.mir_entry_name(i);
+                    if str_eq(ns_name.as_str(), name.as_str()) {
                         return i;
                     }
                 }
@@ -11488,8 +11489,21 @@ impl Checker {
                     let d = mir_deref_ty(&recv_ty);
                     let found = self.find_method(&d, fname.as_str());
                     if found[0] == 1 {
-                        let entry = &self.fns[found[1]];
-                        let ret = self.fn_ret_ty(entry.module, entry.node);
+                        let eidx = found[1];
+                        let emod = self.fns[eidx].module;
+                        let enode = self.fns[eidx].node;
+                        let saved_mod = if self.mir_cur_std_mod >= 0 {
+                            self.mir_cur_std_mod
+                        } else {
+                            self.root
+                        };
+                        self.mir_ensure_parser(emod);
+                        let ret = if eidx < self.mir_std_rets.len() && eidx < self.mir_std_names.len() && self.mir_std_names[eidx].len() > 0 {
+                            ty_clone(&self.mir_std_rets[eidx])
+                        } else {
+                            self.fn_ret_ty(emod, enode)
+                        };
+                        self.mir_ensure_parser(saved_mod);
                         let loc = self.adt_of_ty(&d);
                         if loc[0] >= 0 {
                             return self.subst_adt_params(loc[0], loc[1], &d.args, &ret);
@@ -12433,8 +12447,8 @@ impl Checker {
         while i < self.fns.len() {
             let entry = &self.fns[i];
             if entry.is_method && !entry.is_trait_decl && entry.owner_mod == loc[0] && str_eq(entry.owner_name.as_str(), adt_name.as_str()) && str_eq(entry.trait_name.as_str(), trait_name) {
-                let ns = item_name(&self.parser, entry.node);
-                if str_eq(ns.name.as_str(), method) {
+                let ns_name = self.mir_entry_name(i);
+                if str_eq(ns_name.as_str(), method) {
                     if i < self.mir_fn_map.len() && self.mir_fn_map[i] >= 0 {
                         return i;
                     }
@@ -12610,9 +12624,17 @@ impl Checker {
             let entry = self.mir_trait_op_entry(&lhs_deref, op_trait.as_str(), op_method.as_str());
             if entry >= 0 {
                 dispatched = true;
+                let caller_mod2 = if self.mir_cur_std_mod >= 0 {
+                    self.mir_cur_std_mod
+                } else {
+                    self.root
+                };
+                let emod2 = self.fns[entry].module;
+                self.mir_ensure_parser(emod2);
                 let self_kind = self.mir_self_kind_of(self.fns[entry].node);
-                let recv_arg = self.mir_operator_recv_arg(m, lhs_node, lhs, self_kind);
                 let ptys = self.mir_fn_normal_param_tys(entry);
+                self.mir_ensure_parser(caller_mod2);
+                let recv_arg = self.mir_operator_recv_arg(m, lhs_node, lhs, self_kind);
                 let rhs_arg = if ptys.len() > 0 && ptys[0].kind == TY_REF {
                     let mutable = ptys[0].mutable;
                     self.mir_operator_ref_arg(m, rhs_node, mutable)
@@ -13452,6 +13474,9 @@ impl Checker {
     /// (their nodes belong to other parsers); root entries read
     /// the live parser.
     fn mir_entry_name(&self, entry_idx: int) -> string {
+        if entry_idx >= 0 && entry_idx < self.mir_entry_names.len() && self.mir_entry_names[entry_idx].len() > 0 {
+            return self.mir_entry_names[entry_idx].to_string();
+        }
         if entry_idx >= 0 && entry_idx < self.mir_std_names.len() && self.mir_std_names[entry_idx].len() > 0 {
             return self.mir_std_names[entry_idx].to_string();
         }
@@ -15092,11 +15117,7 @@ impl Checker {
                 let is_decl = self.fns[pi9].is_trait_decl;
                 let owner_ok = str_eq(self.fns[pi9].owner_name.as_str(), prim_name.as_str());
                 if is_m && !is_decl && owner_ok {
-                    let ename = if pi9 < self.mir_std_names.len() && self.mir_std_names[pi9].len() > 0 {
-                        self.mir_std_names[pi9].to_string()
-                    } else {
-                        item_name(&self.parser, self.fns[pi9].node).name
-                    };
+                    let ename = self.mir_entry_name(pi9);
                     if str_eq(ename.as_str(), fname.as_str()) {
                         found[0] = 1;
                         found[1] = pi9;
@@ -15120,11 +15141,43 @@ impl Checker {
         // Std entries carry cached tys (their nodes belong to other
         // parsers); root entries compute live.
         let is_std_entry = entry < self.mir_std_names.len() && self.mir_std_names[entry].len() > 0;
+        let caller_mod = if self.mir_cur_std_mod >= 0 {
+            self.mir_cur_std_mod
+        } else {
+            self.root
+        };
+        if !is_std_entry {
+            self.mir_ensure_parser(em);
+        }
         let self_kind = if is_std_entry {
             self.mir_std_self_kinds[entry]
         } else {
             self.mir_self_kind_of(enode)
         };
+        let generic = self.mir_entry_is_generic(entry);
+        let templates = if is_std_entry {
+            clone_tys(&self.mir_std_param_tys[entry])
+        } else if generic {
+            self.mir_template_param_tys(entry)
+        } else {
+            self.mir_fn_normal_param_tys(entry)
+        };
+        let param_tys = self.mir_subst_tys(&templates);
+        let mut ret_ty = if is_std_entry {
+            ty_clone(&self.mir_std_rets[entry])
+        } else if generic {
+            self.mir_template_ret(entry)
+        } else {
+            self.fn_ret_ty(em, enode)
+        };
+        let self_template = if generic {
+            self.mir_entry_self_ty(entry)
+        } else {
+            ty_error()
+        };
+        if !is_std_entry {
+            self.mir_ensure_parser(caller_mod);
+        }
         let mut recv_local = 0 - 1;
         if self_kind == MPK_SELF_VALUE {
             let et = ty_error();
@@ -15185,15 +15238,6 @@ impl Checker {
             let et = ty_error();
             recv_local = self.mir_lower_expr(m, recv_node, &et);
         }
-        let generic = self.mir_entry_is_generic(entry);
-        let templates = if is_std_entry {
-            clone_tys(&self.mir_std_param_tys[entry])
-        } else if generic {
-            self.mir_template_param_tys(entry)
-        } else {
-            self.mir_fn_normal_param_tys(entry)
-        };
-        let param_tys = self.mir_subst_tys(&templates);
         let mut arg_locals: Vec<int> = Vec::new();
         arg_locals.push(recv_local);
         let rest = self.mir_lower_arg_locals(m, args, &param_tys);
@@ -15207,18 +15251,10 @@ impl Checker {
         } else {
             0 - 1
         };
-        let mut ret_ty = if is_std_entry {
-            ty_clone(&self.mir_std_rets[entry])
-        } else if generic {
-            self.mir_template_ret(entry)
-        } else {
-            self.fn_ret_ty(em, enode)
-        };
         if generic {
             // Owner-generic method: the receiver pins the owner's
             // parameters, the arguments the rest (stage 0's
             // `instantiate_call` with `skip_self`, no expected type).
-            let self_template = self.mir_entry_self_ty(entry);
             let mut arg_tys: Vec<Ty> = Vec::new();
             let mut at = 1;
             while at < arg_locals.len() {
@@ -15273,8 +15309,8 @@ impl Checker {
         while i < self.fns.len() {
             let entry = &self.fns[i];
             if entry.is_method && !entry.is_trait_decl && entry.owner_mod == loc[0] && str_eq(entry.owner_name.as_str(), adt_name.as_str()) && str_eq(entry.trait_name.as_str(), "Ord") {
-                let ns = item_name(&self.parser, entry.node);
-                if str_eq(ns.name.as_str(), "cmp") {
+                let ns_name = self.mir_entry_name(i);
+                if str_eq(ns_name.as_str(), "cmp") {
                     if i < self.mir_fn_map.len() {
                         return self.mir_fn_map[i];
                     }
@@ -19101,6 +19137,7 @@ impl Checker {
                         ti = ti + 1;
                     }
                     let ret = self.fn_ret_ty(mod_idx, node);
+                    self.mir_entry_names.push(ns.name.to_string());
                     self.mir_std_names.push(ns.name.to_string());
                     self.mir_std_externs.push(is_extern || in_extern);
                     self.mir_std_asyncs.push(self.mir_fn_is_async(self.fns.len() - 1));
@@ -19156,6 +19193,7 @@ impl Checker {
         let root_count = self.fns.len();
         let mut i = 0;
         while i < root_count {
+            self.mir_entry_names.push(item_name(&self.parser, self.fns[i].node).name);
             self.mir_std_names.push("".to_string());
             self.mir_std_owners.push("".to_string());
             let empty_tys: Vec<Ty> = Vec::new();
@@ -20286,6 +20324,198 @@ impl Checker {
                         if raw[2] == 1 || raw[3] == 1 || raw[0] < range[0] || raw[1] > range[1] {
                             lo = range[0];
                             hi = range[1];
+                        }
+                    }
+                } else if op <= 9 {
+                    // Div/Rem/Shl/Shr/bitops: stage 0's bounded
+                    // eval_binary intervals (divisor corners,
+                    // remainder magnitude bound, in-range shift
+                    // corners, bitop sign rules), then its
+                    // checked/unchecked clamp to the destination
+                    // type range. `none` falls back to that range.
+                    let mut none = false;
+                    let mut blo = self.mir_iv_min();
+                    let mut bhi = self.mir_iv_max();
+                    if llo > lhi || rlo > rhi {
+                        none = true;
+                    }
+                    if op == 3 {
+                        let mut divisors: Vec<int> = Vec::new();
+                        let mut cand2: Vec<int> = Vec::new();
+                        cand2.push(rlo);
+                        cand2.push(rhi);
+                        cand2.push(1);
+                        cand2.push(0 - 1);
+                        let mut ci2 = 0;
+                        while ci2 < cand2.len() {
+                            let d = cand2[ci2];
+                            if d != 0 && d >= rlo && d <= rhi && !self.mir_int_contains(&divisors, d) {
+                                divisors.push(d);
+                            }
+                            ci2 = ci2 + 1;
+                        }
+                        if divisors.len() == 0 {
+                            none = true;
+                        } else {
+                            blo = self.mir_iv_max();
+                            bhi = self.mir_iv_min();
+                            let mut ai3 = 0;
+                            while ai3 < 2 {
+                                let a = if ai3 == 0 { llo } else { lhi };
+                                let mut di3 = 0;
+                                while di3 < divisors.len() {
+                                    let d = divisors[di3];
+                                    if a == self.mir_iv_min() && d == 0 - 1 {
+                                        none = true;
+                                    } else {
+                                        let q = a / d;
+                                        if q < blo {
+                                            blo = q;
+                                        }
+                                        if q > bhi {
+                                            bhi = q;
+                                        }
+                                    }
+                                    di3 = di3 + 1;
+                                }
+                                ai3 = ai3 + 1;
+                            }
+                        }
+                    } else if op == 4 {
+                        let mut max_abs = 0;
+                        let mut any_nz = false;
+                        let mut ei = 0;
+                        while ei < 2 {
+                            let d = if ei == 0 { rlo } else { rhi };
+                            if d != 0 {
+                                any_nz = true;
+                                if d == self.mir_iv_min() {
+                                    none = true;
+                                } else {
+                                    let ad = if d < 0 { 0 - d } else { d };
+                                    if ad > max_abs {
+                                        max_abs = ad;
+                                    }
+                                }
+                            }
+                            ei = ei + 1;
+                        }
+                        if !any_nz {
+                            none = true;
+                        }
+                        let bound = if max_abs > 0 { max_abs - 1 } else { 0 };
+                        if llo >= 0 {
+                            blo = 0;
+                            bhi = bound;
+                        } else if lhi <= 0 {
+                            blo = 0 - bound;
+                            bhi = 0;
+                        } else {
+                            blo = 0 - bound;
+                            bhi = bound;
+                        }
+                    } else if op == 5 || op == 6 {
+                        let bits = if dest_local >= 0 && dest_local < f.locals.len() {
+                            self.mir_ty_bits(&f.locals[dest_local].ty)
+                        } else {
+                            64
+                        };
+                        let slo = if rlo > 0 { rlo } else { 0 };
+                        let shi_cap = bits - 1;
+                        let shi = if rhi < shi_cap { rhi } else { shi_cap };
+                        if slo > shi {
+                            none = true;
+                        } else {
+                            blo = self.mir_iv_max();
+                            bhi = self.mir_iv_min();
+                            let mut ai4 = 0;
+                            while ai4 < 2 {
+                                let a = if ai4 == 0 { llo } else { lhi };
+                                let mut si4 = 0;
+                                while si4 < 2 {
+                                    let sh = if si4 == 0 { slo } else { shi };
+                                    if op == 6 {
+                                        let v = a >> sh;
+                                        if v < blo {
+                                            blo = v;
+                                        }
+                                        if v > bhi {
+                                            bhi = v;
+                                        }
+                                    } else {
+                                        let mut v = a;
+                                        let mut ok_sh = true;
+                                        let mut rep_i = 0;
+                                        while rep_i < sh {
+                                            let pr = self.mir_mul_ok(v, 2);
+                                            if pr[0] == 0 {
+                                                ok_sh = false;
+                                            } else {
+                                                v = pr[1];
+                                            }
+                                            rep_i = rep_i + 1;
+                                        }
+                                        if !ok_sh {
+                                            none = true;
+                                        } else {
+                                            if v < blo {
+                                                blo = v;
+                                            }
+                                            if v > bhi {
+                                                bhi = v;
+                                            }
+                                        }
+                                    }
+                                    si4 = si4 + 1;
+                                }
+                                ai4 = ai4 + 1;
+                            }
+                        }
+                    } else if op == 7 {
+                        if rlo == rhi && rlo >= 0 {
+                            blo = 0;
+                            bhi = rlo;
+                        } else if llo == lhi && llo >= 0 {
+                            blo = 0;
+                            bhi = llo;
+                        } else if llo >= 0 && rlo >= 0 {
+                            blo = 0;
+                            bhi = if lhi < rhi { lhi } else { rhi };
+                        } else {
+                            none = true;
+                        }
+                    } else {
+                        if llo >= 0 && rlo >= 0 {
+                            if op == 8 {
+                                blo = if llo > rlo { llo } else { rlo };
+                            } else {
+                                blo = 0;
+                            }
+                            let sp = self.mir_add_pt(lhi, rhi);
+                            bhi = sp[2];
+                        } else {
+                            none = true;
+                        }
+                    }
+                    if none {
+                        lo = self.mir_iv_min();
+                        hi = self.mir_iv_max();
+                    } else {
+                        lo = blo;
+                        hi = bhi;
+                        if dest_local >= 0 && dest_local < f.locals.len() {
+                            let range2 = self.mir_type_range(&f.locals[dest_local].ty);
+                            if bin[0] == 1 {
+                                if lo < range2[0] {
+                                    lo = range2[0];
+                                }
+                                if hi > range2[1] {
+                                    hi = range2[1];
+                                }
+                            } else if lo < range2[0] || hi > range2[1] {
+                                lo = range2[0];
+                                hi = range2[1];
+                            }
                         }
                     }
                 } else {
@@ -21626,6 +21856,7 @@ pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
         mir_cur_selfs: Vec::new(),
         mir_el_parts: Vec::new(),
         mir_el_bins: Vec::new(),
+        mir_entry_names: Vec::new(),
     };
     checker.mir_root_src.extend(text.bytes());
     checker.mir_needed_stems = mir_needed_std_stems(&checker.mods, text);
@@ -21718,6 +21949,7 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_cur_selfs: Vec::new(),
         mir_el_parts: Vec::new(),
         mir_el_bins: Vec::new(),
+        mir_entry_names: Vec::new(),
     };
     checker.run();
     checker.finish(path);

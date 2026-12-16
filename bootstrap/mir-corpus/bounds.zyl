@@ -1,0 +1,26 @@
+// Trait-bound dispatch through instantiated type arguments:
+// `HashMap<D, int>` bodies call `key.hash()` (Hash) and
+// `buckets[b][i].0 == *key` (Eq) on the concrete `D` substituted
+// for `K`, resolving to `D`'s own impls in the root module even
+// though the calling body lives in std::hash (parser swapped).
+
+struct D { id: int }
+
+impl Eq for D { fn eq(&self, other: &D) -> bool { self.id == other.id } }
+impl std::hash::Hash for D { fn hash(&self) -> int { self.id * 3 } }
+
+fn main() -> () {
+    let mut m: std::hash::HashMap<D, int> = std::hash::HashMap::new();
+    m.insert(D { id: 1 }, 10);
+    m.insert(D { id: 2 }, 20);
+    match m.get(&D { id: 1 }) {
+        Option::Some(v) => print(*v),
+        Option::None => print(0),
+    }
+    print(m.contains_key(&D { id: 2 }));
+    match m.remove(&D { id: 1 }) {
+        Option::Some(_) => print(1),
+        Option::None => print(0),
+    }
+    print(D { id: 5 } == D { id: 5 });
+}
