@@ -11464,6 +11464,16 @@ impl Checker {
                         args.push(self.mir_string_ty());
                         return self.mir_prelude_ty("Vec", args);
                     }
+                    if str_eq(fname.as_str(), "windows") || str_eq(fname.as_str(), "chunks") {
+                        let d2 = mir_deref_ty(&recv_ty);
+                        if d2.kind == TY_ADT && str_eq(d2.name.as_str(), "Vec") && d2.args.len() > 0 {
+                            let inner = ty_clone(&d2);
+                            let mut outer_args: Vec<Ty> = Vec::new();
+                            outer_args.push(inner);
+                            return self.mir_prelude_ty("Vec", outer_args);
+                        }
+                        return ty_error();
+                    }
                     if str_eq(fname.as_str(), "replace") || str_eq(fname.as_str(), "to_string") {
                         return self.mir_string_ty();
                     }
@@ -15014,7 +15024,7 @@ impl Checker {
         } else {
             "".to_string()
         };
-        let intrinsic_names = str_eq(fname.as_str(), "len") || str_eq(fname.as_str(), "is_empty") || str_eq(fname.as_str(), "get") || str_eq(fname.as_str(), "insert") || str_eq(fname.as_str(), "contains") || str_eq(fname.as_str(), "remove") || str_eq(fname.as_str(), "push") || str_eq(fname.as_str(), "pop") || str_eq(fname.as_str(), "clear") || str_eq(fname.as_str(), "extend") || str_eq(fname.as_str(), "iter") || str_eq(fname.as_str(), "map") || str_eq(fname.as_str(), "filter") || str_eq(fname.as_str(), "fold") || str_eq(fname.as_str(), "sort_by") || str_eq(fname.as_str(), "sort");
+        let intrinsic_names = str_eq(fname.as_str(), "windows") || str_eq(fname.as_str(), "chunks") || str_eq(fname.as_str(), "len") || str_eq(fname.as_str(), "is_empty") || str_eq(fname.as_str(), "get") || str_eq(fname.as_str(), "insert") || str_eq(fname.as_str(), "contains") || str_eq(fname.as_str(), "remove") || str_eq(fname.as_str(), "push") || str_eq(fname.as_str(), "pop") || str_eq(fname.as_str(), "clear") || str_eq(fname.as_str(), "extend") || str_eq(fname.as_str(), "iter") || str_eq(fname.as_str(), "map") || str_eq(fname.as_str(), "filter") || str_eq(fname.as_str(), "fold") || str_eq(fname.as_str(), "sort_by") || str_eq(fname.as_str(), "sort");
         let is_container = str_eq(adt_name.as_str(), "Vec") || str_eq(adt_name.as_str(), "ArenaVec") || str_eq(adt_name.as_str(), "Map");
         if is_container && intrinsic_names {
             return self.mir_lower_intrinsic_method(m, recv_node, &fname, &deref_recv, args);
@@ -15644,6 +15654,177 @@ impl Checker {
         self.mir_assign_new(&ty, text.as_str())
     }
 
+    /// `Vec::windows(n)` / `Vec::chunks(n)` desugared into index
+    /// loops over the vec rvalues (stage 0's
+    /// `lower_vec_windows_chunks`): windows step by 1 while
+    /// `i + n <= len`; chunks step by the clamped chunk size while
+    /// `i < len`. Zero size yields the empty result.
+    fn mir_lower_windows_chunks(&mut self, place: int, size_local: int, chunked: bool, deref_recv: &Ty) -> int {
+        let elem_ty = if deref_recv.args.len() > 0 {
+            ty_clone(&deref_recv.args[0])
+        } else {
+            ty_error()
+        };
+        let inner_ty = ty_clone(deref_recv);
+        let mut result_ty = ty_clone(deref_recv);
+        result_ty.args = Vec::new();
+        result_ty.args.push(ty_clone(&inner_ty));
+        let ity = self.mir_int_ty();
+        let inner_text = self.mir_ty_text(&inner_ty);
+        let mut rtext: string = "vec_new(".to_string();
+        rtext.push_str(inner_text.as_str());
+        rtext.push_str(")");
+        let result = self.mir_assign_new(&result_ty, rtext.as_str());
+        let pt = self.mir_place_text(place);
+        let mut ltext: string = "len ".to_string();
+        ltext.push_str(pt.as_str());
+        let len_local = self.mir_assign_new(&ity, ltext.as_str());
+        let zero = self.mir_int_local(0, &ity);
+        let one = self.mir_int_local(1, &ity);
+        let i_local = self.mir_int_local(0, &ity);
+        let header = self.mir_new_block();
+        let head2 = self.mir_new_block();
+        let body = self.mir_new_block();
+        let exit = self.mir_new_block();
+        self.mir_goto(header);
+        self.mir_current = header;
+        let bt = ty_bool_t();
+        let mut sotext: string = "> _".to_string();
+        sotext.push_str(int_str(size_local).as_str());
+        sotext.push_str(", _");
+        sotext.push_str(int_str(zero).as_str());
+        let size_ok = self.mir_assign_new(&bt, sotext.as_str());
+        let mut cases1: Vec<int> = Vec::new();
+        cases1.push(1);
+        let mut targets1: Vec<int> = Vec::new();
+        targets1.push(head2);
+        self.mir_terminate_switch(size_ok, &cases1, &targets1, exit);
+        self.mir_current = head2;
+        let cond = if chunked {
+            let mut ctext: string = "< _".to_string();
+            ctext.push_str(int_str(i_local).as_str());
+            ctext.push_str(", _");
+            ctext.push_str(int_str(len_local).as_str());
+            self.mir_assign_new(&bt, ctext.as_str())
+        } else {
+            let mut etext: string = "+ _".to_string();
+            etext.push_str(int_str(i_local).as_str());
+            etext.push_str(", _");
+            etext.push_str(int_str(size_local).as_str());
+            let end_local = self.mir_assign_new(&ity, etext.as_str());
+            let mut ctext2: string = "<= _".to_string();
+            ctext2.push_str(int_str(end_local).as_str());
+            ctext2.push_str(", _");
+            ctext2.push_str(int_str(len_local).as_str());
+            self.mir_assign_new(&bt, ctext2.as_str())
+        };
+        let mut targets2: Vec<int> = Vec::new();
+        targets2.push(body);
+        self.mir_terminate_switch(cond, &cases1, &targets2, exit);
+        self.mir_current = body;
+        let mut cur = size_local;
+        if chunked {
+            let cur_local = self.mir_temp(&ity);
+            let mut rtext2: string = "- _".to_string();
+            rtext2.push_str(int_str(len_local).as_str());
+            rtext2.push_str(", _");
+            rtext2.push_str(int_str(i_local).as_str());
+            let rem = self.mir_assign_new(&ity, rtext2.as_str());
+            let mut ctext3: string = "< _".to_string();
+            ctext3.push_str(int_str(rem).as_str());
+            ctext3.push_str(", _");
+            ctext3.push_str(int_str(size_local).as_str());
+            let cmp = self.mir_assign_new(&bt, ctext3.as_str());
+            let small = self.mir_new_block();
+            let big = self.mir_new_block();
+            let join = self.mir_new_block();
+            let mut targets3: Vec<int> = Vec::new();
+            targets3.push(small);
+            self.mir_terminate_switch(cmp, &cases1, &targets3, big);
+            self.mir_current = small;
+            let cur_place = self.mir_place_local(cur_local);
+            let mut utext: string = "_".to_string();
+            utext.push_str(int_str(rem).as_str());
+            self.mir_emit(cur_place, utext.as_str());
+            self.mir_goto(join);
+            self.mir_current = big;
+            let mut utext2: string = "_".to_string();
+            utext2.push_str(int_str(size_local).as_str());
+            self.mir_emit(cur_place, utext2.as_str());
+            self.mir_goto(join);
+            self.mir_current = join;
+            cur = cur_local;
+        }
+        let elem_text = self.mir_ty_text(&elem_ty);
+        let mut itext: string = "vec_new(".to_string();
+        itext.push_str(elem_text.as_str());
+        itext.push_str(")");
+        let inner_local = self.mir_assign_new(&inner_ty, itext.as_str());
+        let j_local = self.mir_int_local(0, &ity);
+        let inner_head = self.mir_new_block();
+        let inner_body = self.mir_new_block();
+        let inner_done = self.mir_new_block();
+        self.mir_goto(inner_head);
+        self.mir_current = inner_head;
+        let mut jtext: string = "< _".to_string();
+        jtext.push_str(int_str(j_local).as_str());
+        jtext.push_str(", _");
+        jtext.push_str(int_str(cur).as_str());
+        let j_cond = self.mir_assign_new(&bt, jtext.as_str());
+        let mut targets4: Vec<int> = Vec::new();
+        targets4.push(inner_body);
+        self.mir_terminate_switch(j_cond, &cases1, &targets4, inner_done);
+        self.mir_current = inner_body;
+        let mut atext: string = "+ _".to_string();
+        atext.push_str(int_str(i_local).as_str());
+        atext.push_str(", _");
+        atext.push_str(int_str(j_local).as_str());
+        let idx_local = self.mir_assign_new(&ity, atext.as_str());
+        let mut xtext: string = pt.to_string();
+        xtext.push_str("[_");
+        xtext.push_str(int_str(idx_local).as_str());
+        xtext.push_str("]");
+        let elem_local = self.mir_assign_new(&elem_ty, xtext.as_str());
+        let inner_place = self.mir_place_local(inner_local);
+        let mut ptext: string = "vec_push(_".to_string();
+        ptext.push_str(int_str(inner_local).as_str());
+        ptext.push_str(", _");
+        ptext.push_str(int_str(elem_local).as_str());
+        ptext.push_str(")");
+        self.mir_emit(inner_place, ptext.as_str());
+        let mut ntext: string = "+ _".to_string();
+        ntext.push_str(int_str(j_local).as_str());
+        ntext.push_str(", _");
+        ntext.push_str(int_str(one).as_str());
+        let j_next = self.mir_assign_new(&ity, ntext.as_str());
+        let j_place = self.mir_place_local(j_local);
+        let mut utext3: string = "_".to_string();
+        utext3.push_str(int_str(j_next).as_str());
+        self.mir_emit(j_place, utext3.as_str());
+        self.mir_goto(inner_head);
+        self.mir_current = inner_done;
+        let result_place = self.mir_place_local(result);
+        let mut ptext2: string = "vec_push(_".to_string();
+        ptext2.push_str(int_str(result).as_str());
+        ptext2.push_str(", _");
+        ptext2.push_str(int_str(inner_local).as_str());
+        ptext2.push_str(")");
+        self.mir_emit(result_place, ptext2.as_str());
+        let step = if chunked { cur } else { one };
+        let mut stext: string = "+ _".to_string();
+        stext.push_str(int_str(i_local).as_str());
+        stext.push_str(", _");
+        stext.push_str(int_str(step).as_str());
+        let i_next = self.mir_assign_new(&ity, stext.as_str());
+        let i_place = self.mir_place_local(i_local);
+        let mut utext4: string = "_".to_string();
+        utext4.push_str(int_str(i_next).as_str());
+        self.mir_emit(i_place, utext4.as_str());
+        self.mir_goto(header);
+        self.mir_current = exit;
+        result
+    }
+
     fn mir_lower_intrinsic_method(&mut self, m: int, recv_node: int, fname: &str, deref_recv: &Ty, args: &Vec<int>) -> int {
         let adt_name = deref_recv.name.to_string();
         let is_arena_vec = str_eq(adt_name.as_str(), "ArenaVec");
@@ -15670,6 +15851,17 @@ impl Checker {
         } else {
             ty_error()
         };
+        if (str_eq(fname, "windows") || str_eq(fname, "chunks")) && str_eq(adt_name.as_str(), "Vec") {
+            let ity0 = self.mir_int_ty();
+            let size_local = self.mir_lower_arg0(m, args, &ity0);
+            let mut ex = 1;
+            while ex < args.len() {
+                let etx = ty_error();
+                self.mir_lower_expr(m, args[ex], &etx);
+                ex = ex + 1;
+            }
+            return self.mir_lower_windows_chunks(place, size_local, str_eq(fname.as_str(), "chunks"), deref_recv);
+        }
         if str_eq(fname, "len") {
             let ity = self.mir_int_ty();
             let mut text: string = "len ".to_string();

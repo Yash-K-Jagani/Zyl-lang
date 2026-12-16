@@ -1,7 +1,9 @@
 // Vec adapter intrinsics over closures: `map` (result element is
 // the closure's return type), `filter` (same Vec type), `fold`
 // (accumulator type from the init), `sort_by` (unit, comparator
-// closure). Capturing closures work as arguments too.
+// closure). Capturing closures work as arguments too. Also
+// `windows`/`chunks`: index-loop desugarings over the vec rvalues,
+// including a chained `.len()` on the result.
 
 fn mapped() -> Vec<int> {
     let mut v: Vec<int> = Vec::new();
@@ -70,4 +72,17 @@ fn main() -> () {
     print(folded());
     print(sorted_by_len());
     print(descending());
+    let mut g: Vec<int> = Vec::new();
+    g.push(1);
+    g.push(2);
+    g.push(3);
+    g.push(4);
+    let win = g.windows(2);
+    print(win.len());
+    print(win[0][0] + win[2][1]);
+    let parts = g.chunks(3);
+    print(parts.len());
+    print(parts[1][0]);
+    print(g.windows(9).len());
+    print(g.chunks(0).len());
 }

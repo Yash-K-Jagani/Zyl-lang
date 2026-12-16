@@ -16,8 +16,8 @@ gates. Stage 1d-ii[b9] (spawn env-drop fidelity) and 1d-ii[b10]
 Stage 1d-ii[b11] (std fn body lowering), 1d-ii[b12] (generic
 instantiation), 1d-ii[b13] (typed receivers), 1d-ii[b14] (generic
 methods) and 1d-ii[b15] (sync intrinsics, slice unsizing, elision
-fidelity) also landed.
-Stages 1d-ii[b16]–1f and the
+fidelity) and 1d-ii[b16] (vec windows/chunks) also landed.
+Stages 1d-ii[b17]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -65,6 +65,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b13] | Typed receivers (`bootstrap/mir-corpus/receivers.zyl`) | Same gate; `method_chains` matches |
 | 1d-ii[b14] | Generic methods and owner-generic impls (`bootstrap/mir-corpus/generic_methods.zyl`) | Same gate; `set.zyl` matches |
 | 1d-ii[b15] | Sync intrinsics, slice unsizing, elision fidelity (`bootstrap/mir-corpus/sync.zyl`) | Same gate; `sync`, `fs`, `hash`, `deque` match (37 `tests/std` files) |
+| 1d-ii[b16] | `Vec::windows`/`chunks` desugaring (`bootstrap/mir-corpus/adapters.zyl`, extended) | Same gate; `vec` matches (38 `tests/std` files) |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -873,6 +874,26 @@ Remaining known gaps: `vec` (`windows`/`chunks` desugaring),
 ~55 s and ~700 MB in `mir-dump` (seeded-std lowering plus elision
 sweeps); `hash_stress` exceeds a 1 GB cap and is not claimed.
 
+## Stage 1d-ii[b16] — vec windows/chunks (landed)
+
+`Vec::windows(n)` / `Vec::chunks(n)` lower through
+`mir_lower_windows_chunks`, a port of stage 0's desugaring into
+index loops over the existing vec rvalues: a size guard
+(`n > 0`, else the empty result), a head condition (`i + n <= len`
+for windows, `i < len` for chunks), an inner fill loop pushing
+`vec[i + j]` into a fresh inner vec, `vec_push` of the inner vec
+onto the result, and a step of 1 (windows) or the clamped chunk
+size `min(n, len - i)` (chunks, via a small/big join). Zero size
+yields the empty result, as stage 0 documents.
+
+`mir_place_ty_of_expr` learned the result type
+(`Vec<Vec<T>>` for a `Vec<T>` receiver) so chained calls like
+`g.windows(9).len()` type their receiver instead of falling
+through to an error unit without lowering it.
+
+Corpus: `mir-corpus/adapters.zyl`, extended. `tests/std` matches
+go to thirty-eight files (`vec`).
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -881,7 +902,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b16] (widen the MIR corpus toward `tests/std`):
-the `windows`/`chunks` desugaring (`vec`), the `parse::<T>()`
-desugaring (`string`), then elision/lowering perf so the stress
-files (`hash_stress`, `hashset_stress`) finish under a sane cap.
+Next: 1d-ii[b17] (widen the MIR corpus toward `tests/std`):
+the `parse::<T>()` desugaring (`string`), then elision/lowering
+perf so the stress files (`hash_stress`, `hashset_stress`) finish
+under a sane cap.
