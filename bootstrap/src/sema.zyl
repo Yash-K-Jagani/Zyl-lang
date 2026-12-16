@@ -379,6 +379,8 @@ struct Checker {
     mir_inst_keys: Vec<string>,
     mir_cur_subst: Vec<SubstEntry>,
     mir_cur_selfs: Vec<Ty>,
+    mir_el_parts: Vec<Vec<Vec<string>>>,
+    mir_el_bins: Vec<Vec<Vec<int>>>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -19216,6 +19218,25 @@ impl Checker {
         0 - 1
     }
 
+    /// Swap the live parser to `mod_idx`'s tree unless it is already
+    /// there (the root module is the -1 state). Seeded std slots come
+    /// grouped by module, so this parses each needed std module once
+    /// per file instead of once per function.
+    fn mir_ensure_parser(&mut self, mod_idx: int) -> () {
+        if mod_idx == self.root {
+            if self.mir_cur_std_mod >= 0 {
+                self.parser = mir_parse_src_bytes(&self.mir_root_src);
+                self.mir_cur_std_mod = 0 - 1;
+            }
+            return;
+        }
+        if self.mir_cur_std_mod != mod_idx {
+            let src = self.mods[mod_idx].src.to_string();
+            self.parser = mir_parse_src(src.as_str());
+            self.mir_cur_std_mod = mod_idx;
+        }
+    }
+
     fn mir_lower_all(&mut self) -> () {
         let root_fn_count = self.mir_register_std_fns();
         self.mir_fn_map = Vec::new();
@@ -19294,9 +19315,7 @@ impl Checker {
             if cur_slot < self.mir_std_slot_entry.len() && self.mir_std_slot_entry[cur_slot] >= 0 {
                 let sentry2 = self.mir_std_slot_entry[cur_slot];
                 let smod = self.fns[sentry2].module;
-                let ssrc = self.mods[smod].src.to_string();
-                self.parser = mir_parse_src(ssrc.as_str());
-                self.mir_cur_std_mod = smod;
+                self.mir_ensure_parser(smod);
                 if sentry2 < self.mir_std_externs.len() && self.mir_std_externs[sentry2] {
                     // Extern stub: plain C name, `external` body.
                     let enode = self.fns[sentry2].node;
@@ -19327,8 +19346,6 @@ impl Checker {
                     let ret_ty2 = self.fn_ret_ty(smod, enode);
                     let ret_text2 = self.mir_ty_text(&ret_ty2);
                     let ns3 = item_name(&self.parser, enode);
-                    self.mir_cur_std_mod = 0 - 1;
-                    self.parser = mir_parse_src_bytes(&self.mir_root_src);
                     let empty_locals: Vec<MLocal> = Vec::new();
                     let empty_blocks: Vec<MBlock> = Vec::new();
                     let empty_calls: Vec<int> = Vec::new();
@@ -19344,8 +19361,6 @@ impl Checker {
                     };
                 } else {
                     self.mir_lower_function(sentry2);
-                    self.mir_cur_std_mod = 0 - 1;
-                    self.parser = mir_parse_src_bytes(&self.mir_root_src);
                 }
                 handled = true;
             }
@@ -19353,6 +19368,7 @@ impl Checker {
             while dup_idx < self.mir_dup_entries.len() {
                 if self.mir_dup_slots[dup_idx] == cur_slot {
                     let dentry = self.mir_dup_entries[dup_idx];
+                    self.mir_ensure_parser(self.root);
                     self.mir_slot_override = cur_slot;
                     self.mir_lower_function(dentry);
                     self.mir_slot_override = 0 - 1;
@@ -19368,9 +19384,9 @@ impl Checker {
                         let imod = self.fns[ientry].module;
                         let is_std_mod = imod >= 0 && imod < self.mods.len() && self.mods[imod].is_std;
                         if is_std_mod {
-                            let isrc = self.mods[imod].src.to_string();
-                            self.parser = mir_parse_src(isrc.as_str());
-                            self.mir_cur_std_mod = imod;
+                            self.mir_ensure_parser(imod);
+                        } else {
+                            self.mir_ensure_parser(self.root);
                         }
                         let isubs = clone_subs(&self.mir_inst_subs[ii]);
                         self.mir_cur_subst = isubs;
@@ -19378,10 +19394,6 @@ impl Checker {
                         self.mir_lower_function(ientry);
                         self.mir_slot_override = 0 - 1;
                         self.mir_cur_subst = Vec::new();
-                        if is_std_mod {
-                            self.mir_cur_std_mod = 0 - 1;
-                            self.parser = mir_parse_src_bytes(&self.mir_root_src);
-                        }
                         handled = true;
                     }
                     ii = ii + 1;
@@ -19411,6 +19423,7 @@ impl Checker {
                             pi = pi + 1;
                         }
                         let ret = ty_clone(&self.mir_closure_jobs[job_idx].ret);
+                        self.mir_ensure_parser(module);
                         self.mir_lower_closure_job(module, node, parent_entry, cslot, symbol.as_str(), &captures, &capture_tys, &param_names, &param_tys, &ret);
                     }
                     job_idx = job_idx + 1;
@@ -19418,6 +19431,7 @@ impl Checker {
             }
             cur_slot = cur_slot + 1;
         }
+        self.mir_ensure_parser(self.root);
         self.mir_elide();
         self.mir_poll_transform();
     }
@@ -20077,7 +20091,7 @@ impl Checker {
         local
     }
 
-    fn mir_refine_cmp(&self, state: &mut Vec<int>, op: int, lhs: int, rhs: int, truthy: bool) -> () {
+    fn mir_refine_cmp(&self, f: &MirFnOut, state: &mut Vec<int>, op: int, lhs: int, rhs: int, truthy: bool) -> () {
         if lhs == rhs || lhs < 0 || rhs < 0 {
             return;
         }
@@ -20089,12 +20103,21 @@ impl Checker {
         let mut nlhi = lhi;
         let mut nrlo = rlo;
         let mut nrhi = rhi;
+        // Tightening the lhs upper bound from a domain-max rhs bound
+        // (`rhi == i64::MAX`) only happens in stage 0 when the lhs
+        // interval already reaches its type minimum (a full-range
+        // induction variable, e.g. `let mut i = from; while i < to`):
+        // const-initialized counters widened to the max (`fnv1a`,
+        // `while i < n` from 0) stay checked there. Finite bounds
+        // always tighten.
+        let mut lhs_range_lo = self.mir_iv_min();
+        if lhs >= 0 && lhs < f.locals.len() {
+            let lrange = self.mir_type_range(&f.locals[lhs].ty);
+            lhs_range_lo = lrange[0];
+        }
+        let hi_tighten_ok = rhi < self.mir_iv_max() || llo == lhs_range_lo;
         if op == 12 && truthy {
-            // Stage 0 does not tighten from a domain-max bound here:
-            // `i < len` / `i < n` increments stay checked in its output
-            // (observed on `fnv1a` and minimal loop probes), while
-            // finite constant bounds do elide.
-            if rhi < self.mir_iv_max() {
+            if hi_tighten_ok {
                 let cand = self.mir_sat_dec(rhi);
                 if cand < nlhi {
                     nlhi = cand;
@@ -20112,7 +20135,7 @@ impl Checker {
                 nrhi = lhi;
             }
         } else if op == 13 && truthy {
-            if rhi < nlhi {
+            if hi_tighten_ok && rhi < nlhi {
                 nlhi = rhi;
             }
             if llo > nrlo {
@@ -20128,10 +20151,10 @@ impl Checker {
                 nrhi = cand2;
             }
         } else if op == 14 {
-            self.mir_refine_cmp(state, 12, rhs, lhs, truthy);
+            self.mir_refine_cmp(f, state, 12, rhs, lhs, truthy);
             return;
         } else if op == 15 {
-            self.mir_refine_cmp(state, 13, rhs, lhs, truthy);
+            self.mir_refine_cmp(f, state, 13, rhs, lhs, truthy);
             return;
         } else if (op == 10 && truthy) || (op == 11 && !truthy) {
             let mlo = if llo > rlo {
@@ -20179,12 +20202,16 @@ impl Checker {
                 if cond >= 0 && cond < defs_op.len() && defs_op[cond] >= 10 {
                     let l = self.mir_resolve_copy(copies, defs_lhs[cond]);
                     let r = self.mir_resolve_copy(copies, defs_rhs[cond]);
-                    self.mir_refine_cmp(state, defs_op[cond], l, r, true);
+                    self.mir_refine_cmp(f, state, defs_op[cond], l, r, true);
                 }
                 si = si + 1;
                 continue;
             }
-            let parts = self.mir_parse_stmt(stmt.as_str());
+            let parts = if bidx < self.mir_el_parts.len() && si < self.mir_el_parts[bidx].len() {
+                clone_strings(&self.mir_el_parts[bidx][si])
+            } else {
+                self.mir_parse_stmt(stmt.as_str())
+            };
             if parts.len() != 2 {
                 si = si + 1;
                 continue;
@@ -20206,7 +20233,11 @@ impl Checker {
                 }
             }
             let dest_local = self.mir_plain_local(dest.as_str());
-            let bin = self.mir_parse_binary_rhs(rhs.as_str());
+            let bin = if bidx < self.mir_el_bins.len() && si < self.mir_el_bins[bidx].len() {
+                clone_ints(&self.mir_el_bins[bidx][si])
+            } else {
+                self.mir_parse_binary_rhs(rhs.as_str())
+            };
             let mut lo = self.mir_iv_min();
             let mut hi = self.mir_iv_max();
             let mut is_use = false;
@@ -20491,8 +20522,17 @@ impl Checker {
             }
             li = li + 1;
         }
+        // Cache statement parses for the sweeps below: transfer
+        // re-reads every statement each sweep, and re-parsing text
+        // (plus successor lists) dominated elision cost on big fns.
+        // Texts are immutable until the recording pass flips proven
+        // sites after its loop, so the cache stays valid throughout.
+        let mut el_parts: Vec<Vec<Vec<string>>> = Vec::new();
+        let mut el_bins: Vec<Vec<Vec<int>>> = Vec::new();
         let mut bi = 0;
         while bi < nblocks {
+            let mut block_parts: Vec<Vec<string>> = Vec::new();
+            let mut block_bins: Vec<Vec<int>> = Vec::new();
             let mut si = 0;
             while si < self.mir_fns[slot].blocks[bi].stmts.len() {
                 let stmt = copy_str(self.mir_fns[slot].blocks[bi].stmts[si].as_str());
@@ -20513,10 +20553,21 @@ impl Checker {
                         }
                     }
                 }
+                let bin_cached = if parts.len() == 2 {
+                    self.mir_parse_binary_rhs(parts[1].as_str())
+                } else {
+                    Vec::new()
+                };
+                block_bins.push(bin_cached);
+                block_parts.push(parts);
                 si = si + 1;
             }
+            el_parts.push(block_parts);
+            el_bins.push(block_bins);
             bi = bi + 1;
         }
+        self.mir_el_parts = el_parts;
+        self.mir_el_bins = el_bins;
         // Sort thresholds (insertion sort; counts are tiny).
         let mut ti = 1;
         while ti < thresholds.len() {
@@ -20531,6 +20582,7 @@ impl Checker {
         }
         // Loop heads: successor-reachable blocks.
         let mut succs: Vec<Vec<int>> = Vec::new();
+        let mut succs_full: Vec<Vec<Vec<int>>> = Vec::new();
         let mut bi2 = 0;
         while bi2 < nblocks {
             let term = copy_str(self.mir_fns[slot].blocks[bi2].term.as_str());
@@ -20541,6 +20593,7 @@ impl Checker {
                 targets.push(ss[k][0]);
                 k = k + 1;
             }
+            succs_full.push(ss);
             succs.push(targets);
             bi2 = bi2 + 1;
         }
@@ -20704,8 +20757,17 @@ impl Checker {
                         zi = zi + 1;
                     }
                     self.mir_el_transfer(f, b, &mut st, &mut defs_op, &mut defs_lhs, &mut defs_rhs, &mut copies, &taken2, false, &mut proven0);
-                    let term = copy_str(self.mir_fns[slot].blocks[b].term.as_str());
-                    let ss = self.mir_term_successors(term.as_str());
+                    let mut ss: Vec<Vec<int>> = Vec::new();
+                    if b < succs_full.len() {
+                        let mut ski = 0;
+                        while ski < succs_full[b].len() {
+                            ss.push(clone_ints(&succs_full[b][ski]));
+                            ski = ski + 1;
+                        }
+                    } else {
+                        let term = copy_str(self.mir_fns[slot].blocks[b].term.as_str());
+                        ss = self.mir_term_successors(term.as_str());
+                    }
                     let mut k = 0;
                     while k < ss.len() {
                         let succ = ss[k][0];
@@ -20737,11 +20799,11 @@ impl Checker {
                             if case_val == 1 && defs_op[value_local] >= 10 {
                                 let l = self.mir_resolve_copy(&mut copies, defs_lhs[value_local]);
                                 let r = self.mir_resolve_copy(&mut copies, defs_rhs[value_local]);
-                                self.mir_refine_cmp(&mut refined, defs_op[value_local], l, r, true);
+                                self.mir_refine_cmp(f, &mut refined, defs_op[value_local], l, r, true);
                             } else if case_val == 0 && defs_op[value_local] >= 10 {
                                 let l = self.mir_resolve_copy(&mut copies, defs_lhs[value_local]);
                                 let r = self.mir_resolve_copy(&mut copies, defs_rhs[value_local]);
-                                self.mir_refine_cmp(&mut refined, defs_op[value_local], l, r, false);
+                                self.mir_refine_cmp(f, &mut refined, defs_op[value_local], l, r, false);
                             }
                         } else if kind == 2 && value_local >= 0 && value_local < nlocals && defs_op[value_local] >= 10 {
                             // Default edge: the case set here is a
@@ -20759,11 +20821,11 @@ impl Checker {
                             if ncases == 1 && only_case == 1 {
                                 let l = self.mir_resolve_copy(&mut copies, defs_lhs[value_local]);
                                 let r = self.mir_resolve_copy(&mut copies, defs_rhs[value_local]);
-                                self.mir_refine_cmp(&mut refined, defs_op[value_local], l, r, false);
+                                self.mir_refine_cmp(f, &mut refined, defs_op[value_local], l, r, false);
                             } else if ncases == 1 && only_case == 0 {
                                 let l = self.mir_resolve_copy(&mut copies, defs_lhs[value_local]);
                                 let r = self.mir_resolve_copy(&mut copies, defs_rhs[value_local]);
-                                self.mir_refine_cmp(&mut refined, defs_op[value_local], l, r, true);
+                                self.mir_refine_cmp(f, &mut refined, defs_op[value_local], l, r, true);
                             }
                         }
                         if succ >= 0 && succ < nblocks {
@@ -21562,6 +21624,8 @@ pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
         mir_inst_keys: Vec::new(),
         mir_cur_subst: Vec::new(),
         mir_cur_selfs: Vec::new(),
+        mir_el_parts: Vec::new(),
+        mir_el_bins: Vec::new(),
     };
     checker.mir_root_src.extend(text.bytes());
     checker.mir_needed_stems = mir_needed_std_stems(&checker.mods, text);
@@ -21652,6 +21716,8 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_inst_keys: Vec::new(),
         mir_cur_subst: Vec::new(),
         mir_cur_selfs: Vec::new(),
+        mir_el_parts: Vec::new(),
+        mir_el_bins: Vec::new(),
     };
     checker.run();
     checker.finish(path);

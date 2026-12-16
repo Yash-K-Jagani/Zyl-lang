@@ -17,8 +17,9 @@ Stage 1d-ii[b11] (std fn body lowering), 1d-ii[b12] (generic
 instantiation), 1d-ii[b13] (typed receivers), 1d-ii[b14] (generic
 methods) and 1d-ii[b15] (sync intrinsics, slice unsizing, elision
 fidelity) and 1d-ii[b16] (vec windows/chunks) and 1d-ii[b17]
-(parse desugaring) also landed.
-Stages 1d-ii[b18]–1f and the
+(parse desugaring) and 1d-ii[b18] (lowering/elision perf) also
+landed.
+Stages 1d-ii[b19]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -68,6 +69,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b15] | Sync intrinsics, slice unsizing, elision fidelity (`bootstrap/mir-corpus/sync.zyl`) | Same gate; `sync`, `fs`, `hash`, `deque` match, `ref_containers` falls (36 `tests/std` files) |
 | 1d-ii[b16] | `Vec::windows`/`chunks` desugaring (`bootstrap/mir-corpus/adapters.zyl`, extended) | Same gate; `vec` matches (37 `tests/std` files) |
 | 1d-ii[b17] | `parse::<T>()` desugaring (`bootstrap/mir-corpus/strings.zyl`, extended) | Same gate; no new `tests/std` file claimed (perf) |
+| 1d-ii[b18] | Lowering/elision perf (std parser cache, elision parse/successor caches) | Same gate (113 s); no new `tests/std` file claimed (perf) |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -937,31 +939,50 @@ parses. A six-parse synthetic probe also matches byte-for-byte
 guarded probe purely on cost (seeded-std lowering plus elision
 sweeps re-parsing statement text). That perf work is b18.
 
-## Known gaps after 1d-ii[b17]
+## Stage 1d-ii[b18] — lowering/elision perf (landed)
 
-Measured on `8c3a582`/`b1e3b85` with per-file dumps: thirty-seven of
-the forty-one `tests/std` files match byte for byte; `hashset_stress`,
-`ref_containers` and `string` diverge and `hash_stress` is unclaimed
-(it does not finish). Two of those gaps are correctness gaps, not
-cost, and survive any perf work:
+Seeded-std lowering no longer re-parses a std module for every
+function: `mir_ensure_parser` swaps the live parser only when the
+module changes (seeded slots come grouped by module), with explicit
+ensures at dup/instance/closure slots and a restore afterwards.
+Elision sweeps reuse per-statement parses (`mir_el_parts`,
+`mir_el_bins`) and per-block successor lists (`succs_full`) computed
+once per function; statement texts are immutable until the recording
+pass flips proven sites after its loop, so the caches stay valid.
+Guarded probes: `sync` 17 s/310 MB → 4 s/67 MB, `hash` 54 s/706 MB →
+30 s/361 MB; the MIR gate drops from 204 s to 113 s.
+
+The b15 `<`/`<=` refinement restriction also regressed
+`ref_containers` (`fill`'s `i = i + 1` stayed checked where stage 0
+elides): tightening from a domain-max bound does happen in stage 0
+when the induction variable's interval already reaches its type
+minimum (full-range, param-initialized), but not for
+const-initialized counters widened to the max (`fnv1a`, `while i <
+n` from 0). `mir_refine_cmp` now applies the bound in exactly the
+first case (`llo == type_range(lhs).lo`), which matches stage 0 on
+`fill`, `fnv1a`, `total` and minimal loop probes;
+`ref_containers` matches again (38 of 41 files).
+
+## Known gaps after 1d-ii[b18]
+
+Measured with per-file dumps under guards: thirty-eight of the
+forty-one `tests/std` files match byte for byte. Remaining:
 
 - Trait-bound calls inside an instantiated std body are dropped.
   `HashMap::bucket_of<D, ()>` calls `key.hash()`; stage 0 emits
   `_2 = &*_1` then `call @2` (D's `impl std::hash::Hash`), stage 1
   emits `_2 = const ()` and no call, so the body's local types and
   the slot numbering after it shift. That is why `hashset_stress`
-  diverges before any cost question: its `impl Eq for D` /
-  `impl std::hash::Hash for D` bodies are never emitted, because
-  nothing calls them. Bound dispatch has to resolve through the
-  instantiated type argument before either stress file can match
-  (`hash_stress` additionally has to get past the runaway
-  allocation before its first divergence can even be read).
-- `ref_containers` regressed at 1d-ii[b15] (see the elision bullet
-  above): stage 1 keeps `checked +` where stage 0 elides.
-
-`string` is the remaining file whose gap is cost only: the parse
-desugaring is right (b17), but seeded-std lowering plus elision over
-the desugaring still needs b18's caching to fit a sane cap.
+  diverges: its `impl Eq for D` / `impl std::hash::Hash for D`
+  bodies are never emitted, because nothing calls them. Bound
+  dispatch has to resolve through the instantiated type argument
+  before it can match.
+- `string` and `hash_stress` are cost-only gaps: correct MIR, but
+  elision over their largest functions exceeds 1–1.5 GB guards
+  (sweep count × widening thresholds, not parsing). A transfer
+  hot-loop rewrite was tried and reverted (no measurable gain);
+  the remaining lever is convergence speed, which must stay
+  widening-compatible with stage 0 to keep proven sets identical.
 
 ## Why the corpus gate is honest
 
@@ -971,7 +992,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b18] (lowering/elision perf): cache parsed statements
-and successor lists across elision sweeps, and stop re-parsing a
-std module for every seeded fn, so `string`, `hash_stress` and
-`hashset_stress` finish under a sane cap.
+Next: 1d-ii[b19] (widen the MIR corpus toward `tests/std`):
+trait-bound dispatch through instantiated type arguments
+(`hashset_stress`), then elision convergence perf for `string`
+and `hash_stress` under sane caps.
