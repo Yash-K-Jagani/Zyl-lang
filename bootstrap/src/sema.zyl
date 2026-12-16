@@ -19601,6 +19601,14 @@ impl Checker {
         } else {
             out.push(0);
         }
+        // [3]: the decimal did not fit i64 and saturated. Callers that
+        // reason about the exact value (threshold collection) need to
+        // know; the digest ends in …807, so the boundary is clear.
+        if big {
+            out.push(1);
+        } else {
+            out.push(0);
+        }
         out
     }
 
@@ -19613,6 +19621,7 @@ impl Checker {
         // `const_int_value` only accepts `Constant::Int`).
         if parsed[2] == 0 || parsed[1] != text.len() {
             let mut out: Vec<int> = Vec::new();
+            out.push(0);
             out.push(0);
             out.push(0);
             return out;
@@ -19636,6 +19645,7 @@ impl Checker {
         let mut out: Vec<int> = Vec::new();
         out.push(1);
         out.push(v);
+        out.push(parsed[3]);
         out
     }
 
@@ -20141,25 +20151,20 @@ impl Checker {
         let mut nlhi = lhi;
         let mut nrlo = rlo;
         let mut nrhi = rhi;
-        // Tightening the lhs upper bound from a domain-max rhs bound
-        // (`rhi == i64::MAX`) only happens in stage 0 when the lhs
-        // interval already reaches its type minimum (a full-range
-        // induction variable, e.g. `let mut i = from; while i < to`):
-        // const-initialized counters widened to the max (`fnv1a`,
-        // `while i < n` from 0) stay checked there. Finite bounds
-        // always tighten.
-        let mut lhs_range_lo = self.mir_iv_min();
-        if lhs >= 0 && lhs < f.locals.len() {
-            let lrange = self.mir_type_range(&f.locals[lhs].ty);
-            lhs_range_lo = lrange[0];
-        }
-        let hi_tighten_ok = rhi < self.mir_iv_max() || llo == lhs_range_lo;
+        // Stage 0 always tightens the lhs upper bound when the rhs has
+        // one (`hi = min(hi, rhi - 1)`), domain-max `len` included.
+        // Whether that survives is decided later, by the widening of the
+        // body block: its back edge reaches the header, so it is a loop
+        // head too, and the refined `hi` snaps up to the next collected
+        // threshold — the type max, unless a near-max literal supplies
+        // `MAX - 1` (`string`'s inlined parse checks; probes `…805` to
+        // `…807`). So the refinement itself has to stay faithful. b18's
+        // `llo == type_min` gate was a proxy for that snap and cost
+        // `string` its single elision.
         if op == 12 && truthy {
-            if hi_tighten_ok {
-                let cand = self.mir_sat_dec(rhi);
-                if cand < nlhi {
-                    nlhi = cand;
-                }
+            let cand = self.mir_sat_dec(rhi);
+            if cand < nlhi {
+                nlhi = cand;
             }
             let cand2 = self.mir_sat_inc(llo);
             if cand2 > nrlo {
@@ -20173,7 +20178,7 @@ impl Checker {
                 nrhi = lhi;
             }
         } else if op == 13 && truthy {
-            if hi_tighten_ok && rhi < nlhi {
+            if rhi < nlhi {
                 nlhi = rhi;
             }
             if llo > nrlo {
@@ -20773,11 +20778,19 @@ impl Checker {
                         let dty = ty_clone(&self.mir_fns[slot].locals[dest_local].ty);
                         let cv = self.mir_const_int_value(parts[1].as_str(), &dty);
                         if cv[0] == 1 {
+                            // An unsigned constant above i64::MAX
+                            // saturates in mir_parse_digits. Stage 0 keeps
+                            // it exact, so above the type range it can
+                            // only act as a snap target that no add ever
+                            // passes; keeping the saturated value's +-1
+                            // pair would add `MAX - 1` and wrongly pin the
+                            // body's widened bound (`fnv1a` in
+                            // `hashset_stress`). Use the max alone.
                             thresholds.push(cv[1]);
-                            if cv[1] > self.mir_iv_min() {
+                            if cv[2] == 0 && cv[1] > self.mir_iv_min() {
                                 thresholds.push(cv[1] - 1);
                             }
-                            if cv[1] < self.mir_iv_max() {
+                            if cv[2] == 0 && cv[1] < self.mir_iv_max() {
                                 thresholds.push(cv[1] + 1);
                             }
                         }

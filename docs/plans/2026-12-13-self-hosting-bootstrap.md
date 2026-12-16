@@ -18,8 +18,9 @@ instantiation), 1d-ii[b13] (typed receivers), 1d-ii[b14] (generic
 methods) and 1d-ii[b15] (sync intrinsics, slice unsizing, elision
 fidelity) and 1d-ii[b16] (vec windows/chunks) and 1d-ii[b17]
 (parse desugaring) and 1d-ii[b18] (lowering/elision perf) and
-1d-ii[b19] (trait-bound dispatch) also landed.
-Stages 1d-ii[b20]–1f and the
+1d-ii[b19] (trait-bound dispatch) and 1d-ii[b20] (elision
+fidelity) also landed.
+Stages 1d-ii[b21]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -70,7 +71,8 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b16] | `Vec::windows`/`chunks` desugaring (`bootstrap/mir-corpus/adapters.zyl`, extended) | Same gate; `vec` matches (37 `tests/std` files) |
 | 1d-ii[b17] | `parse::<T>()` desugaring (`bootstrap/mir-corpus/strings.zyl`, extended) | Same gate; no new `tests/std` file claimed (perf) |
 | 1d-ii[b18] | Lowering/elision perf (std parser cache, elision parse/successor caches) | Same gate (113 s); no new `tests/std` file claimed (perf) |
-| 1d-ii[b19] | Trait-bound dispatch through instantiated type arguments (`bootstrap/mir-corpus/bounds.zyl`) | Same gate; `hashset_stress` matches (39 `tests/std` files) |
+| 1d-ii[b19] | Trait-bound dispatch through instantiated type arguments (`bootstrap/mir-corpus/bounds.zyl`) | Same gate; `hashset_stress` matches (40 `tests/std` files) |
+| 1d-ii[b20] | Elision fidelity: faithful guard refinement, saturated thresholds | Same gate; `string` matches (41 `tests/std` files) |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -963,7 +965,9 @@ n` from 0). `mir_refine_cmp` now applies the bound in exactly the
 first case (`llo == type_range(lhs).lo`), which matches stage 0 on
 `fill`, `fnv1a`, `total` and minimal loop probes;
 `ref_containers` matches again (38 of 41 files under the 1 GB guard;
-39 unguarded, see the gap section).
+39 unguarded, see the elision-fidelity section). b20 later replaced
+that gate: stage 0 does refine in both cases, and what keeps
+`fnv1a` checked is the body widening's threshold snap.
 
 ## Stage 1d-ii[b19] — trait-bound dispatch (landed)
 
@@ -1003,55 +1007,66 @@ Fixes, all in `sema.zyl`:
 Corpus: `mir-corpus/bounds.zyl`. `tests/std` matches go to
 forty files (`hashset_stress`).
 
-## Known gaps after 1d-ii[b19]
+## Stage 1d-ii[b20] — elision fidelity (landed)
 
-Measured with per-file dumps, unguarded: forty of the forty-one
-`tests/std` files match byte for byte. The remaining file is
-`string`, an elision-fidelity gap of exactly one line (measured
-pre-b19; re-verify under b20): `main`'s `j = j + 1` under
-`while j < view.len()` prints `+` in stage 0 and `checked +` in
-stage 1.
+`tests/std` closes: all forty-one files match byte for byte,
+`string` last and off by a single `+`/`checked +` on `main`'s
+`j = j + 1` under `while j < view.len()`.
 
-The cause is stage 0's widening thresholds, not the loop (traced in
+The cause was stage 0's widening thresholds, not the loop (traced in
 a scratch `zyl-mir` worktree with the analysis instrumented). A
 block whose successor can reach it counts as a loop head, and that
 includes the loop *body*, because its back edge returns to the
-header. So the body is widened on every edge arrival, not just the
-header. The truthy guard refines the counter to `hi = MAX - 1`; the
-widening then snaps that up to the first collected threshold above
-the previous `hi`. With no threshold near `i64::MAX` the snap is the
-type max, `hi + 1` overflows, and the add stays checked. A single
-integer literal at or above `i64::MAX - 2` anywhere in the same
-function puts `MAX - 1` in the threshold set, the body then rests at
-`MAX - 1`, and the add elides. Probes agree: `…805`, `…806` and
-`…807` elide, `…804` and below stay checked (the snap crawls up the
-threshold list and falls off the top to `MAX`). `string`'s `main`
-collects exactly those constants from the inlined `parse::<int>()`
-overflow checks (`const 9223372036854775807`,
-`const 9223372036854775808`), which is why stage 0 elides there
-while the literal-init replicas without a parse stayed checked in
-both compilers.
+header, so the body is widened on every edge arrival. The truthy
+guard refines the counter to `hi = MAX - 1`; the widening snaps that
+up to the first collected threshold above the previous `hi`, and
+with no threshold near `i64::MAX` the snap is the type max, `hi + 1`
+overflows and the add stays checked. A single integer literal at or
+above `i64::MAX - 2` anywhere in the same function puts `MAX - 1` in
+the threshold set, the body rests there, and the add elides. Probes
+agree: `…805`, `…806` and `…807` elide, `…803` and `…804` stay
+checked (the snap crawls up the threshold list and falls off the top
+to `MAX`). `string`'s `main` collects those constants from the
+inlined `parse::<int>()` overflow checks
+(`const 9223372036854775807`, `const 9223372036854775808`), which is
+why stage 0 elides there while literal-init replicas without a parse
+stayed checked in both engines.
 
-Stage 1 collects the same thresholds and widens at the same blocks,
-but `mir_refine_cmp`'s b18 gate (`llo == type_range(lhs).lo`)
-declines to tighten a counter that starts at a literal, so the
-refined `hi` never reaches `MAX - 1` for the body widening to keep.
-Matching `string` therefore needs the faithful refinement (always
-`hi = min(hi, r0.hi - 1)`), letting the existing snap swallow it the
-way stage 0's does, rather than another proxy. `fill`, `fnv1a` and
-`total` currently rely on the proxy, so the change has to be held
-against the whole corpus, and the sweep order needs checking too:
-the snap depends on the sequence of refined values the body sees,
-and stage 1 sweeps in reverse postorder where stage 0 uses block-id
-order.
+Two changes, both in `sema.zyl`:
 
-`hash_stress` matches byte for byte (90 s unguarded); the 1 GB
-guard, not the MIR, is what made it look unclaimed earlier. Cost
-stands for the guard only: sweep count × widening thresholds
-dominates, a transfer hot-loop rewrite was tried and reverted (no
-measurable gain), and the remaining lever is convergence speed,
-which must remain widening-compatible with stage 0 to keep proven
-sets identical.
+- `mir_refine_cmp` tightens the lhs upper bound unconditionally
+  again (`hi = min(hi, rhi - 1)`). b18's `llo == type_range(lhs).lo`
+  gate was a proxy for the body snap; on a literal-initialised
+  counter (`lo = 0`) it switched the refinement off where stage 0
+  keeps it, and that was the whole `string` miss.
+- Threshold collection skips the `±1` neighbourhood of a constant
+  that did not fit `i64`. `mir_parse_digits` saturates at its
+  maximum, and stage 0's exact value above the type range can only
+  act as a snap target no add ever passes; the saturated pair
+  injected `MAX - 1` and pinned `fnv1a`'s counter in
+  `hashset_stress`, the faithful refinement's one over-elision.
+  `mir_parse_digits` now returns a fourth slot for the saturation
+  flag and `mir_const_int_value` forwards it.
+
+Per-file sweep, unguarded: forty-one of forty-one match
+(`hash_stress` 151 s, `string` 141 s, `hashset_stress` 58 s). The
+MIR gate stays green (7 tests, 327 s).
+
+Residual risk, recorded rather than fixed: the sweep orders still
+differ (stage 1 in reverse postorder, stage 0 in block-id order), and
+the snap depends on the sequence of refined values a loop head sees.
+No corpus file is sensitive to that today; a file where the two
+orders hand the body blocks different arrival orders would show up as
+first-dump divergence, which is what the gate reports.
+
+## Remaining work after 1d-ii[b20]
+
+No `tests/std` file diverges any more. What is left is cost: those
+three files exceed a 1 GB guard because sweep count × widening
+thresholds dominates. A transfer hot-loop rewrite was tried and
+reverted (no measurable gain); the lever is convergence speed, which
+must stay widening-compatible with stage 0 to keep the proven sets
+identical. A guard for the sweep has to fit them, not the reverse.
 
 ## Why the corpus gate is honest
 
@@ -1061,8 +1076,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b20] (widen the MIR corpus toward `tests/std`):
-the one-line elision miss in `string` — restore stage 0's faithful
-guard refinement so the body widening's threshold snap decides the
-`j` increment, instead of the `llo == type_min` proxy;
-`hash_stress` needs no parity work, only a guard it fits under.
+Next: 1d-ii[b21] (widen the MIR corpus toward `tests/std`):
+convergence perf so `hash_stress`, `string` and `hashset_stress`
+fit a 1 GB guard; then the remaining MIR constructs (closures,
+generics, traits, async) toward stage 1e.
