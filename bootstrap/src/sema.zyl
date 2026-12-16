@@ -372,11 +372,13 @@ struct Checker {
     mir_std_asyncs: Vec<bool>,
     mir_cur_std_mod: int,
     mir_entry_generics: Vec<Vec<string>>,
+    mir_entry_owner_tys: Vec<Ty>,
     mir_inst_entries: Vec<int>,
     mir_inst_slots: Vec<int>,
     mir_inst_subs: Vec<Vec<SubstEntry>>,
     mir_inst_keys: Vec<string>,
     mir_cur_subst: Vec<SubstEntry>,
+    mir_cur_selfs: Vec<Ty>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -4099,6 +4101,24 @@ impl Checker {
         }
     }
 
+    /// Owner-then-own type-parameter names of one fn (stage 0's
+    /// `fn_scope_names`): the substitution order of its instances.
+    fn mir_scope_names(&self, owner_params: &Vec<string>, node: int) -> Vec<string> {
+        let mut out: Vec<string> = Vec::new();
+        let mut i = 0;
+        while i < owner_params.len() {
+            out.push(owner_params[i].to_string());
+            i = i + 1;
+        }
+        let own = generic_param_names(&self.parser, node);
+        let mut j = 0;
+        while j < own.len() {
+            out.push(own[j].to_string());
+            j = j + 1;
+        }
+        out
+    }
+
     fn declare_fn(&mut self, m: int, node: int) -> () {
         let ns = item_name(&self.parser, node);
         if ns.name.len() == 0 {
@@ -4109,6 +4129,7 @@ impl Checker {
         self.register_item(m, ns.name.as_str(), K_FN, is_pub, Vec::new(), ns.start, ns.end, 0);
         self.fns.push(FnEntry { node: node, module: m, is_method: false, owner_mod: 0 - 1, owner_name: "".to_string(), trait_name: "".to_string(), is_trait_decl: false });
         self.mir_entry_generics.push(generic_param_names(&self.parser, node));
+        self.mir_entry_owner_tys.push(ty_error());
     }
 
     fn record_impl_methods(&mut self, m: int, node: int) -> () {
@@ -4116,6 +4137,24 @@ impl Checker {
         let mut owner_name: string = "".to_string();
         let mut trait_name: string = "".to_string();
         let mut is_decl = false;
+        let mut owner_ty = ty_error();
+        // Owner type parameters (stage 0's `owner_generic_params`):
+        // a trait's members see `Self` first, then its parameters;
+        // an impl's methods see the impl's own parameters. They come
+        // before the fn's own parameters in `fn_scope_names`, and a
+        // non-empty set makes the method generic (never seeded).
+        let mut owner_params: Vec<string> = Vec::new();
+        if self.parser.node_kind(node) == crate::nodes::N_TRAIT {
+            owner_params.push("Self".to_string());
+            let tparams = generic_param_names(&self.parser, node);
+            let mut tp = 0;
+            while tp < tparams.len() {
+                owner_params.push(tparams[tp].to_string());
+                tp = tp + 1;
+            }
+        } else {
+            owner_params = generic_param_names(&self.parser, node);
+        }
         if self.parser.node_kind(node) == crate::nodes::N_TRAIT {
             is_decl = true;
             let ns = item_name(&self.parser, node);
@@ -4137,6 +4176,7 @@ impl Checker {
             if type_paths.len() > 0 {
                 let self_path = type_paths[type_paths.len() - 1];
                 let segments = segment_tokens(&self.parser, self_path);
+                owner_ty = self.ty_of_type_node(m, self_path);
                 if segments.len() > 0 {
                     owner_name = segments[segments.len() - 1].name.to_string();
                     let resolved = self.resolve_type_item(m, &segments);
@@ -4160,14 +4200,18 @@ impl Checker {
             let kind = self.parser.node_kind(child);
             if kind == crate::nodes::N_FN {
                 self.fns.push(FnEntry { node: child, module: m, is_method: true, owner_mod: owner_mod, owner_name: copy_str(owner_name.as_str()), trait_name: copy_str(trait_name.as_str()), is_trait_decl: is_decl });
-                self.mir_entry_generics.push(generic_param_names(&self.parser, child));
+                let scope = self.mir_scope_names(&owner_params, child);
+                self.mir_entry_generics.push(scope);
+                self.mir_entry_owner_tys.push(ty_clone(&owner_ty));
             } else if kind == crate::nodes::N_TRAIT_ITEM {
                 let inner = child_nodes(&self.parser, child);
                 let mut j = 0;
                 while j < inner.len() {
                     if self.parser.node_kind(inner[j]) == crate::nodes::N_FN {
                         self.fns.push(FnEntry { node: inner[j], module: m, is_method: true, owner_mod: owner_mod, owner_name: copy_str(owner_name.as_str()), trait_name: copy_str(trait_name.as_str()), is_trait_decl: is_decl });
-                        self.mir_entry_generics.push(generic_param_names(&self.parser, inner[j]));
+                        let scope = self.mir_scope_names(&owner_params, inner[j]);
+                        self.mir_entry_generics.push(scope);
+                        self.mir_entry_owner_tys.push(ty_clone(&owner_ty));
                     }
                     j = j + 1;
                 }
@@ -5182,6 +5226,15 @@ impl Checker {
                 return ty_prim(canon.as_str());
             }
             if segments.len() == 1 && str_eq(first_name.as_str(), "Self") {
+                // Inside an impl method `Self` is the owner type
+                // (stage 0's `impl_self_ty`), instantiated when the
+                // body is an instance.
+                if self.mir_cur_selfs.len() > 0 {
+                    let st = &self.mir_cur_selfs[self.mir_cur_selfs.len() - 1];
+                    if st.kind != TY_ERROR {
+                        return ty_clone(st);
+                    }
+                }
                 return ty_make(TY_PARAM, "Self", "");
             }
             let args = self.generic_arg_tys(m, node);
@@ -9372,9 +9425,17 @@ impl Checker {
     }
 
     /// Whether a fn entry needs monomorphization (own or owner
-    /// type parameters), stage 0's `fn_is_generic`.
+    /// type parameters), stage 0's `fn_is_generic`. Trait
+    /// declarations have no bodies, so their members never
+    /// instantiate.
     fn mir_entry_is_generic(&self, entry: int) -> bool {
-        entry >= 0 && entry < self.mir_entry_generics.len() && self.mir_entry_generics[entry].len() > 0
+        if entry < 0 || entry >= self.mir_entry_generics.len() {
+            return false;
+        }
+        if self.fns[entry].is_trait_decl {
+            return false;
+        }
+        self.mir_entry_generics[entry].len() > 0
     }
 
     fn mir_new_local(&mut self, name: &str, ty: &Ty, mutable: bool) -> int {
@@ -11815,11 +11876,7 @@ impl Checker {
                 let tslot = self.mir_thunk_slot(entry);
                 if tslot >= 0 {
                     self.mir_calls.push(tslot);
-                    let ty = if expected.kind == TY_FN {
-                        ty_clone(expected)
-                    } else {
-                        self.mir_fn_ty_of(entry)
-                    };
+                    let ty = self.mir_fn_value_ty(entry, expected);
                     let mut text: string = "make_closure(".to_string();
                     text.push_str(int_str(tslot).as_str());
                     text.push_str(")");
@@ -11845,11 +11902,7 @@ impl Checker {
             let tslot = self.mir_thunk_slot(qentry);
             if tslot >= 0 {
                 self.mir_calls.push(tslot);
-                let ty = if expected.kind == TY_FN {
-                    ty_clone(expected)
-                } else {
-                    self.mir_fn_ty_of(qentry)
-                };
+                let ty = self.mir_fn_value_ty(qentry, expected);
                 let mut text: string = "make_closure(".to_string();
                 text.push_str(int_str(tslot).as_str());
                 text.push_str(")");
@@ -14963,11 +15016,15 @@ impl Checker {
             let et = ty_error();
             recv_local = self.mir_lower_expr(m, recv_node, &et);
         }
-        let param_tys = if is_std_entry {
+        let generic = self.mir_entry_is_generic(entry);
+        let templates = if is_std_entry {
             clone_tys(&self.mir_std_param_tys[entry])
+        } else if generic {
+            self.mir_template_param_tys(entry)
         } else {
             self.mir_fn_normal_param_tys(entry)
         };
+        let param_tys = self.mir_subst_tys(&templates);
         let mut arg_locals: Vec<int> = Vec::new();
         arg_locals.push(recv_local);
         let rest = self.mir_lower_arg_locals(m, args, &param_tys);
@@ -14976,25 +15033,44 @@ impl Checker {
             arg_locals.push(rest[ai]);
             ai = ai + 1;
         }
-        let slot = if entry < self.mir_fn_map.len() {
+        let mut slot = if entry < self.mir_fn_map.len() {
             self.mir_fn_map[entry]
         } else {
             0 - 1
         };
+        let mut ret_ty = if is_std_entry {
+            ty_clone(&self.mir_std_rets[entry])
+        } else if generic {
+            self.mir_template_ret(entry)
+        } else {
+            self.fn_ret_ty(em, enode)
+        };
+        if generic {
+            // Owner-generic method: the receiver pins the owner's
+            // parameters, the arguments the rest (stage 0's
+            // `instantiate_call` with `skip_self`, no expected type).
+            let self_template = self.mir_entry_self_ty(entry);
+            let mut arg_tys: Vec<Ty> = Vec::new();
+            let mut at = 1;
+            while at < arg_locals.len() {
+                arg_tys.push(self.mir_local_ty(arg_locals[at]));
+                at = at + 1;
+            }
+            let no_expected = ty_error();
+            let subs = self.mir_infer_method_subst(entry, &self_template, &deref_recv, &templates, &arg_tys, &ret_ty, &no_expected);
+            slot = self.mir_instance_slot(entry, &subs);
+            ret_ty = ty_substitute(&ret_ty, &subs);
+        } else {
+            let loc = self.adt_of_ty(&deref_recv);
+            if loc[0] >= 0 {
+                ret_ty = self.subst_adt_params(loc[0], loc[1], &deref_recv.args, &ret_ty);
+            }
+        }
         if slot < 0 {
             if self.mir_unsupported.len() == 0 {
                 self.mir_unsupported = "generic or trait method".to_string();
             }
             return self.mir_error_unit();
-        }
-        let mut ret_ty = if is_std_entry {
-            ty_clone(&self.mir_std_rets[entry])
-        } else {
-            self.fn_ret_ty(em, enode)
-        };
-        let loc = self.adt_of_ty(&deref_recv);
-        if loc[0] >= 0 {
-            ret_ty = self.subst_adt_params(loc[0], loc[1], &deref_recv.args, &ret_ty);
         }
         // Async method call: spawn the body as a closure capturing
         // receiver and arguments (stage 0's method-call arm).
@@ -15805,6 +15881,41 @@ impl Checker {
         if expected.kind != TY_ERROR {
             collect_subst(ret_template, expected, &mut found);
         }
+        self.mir_subst_from_found(entry, &found)
+    }
+
+    /// Owner-generic method instantiation: the receiver pins the
+    /// owner's parameters (`Self`/impl bindings), then the normal
+    /// arguments and the expected type fill the rest (stage 0's
+    /// `instantiate_call` with `skip_self`).
+    fn mir_infer_method_subst(
+        &self,
+        entry: int,
+        self_template: &Ty,
+        self_actual: &Ty,
+        formals: &Vec<Ty>,
+        arg_tys: &Vec<Ty>,
+        ret_template: &Ty,
+        expected: &Ty,
+    ) -> Vec<SubstEntry> {
+        let mut found: Vec<SubstEntry> = Vec::new();
+        if self_template.kind != TY_ERROR && self_actual.kind != TY_ERROR {
+            collect_subst(&mir_deref_ty(self_template), &mir_deref_ty(self_actual), &mut found);
+        }
+        let mut i = 0;
+        while i < formals.len() && i < arg_tys.len() {
+            collect_subst(&formals[i], &arg_tys[i], &mut found);
+            i = i + 1;
+        }
+        if expected.kind != TY_ERROR {
+            collect_subst(ret_template, expected, &mut found);
+        }
+        self.mir_subst_from_found(entry, &found)
+    }
+
+    /// One binding per scope name, in order (unbound = error, as
+    /// stage 0's `MirTy::Error`).
+    fn mir_subst_from_found(&self, entry: int, found: &Vec<SubstEntry>) -> Vec<SubstEntry> {
         let names = clone_strings(&self.mir_entry_generics[entry]);
         let mut out: Vec<SubstEntry> = Vec::new();
         let mut k = 0;
@@ -15824,6 +15935,34 @@ impl Checker {
             k = k + 1;
         }
         out
+    }
+
+    /// A method's receiver type as written (`&mut Set<T>`), type
+    /// parameters unresolved: stage 0's `sig.params[0].ty` template.
+    /// `ty_error()` for free fns and non-receiver members.
+    fn mir_entry_self_ty(&self, entry: int) -> Ty {
+        if entry < 0 || entry >= self.fns.len() || !self.fns[entry].is_method {
+            return ty_error();
+        }
+        let kind = if entry < self.mir_std_names.len() && self.mir_std_names[entry].len() > 0 {
+            self.mir_std_self_kinds[entry]
+        } else {
+            self.mir_self_kind_of(self.fns[entry].node)
+        };
+        if kind == MPK_NORMAL {
+            return ty_error();
+        }
+        let mut base = ty_error();
+        if entry < self.mir_entry_owner_tys.len() {
+            base = ty_clone(&self.mir_entry_owner_tys[entry]);
+        }
+        if base.kind == TY_ERROR {
+            return ty_error();
+        }
+        if kind == MPK_SELF_VALUE {
+            return base;
+        }
+        self.mir_ref_ty(&base, kind == MPK_SELF_MUT_REF)
     }
 
     /// Slot of `entry` instantiated at `subs` (scope order), queuing
@@ -15874,9 +16013,12 @@ impl Checker {
         t
     }
 
-    /// The `fn` type of a seeded free function from its signature:
-    /// `[param tys..., ret]` (stage 0's `sig`-derived `MirTy::Fn`).
-    fn mir_fn_ty_of(&self, entry_idx: int) -> Ty {
+    /// The `fn` type of a seeded free function from its signature as
+    /// written, type parameters unresolved: `[param tys..., ret]`
+    /// (stage 0's `sig`-derived `MirTy::Fn` over `mir_ty_template`).
+    fn mir_fn_ty_of(&mut self, entry_idx: int) -> Ty {
+        let saved = clone_subs(&self.mir_cur_subst);
+        self.mir_cur_subst = Vec::new();
         let em = self.fns[entry_idx].module;
         let enode = self.fns[entry_idx].node;
         let mut t = ty_make(TY_FN, "", "");
@@ -15887,6 +16029,29 @@ impl Checker {
             i = i + 1;
         }
         t.args.push(self.fn_ret_ty(em, enode));
+        self.mir_cur_subst = saved;
+        t
+    }
+
+    /// A fn item used as a value: its own signature, with its type
+    /// parameters bound from the expected `fn(...)` type when one is
+    /// present (stage 0's `make_fn_value` unifies `sig` against it).
+    /// The expected type is never adopted wholesale — inside a
+    /// generic call it is a template (`fn(&T) -> U`), and the item's
+    /// arguments are what bind those parameters.
+    fn mir_fn_value_ty(&mut self, entry_idx: int, expected: &Ty) -> Ty {
+        let mut t = self.mir_fn_ty_of(entry_idx);
+        if expected.kind == TY_FN && expected.args.len() == t.args.len() && expected.args.len() > 0 {
+            let mut found: Vec<SubstEntry> = Vec::new();
+            let mut i = 0;
+            while i < t.args.len() {
+                collect_subst(&t.args[i], &expected.args[i], &mut found);
+                i = i + 1;
+            }
+            if found.len() > 0 {
+                t = ty_substitute(&t, &found);
+            }
+        }
         t
     }
 
@@ -17663,7 +17828,10 @@ impl Checker {
             self.mir_self_item = 0 - 1;
         }
         let mut owner_ty = ty_error();
-        if owner_item >= 0 {
+        if is_method && entry_idx >= 0 && entry_idx < self.mir_entry_owner_tys.len() {
+            owner_ty = ty_clone(&self.mir_entry_owner_tys[entry_idx]);
+        }
+        if owner_item >= 0 && owner_ty.kind != TY_ADT {
             let mut targs: Vec<Ty> = Vec::new();
             let mut oi = 0;
             while oi < onames.len() {
@@ -17672,6 +17840,12 @@ impl Checker {
             }
             owner_ty = self.adt_ty(owner_mod, owner_item, targs);
         }
+        // Inside an instance body the owner's type parameters are
+        // concrete (`&Set<int>`, not `&Set<T>`).
+        if owner_ty.kind != TY_ERROR {
+            owner_ty = ty_substitute(&owner_ty, &self.mir_cur_subst);
+        }
+        self.mir_cur_selfs.push(ty_clone(&owner_ty));
         let ret_ty = self.fn_ret_ty(m, node);
         self.mir_ret = ty_clone(&ret_ty);
         let mut param_texts: Vec<string> = Vec::new();
@@ -17804,20 +17978,38 @@ impl Checker {
         } else {
             self.mir_fns.push(out_fn);
         }
+        if self.mir_cur_selfs.len() > 0 {
+            self.mir_cur_selfs.pop();
+        }
     }
 
     /// Collect seedable fns of one std module (parser already
     /// swapped to that module's): appends FnEntries + cached
     /// name/owner/normal-param-tys/ret in declaration order.
-    fn mir_collect_std_fns(&mut self, node: int, mod_idx: int, owner_name: &str, owner_generic: bool, in_extern: bool, in_impl: bool) -> () {
+    /// `owner_params` are the current impl's type parameters
+    /// (empty outside an impl): they prefix each method's scope
+    /// names, making owner-generic methods instances rather than
+    /// seeded bodies.
+    fn mir_collect_std_fns(&mut self, node: int, mod_idx: int, owner_name: &str, owner_params: &Vec<string>, owner_ty: &Ty, in_extern: bool, in_impl: bool) -> () {
         let kind = self.parser.node_kind(node);
         if kind == crate::nodes::N_FN {
             let has_block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK) >= 0;
             let is_extern = has_direct_token(&self.parser, node, crate::tokens::T_KW_EXTERN);
-            if !owner_generic && (has_block || is_extern || in_extern) {
+            if has_block || is_extern || in_extern {
                 let ns = item_name(&self.parser, node);
                 if ns.name.len() > 0 {
-                    let scope_names = generic_param_names(&self.parser, node);
+                    let mut scope_names: Vec<string> = Vec::new();
+                    let mut oi = 0;
+                    while oi < owner_params.len() {
+                        scope_names.push(owner_params[oi].to_string());
+                        oi = oi + 1;
+                    }
+                    let own = generic_param_names(&self.parser, node);
+                    oi = 0;
+                    while oi < own.len() {
+                        scope_names.push(own[oi].to_string());
+                        oi = oi + 1;
+                    }
                     self.fns.push(FnEntry {
                         node: node,
                         module: mod_idx,
@@ -17828,6 +18020,7 @@ impl Checker {
                         is_trait_decl: false,
                     });
                     self.mir_entry_generics.push(scope_names);
+                    self.mir_entry_owner_tys.push(ty_clone(owner_ty));
                     // Normal (non-self) param tys + ret, resolved
                     // against this module while its parser is live.
                     let all_tys = self.fn_param_tys(mod_idx, node);
@@ -17868,6 +18061,7 @@ impl Checker {
         }
         if kind == crate::nodes::N_IMPL {
             let mut owner: string = "".to_string();
+            let mut oty = ty_error();
             let kids0 = child_nodes(&self.parser, node);
             let mut ki = 0;
             while ki < kids0.len() {
@@ -17876,13 +18070,14 @@ impl Checker {
                     if segs.len() > 0 {
                         owner = segs[segs.len() - 1].name.to_string();
                     }
+                    oty = self.ty_of_type_node(mod_idx, kids0[ki]);
                 }
                 ki = ki + 1;
             }
-            let og = owner_generic || generic_param_count(&self.parser, node) > 0;
+            let oparams = generic_param_names(&self.parser, node);
             let mut i = 0;
             while i < kids0.len() {
-                self.mir_collect_std_fns(kids0[i], mod_idx, owner.as_str(), og, in_extern, true);
+                self.mir_collect_std_fns(kids0[i], mod_idx, owner.as_str(), &oparams, &oty, in_extern, true);
                 i = i + 1;
             }
             return;
@@ -17891,7 +18086,7 @@ impl Checker {
         let kids = child_nodes(&self.parser, node);
         let mut i = 0;
         while i < kids.len() {
-            self.mir_collect_std_fns(kids[i], mod_idx, owner_name, owner_generic, child_extern, in_impl);
+            self.mir_collect_std_fns(kids[i], mod_idx, owner_name, owner_params, owner_ty, child_extern, in_impl);
             i = i + 1;
         }
     }
@@ -17939,7 +18134,9 @@ impl Checker {
                     self.parser = mir_parse_src(src.as_str());
                     self.mir_cur_std_mod = mod_idx;
                     let root_node = self.parser.root();
-                    self.mir_collect_std_fns(root_node, mod_idx, "", false, false, false);
+                    let no_params: Vec<string> = Vec::new();
+                    let no_ty = ty_error();
+                    self.mir_collect_std_fns(root_node, mod_idx, "", &no_params, &no_ty, false, false);
                     self.mir_cur_std_mod = 0 - 1;
                     self.parser = mir_parse_src_bytes(&self.mir_root_src);
                 }
@@ -17980,6 +18177,7 @@ impl Checker {
         self.mir_inst_subs = Vec::new();
         self.mir_inst_keys = Vec::new();
         self.mir_cur_subst = Vec::new();
+        self.mir_cur_selfs = Vec::new();
         let mut slot_entries: Vec<int> = Vec::new();
         let mut f = 0;
         while f < root_fn_count {
@@ -20257,11 +20455,13 @@ pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
         mir_std_asyncs: Vec::new(),
         mir_cur_std_mod: 0 - 1,
         mir_entry_generics: Vec::new(),
+        mir_entry_owner_tys: Vec::new(),
         mir_inst_entries: Vec::new(),
         mir_inst_slots: Vec::new(),
         mir_inst_subs: Vec::new(),
         mir_inst_keys: Vec::new(),
         mir_cur_subst: Vec::new(),
+        mir_cur_selfs: Vec::new(),
     };
     checker.mir_root_src.extend(text.bytes());
     checker.mir_needed_stems = mir_needed_std_stems(&checker.mods, text);
@@ -20345,11 +20545,13 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_std_asyncs: Vec::new(),
         mir_cur_std_mod: 0 - 1,
         mir_entry_generics: Vec::new(),
+        mir_entry_owner_tys: Vec::new(),
         mir_inst_entries: Vec::new(),
         mir_inst_slots: Vec::new(),
         mir_inst_subs: Vec::new(),
         mir_inst_keys: Vec::new(),
         mir_cur_subst: Vec::new(),
+        mir_cur_selfs: Vec::new(),
     };
     checker.run();
     checker.finish(path);

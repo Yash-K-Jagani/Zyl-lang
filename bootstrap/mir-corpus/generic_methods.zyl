@@ -1,0 +1,63 @@
+// Owner-generic methods: `impl<T> Slot<T>` methods are generic
+// through their owner, so each receiver instantiation is its own
+// monomorphized body (`crate.Slot.get__int`), exactly as stage 0's
+// `fn_scope_names` (owner parameters, then the fn's own) seeds and
+// instantiates them. Methods with their own parameters on top of
+// the owner's bind in scope order.
+
+struct Slot<T> {
+    item: T,
+}
+
+impl<T> Slot<T> {
+    fn new(item: T) -> Slot<T> {
+        Slot { item: item }
+    }
+    fn get(&self) -> &T {
+        &self.item
+    }
+    fn take(self) -> T {
+        self.item
+    }
+    fn put(&mut self, item: T) -> T {
+        let old = self.item;
+        self.item = item;
+        old
+    }
+    fn map<U>(&self, f: fn(&T) -> U) -> U {
+        f(&self.item)
+    }
+}
+
+struct Pair<A, B> {
+    left: A,
+    right: B,
+}
+
+impl<A, B> Pair<A, B> {
+    fn new(left: A, right: B) -> Pair<A, B> {
+        Pair { left: left, right: right }
+    }
+    fn swap(self) -> Pair<B, A> {
+        Pair { left: self.right, right: self.left }
+    }
+}
+
+fn bump(x: &int) -> int {
+    *x + 1
+}
+
+fn main() -> () {
+    let mut b: Slot<int> = Slot::new(7);
+    print(b.get());
+    print(b.put(9));
+    print(b.get());
+    print(b.map(bump));
+    let s: Slot<string> = Slot::new("hi");
+    print(s.get());
+    let p: Pair<int, string> = Pair::new(1, "one");
+    let q = p.swap();
+    print(q.left);
+    print(q.right);
+    print(Slot::new(true).take());
+}

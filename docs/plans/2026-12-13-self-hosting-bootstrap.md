@@ -13,8 +13,10 @@ captures), 1d-ii[b7] (`Vec` adapter intrinsics) and 1d-ii[b8]
 (async lowering and the poll transform) landed with differential
 gates. Stage 1d-ii[b9] (spawn env-drop fidelity) and 1d-ii[b10]
 (async methods, channels, std seed slots) also landed.
-Stage 1d-ii[b11] (std fn body lowering) also landed.
-Stages 1d-ii[b12]–1f and the
+Stage 1d-ii[b11] (std fn body lowering), 1d-ii[b12] (generic
+instantiation), 1d-ii[b13] (typed receivers) and 1d-ii[b14]
+(generic methods) also landed.
+Stages 1d-ii[b15]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -58,6 +60,9 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b9] | Spawn env-drop fidelity (root-before-std ADT order, `thread::spawn`, await on async calls, container `len`/`is_empty` checker tys) | Same gate; another `tests/std` file matches |
 | 1d-ii[b10] | Async methods, channels, std seed slots (`bootstrap/mir-corpus/async.zyl`, extended) | Same gate; two more `tests/std` files match |
 | 1d-ii[b11] | Std fn body lowering (`bootstrap/mir-corpus/stdlib.zyl`) | Same gate; more `tests/std` files match |
+| 1d-ii[b12] | Generic instantiation (`bootstrap/mir-corpus/generics.zyl`) | Same gate; two more `tests/std` files match |
+| 1d-ii[b13] | Typed receivers (`bootstrap/mir-corpus/receivers.zyl`) | Same gate; `method_chains` matches |
+| 1d-ii[b14] | Generic methods and owner-generic impls (`bootstrap/mir-corpus/generic_methods.zyl`) | Same gate; more `tests/std` files match |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -753,6 +758,62 @@ is right. Corpus: `mir-corpus/receivers.zyl`; `method_chains`
 now matches byte for byte, taking `tests/std` to thirty-two
 matching files.
 
+## Stage 1d-ii[b14] — generic methods (landed)
+
+Owner-generic impls now monomorphize per receiver instantiation, as
+stage 0 does. Every fn entry records its owner type
+(`mir_entry_owner_tys`) and its scope names are the owner's parameters
+followed by its own (`mir_scope_names`, stage 0's `fn_scope_names`);
+trait members see `Self` first, then the trait's parameters, and impl
+methods see the impl's. A non-empty scope name list makes the entry
+generic, so it is never seeded, and trait declarations stay out of the
+instance path (they have no bodies). Std impl methods are no longer
+filtered out at mount time when their impl is generic: they register
+with the owner parameters in scope order, which keeps the seeded-slot
+accounting right (stage 0 counts every mounted std fn with a body)
+while a generic one still takes no seeded slot.
+
+At a method call site the receiver pins the owner's parameters
+(`mir_infer_method_subst` over the receiver's deref'd type, stage 0's
+`instantiate_call` with `skip_self`), then the arguments bind the
+rest — including a parameter of a `fn(&T) -> U` argument, which is
+what makes `map<U>` monomorphize. Arguments lower against the
+caller-instantiated formal types (`mir_subst_tys`), so a call inside
+another instance sees concrete types. Instances are keyed on `(entry,
+scope-order bindings)` and mangled with every bound argument
+(`crate.Slot.map__int_int`). Inside an instance body `Self` resolves
+to the substituted owner type through `mir_cur_selfs`, so signatures,
+receiver types and `Self`-typed locals print concrete types.
+
+Fn items used as values now take their own signature with type
+parameters bound from the expected `fn(...)` type (`mir_fn_value_ty`,
+stage 0's `make_fn_value`) instead of adopting the expected type.
+Inside a generic call the expected type is a template
+(`fn(&T) -> U`), so adopting it left the caller's `U` unbound and
+`b.map(bump)` printed `U` where stage 0 prints `int` — the divergence
+the corpus caught.
+
+Probed against `tests/std` under a memory cap after this slice:
+`set` now matches byte for byte (thirty-three files). `deque` and
+`fs` complete but diverge narrowly — `deque` only in `checked` flags
+on `len - 1`-style subtractions inside generic instances (the
+interval analysis does not prove them there yet), `fs` only in a
+missing slice-unsizing step (`&[u8; 4]` where stage 0 materializes
+`[u8]` + `&[u8]`). `vec` still misses the `windows`/`chunks`
+desugaring (error-typed locals where stage 0 lowers index loops),
+and `string` still misses the `parse::<T>()` desugaring. `sync` and
+`hash` run away (allocation grows past a 400 MB cap without
+finishing in 30 s) and are not claimed.
+
+Deliberate stage-1d-ii[b14] limits (miss, never a false divergence):
+
+- Generic *fn items* used as values (`let g = generic_fn;`) stay
+  `mir_unsupported` misses: the fn-value path reserves a thunk over a
+  seeded target, and a generic target has no seeded slot.
+- Default trait methods (members with no impl entry) stay misses,
+  as before.
+- `dyn` receivers still resolve declarations only, never instances.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -761,10 +822,8 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b14] (widen the MIR corpus toward `tests/std`):
-generic *methods* and owner-generic impls (`vec` 458 lines, `set`
-478, `sync` 491, `fs` 558, `deque` 837 — generic ADT methods
-monomorphize per receiver instantiation, stage 0's owner
-`fn_scope_names` seeding, with the receiver's `Adt<int>` arguments
-as the owner binding), then `string`, `hash_stress`,
-`hashset_stress`, `hash`.
+Next: 1d-ii[b15] (widen the MIR corpus toward `tests/std`):
+diagnose the runaway allocation on `sync`/`hash` first (bounded
+probes only), then the elision gaps in generic instances (`deque`),
+slice unsizing (`fs`), the `windows`/`chunks` desugaring (`vec`) and
+the `parse::<T>()` desugaring (`string`).
