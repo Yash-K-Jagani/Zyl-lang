@@ -961,12 +961,14 @@ const-initialized counters widened to the max (`fnv1a`, `while i <
 n` from 0). `mir_refine_cmp` now applies the bound in exactly the
 first case (`llo == type_range(lhs).lo`), which matches stage 0 on
 `fill`, `fnv1a`, `total` and minimal loop probes;
-`ref_containers` matches again (38 of 41 files).
+`ref_containers` matches again (38 of 41 files under the 1 GB guard;
+39 unguarded, see the gap section).
 
 ## Known gaps after 1d-ii[b18]
 
-Measured with per-file dumps under guards: thirty-eight of the
-forty-one `tests/std` files match byte for byte. Remaining:
+Measured with per-file dumps, unguarded: thirty-nine of the forty-one
+`tests/std` files match byte for byte, and each of the two remaining
+files misses by exactly one line.
 
 - Trait-bound calls inside an instantiated std body are dropped.
   `HashMap::bucket_of<D, ()>` calls `key.hash()`; stage 0 emits
@@ -977,12 +979,27 @@ forty-one `tests/std` files match byte for byte. Remaining:
   bodies are never emitted, because nothing calls them. Bound
   dispatch has to resolve through the instantiated type argument
   before it can match.
-- `string` and `hash_stress` are cost-only gaps: correct MIR, but
-  elision over their largest functions exceeds 1–1.5 GB guards
-  (sweep count × widening thresholds, not parsing). A transfer
-  hot-loop rewrite was tried and reverted (no measurable gain);
-  the remaining lever is convergence speed, which must stay
-  widening-compatible with stage 0 to keep proven sets identical.
+- `string` is an elision-fidelity gap, not a cost gap. Unguarded it
+  lowers in 103 s and differs on one line: `main`'s `j = j + 1`
+  under `while j < view.len()` (bb23) prints `+` in stage 0 and
+  `checked +` in stage 1. Minimal replicas (literal counter,
+  `.chars()` view, `&Vec<int>` bound, a second uncompared counter)
+  keep `checked` in both, so the miss is not the loop shape: it is
+  the refined lower bound. `mir_refine_cmp` tightens only when the
+  lhs lower bound reaches the type minimum, and stage 1 keeps
+  `_81`'s `lo = 0` where stage 0's converged state evidently has
+  `i64::MIN`.
+- `hash_stress` is no longer a gap. Unguarded it lowers in 90 s and
+  matches stage 0 byte for byte (2 984 lines, 63 969 bytes). The
+  1 GB guard, not the MIR, is what made it look unclaimed; the cost
+  note stands for the guard only.
+
+b18's caching left both files over a 1 GB guard (103 s and 90 s
+unguarded here). Sweep count × widening thresholds, not parsing,
+dominates; a transfer hot-loop rewrite was tried and reverted (no
+measurable gain), and the remaining lever stays convergence speed,
+which must remain widening-compatible with stage 0 to keep proven
+sets identical.
 
 ## Why the corpus gate is honest
 
@@ -994,5 +1011,5 @@ at test time, so a stage-0 change automatically re-pins stage 1.
 
 Next: 1d-ii[b19] (widen the MIR corpus toward `tests/std`):
 trait-bound dispatch through instantiated type arguments
-(`hashset_stress`), then elision convergence perf for `string`
-and `hash_stress` under sane caps.
+(`hashset_stress`), then the one-line elision miss in `string`; 
+`hash_stress` needs no parity work, only a guard it fits under.
