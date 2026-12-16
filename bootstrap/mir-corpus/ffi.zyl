@@ -1,0 +1,27 @@
+// Foreign declarations: stage 0 seeds every `extern` fn as a
+// body-less `external` function in declaration order — called or not —
+// and links it under its plain C name. Calls resolve to those slots,
+// so the `fn N` numbering below is observable in the dump.
+extern "C" {
+    fn zyl_corpus_puts(s: borrowed *const u8) -> int;
+    fn zyl_corpus_abs(x: i32) -> i32;
+    fn zyl_corpus_len(s: borrowed *const u8) -> int;
+}
+
+// The one-line declaration form, and a declaration nothing calls: both
+// still occupy a slot, but only reachable functions are printed.
+extern "C" fn zyl_corpus_unused(seed: int) -> int;
+
+fn abs_twice(x: i32) -> i32 {
+    unsafe { zyl_corpus_abs(zyl_corpus_abs(x)) }
+}
+
+fn main() -> () {
+    let bytes: [u8; 3] = [104, 105, 0];
+    let p = unsafe { &bytes[0] as *const u8 };
+    print(unsafe { zyl_corpus_abs(-7) });
+    print(unsafe { zyl_corpus_len(p) });
+    print(abs_twice(3));
+    let ignored = unsafe { zyl_corpus_puts(p) };
+    print(ignored);
+}

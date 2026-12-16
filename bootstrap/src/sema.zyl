@@ -367,7 +367,7 @@ struct Checker {
     mir_std_param_tys: Vec<Vec<Ty>>,
     mir_std_rets: Vec<Ty>,
     mir_std_slot_entry: Vec<int>,
-    mir_std_externs: Vec<bool>,
+    mir_entry_externs: Vec<bool>,
     mir_std_self_kinds: Vec<int>,
     mir_std_asyncs: Vec<bool>,
     mir_cur_std_mod: int,
@@ -19140,7 +19140,7 @@ impl Checker {
                     let ret = self.fn_ret_ty(mod_idx, node);
                     self.mir_entry_names.push(ns.name.to_string());
                     self.mir_std_names.push(ns.name.to_string());
-                    self.mir_std_externs.push(is_extern || in_extern);
+                    self.mir_entry_externs.push(is_extern || in_extern);
                     self.mir_std_asyncs.push(self.mir_fn_is_async(self.fns.len() - 1));
                     self.mir_std_self_kinds.push(self.mir_self_kind_of(node));
                     self.mir_std_owners.push(copy_str(owner_name));
@@ -19185,6 +19185,55 @@ impl Checker {
         }
     }
 
+    /// `external` stub for a foreign declaration: stage 0's
+    /// `Function { is_extern: true }` — plain C symbol, params printed
+    /// in the header only, no locals and no blocks. The live parser
+    /// must already be the declaring module's (callers ensure it).
+    fn mir_lower_extern_stub(&mut self, entry: int) -> MirFnOut {
+        let smod = self.fns[entry].module;
+        let enode = self.fns[entry].node;
+        let mut param_texts: Vec<string> = Vec::new();
+        let list = first_child_of_kind(&self.parser, enode, crate::nodes::N_PARAM_LIST);
+        if list >= 0 {
+            let params = child_nodes(&self.parser, list);
+            let mut pi = 0;
+            while pi < params.len() {
+                let p = params[pi];
+                if self.parser.node_kind(p) == crate::nodes::N_PARAM {
+                    let ns = param_name(&self.parser, p);
+                    let ty_node = self.first_type_child(p);
+                    let ty = if ty_node >= 0 {
+                        self.ty_of_type_node(smod, ty_node)
+                    } else {
+                        ty_error()
+                    };
+                    let tt = self.mir_ty_text(&ty);
+                    let mut ptext: string = copy_str(ns.name.as_str());
+                    ptext.push_str(": ");
+                    ptext.push_str(tt.as_str());
+                    param_texts.push(ptext);
+                }
+                pi = pi + 1;
+            }
+        }
+        let ret_ty = self.fn_ret_ty(smod, enode);
+        let ret_text = self.mir_ty_text(&ret_ty);
+        let ns2 = item_name(&self.parser, enode);
+        let empty_locals: Vec<MLocal> = Vec::new();
+        let empty_blocks: Vec<MBlock> = Vec::new();
+        let empty_calls: Vec<int> = Vec::new();
+        MirFnOut {
+            entry: entry,
+            symbol: ns2.name.to_string(),
+            param_texts: param_texts,
+            ret_text: ret_text,
+            locals: empty_locals,
+            blocks: empty_blocks,
+            is_extern: true,
+            calls: empty_calls,
+        }
+    }
+
     /// Register seedable std fns of referenced modules (in
     /// `sources()` order) as extra FnEntries after the root
     /// module's, so they take the seeded slots stage 0 gives them
@@ -19200,7 +19249,15 @@ impl Checker {
             let empty_tys: Vec<Ty> = Vec::new();
             self.mir_std_param_tys.push(empty_tys);
             self.mir_std_rets.push(ty_error());
-            self.mir_std_externs.push(false);
+            // Stage 0's `FnDef.is_extern` decides both the `external`
+            // stub and whether the fn is seeded without a body. The
+            // parser marks no token on an `extern` block member, so the
+            // structural test is "no body and not a trait declaration"
+            // — the only bodyless fns a root module can hold.
+            let rnode = self.fns[i].node;
+            let rblock = first_child_of_kind(&self.parser, rnode, crate::nodes::N_BLOCK);
+            let r_extern = rblock < 0 && !self.fns[i].is_trait_decl;
+            self.mir_entry_externs.push(r_extern);
             self.mir_std_self_kinds.push(0);
             self.mir_std_asyncs.push(false);
             i = i + 1;
@@ -19298,7 +19355,7 @@ impl Checker {
             let e_node = self.fns[f].node;
             let generic = self.mir_entry_generics[f].len() > 0;
             let block = first_child_of_kind(&self.parser, e_node, crate::nodes::N_BLOCK);
-            if !generic && block >= 0 && !self.fns[f].is_trait_decl {
+            if !generic && (block >= 0 || self.mir_entry_externs[f]) && !self.fns[f].is_trait_decl {
                 self.mir_fn_map[f] = slot_entries.len();
                 slot_entries.push(f);
             }
@@ -19337,7 +19394,16 @@ impl Checker {
         let mut slot = 0;
         while slot < slot_entries.len() {
             let entry = slot_entries[slot];
-            self.mir_lower_function(entry);
+            if self.mir_entry_externs[entry] {
+                // A root-module `extern` declaration: stage 0 seeds it
+                // as a body-less `Function { is_extern: true }`, so it
+                // takes a slot like any other fn and prints `external`.
+                self.mir_ensure_parser(self.fns[entry].module);
+                let stub = self.mir_lower_extern_stub(entry);
+                self.mir_fns[slot] = stub;
+            } else {
+                self.mir_lower_function(entry);
+            }
             slot = slot + 1;
         }
         // Synthetic instances in slot order (stage 0's lowering
@@ -19355,49 +19421,9 @@ impl Checker {
                 let sentry2 = self.mir_std_slot_entry[cur_slot];
                 let smod = self.fns[sentry2].module;
                 self.mir_ensure_parser(smod);
-                if sentry2 < self.mir_std_externs.len() && self.mir_std_externs[sentry2] {
-                    // Extern stub: plain C name, `external` body.
-                    let enode = self.fns[sentry2].node;
-                    let mut param_texts: Vec<string> = Vec::new();
-                    let list = first_child_of_kind(&self.parser, enode, crate::nodes::N_PARAM_LIST);
-                    if list >= 0 {
-                        let params = child_nodes(&self.parser, list);
-                        let mut pi2 = 0;
-                        while pi2 < params.len() {
-                            let p = params[pi2];
-                            if self.parser.node_kind(p) == crate::nodes::N_PARAM {
-                                let ns2 = param_name(&self.parser, p);
-                                let ty_node = self.first_type_child(p);
-                                let ty = if ty_node >= 0 {
-                                    self.ty_of_type_node(smod, ty_node)
-                                } else {
-                                    ty_error()
-                                };
-                                let tt = self.mir_ty_text(&ty);
-                                let mut ptext: string = copy_str(ns2.name.as_str());
-                                ptext.push_str(": ");
-                                ptext.push_str(tt.as_str());
-                                param_texts.push(ptext);
-                            }
-                            pi2 = pi2 + 1;
-                        }
-                    }
-                    let ret_ty2 = self.fn_ret_ty(smod, enode);
-                    let ret_text2 = self.mir_ty_text(&ret_ty2);
-                    let ns3 = item_name(&self.parser, enode);
-                    let empty_locals: Vec<MLocal> = Vec::new();
-                    let empty_blocks: Vec<MBlock> = Vec::new();
-                    let empty_calls: Vec<int> = Vec::new();
-                    self.mir_fns[cur_slot] = MirFnOut {
-                        entry: sentry2,
-                        symbol: ns3.name.to_string(),
-                        param_texts: param_texts,
-                        ret_text: ret_text2,
-                        locals: empty_locals,
-                        blocks: empty_blocks,
-                        is_extern: true,
-                        calls: empty_calls,
-                    };
+                if sentry2 < self.mir_entry_externs.len() && self.mir_entry_externs[sentry2] {
+                    let stub = self.mir_lower_extern_stub(sentry2);
+                    self.mir_fns[cur_slot] = stub;
                 } else {
                     self.mir_lower_function(sentry2);
                 }
@@ -21869,7 +21895,7 @@ pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
         mir_std_param_tys: Vec::new(),
         mir_std_rets: Vec::new(),
         mir_std_slot_entry: Vec::new(),
-        mir_std_externs: Vec::new(),
+        mir_entry_externs: Vec::new(),
         mir_std_self_kinds: Vec::new(),
         mir_std_asyncs: Vec::new(),
         mir_cur_std_mod: 0 - 1,
@@ -21963,7 +21989,7 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_std_param_tys: Vec::new(),
         mir_std_rets: Vec::new(),
         mir_std_slot_entry: Vec::new(),
-        mir_std_externs: Vec::new(),
+        mir_entry_externs: Vec::new(),
         mir_std_self_kinds: Vec::new(),
         mir_std_asyncs: Vec::new(),
         mir_cur_std_mod: 0 - 1,

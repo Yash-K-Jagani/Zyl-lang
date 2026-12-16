@@ -37,7 +37,7 @@ The self-hosted Zyl compiler, written in Zyl.
   windows/chunks; stage 1d-ii[b17]: parse desugaring; stage
   1d-ii[b18]: lowering/elision perf; stage 1d-ii[b19]:
   trait-bound dispatch; stage 1d-ii[b20]: elision fidelity; stage
-  1d-ii[b21]: elision perf),
+  1d-ii[b21]: elision perf; stage 1d-ii[b22]: extern declarations),
   differentially gated
   against stage 0's `--emit=mir` over `mir-corpus/`.
 - `src/mir_dump.zyl` — stage 1d: prints MIR text for each input,
@@ -47,9 +47,9 @@ The self-hosted Zyl compiler, written in Zyl.
 - Stages 1a, 1b, 1c-i, 1c-ii[a], 1c-ii[b1], 1c-ii[b2], 1d-i,
   1d-ii[a], 1d-ii[b1], 1d-ii[b2], 1d-ii[b3], 1d-ii[b4] and
   1d-ii[b5], 1d-ii[b6], 1d-ii[b7], 1d-ii[b8], 1d-ii[b9] and
-  1d-ii[b10], 1d-ii[b11], 1d-ii[b12] and 1d-ii[b13], 1d-ii[b14], 1d-ii[b15], 1d-ii[b16], 1d-ii[b17], 1d-ii[b18], 1d-ii[b19], 1d-ii[b20] and 1d-ii[b21] are differentially gated by
+  1d-ii[b10], 1d-ii[b11], 1d-ii[b12] and 1d-ii[b13], 1d-ii[b14], 1d-ii[b15], 1d-ii[b16], 1d-ii[b17], 1d-ii[b18], 1d-ii[b19], 1d-ii[b20], 1d-ii[b21] and 1d-ii[b22] are differentially gated by
   `cargo test -p zyl-driver --test bootstrap` (seven gates; the
-  last seventeen extend the MIR gate's corpus, now twenty-two
+  last eighteen extend the MIR gate's corpus, now twenty-three
   files).
 
 Run one front end directly on one file (native; stage 0 compiles and

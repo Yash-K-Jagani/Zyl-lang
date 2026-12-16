@@ -19,8 +19,9 @@ methods) and 1d-ii[b15] (sync intrinsics, slice unsizing, elision
 fidelity) and 1d-ii[b16] (vec windows/chunks) and 1d-ii[b17]
 (parse desugaring) and 1d-ii[b18] (lowering/elision perf) and
 1d-ii[b19] (trait-bound dispatch) and 1d-ii[b20] (elision
-fidelity) and 1d-ii[b21] (elision perf) also landed.
-Stages 1d-ii[b22]–1f and the
+fidelity) and 1d-ii[b21] (elision perf) and 1d-ii[b22] (extern
+declarations) also landed.
+Stages 1d-ii[b23]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -74,6 +75,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b19] | Trait-bound dispatch through instantiated type arguments (`bootstrap/mir-corpus/bounds.zyl`) | Same gate; `hashset_stress` matches (40 `tests/std` files) |
 | 1d-ii[b20] | Elision fidelity: faithful guard refinement, saturated thresholds | Same gate; `string` matches (41 `tests/std` files) |
 | 1d-ii[b21] | Elision perf: per-function local-range cache, allocation-free `mir_type_range` | Same gate (173 s, from 327 s); no new `tests/std` file claimed (perf) |
+| 1d-ii[b22] | Extern declarations seeded as `external` fns (`bootstrap/mir-corpus/ffi.zyl`) | Same gate; seven more files match: 3 `tests/ffi` and 4 `zyl-stdlib` sources (`fs`, `io`, `mem`, `process`) |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -1104,15 +1106,83 @@ does not reproduce as a memory ceiling: b20's peak on
 peak was the per-call allocation this slice removed. What did exceed
 any practical bound was time.
 
-## Remaining work after 1d-ii[b21]
+## Stage 1d-ii[b22] — extern declarations (landed)
 
-No `tests/std` file diverges, and no `tests/std` file is slow any
-more (worst case 8.7 s against stage 0's 0.7 s). The rest of the
-elision cost is the per-statement work in the sweep (text slicing and
-part clones that the b18 cache stores but then clones out of again)
-and the per-block state copies; both are now worth revisiting only
-if a corpus file regresses, since per-block-transfer cost is 1.1 ms
-against stage 0's 72 µs (15×) rather than 176×.
+The b21 ledger said the next slice was "remaining MIR constructs
+(closures, generics, traits, async)". Before picking one, the gap was
+measured: a sweep of all 196 `.zyl` files outside `bootstrap/`
+(`tests/`, `crates/`, `bench/`, `examples/`, `bootstrap/mir-corpus/`)
+against stage 0's `--emit=mir`, comparing only the 124 files stage 0
+accepts (the other 72 are diagnostics fixtures or std sources that do
+not stand alone). 101 matched, 23 diverged.
+
+A miss inventory (`mir_unsupported` is a first-wins marker that
+nothing prints, so a scratch worktree printed it after `mir_run`)
+named the reason for 10 of the 23: four `zyl-stdlib` sources (`fs`,
+`io`, `mem`, `process`) and three `tests/ffi` files (`c_abs`,
+`call_mini`, `platform`) all reported *"generic or unseeded callee"*,
+two reported *"generic or trait method"*, and two *"dyn method
+calls"*. The rest diverged silently — stage 1 ignored the construct
+without recording a miss.
+
+The largest named group had the smallest cause: stage 0 seeds every
+`extern` declaration as a body-less `Function { is_extern: true }`
+(`lower_program` skips only body-less fns that are not extern). Stage
+1's std registration already built such stubs (`mir_std_externs`), but
+root-module externs never got a slot, so a call to one looked like an
+unseeded callee and lowered to a `const ()` placeholder. The parser
+puts no token on an `extern` block member, so the root check is
+structural — no body and not a trait declaration, the only bodyless
+fns a root module can hold — and the per-entry flag is now
+`mir_entry_externs` (indexed by fn entry, not just std entries).
+
+- `mir_lower_extern_stub` builds the `external` function once; the
+  root seeding loop and the std slot pass both use it. Externs take
+  slots in declaration order like any fn, including ones nothing
+  calls (they shift later numbering but are pruned from the printed
+  reachable slice exactly as stage 0 prunes them).
+- `bootstrap/mir-corpus/ffi.zyl` pins it: an `extern "C"` block with
+  pointer and scalar params, the one-line `extern "C" fn …;` form, an
+  uncalled declaration occupying a slot, and an extern called from a
+  helper as well as `main`.
+
+With the change, `c_abs`, `call_mini`, `platform` match, and so do the
+four std sources — `fs` (2.4 s), `io` (2.6 s), `mem` (5.9 s),
+`process` (2.4 s) — so seven of the 23 divergences go away and the
+miss count drops from 10 to 3. (`tests/ffi/raw.zyl` was in the FFI
+group but stays divergent: its `peek` has a `requires` clause, a
+different construct.)
+
+Wide sweep rerun, unguarded (197 files now, the new corpus file
+included): 109 match, 16 mismatch, 72 rejected by stage 0 unchanged
+(was 101 / 23 / 72). `tests/std` stays 41/41 and the gate is 7/7
+green with twenty-three corpus files.
+
+## Remaining work after 1d-ii[b22]
+
+Measured after b22, 16 files diverge (from 23):
+
+- Contracts — 7 files (`tests/contracts/{div,invariant,refine,
+  refine_runtime,strict,violate}`, `tests/ffi/raw.zyl`): stage 1
+  ignores `requires`/`ensures`/`invariant`/refinement silently, so a
+  check condition becomes a plain local and no `contract_check` is
+  emitted. Stage 0's message is the prefix `contract violated: `, the
+  clause word and its source text, then ` in ` and the fn name in
+  backticks; `ensures` binds `result`.
+- Trait objects and trait method roots — 7 files: `dyn` method calls
+  as a miss (`shapes`, `dynmut`), trait methods as a miss (`boxdyn`,
+  `boxdrop`), and impl methods never rooted when reached through
+  operators or trait dispatch (`indexmut`, `operators`, `traits`).
+  Stage 0 also prints `dyn` types as `dyn Trait@<trait id>` and drops
+  the reference layer on a `&mut dyn` receiver; both need reproducing.
+- Elision precision — 2 files (`bench/zyl/fannkuch.zyl`,
+  `tests/book/collections.zyl`): stage 1 leaves `checked /`, `%`, `*`
+  where stage 0 elides them, so an interval input is wider than stage
+  0's (the b20/b21 elision work is sound but not this precise).
+
+The elision-cost note from b21 still stands: remaining sweep cost is
+text slicing and per-block state copies, worth revisiting only if a
+corpus file regresses (per-block-transfer is 15× stage 0's, not 176×).
 
 ## Why the corpus gate is honest
 
@@ -1122,7 +1192,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b22] (widen the MIR corpus toward `tests/std`):
-the remaining MIR constructs (closures, generics, traits, async)
-toward stage 1e; the per-file cost gap is closed and needs no
-slice of its own unless a corpus file regresses.
+Next: 1d-ii[b23] (trait objects): `dyn` types as `dyn Trait@<id>`,
+`dyn_cast`/`call_dyn`, vtable slot targets and impl-method rooting
+(the largest measured group, 7 files); then contracts (7 files) and
+the two elision-precision files.
