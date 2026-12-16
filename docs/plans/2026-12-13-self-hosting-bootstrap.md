@@ -14,9 +14,10 @@ captures), 1d-ii[b7] (`Vec` adapter intrinsics) and 1d-ii[b8]
 gates. Stage 1d-ii[b9] (spawn env-drop fidelity) and 1d-ii[b10]
 (async methods, channels, std seed slots) also landed.
 Stage 1d-ii[b11] (std fn body lowering), 1d-ii[b12] (generic
-instantiation), 1d-ii[b13] (typed receivers) and 1d-ii[b14]
-(generic methods) also landed.
-Stages 1d-ii[b15]–1f and the
+instantiation), 1d-ii[b13] (typed receivers), 1d-ii[b14] (generic
+methods) and 1d-ii[b15] (sync intrinsics, slice unsizing, elision
+fidelity) also landed.
+Stages 1d-ii[b16]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -63,6 +64,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b12] | Generic instantiation (`bootstrap/mir-corpus/generics.zyl`) | Same gate; two more `tests/std` files match |
 | 1d-ii[b13] | Typed receivers (`bootstrap/mir-corpus/receivers.zyl`) | Same gate; `method_chains` matches |
 | 1d-ii[b14] | Generic methods and owner-generic impls (`bootstrap/mir-corpus/generic_methods.zyl`) | Same gate; `set.zyl` matches |
+| 1d-ii[b15] | Sync intrinsics, slice unsizing, elision fidelity (`bootstrap/mir-corpus/sync.zyl`) | Same gate; `sync`, `fs`, `hash`, `deque` match (37 `tests/std` files) |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -823,6 +825,54 @@ Deliberate stage-1d-ii[b14] limits (miss, never a false divergence):
   as before.
 - `dyn` receivers still resolve declarations only, never instances.
 
+## Stage 1d-ii[b15] — sync intrinsics, slice unsizing, elision fidelity (landed)
+
+The std sync surface lowers to its runtime rvalues
+(`mir_lower_sync_method`, stage 0's intrinsic arms): `Mutex::lock` /
+`RwLock::read|write` → `sync_lock_*`, guard `get`/`get_mut` →
+`guard_data`, `unlock`/`release` → `guard_unlock_*`, `Mutex::new` /
+`RwLock::new` → `sync_new`, atomics → `atomic_new/load/store/
+fetch_add/cas`, with `mir_recv_place` receiver places. Qualified std
+variants (`std::sync::Ordering::SeqCst`) resolve through the prefix
+type path (`mir_resolve_variant` cross-module arm). `&array` where
+`&[T]` is expected materializes the slice struct first
+(`slice _x` then `&_slice`, stage 0's unsizing arm in `lower_unary`).
+
+Three elision-fidelity fixes fell out of probing `tests/std`:
+
+- Elision now runs on reachable functions only. Stage 0 elides the
+  whole program, but flips in unreachable bodies are invisible in
+  the printed slice; skipping them took `sync`-family probes from
+  never-finishing to seconds. (Lowering still seeds every std body,
+  as stage 0 does — that, not elision, is now the cost centre.)
+- Every `len` result is bounded `[0, i64::MAX]` in transfer, field
+  places included (`len _0.0`); previously only plain locals were
+  bounded, so `len - 1` in `Deque` instances stayed checked.
+- `<`/`<=` truthy refinement does not tighten from a domain-max
+  bound: `i < len` / `i < n` increments stay checked in stage 0's
+  output (observed on `fnv1a` and minimal loop probes) while finite
+  constant bounds elide. Our analysis proved the former; it no
+  longer does.
+
+Two smaller fidelity fixes from the same probes: primitive trait
+impls dispatch by owner name (`impl Hash for int` — stage 0 resolves
+them despite the non-ADT receiver) and print bare symbols
+(`crate.std.hash.hash`, no owner segment, since `self_adt` is
+`None`); struct-literal field expectations are decided from the raw
+template (a field mentioning the ADT's parameters gets no expected
+type even inside an instance, so `HashMap::new()` there keeps
+`HashMap<_, _>`), argument reborrows fire against a still-parameter
+expected type, and `Vec::new`/`Map::new` fall back to the positional
+instance binding (stage 0's `mir_ty` on the template).
+
+Corpus: `mir-corpus/sync.zyl`. `tests/std` matches go from
+thirty-three to thirty-seven files (`sync`, `fs`, `hash`, `deque`),
+all verified byte-for-byte under a 400 MB–1 GB / 30–150 s guard.
+Remaining known gaps: `vec` (`windows`/`chunks` desugaring),
+`string` (`parse::<T>()` desugaring), and perf — `hash` alone takes
+~55 s and ~700 MB in `mir-dump` (seeded-std lowering plus elision
+sweeps); `hash_stress` exceeds a 1 GB cap and is not claimed.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the
@@ -831,8 +881,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b15] (widen the MIR corpus toward `tests/std`):
-diagnose the runaway allocation on `sync`/`hash` first (bounded
-probes only), then the elision gaps in generic instances (`deque`),
-slice unsizing (`fs`), the `windows`/`chunks` desugaring (`vec`) and
-the `parse::<T>()` desugaring (`string`).
+Next: 1d-ii[b16] (widen the MIR corpus toward `tests/std`):
+the `windows`/`chunks` desugaring (`vec`), the `parse::<T>()`
+desugaring (`string`), then elision/lowering perf so the stress
+files (`hash_stress`, `hashset_stress`) finish under a sane cap.

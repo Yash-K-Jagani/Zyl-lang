@@ -1,0 +1,36 @@
+// Sync intrinsics: Mutex/RwLock guards, atomics, channels, ordering
+// variants, and slice unsizing (`&array` where `&[T]` is expected).
+
+fn count_bytes(bs: &[u8]) -> int {
+    bs.len()
+}
+
+fn main() -> () {
+    let m = std::sync::Mutex::new(0);
+    let g = m.lock();
+    let r = g.get_mut();
+    *r = *g.get() + 41;
+    print(*g.get());
+    g.unlock();
+    let a = std::sync::AtomicInt::new(10);
+    print(a.fetch_add(5, std::sync::Ordering::SeqCst));
+    print(a.load(std::sync::Ordering::SeqCst));
+    let (old_v, swapped) = a.compare_exchange(15, 20, std::sync::Ordering::SeqCst);
+    print(old_v);
+    print(swapped);
+    let b = std::sync::AtomicBool::new(false);
+    b.store(true, std::sync::Ordering::Relaxed);
+    print(b.load(std::sync::Ordering::Relaxed));
+    let rw = std::sync::RwLock::new(5);
+    let rg = rw.read();
+    print(*rg.get());
+    rg.unlock();
+    let wg = rw.write();
+    let wr = wg.get_mut();
+    *wr = *wr + 1;
+    print(*wg.get());
+    wg.unlock();
+    let buf: [u8; 3] = [7, 8, 9];
+    print(count_bytes(&buf));
+    print("x\n");
+}

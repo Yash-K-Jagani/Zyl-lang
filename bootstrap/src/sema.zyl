@@ -10285,6 +10285,29 @@ impl Checker {
                     j = j + 1;
                 }
             }
+            // Qualified through modules (`std::sync::Ordering::SeqCst`):
+            // resolve the prefix type path to its ADT item.
+            let mut prefix: Vec<NameSpan> = Vec::new();
+            let mut pi5 = 0;
+            while pi5 + 1 < segs.len() {
+                prefix.push(NameSpan { name: segs[pi5].name.to_string(), start: segs[pi5].start, end: segs[pi5].end });
+                pi5 = pi5 + 1;
+            }
+            let loc = self.resolve_type_item(m, &prefix);
+            if loc[0] >= 0 && self.mods[loc[0]].items[loc[1]].kind == K_ADT {
+                let variants2 = clone_strings(&self.mods[loc[0]].items[loc[1]].variants);
+                let mut j2 = 0;
+                while j2 < variants2.len() {
+                    if str_eq(variants2[j2].as_str(), vname.as_str()) {
+                        out[0] = 1;
+                        out[1] = loc[0];
+                        out[2] = loc[1];
+                        out[3] = j2;
+                        return out;
+                    }
+                    j2 = j2 + 1;
+                }
+            }
         }
         out
     }
@@ -12730,6 +12753,24 @@ impl Checker {
                 let et2 = ty_clone(expected);
                 return self.mir_assign_new(&et2, text.as_str());
             }
+            if inner.kind == TY_ARRAY && inner.args.len() > 0 && expected.kind == TY_REF && expected.args.len() > 0 && expected.args[0].kind == TY_SLICE && expected.args[0].args.len() > 0 && ty_equal(&inner.args[0], &expected.args[0].args[0]) {
+                // Unsizing: `&array` where `&[T]` is expected materializes
+                // a slice struct, then references it (stage 0's arm).
+                let elem = ty_clone(&expected.args[0].args[0]);
+                let slice_ty = self.mir_slice_ty(&elem);
+                let pt0 = self.mir_place_text(place);
+                let mut stext: string = "slice ".to_string();
+                stext.push_str(pt0.as_str());
+                let slice_local = self.mir_assign_new(&slice_ty, stext.as_str());
+                let ty = self.mir_ref_ty(&slice_ty, mutable);
+                let mut text: string = "&".to_string();
+                if mutable {
+                    text = "&mut ".to_string();
+                }
+                text.push_str("_");
+                text.push_str(int_str(slice_local).as_str());
+                return self.mir_assign_new(&ty, text.as_str());
+            }
             let ty = self.mir_ref_ty(&inner, mutable);
             let mut text: string = "&".to_string();
             if mutable {
@@ -12855,7 +12896,7 @@ impl Checker {
                 if segs.len() == 1 {
                     let b = self.mir_lookup(segs[0].name.as_str());
                     if b.local >= 0 {
-                        if ty_equal(&b.ty, &expected) && b.ty.kind == TY_REF {
+                        if ty_equal(&b.ty, &expected) && b.ty.kind == TY_REF || (b.ty.kind == TY_REF && expected.kind == TY_REF && b.ty.mutable == expected.mutable && expected.args.len() > 0 && expected.args[0].kind == TY_PARAM) {
                             let mutable = b.ty.mutable;
                             let lp = self.mir_place_local(b.local);
                             let dp = self.mir_place_deref(lp);
@@ -13157,7 +13198,17 @@ impl Checker {
                         }
                         if idx >= 0 {
                             let template = ty_clone(&fields[idx].ty);
-                            let expected_field = if ty_contains_param(&template) {
+                            // Stage 0 decides `expected_field` from the
+                            // raw template (`field_template`): a field
+                            // mentioning the ADT's own parameters gets
+                            // no expected type, even inside an instance
+                            // where resolution already substituted them.
+                            let saved_subs = clone_subs(&self.mir_cur_subst);
+                            self.mir_cur_subst = Vec::new();
+                            let raw_fields = self.adt_fields(rmod, ritem);
+                            self.mir_cur_subst = saved_subs;
+                            let raw_template = ty_clone(&raw_fields[idx].ty);
+                            let expected_field = if ty_contains_param(&raw_template) {
                                 ty_error()
                             } else {
                                 ty_clone(&template)
@@ -13575,6 +13626,12 @@ impl Checker {
             if segs.len() == 2 && str_eq(segs[0].name.as_str(), "Vec") && str_eq(segs[1].name.as_str(), "new") {
                 let whole = if expected.kind == TY_ADT && str_eq(expected.name.as_str(), "Vec") && expected.args.len() > 0 {
                     ty_clone(expected)
+                } else if self.mir_cur_subst.len() > 0 {
+                    // Stage 0's `mir_ty` on the signature template:
+                    // `Vec<$0>` takes the first positional binding.
+                    let mut a: Vec<Ty> = Vec::new();
+                    a.push(ty_clone(&self.mir_cur_subst[0].ty));
+                    self.mir_prelude_ty("Vec", a)
                 } else {
                     let mut a: Vec<Ty> = Vec::new();
                     a.push(ty_error());
@@ -13595,6 +13652,15 @@ impl Checker {
             if segs.len() == 2 && str_eq(segs[0].name.as_str(), "Map") && str_eq(segs[1].name.as_str(), "new") {
                 let whole = if expected.kind == TY_ADT && str_eq(expected.name.as_str(), "Map") && expected.args.len() >= 2 {
                     ty_clone(expected)
+                } else if self.mir_cur_subst.len() > 0 {
+                    let mut a: Vec<Ty> = Vec::new();
+                    a.push(ty_clone(&self.mir_cur_subst[0].ty));
+                    if self.mir_cur_subst.len() > 1 {
+                        a.push(ty_clone(&self.mir_cur_subst[1].ty));
+                    } else {
+                        a.push(ty_error());
+                    }
+                    self.mir_prelude_ty("Map", a)
                 } else {
                     let mut a: Vec<Ty> = Vec::new();
                     a.push(ty_error());
@@ -13644,6 +13710,46 @@ impl Checker {
             if segs.len() >= 2 {
                 let last_name = segs[segs.len() - 1].name.to_string();
                 let prev_name = segs[segs.len() - 2].name.to_string();
+                if str_eq(last_name.as_str(), "new") && (str_eq(prev_name.as_str(), "Mutex") || str_eq(prev_name.as_str(), "RwLock")) {
+                    // `Mutex::new(v)` / `RwLock::new(v)`: `sync_new`.
+                    let mut elem_exp = ty_error();
+                    if expected.kind == TY_ADT && str_eq(expected.name.as_str(), prev_name.as_str()) && expected.args.len() > 0 {
+                        elem_exp = ty_clone(&expected.args[0]);
+                    }
+                    let value = self.mir_lower_arg0(m, &args, &elem_exp);
+                    let elem = if elem_exp.kind == TY_ERROR {
+                        self.mir_local_ty(value)
+                    } else {
+                        elem_exp
+                    };
+                    let whole = if expected.kind == TY_ADT && str_eq(expected.name.as_str(), prev_name.as_str()) && expected.args.len() > 0 {
+                        ty_clone(expected)
+                    } else {
+                        let mut a: Vec<Ty> = Vec::new();
+                        a.push(elem);
+                        self.mir_prelude_ty(prev_name.as_str(), a)
+                    };
+                    let mut text: string = "sync_new(_".to_string();
+                    text.push_str(int_str(value).as_str());
+                    text.push_str(")");
+                    let w = ty_clone(&whole);
+                    return self.mir_assign_new(&w, text.as_str());
+                }
+                if str_eq(last_name.as_str(), "new") && (str_eq(prev_name.as_str(), "AtomicInt") || str_eq(prev_name.as_str(), "AtomicBool")) {
+                    // `AtomicInt::new(v)` / `AtomicBool::new(v)`.
+                    let et = ty_error();
+                    let value = self.mir_lower_arg0(m, &args, &et);
+                    let whole = if expected.kind == TY_ADT && str_eq(expected.name.as_str(), prev_name.as_str()) {
+                        ty_clone(expected)
+                    } else {
+                        self.mir_prelude_ty(prev_name.as_str(), Vec::new())
+                    };
+                    let mut text: string = "atomic_new(_".to_string();
+                    text.push_str(int_str(value).as_str());
+                    text.push_str(")");
+                    let w = ty_clone(&whole);
+                    return self.mir_assign_new(&w, text.as_str());
+                }
                 if str_eq(last_name.as_str(), "new") && str_eq(prev_name.as_str(), "Nursery") {
                     let elem = if expected.kind == TY_ADT && str_eq(expected.name.as_str(), "Nursery") && expected.args.len() > 0 {
                         ty_clone(&expected.args[0])
@@ -14923,6 +15029,12 @@ impl Checker {
         if (str_eq(adt_name.as_str(), "Sender") && (str_eq(fname.as_str(), "send") || str_eq(fname.as_str(), "close"))) || (str_eq(adt_name.as_str(), "Receiver") && (str_eq(fname.as_str(), "recv") || str_eq(fname.as_str(), "close"))) {
             return self.mir_lower_channel_method(m, recv_node, &fname, &deref_recv, args);
         }
+        let is_sync_lock = (str_eq(adt_name.as_str(), "Mutex") && str_eq(fname.as_str(), "lock")) || (str_eq(adt_name.as_str(), "RwLock") && (str_eq(fname.as_str(), "read") || str_eq(fname.as_str(), "write")));
+        let is_guard = (str_eq(adt_name.as_str(), "MutexGuard") && (str_eq(fname.as_str(), "get") || str_eq(fname.as_str(), "get_mut") || str_eq(fname.as_str(), "unlock") || str_eq(fname.as_str(), "release"))) || (str_eq(adt_name.as_str(), "RwReadGuard") && (str_eq(fname.as_str(), "get") || str_eq(fname.as_str(), "unlock") || str_eq(fname.as_str(), "release"))) || (str_eq(adt_name.as_str(), "RwWriteGuard") && (str_eq(fname.as_str(), "get") || str_eq(fname.as_str(), "get_mut") || str_eq(fname.as_str(), "unlock") || str_eq(fname.as_str(), "release")));
+        let is_atomic = ((str_eq(adt_name.as_str(), "AtomicInt") || str_eq(adt_name.as_str(), "AtomicBool")) && (str_eq(fname.as_str(), "load") || str_eq(fname.as_str(), "store") || str_eq(fname.as_str(), "compare_exchange"))) || (str_eq(adt_name.as_str(), "AtomicInt") && str_eq(fname.as_str(), "fetch_add"));
+        if is_sync_lock || is_guard || is_atomic {
+            return self.mir_lower_sync_method(m, recv_node, &fname, &deref_recv, args);
+        }
         if deref_recv.kind == TY_DYN {
             if self.mir_unsupported.len() == 0 {
                 self.mir_unsupported = "dyn method calls".to_string();
@@ -14935,7 +15047,35 @@ impl Checker {
             }
             return self.mir_error_unit();
         }
-        let found = self.find_method(&deref_recv, fname.as_str());
+        let mut found = self.find_method(&deref_recv, fname.as_str());
+        if found[0] != 1 && (deref_recv.kind == TY_PRIM || deref_recv.kind == TY_BOOL) {
+            // Primitive trait impls (`impl Hash for int`, …): the
+            // receiver is not an ADT, so `find_method` stays silent,
+            // but stage 0 resolves the seeded impl method directly.
+            let prim_name = if deref_recv.kind == TY_BOOL {
+                "bool".to_string()
+            } else {
+                deref_recv.name.to_string()
+            };
+            let mut pi9 = 0;
+            while pi9 < self.fns.len() && found[0] != 1 {
+                let is_m = self.fns[pi9].is_method;
+                let is_decl = self.fns[pi9].is_trait_decl;
+                let owner_ok = str_eq(self.fns[pi9].owner_name.as_str(), prim_name.as_str());
+                if is_m && !is_decl && owner_ok {
+                    let ename = if pi9 < self.mir_std_names.len() && self.mir_std_names[pi9].len() > 0 {
+                        self.mir_std_names[pi9].to_string()
+                    } else {
+                        item_name(&self.parser, self.fns[pi9].node).name
+                    };
+                    if str_eq(ename.as_str(), fname.as_str()) {
+                        found[0] = 1;
+                        found[1] = pi9;
+                    }
+                }
+                pi9 = pi9 + 1;
+            }
+        }
         if found[0] != 1 {
             let mut i = 0;
             while i < args.len() {
@@ -15357,6 +15497,151 @@ impl Checker {
         text.push_str(")");
         self.mir_assign_new(&ut, text.as_str());
         self.mir_unit_local()
+    }
+
+    /// Sync surface (stage 0's intrinsic arms): `Mutex::lock` /
+    /// `RwLock::read|write` -> `sync_lock_*`, guard `get`/`get_mut`
+    /// -> `guard_data`, `unlock`/`release` -> `guard_unlock_*`, and
+    /// the atomic operations -> `atomic_*` rvalues.
+    fn mir_lower_sync_method(&mut self, m: int, recv_node: int, fname: &str, deref_recv: &Ty, args: &Vec<int>) -> int {
+        let place = self.mir_recv_place(m, recv_node);
+        let pt = self.mir_place_text(place);
+        let adt_name = deref_recv.name.to_string();
+        let elem_ty = if deref_recv.args.len() > 0 {
+            ty_clone(&deref_recv.args[0])
+        } else {
+            ty_error()
+        };
+        if str_eq(fname.as_str(), "lock") || str_eq(fname.as_str(), "read") || str_eq(fname.as_str(), "write") {
+            let write = str_eq(fname.as_str(), "write");
+            let guard_name = if str_eq(adt_name.as_str(), "Mutex") {
+                "MutexGuard"
+            } else if write {
+                "RwWriteGuard"
+            } else {
+                "RwReadGuard"
+            };
+            let mut oa: Vec<Ty> = Vec::new();
+            oa.push(ty_clone(&elem_ty));
+            let ty = self.mir_prelude_ty(guard_name, oa);
+            let mut text: string = "sync_lock_read(".to_string();
+            if write {
+                text = "sync_lock_write(".to_string();
+            }
+            text.push_str(pt.as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ty, text.as_str());
+        }
+        if str_eq(fname.as_str(), "get") || str_eq(fname.as_str(), "get_mut") {
+            let mutable = str_eq(fname.as_str(), "get_mut");
+            let ty = self.mir_ref_ty(&elem_ty, mutable);
+            let mut text: string = "guard_data(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ty, text.as_str());
+        }
+        if str_eq(fname.as_str(), "unlock") || str_eq(fname.as_str(), "release") {
+            let write = str_eq(adt_name.as_str(), "RwWriteGuard");
+            let ut = ty_unit();
+            let mut text: string = "guard_unlock_read(".to_string();
+            if write {
+                text = "guard_unlock_write(".to_string();
+            }
+            text.push_str(pt.as_str());
+            text.push_str(")");
+            self.mir_assign_new(&ut, text.as_str());
+            return self.mir_unit_local();
+        }
+        let is_bool = str_eq(adt_name.as_str(), "AtomicBool");
+        if str_eq(fname.as_str(), "load") {
+            let et = ty_error();
+            let ordering = self.mir_lower_arg0(m, args, &et);
+            let ty = if is_bool { ty_bool_t() } else { self.mir_int_ty() };
+            let mut text: string = "atomic_load(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(", _");
+            text.push_str(int_str(ordering).as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ty, text.as_str());
+        }
+        if str_eq(fname.as_str(), "store") {
+            let et = ty_error();
+            let value = self.mir_lower_arg0(m, args, &et);
+            let mut ordering = 0 - 1;
+            if args.len() > 1 {
+                let et2 = ty_error();
+                ordering = self.mir_lower_expr(m, args[1], &et2);
+            }
+            if ordering < 0 {
+                ordering = self.mir_unit_local();
+            }
+            let ut = ty_unit();
+            let mut text: string = "atomic_store(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(", _");
+            text.push_str(int_str(value).as_str());
+            text.push_str(", _");
+            text.push_str(int_str(ordering).as_str());
+            text.push_str(")");
+            self.mir_assign_new(&ut, text.as_str());
+            return self.mir_unit_local();
+        }
+        if str_eq(fname.as_str(), "fetch_add") {
+            let ity = self.mir_int_ty();
+            let value = self.mir_lower_arg0(m, args, &ity);
+            let mut ordering = 0 - 1;
+            if args.len() > 1 {
+                let et = ty_error();
+                ordering = self.mir_lower_expr(m, args[1], &et);
+            }
+            if ordering < 0 {
+                ordering = self.mir_unit_local();
+            }
+            let ity2 = self.mir_int_ty();
+            let mut text: string = "atomic_fetch_add(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(", _");
+            text.push_str(int_str(value).as_str());
+            text.push_str(", _");
+            text.push_str(int_str(ordering).as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ity2, text.as_str());
+        }
+        // compare_exchange
+        let et = ty_error();
+        let expected_local = self.mir_lower_arg0(m, args, &et);
+        let mut value = 0 - 1;
+        if args.len() > 1 {
+            let et2 = ty_error();
+            value = self.mir_lower_expr(m, args[1], &et2);
+        }
+        if value < 0 {
+            value = self.mir_unit_local();
+        }
+        let mut ordering = 0 - 1;
+        if args.len() > 2 {
+            let et3 = ty_error();
+            ordering = self.mir_lower_expr(m, args[2], &et3);
+        }
+        if ordering < 0 {
+            ordering = self.mir_unit_local();
+        }
+        let elem = if is_bool { ty_bool_t() } else { self.mir_int_ty() };
+        let bt = ty_bool_t();
+        let mut elems: Vec<Ty> = Vec::new();
+        elems.push(elem);
+        elems.push(bt);
+        let ty = self.mir_tuple_ty(&elems);
+        let mut text: string = "atomic_cas(".to_string();
+        text.push_str(pt.as_str());
+        text.push_str(", _");
+        text.push_str(int_str(expected_local).as_str());
+        text.push_str(", _");
+        text.push_str(int_str(value).as_str());
+        text.push_str(", _");
+        text.push_str(int_str(ordering).as_str());
+        text.push_str(")");
+        self.mir_assign_new(&ty, text.as_str())
     }
 
     fn mir_lower_intrinsic_method(&mut self, m: int, recv_node: int, fname: &str, deref_recv: &Ty, args: &Vec<int>) -> int {
@@ -15801,20 +16086,34 @@ impl Checker {
     }
 
     fn mir_symbol_for(&self, entry_idx: int) -> string {
-        let e = &self.fns[entry_idx];
+        let e_module = self.fns[entry_idx].module;
+        let e_is_method = self.fns[entry_idx].is_method;
+        let e_owner_mod = self.fns[entry_idx].owner_mod;
+        let e_owner_name = self.fns[entry_idx].owner_name.to_string();
+        let e_node = self.fns[entry_idx].node;
         let mut out: string = "crate".to_string();
         let mut i = 0;
-        while i < self.mods[e.module].path.len() {
+        while i < self.mods[e_module].path.len() {
             out.push_str(".");
-            out.push_str(self.mods[e.module].path[i].as_str());
+            out.push_str(self.mods[e_module].path[i].as_str());
             i = i + 1;
         }
-        if e.is_method && e.owner_name.len() > 0 {
+        // Stage 0 appends the self type's name only for ADT impls
+        // (`self_adt`); primitive trait impls (`impl Hash for int`)
+        // have none and print bare `crate.std.hash.hash`.
+        let mut show_owner = false;
+        if e_is_method && e_owner_name.len() > 0 && e_owner_mod >= 0 {
+            let oi = self.find_item(e_owner_mod, e_owner_name.as_str());
+            if oi >= 0 && self.mods[e_owner_mod].items[oi].kind == K_ADT {
+                show_owner = true;
+            }
+        }
+        if show_owner {
             out.push_str(".");
-            out.push_str(e.owner_name.as_str());
+            out.push_str(e_owner_name.as_str());
         }
         out.push_str(".");
-        let ns = item_name(&self.parser, e.node);
+        let ns = item_name(&self.parser, e_node);
         out.push_str(ns.name.as_str());
         if self.mir_cur_subst.len() > 0 {
             // Deterministic instantiation suffix, stage 0's
@@ -19032,9 +19331,15 @@ impl Checker {
         let mut nrlo = rlo;
         let mut nrhi = rhi;
         if op == 12 && truthy {
-            let cand = self.mir_sat_dec(rhi);
-            if cand < nlhi {
-                nlhi = cand;
+            // Stage 0 does not tighten from a domain-max bound here:
+            // `i < len` / `i < n` increments stay checked in its output
+            // (observed on `fnv1a` and minimal loop probes), while
+            // finite constant bounds do elide.
+            if rhi < self.mir_iv_max() {
+                let cand = self.mir_sat_dec(rhi);
+                if cand < nlhi {
+                    nlhi = cand;
+                }
             }
             let cand2 = self.mir_sat_inc(llo);
             if cand2 > nrlo {
@@ -19259,6 +19564,11 @@ impl Checker {
                         lo = 0;
                         hi = self.mir_iv_max();
                     }
+                } else {
+                    // Any other place (`len _0.0`, `len *_1`): stage 0
+                    // bounds every `Len` result to `[0, i64::MAX]`.
+                    lo = 0;
+                    hi = self.mir_iv_max();
                 }
             } else if rb.len() > 1 && rb[0] == 45 && rb[1] == 95 {
                 let src = self.mir_plain_local(mir_slice_str(rhs.as_str(), 1, rb.len()).as_str());
@@ -19862,9 +20172,40 @@ impl Checker {
     }
 
     fn mir_elide(&mut self) -> () {
+        // Only reachable bodies are printed, and elision only flips
+        // `checked` flags in statement text, so unreachable slots are
+        // skipped (stage 0 elides the whole program; the difference is
+        // unobservable in the reachable slice `--emit=mir` prints).
+        // This matters on big std graphs: eliding every seeded std
+        // body costs minutes of sweeps on files that reach only a few.
+        let entry_slot = self.mir_entry_slot();
+        let mut keep: Vec<bool> = Vec::new();
+        let mut ki = 0;
+        while ki < self.mir_fns.len() {
+            keep.push(entry_slot < 0);
+            ki = ki + 1;
+        }
+        if entry_slot >= 0 {
+            let mut stack: Vec<int> = Vec::new();
+            stack.push(entry_slot);
+            while stack.len() > 0 {
+                let cur = stack[stack.len() - 1];
+                stack.pop();
+                if cur >= 0 && cur < self.mir_fns.len() && !keep[cur] {
+                    keep[cur] = true;
+                    let mut ci = 0;
+                    while ci < self.mir_fns[cur].calls.len() {
+                        stack.push(self.mir_fns[cur].calls[ci]);
+                        ci = ci + 1;
+                    }
+                }
+            }
+        }
         let mut slot = 0;
         while slot < self.mir_fns.len() {
-            self.mir_elide_fn(slot);
+            if keep[slot] {
+                self.mir_elide_fn(slot);
+            }
             slot = slot + 1;
         }
     }
