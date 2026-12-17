@@ -383,6 +383,17 @@ struct Checker {
     mir_el_bins: Vec<Vec<Vec<int>>>,
     mir_el_ranges: Vec<Vec<int>>,
     mir_entry_names: Vec<string>,
+    mir_trait_names: Vec<string>,
+    mir_trait_supers: Vec<Vec<int>>,
+    mir_trait_slots: Vec<Vec<string>>,
+    mir_trait_slot_entries: Vec<Vec<int>>,
+    mir_trait_slot_defaults: Vec<Vec<bool>>,
+    mir_vt_keys: Vec<string>,
+    mir_vt_names: Vec<string>,
+    mir_vt_trait_ids: Vec<int>,
+    mir_vt_self_tys: Vec<Ty>,
+    mir_vt_slots: Vec<Vec<int>>,
+    mir_vt_drops: Vec<int>,
 }
 
 // -- small string helpers --------------------------------------------------
@@ -4232,7 +4243,425 @@ impl Checker {
         let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
         let gc = generic_param_count(&self.parser, node);
         self.register_item(m, ns.name.as_str(), K_TRAIT, is_pub, Vec::new(), ns.start, ns.end, gc);
+        if self.parser.node_kind(node) == crate::nodes::N_TRAIT {
+            let before = self.fns.len();
+            self.record_impl_methods(m, node);
+            self.mir_register_trait(node, before);
+            return;
+        }
         self.record_impl_methods(m, node);
+    }
+
+    fn mir_init_prelude_traits(&mut self) -> () {
+        let mut names: Vec<string> = Vec::new();
+        names.push("Add".to_string());
+        names.push("Sub".to_string());
+        names.push("Mul".to_string());
+        names.push("Div".to_string());
+        names.push("Rem".to_string());
+        names.push("Neg".to_string());
+        names.push("Eq".to_string());
+        names.push("Ord".to_string());
+        names.push("Index".to_string());
+        names.push("IndexMut".to_string());
+        names.push("Error".to_string());
+        names.push("Drop".to_string());
+        let mut meths: Vec<string> = Vec::new();
+        meths.push("add".to_string());
+        meths.push("sub".to_string());
+        meths.push("mul".to_string());
+        meths.push("div".to_string());
+        meths.push("rem".to_string());
+        meths.push("neg".to_string());
+        meths.push("eq".to_string());
+        meths.push("cmp".to_string());
+        meths.push("index".to_string());
+        meths.push("index_mut".to_string());
+        meths.push("message".to_string());
+        meths.push("drop".to_string());
+        let mut i = 0;
+        while i < names.len() {
+            self.mir_trait_names.push(names[i].to_string());
+            let mut sup: Vec<int> = Vec::new();
+            if i == 7 {
+                sup.push(6);
+            }
+            self.mir_trait_supers.push(sup);
+            let mut sl: Vec<string> = Vec::new();
+            sl.push(meths[i].to_string());
+            self.mir_trait_slots.push(sl);
+            let mut ent: Vec<int> = Vec::new();
+            ent.push(0 - 1);
+            self.mir_trait_slot_entries.push(ent);
+            let mut def: Vec<bool> = Vec::new();
+            def.push(false);
+            self.mir_trait_slot_defaults.push(def);
+            i = i + 1;
+        }
+    }
+
+    fn mir_register_trait(&mut self, node: int, before: int) -> () {
+        let ns = item_name(&self.parser, node);
+        self.mir_trait_names.push(ns.name.to_string());
+        let mut supers: Vec<int> = Vec::new();
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            let child = kids[i];
+            if self.parser.node_kind(child) == crate::nodes::N_BOUND {
+                let inner = child_nodes(&self.parser, child);
+                if inner.len() > 0 {
+                    let segs = segment_tokens(&self.parser, inner[0]);
+                    if segs.len() > 0 {
+                        let tid = self.mir_trait_id_by_name(segs[segs.len() - 1].name.as_str());
+                        if tid >= 0 {
+                            supers.push(tid);
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        self.mir_trait_supers.push(supers);
+        let mut slots: Vec<string> = Vec::new();
+        let mut entries: Vec<int> = Vec::new();
+        let mut defaults: Vec<bool> = Vec::new();
+        let mut j = 0;
+        while j < kids.len() {
+            let child = kids[j];
+            let ck = self.parser.node_kind(child);
+            let mut fn_node = 0 - 1;
+            if ck == crate::nodes::N_FN {
+                fn_node = child;
+            } else if ck == crate::nodes::N_TRAIT_ITEM {
+                let inner = child_nodes(&self.parser, child);
+                let mut k = 0;
+                while k < inner.len() {
+                    if self.parser.node_kind(inner[k]) == crate::nodes::N_FN && fn_node < 0 {
+                        fn_node = inner[k];
+                    }
+                    k = k + 1;
+                }
+            }
+            if fn_node >= 0 && generic_param_names(&self.parser, fn_node).len() == 0 {
+                let mn = item_name(&self.parser, fn_node).name;
+                if mn.len() > 0 {
+                    let mut ent = 0 - 1;
+                    let mut e = before;
+                    while e < self.fns.len() {
+                        if self.fns[e].node == fn_node {
+                            ent = e;
+                        }
+                        e = e + 1;
+                    }
+                    let mut has_body = false;
+                    if first_child_of_kind(&self.parser, fn_node, crate::nodes::N_BLOCK) >= 0 {
+                        has_body = true;
+                    }
+                    slots.push(mn.to_string());
+                    entries.push(ent);
+                    defaults.push(has_body);
+                }
+            }
+            j = j + 1;
+        }
+        self.mir_trait_slots.push(slots);
+        self.mir_trait_slot_entries.push(entries);
+        self.mir_trait_slot_defaults.push(defaults);
+    }
+
+    fn mir_trait_id_by_name(&self, name: &str) -> int {
+        let mut i = 0;
+        while i < self.mir_trait_names.len() {
+            if str_eq(self.mir_trait_names[i].as_str(), name) {
+                return i;
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    fn mir_trait_id_from_key(&self, key: &str) -> int {
+        let b = key.bytes();
+        let mut all_digits = b.len() > 0;
+        let mut v = 0;
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c < 48 || c > 57 {
+                all_digits = false;
+            } else {
+                v = v * 10 + (c - 48) as int;
+            }
+            i = i + 1;
+        }
+        if all_digits && v >= 0 && v < self.mir_trait_names.len() {
+            return v;
+        }
+        self.mir_trait_id_by_name(key)
+    }
+
+    /// The object-safe slot names of a trait: its own methods in
+    /// declaration order, then supertraits recursively, first name wins
+    /// (stage 0's `dyn_slots`).
+    fn mir_dyn_slot_names_rec(&self, trait_id: int, out: &mut Vec<string>) -> () {
+        if trait_id < 0 || trait_id >= self.mir_trait_slots.len() {
+            return;
+        }
+        let own = clone_strings(&self.mir_trait_slots[trait_id]);
+        let mut i = 0;
+        while i < own.len() {
+            let mut present = false;
+            let mut pi = 0;
+            while pi < out.len() {
+                if str_eq(out[pi].as_str(), own[i].as_str()) {
+                    present = true;
+                }
+                pi = pi + 1;
+            }
+            if !present {
+                out.push(own[i].to_string());
+            }
+            i = i + 1;
+        }
+        let supers = clone_ints(&self.mir_trait_supers[trait_id]);
+        let mut s = 0;
+        while s < supers.len() {
+            self.mir_dyn_slot_names_rec(supers[s], out);
+            s = s + 1;
+        }
+    }
+
+    fn mir_dyn_slot_names(&self, trait_id: int) -> Vec<string> {
+        let mut out: Vec<string> = Vec::new();
+        self.mir_dyn_slot_names_rec(trait_id, &mut out);
+        out
+    }
+
+    /// Trait declaration entry for `name` in `trait_id`'s own methods, or
+    /// -1 (stage 0's `trait_method_named`).
+    fn mir_trait_own_method_entry(&self, trait_id: int, name: &str) -> int {
+        if trait_id < 0 || trait_id >= self.mir_trait_slots.len() {
+            return 0 - 1;
+        }
+        let mut i = 0;
+        while i < self.mir_trait_slots[trait_id].len() {
+            if str_eq(self.mir_trait_slots[trait_id][i].as_str(), name) {
+                if i < self.mir_trait_slot_entries[trait_id].len() {
+                    return self.mir_trait_slot_entries[trait_id][i];
+                }
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    /// Trait declaration entry walking `trait_id` then its supertraits
+    /// (stage 0's `trait_method_in_chain`).
+    fn mir_trait_method_in_chain(&self, trait_id: int, name: &str) -> int {
+        if trait_id < 0 || trait_id >= self.mir_trait_slots.len() {
+            return 0 - 1;
+        }
+        let own = self.mir_trait_own_method_entry(trait_id, name);
+        if own >= 0 {
+            return own;
+        }
+        let supers = clone_ints(&self.mir_trait_supers[trait_id]);
+        let mut s = 0;
+        while s < supers.len() {
+            let found = self.mir_trait_method_in_chain(supers[s], name);
+            if found >= 0 {
+                return found;
+            }
+            s = s + 1;
+        }
+        0 - 1
+    }
+
+    /// The trait's own declaration entry for `name` when it carries a
+    /// default body (stage 0's `trait_method_has_default`). Own trait
+    /// only, matching `trait_method_named`.
+    fn mir_trait_default_entry(&self, trait_name: &str, name: &str) -> int {
+        let tid = self.mir_trait_id_by_name(trait_name);
+        if tid < 0 || tid >= self.mir_trait_slots.len() {
+            return 0 - 1;
+        }
+        let mut i = 0;
+        while i < self.mir_trait_slots[tid].len() {
+            if str_eq(self.mir_trait_slots[tid][i].as_str(), name)
+                && i < self.mir_trait_slot_defaults[tid].len()
+                && self.mir_trait_slot_defaults[tid][i]
+            {
+                if i < self.mir_trait_slot_entries[tid].len() {
+                    return self.mir_trait_slot_entries[tid][i];
+                }
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    /// Concrete dispatch target: inherent methods first, then trait
+    /// impls in declaration order (the impl's own method, or the trait's
+    /// default when it has a body), stage 0's `resolve_call_method`.
+    fn mir_concrete_method_entry(&self, rmod: int, adt_name: &str, name: &str) -> int {
+        let mut i = 0;
+        while i < self.fns.len() {
+            let e = &self.fns[i];
+            if e.is_method
+                && !e.is_trait_decl
+                && str_eq(e.trait_name.as_str(), "")
+                && e.owner_mod == rmod
+                && str_eq(e.owner_name.as_str(), adt_name)
+            {
+                let ename = self.mir_entry_name(i);
+                if str_eq(ename.as_str(), name) {
+                    return i;
+                }
+            }
+            i = i + 1;
+        }
+        let mut seen: Vec<string> = Vec::new();
+        i = 0;
+        while i < self.fns.len() {
+            let e = &self.fns[i];
+            if e.is_method
+                && !e.is_trait_decl
+                && !str_eq(e.trait_name.as_str(), "")
+                && e.owner_mod == rmod
+                && str_eq(e.owner_name.as_str(), adt_name)
+            {
+                let tname = e.trait_name.to_string();
+                if !self.mir_names_contains(&seen, tname.as_str()) {
+                    seen.push(tname.to_string());
+                    let mut j = 0;
+                    while j < self.fns.len() {
+                        let ej = &self.fns[j];
+                        if ej.is_method
+                            && !ej.is_trait_decl
+                            && ej.owner_mod == rmod
+                            && str_eq(ej.owner_name.as_str(), adt_name)
+                            && str_eq(ej.trait_name.as_str(), tname.as_str())
+                        {
+                            let ename = self.mir_entry_name(j);
+                            if str_eq(ename.as_str(), name) {
+                                return j;
+                            }
+                        }
+                        j = j + 1;
+                    }
+                    let d = self.mir_trait_default_entry(tname.as_str(), name);
+                    if d >= 0 {
+                        return d;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    /// Slot for a resolved concrete or default method. Trait
+    /// declarations instantiate per `Self` (stage 0's
+    /// `instantiate_default_method`); concrete impls already hold a
+    /// seeded slot.
+    fn mir_slot_for_method_entry(&mut self, entry: int, concrete: &Ty) -> int {
+        if entry < 0 || entry >= self.fns.len() {
+            return 0 - 1;
+        }
+        if self.fns[entry].is_trait_decl {
+            let names: Vec<string> = if entry < self.mir_entry_generics.len() {
+                clone_strings(&self.mir_entry_generics[entry])
+            } else {
+                Vec::new()
+            };
+            let mut subs: Vec<SubstEntry> = Vec::new();
+            let mut i = 0;
+            while i < names.len() {
+                let mut ty = ty_error();
+                if i == 0 {
+                    ty = ty_clone(concrete);
+                }
+                subs.push(SubstEntry {
+                    name: names[i].to_string(),
+                    ty: ty,
+                });
+                i = i + 1;
+            }
+            return self.mir_instance_slot(entry, &subs);
+        }
+        if entry < self.mir_fn_map.len() {
+            return self.mir_fn_map[entry];
+        }
+        0 - 1
+    }
+
+    /// The vtable for `(trait_id, concrete)`, built on first use (stage
+    /// 0's `vtable_for`). Slots follow `dyn_slots` order; each resolves
+    /// like a static call on the concrete type, falling back to 0.
+    fn mir_vtable_for(&mut self, trait_id: int, concrete: &Ty) -> int {
+        let mut key = int_str(trait_id);
+        key.push_str("|");
+        let ctext = self.mir_ty_text(concrete);
+        key.push_str(ctext.as_str());
+        let mut k = 0;
+        while k < self.mir_vt_keys.len() {
+            if str_eq(self.mir_vt_keys[k].as_str(), key.as_str()) {
+                return k;
+            }
+            k = k + 1;
+        }
+        let loc = self.adt_of_ty(concrete);
+        let mut rmod = 0 - 1;
+        let mut adt_name: string = "".to_string();
+        if loc[0] >= 0 {
+            rmod = loc[0];
+            adt_name = self.mods[loc[0]].items[loc[1]].name.to_string();
+        }
+        let slot_names = self.mir_dyn_slot_names(trait_id);
+        let mut slots: Vec<int> = Vec::new();
+        let mut i = 0;
+        while i < slot_names.len() {
+            let mut slot = 0;
+            if rmod >= 0 {
+                let entry = self.mir_concrete_method_entry(rmod, adt_name.as_str(), slot_names[i].as_str());
+                if entry >= 0 {
+                    let s = self.mir_slot_for_method_entry(entry, concrete);
+                    if s >= 0 {
+                        slot = s;
+                    }
+                }
+            }
+            slots.push(slot);
+            i = i + 1;
+        }
+        let mut drop_fn = 0 - 1;
+        if rmod >= 0 {
+            let de = self.mir_concrete_method_entry(rmod, adt_name.as_str(), "drop");
+            if de >= 0 {
+                let is_std_e = de < self.mir_std_names.len() && self.mir_std_names[de].len() > 0;
+                let kind = if is_std_e {
+                    self.mir_std_self_kinds[de]
+                } else {
+                    self.mir_self_kind_of(self.fns[de].node)
+                };
+                if kind == MPK_SELF_MUT_REF {
+                    drop_fn = self.mir_slot_for_method_entry(de, concrete);
+                }
+            }
+        }
+        let idx = self.mir_vt_keys.len();
+        let mut tname: string = "".to_string();
+        if trait_id >= 0 && trait_id < self.mir_trait_names.len() {
+            tname = self.mir_trait_names[trait_id].to_string();
+        }
+        self.mir_vt_keys.push(key);
+        self.mir_vt_names.push(tname);
+        self.mir_vt_trait_ids.push(trait_id);
+        self.mir_vt_self_tys.push(ty_clone(concrete));
+        self.mir_vt_slots.push(slots);
+        self.mir_vt_drops.push(drop_fn);
+        idx
     }
 
     fn declare_adt(&mut self, m: int, node: int) -> () {
@@ -5309,6 +5738,9 @@ impl Checker {
                 inner = self.ty_of_type_node(m, inner_node);
             }
             let raw = has_direct_token(&self.parser, node, crate::tokens::T_STAR);
+            if !raw && inner.kind == TY_DYN {
+                return inner;
+            }
             let mut args: Vec<Ty> = Vec::new();
             args.push(inner);
             let mut t = ty_make(if raw { TY_RAWPTR } else { TY_REF }, "", "");
@@ -5374,7 +5806,12 @@ impl Checker {
             }
             let last_name = segments[segments.len() - 1].name.to_string();
             let args = self.generic_arg_tys(m, path_node);
-            let mut t = ty_make(TY_DYN, last_name.as_str(), last_name.as_str());
+            let tid = self.mir_trait_id_by_name(last_name.as_str());
+            let mut key = last_name.to_string();
+            if tid >= 0 {
+                key = int_str(tid);
+            }
+            let mut t = ty_make(TY_DYN, last_name.as_str(), key.as_str());
             t.args = args;
             return t;
         }
@@ -7349,6 +7786,16 @@ impl Checker {
         out.push(0 - 1);
         let eff = self.eff_adt_ty(recv_ty);
         if eff.kind == TY_DYN {
+            let mut tid = self.mir_trait_id_from_key(eff.key.as_str());
+            if tid < 0 {
+                tid = self.mir_trait_id_by_name(eff.name.as_str());
+            }
+            let chained = self.mir_trait_method_in_chain(tid, name);
+            if chained >= 0 && chained < self.fns.len() && self.fns[chained].is_trait_decl {
+                out[0] = 1;
+                out[1] = chained;
+                return out;
+            }
             let mut i = 0;
             while i < self.fns.len() {
                 let entry = &self.fns[i];
@@ -7414,6 +7861,12 @@ impl Checker {
                 out[1] = decl_entry;
                 return out;
             }
+        }
+        let concrete_entry = self.mir_concrete_method_entry(rmod, adt_name.as_str(), name);
+        if concrete_entry >= 0 {
+            out[0] = 1;
+            out[1] = concrete_entry;
+            return out;
         }
         out[0] = 3;
         out
@@ -9287,6 +9740,8 @@ impl Checker {
             if t.kind == TY_DYN {
                 out = "dyn ".to_string();
                 out.push_str(t.name.as_str());
+                out.push_str("@");
+                out.push_str(t.key.as_str());
             }
             if t.args.len() > 0 {
                 out.push_str("<");
@@ -12560,14 +13015,42 @@ impl Checker {
             let et = ty_error();
             let from = self.mir_lower_expr(m, lhs_node, &et);
             let ty = self.ty_of_type_node(m, rhs_node);
-            if ty.kind == TY_ADT && str_eq(ty.name.as_str(), "Box") && ty.args.len() == 1 && ty.args[0].kind != TY_DYN {
+            if ty.kind == TY_ADT && str_eq(ty.name.as_str(), "Box") && ty.args.len() == 1 {
                 let from_ty = self.mir_local_ty(from);
+                let ft = self.mir_ty_text(&from_ty);
+                if ty.args[0].kind == TY_DYN {
+                    let tid = self.mir_trait_id_from_key(ty.args[0].key.as_str());
+                    let vidx = self.mir_vtable_for(tid, &from_ty);
+                    let mut text: string = "box_dyn _".to_string();
+                    text.push_str(int_str(from).as_str());
+                    text.push_str(" as vtable ");
+                    text.push_str(int_str(vidx).as_str());
+                    text.push_str(" (");
+                    text.push_str(ft.as_str());
+                    text.push_str(")");
+                    let t2 = ty_clone(&ty);
+                    return self.mir_assign_new(&t2, text.as_str());
+                }
                 let mut text: string = "box _".to_string();
                 text.push_str(int_str(from).as_str());
                 text.push_str(" (");
-                let ft = self.mir_ty_text(&from_ty);
                 text.push_str(ft.as_str());
                 text.push_str(")");
+                let t2 = ty_clone(&ty);
+                return self.mir_assign_new(&t2, text.as_str());
+            }
+            if ty.kind == TY_DYN {
+                let from_ty = self.mir_local_ty(from);
+                let mut concrete = ty_clone(&from_ty);
+                if (from_ty.kind == TY_REF || from_ty.kind == TY_RAWPTR) && from_ty.args.len() > 0 {
+                    concrete = ty_clone(&from_ty.args[0]);
+                }
+                let tid = self.mir_trait_id_from_key(ty.key.as_str());
+                let vidx = self.mir_vtable_for(tid, &concrete);
+                let mut text: string = "dyn_cast _".to_string();
+                text.push_str(int_str(from).as_str());
+                text.push_str(" as vtable ");
+                text.push_str(int_str(vidx).as_str());
                 let t2 = ty_clone(&ty);
                 return self.mir_assign_new(&t2, text.as_str());
             }
@@ -15090,17 +15573,90 @@ impl Checker {
         if is_sync_lock || is_guard || is_atomic {
             return self.mir_lower_sync_method(m, recv_node, &fname, &deref_recv, args);
         }
+        let mut dyn_ty = ty_error();
         if deref_recv.kind == TY_DYN {
-            if self.mir_unsupported.len() == 0 {
-                self.mir_unsupported = "dyn method calls".to_string();
+            dyn_ty = ty_clone(&deref_recv);
+        } else if deref_recv.kind == TY_ADT
+            && str_eq(deref_recv.name.as_str(), "Box")
+            && deref_recv.args.len() == 1
+            && deref_recv.args[0].kind == TY_DYN
+        {
+            dyn_ty = ty_clone(&deref_recv.args[0]);
+        }
+        if dyn_ty.kind == TY_DYN {
+            let mut tid = self.mir_trait_id_from_key(dyn_ty.key.as_str());
+            if tid < 0 {
+                tid = self.mir_trait_id_by_name(dyn_ty.name.as_str());
             }
-            let mut i = 0;
-            while i < args.len() {
-                let et = ty_error();
-                self.mir_lower_expr(m, args[i], &et);
-                i = i + 1;
+            let slot_names = self.mir_dyn_slot_names(tid);
+            let mut slot_idx = 0 - 1;
+            let mut si = 0;
+            while si < slot_names.len() {
+                if str_eq(slot_names[si].as_str(), fname.as_str()) {
+                    slot_idx = si;
+                }
+                si = si + 1;
             }
-            return self.mir_error_unit();
+            let entry = self.mir_trait_method_in_chain(tid, fname.as_str());
+            if slot_idx < 0 || entry < 0 {
+                let mut i = 0;
+                while i < args.len() {
+                    let et = ty_error();
+                    self.mir_lower_expr(m, args[i], &et);
+                    i = i + 1;
+                }
+                return self.mir_error_unit();
+            }
+            let em = self.fns[entry].module;
+            self.mir_ensure_parser(em);
+            let names: Vec<string> = if entry < self.mir_entry_generics.len() {
+                clone_strings(&self.mir_entry_generics[entry])
+            } else {
+                Vec::new()
+            };
+            let mut seed: Vec<SubstEntry> = Vec::new();
+            let mut ni = 0;
+            while ni < names.len() {
+                let mut ty = ty_error();
+                if ni > 0 && ni - 1 < dyn_ty.args.len() {
+                    ty = ty_clone(&dyn_ty.args[ni - 1]);
+                }
+                seed.push(SubstEntry {
+                    name: names[ni].to_string(),
+                    ty: ty,
+                });
+                ni = ni + 1;
+            }
+            let templates = self.mir_template_param_tys(entry);
+            let mut param_tys: Vec<Ty> = Vec::new();
+            let mut ti = 0;
+            while ti < templates.len() {
+                param_tys.push(ty_substitute(&templates[ti], &seed));
+                ti = ti + 1;
+            }
+            let raw_ret = self.mir_template_ret(entry);
+            let ret_ty = ty_substitute(&raw_ret, &seed);
+            self.mir_ensure_parser(m);
+            let et = ty_error();
+            let recv_local = self.mir_lower_expr(m, recv_node, &et);
+            self.mir_track_temp(recv_local);
+            let arg_locals = self.mir_lower_arg_locals(m, args, &param_tys);
+            let mut text: string = "call_dyn _".to_string();
+            text.push_str(int_str(recv_local).as_str());
+            text.push_str(".");
+            text.push_str(int_str(slot_idx).as_str());
+            text.push_str("(");
+            let mut ai = 0;
+            while ai < arg_locals.len() {
+                if ai > 0 {
+                    text.push_str(", ");
+                }
+                text.push_str("_");
+                text.push_str(int_str(arg_locals[ai]).as_str());
+                ai = ai + 1;
+            }
+            text.push_str(")");
+            return self.mir_assign_new(&ret_ty, text.as_str());
         }
         let mut found = self.find_method(&deref_recv, fname.as_str());
         if found[0] != 1 && (deref_recv.kind == TY_PRIM || deref_recv.kind == TY_BOOL) {
@@ -15156,16 +15712,50 @@ impl Checker {
             self.mir_self_kind_of(enode)
         };
         let generic = self.mir_entry_is_generic(entry);
+        let is_trait_default = self.fns[entry].is_trait_decl;
+        let mut default_subs: Vec<SubstEntry> = Vec::new();
+        if is_trait_default {
+            let gnames: Vec<string> = if entry < self.mir_entry_generics.len() {
+                clone_strings(&self.mir_entry_generics[entry])
+            } else {
+                Vec::new()
+            };
+            let mut di = 0;
+            while di < gnames.len() {
+                let mut dty = ty_error();
+                if di == 0 {
+                    dty = ty_clone(&deref_recv);
+                }
+                default_subs.push(SubstEntry {
+                    name: gnames[di].to_string(),
+                    ty: dty,
+                });
+                di = di + 1;
+            }
+        }
         let templates = if is_std_entry {
             clone_tys(&self.mir_std_param_tys[entry])
-        } else if generic {
+        } else if is_trait_default || generic {
             self.mir_template_param_tys(entry)
         } else {
             self.mir_fn_normal_param_tys(entry)
         };
-        let param_tys = self.mir_subst_tys(&templates);
+        let param_tys = if is_trait_default {
+            let mut pt: Vec<Ty> = Vec::new();
+            let mut pi = 0;
+            while pi < templates.len() {
+                pt.push(ty_substitute(&templates[pi], &default_subs));
+                pi = pi + 1;
+            }
+            pt
+        } else {
+            self.mir_subst_tys(&templates)
+        };
         let mut ret_ty = if is_std_entry {
             ty_clone(&self.mir_std_rets[entry])
+        } else if is_trait_default {
+            let raw = self.mir_template_ret(entry);
+            ty_substitute(&raw, &default_subs)
         } else if generic {
             self.mir_template_ret(entry)
         } else {
@@ -15252,7 +15842,9 @@ impl Checker {
         } else {
             0 - 1
         };
-        if generic {
+        if is_trait_default {
+            slot = self.mir_instance_slot(entry, &default_subs);
+        } else if generic {
             // Owner-generic method: the receiver pins the owner's
             // parameters, the arguments the rest (stage 0's
             // `instantiate_call` with `skip_self`, no expected type).
@@ -18922,7 +19514,15 @@ impl Checker {
         }
         let mut owner_ty = ty_error();
         if is_method && entry_idx >= 0 && entry_idx < self.mir_entry_owner_tys.len() {
-            owner_ty = ty_clone(&self.mir_entry_owner_tys[entry_idx]);
+            let stored = ty_clone(&self.mir_entry_owner_tys[entry_idx]);
+            if stored.kind != TY_ERROR {
+                owner_ty = stored;
+            }
+        }
+        // A trait default-method instance sees `Self` as the concrete
+        // receiver type (stage 0's `instantiate_default_method`).
+        if self.fns[entry_idx].is_trait_decl && self.mir_cur_subst.len() > 0 {
+            owner_ty = ty_clone(&self.mir_cur_subst[0].ty);
         }
         if owner_item >= 0 && owner_ty.kind != TY_ADT {
             let mut targs: Vec<Ty> = Vec::new();
@@ -21589,6 +22189,17 @@ impl Checker {
         if entry_slot >= 0 {
             let mut stack: Vec<int> = Vec::new();
             stack.push(entry_slot);
+            // Stage 0's reachability roots also include every vtable's
+            // slot targets (its `drop_fn` is not a root).
+            let mut vroot = 0;
+            while vroot < self.mir_vt_slots.len() {
+                let mut vsj = 0;
+                while vsj < self.mir_vt_slots[vroot].len() {
+                    stack.push(self.mir_vt_slots[vroot][vsj]);
+                    vsj = vsj + 1;
+                }
+                vroot = vroot + 1;
+            }
             while stack.len() > 0 {
                 let cur = stack[stack.len() - 1];
                 stack.pop();
@@ -21609,6 +22220,34 @@ impl Checker {
                 out.push_str(ft.as_str());
             }
             slot = slot + 1;
+        }
+        let mut vt_i = 0;
+        while vt_i < self.mir_vt_keys.len() {
+            let mut line: string = "vtable ".to_string();
+            line.push_str(self.mir_vt_names[vt_i].as_str());
+            line.push_str("@");
+            line.push_str(int_str(self.mir_vt_trait_ids[vt_i]).as_str());
+            line.push_str(" ");
+            let st = self.mir_ty_text(&self.mir_vt_self_tys[vt_i]);
+            line.push_str(st.as_str());
+            line.push_str(" [");
+            let mut sk = 0;
+            while sk < self.mir_vt_slots[vt_i].len() {
+                if sk > 0 {
+                    line.push_str(", ");
+                }
+                line.push_str(int_str(self.mir_vt_slots[vt_i][sk]).as_str());
+                sk = sk + 1;
+            }
+            line.push_str("] drop ");
+            if self.mir_vt_drops[vt_i] >= 0 {
+                line.push_str(int_str(self.mir_vt_drops[vt_i]).as_str());
+            } else {
+                line.push_str("none");
+            }
+            out.push_str(line.as_str());
+            out.push_str("\n");
+            vt_i = vt_i + 1;
         }
         out
     }
@@ -21911,7 +22550,19 @@ pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
         mir_el_bins: Vec::new(),
         mir_el_ranges: Vec::new(),
         mir_entry_names: Vec::new(),
+        mir_trait_names: Vec::new(),
+        mir_trait_supers: Vec::new(),
+        mir_trait_slots: Vec::new(),
+        mir_trait_slot_entries: Vec::new(),
+        mir_trait_slot_defaults: Vec::new(),
+        mir_vt_keys: Vec::new(),
+        mir_vt_names: Vec::new(),
+        mir_vt_trait_ids: Vec::new(),
+        mir_vt_self_tys: Vec::new(),
+        mir_vt_slots: Vec::new(),
+        mir_vt_drops: Vec::new(),
     };
+    checker.mir_init_prelude_traits();
     checker.mir_root_src.extend(text.bytes());
     checker.mir_needed_stems = mir_needed_std_stems(&checker.mods, text);
     checker.run();
@@ -22005,7 +22656,19 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_el_bins: Vec::new(),
         mir_el_ranges: Vec::new(),
         mir_entry_names: Vec::new(),
+        mir_trait_names: Vec::new(),
+        mir_trait_supers: Vec::new(),
+        mir_trait_slots: Vec::new(),
+        mir_trait_slot_entries: Vec::new(),
+        mir_trait_slot_defaults: Vec::new(),
+        mir_vt_keys: Vec::new(),
+        mir_vt_names: Vec::new(),
+        mir_vt_trait_ids: Vec::new(),
+        mir_vt_self_tys: Vec::new(),
+        mir_vt_slots: Vec::new(),
+        mir_vt_drops: Vec::new(),
     };
+    checker.mir_init_prelude_traits();
     checker.run();
     checker.finish(path);
 }

@@ -1,0 +1,49 @@
+// Dyn trait objects: `dyn Trait@<id>` types, vtable-building casts,
+// `call_dyn` dispatch, default methods and `Drop` slots.
+trait Shape {
+    fn area(&self) -> float;
+    fn is_empty(&self) -> bool { self.area() == 0.0 }
+}
+
+struct Circle { r: float }
+struct Rect { w: float, h: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { 3.14159 * self.r * self.r }
+}
+impl Shape for Rect {
+    fn area(&self) -> float { self.w * self.h }
+    fn is_empty(&self) -> bool { self.w == 0.0 }
+}
+impl Drop for Rect {
+    fn drop(&mut self) -> () { print("D"); }
+}
+
+trait Counter {
+    fn bump(&mut self) -> int;
+    fn describe(&self) -> int { self.bump() * 10 }
+}
+
+struct Up { n: int }
+impl Counter for Up {
+    fn bump(&mut self) -> int { self.n = self.n + 1; self.n }
+}
+
+fn show(s: &dyn Shape) -> float { s.area() }
+
+fn use_it(c: &mut dyn Counter) -> int { c.describe() }
+
+fn main() -> () {
+    let c = Circle { r: 1.0 };
+    let r = Rect { w: 3.0, h: 4.0 };
+    print(show(&c as &dyn Shape));
+    print(show(&r as &dyn Shape));
+    print(c.is_empty());
+    print(r.is_empty());
+    let b = c as Box<dyn Shape>;
+    print(b.area());
+    let mut u = Up { n: 4 };
+    let d = &mut u as &mut dyn Counter;
+    print(use_it(d));
+    print(u.n);
+}

@@ -20,8 +20,8 @@ fidelity) and 1d-ii[b16] (vec windows/chunks) and 1d-ii[b17]
 (parse desugaring) and 1d-ii[b18] (lowering/elision perf) and
 1d-ii[b19] (trait-bound dispatch) and 1d-ii[b20] (elision
 fidelity) and 1d-ii[b21] (elision perf) and 1d-ii[b22] (extern
-declarations) also landed.
-Stages 1d-ii[b23]–1f and the
+declarations) and 1d-ii[b23] (dyn trait objects) also landed.
+Stages 1d-ii[b24]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -76,6 +76,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b20] | Elision fidelity: faithful guard refinement, saturated thresholds | Same gate; `string` matches (41 `tests/std` files) |
 | 1d-ii[b21] | Elision perf: per-function local-range cache, allocation-free `mir_type_range` | Same gate (173 s, from 327 s); no new `tests/std` file claimed (perf) |
 | 1d-ii[b22] | Extern declarations seeded as `external` fns (`bootstrap/mir-corpus/ffi.zyl`) | Same gate; seven more files match: 3 `tests/ffi` and 4 `zyl-stdlib` sources (`fs`, `io`, `mem`, `process`) |
+| 1d-ii[b23] | Dyn trait objects: `dyn Trait@<id>`, vtables, `dyn_cast`/`box_dyn`, `call_dyn`, default methods and `Drop` slots (`bootstrap/mir-corpus/dyn.zyl`) | Same gate; five more files match: `tests/generics/{shapes,dynmut,boxdyn,boxdrop,traits}` |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -1158,9 +1159,70 @@ included): 109 match, 16 mismatch, 72 rejected by stage 0 unchanged
 (was 101 / 23 / 72). `tests/std` stays 41/41 and the gate is 7/7
 green with twenty-three corpus files.
 
-## Remaining work after 1d-ii[b22]
+## Stage 1d-ii[b23] — dyn trait objects (landed)
 
-Measured after b22, 16 files diverge (from 23):
+The largest remaining measured group was trait objects and trait method
+roots (7 files). Four of them exercise `dyn` directly: `shapes` and
+`dynmut` name `dyn` method calls as a miss, `boxdyn` and `boxdrop` hit
+"generic or trait method". The other three (`indexmut`, `operators`,
+`traits`) dispatch through trait impls; `traits` needs only the
+per-receiver default-method instances added here, while `indexmut` and
+`operators` are indexing-operator dispatch and stay open.
+
+Stage 0's reference behavior, reproduced here in full:
+
+- Trait ids come from the prelude registry (`Add`..`Drop`, ids 0–11,
+  with `Ord: Eq`) followed by source trait declarations in declaration
+  order. A `dyn Trait` type prints as `dyn Trait@<id>`, and `&dyn` /
+  `&mut dyn` collapse to the bare `dyn` type (raw pointers do not).
+- A trait's object-safe slot names (`dyn_slots`) are its own non-generic
+  methods in declaration order, then those of its supertraits
+  recursively, deduplicated by name (first wins). A `dyn` call looks the
+  method up across that chain, takes the slot position, and emits
+  `call_dyn _recv.slot(args)` with the receiver copied to a tracked temp.
+- Vtables are built on first use and keyed by `(trait id, concrete
+  type)`. Each slot resolves the concrete type's method exactly like a
+  static call (inherent methods first, then trait impls in declaration
+  order, using the impl's own method or the trait's default with a
+  body), falling back to 0. The `drop` slot is kept only when the
+  resolved `drop` takes `&mut self`. A vtable prints as
+  `vtable Trait@id Type [slots] drop <fn|none>`, and its slot targets
+  — not its drop function — join `main` as reachability roots, which is
+  what finally roots impl methods reached only through `dyn`.
+- Default trait methods are instantiated per receiver: the impl's
+  method instance is `crate.is_empty__Circle(&self: &Circle)`, with
+  `Self` and `&self` resolved to the concrete type. A static call on a
+  concrete receiver that lands on a default method goes through that
+  same instance slot; the vtable points at it too.
+- Casts lower to `dyn_cast _N as vtable K` when the target is
+  `&dyn`, and `box_dyn _N as vtable K (Concrete)` when the target is
+  `Box<dyn>` (plain `box _N (Concrete)` otherwise).
+
+In stage 1: `declare_trait` records each trait's supertraits, slot
+names and declaration entries; `ty_of_type_node` gives `dyn` types their
+`Trait@id` key and drops non-pointer reference layers around them;
+`mir_vtable_for` builds and deduplicates vtables; `mir_lower_method_call`
+dispatches `dyn` receivers through `call_dyn` and instantiates static
+default-method calls; `mir_lower_function` binds `Self` from the
+instance substitution; `mir_render_program` roots vtable slots and
+prints the vtables. `bootstrap/mir-corpus/dyn.zyl` pins the slice: a
+trait with a default method, an impl that overrides it, a `Drop` impl,
+a `&mut dyn` cast, a `Box<dyn>` cast and static default calls.
+
+With the change, `shapes`, `dynmut`, `boxdyn` and `boxdrop` match, and
+so does `traits.zyl`: its static default-method calls
+(`r2.is_empty()`, `a.le2(&b)`, `w.tag()`) lower through the new
+per-receiver instances (`is_empty__Rect`, `le2__Vec2`, `Wrap.tag__int`),
+whose bodies then root the impl methods.
+
+Wide sweep rerun, unguarded (197 files, the new corpus file included):
+114 match, 11 mismatch, 72 rejected by stage 0 unchanged (was
+109 / 16 / 72). `tests/std` stays 41/41 and the gate is 7/7 green
+(277.79 s) with twenty-four corpus files.
+
+## Remaining work after 1d-ii[b23]
+
+Measured after b23, 11 files diverge (from 16):
 
 - Contracts — 7 files (`tests/contracts/{div,invariant,refine,
   refine_runtime,strict,violate}`, `tests/ffi/raw.zyl`): stage 1
@@ -1169,12 +1231,11 @@ Measured after b22, 16 files diverge (from 23):
   emitted. Stage 0's message is the prefix `contract violated: `, the
   clause word and its source text, then ` in ` and the fn name in
   backticks; `ensures` binds `result`.
-- Trait objects and trait method roots — 7 files: `dyn` method calls
-  as a miss (`shapes`, `dynmut`), trait methods as a miss (`boxdyn`,
-  `boxdrop`), and impl methods never rooted when reached through
-  operators or trait dispatch (`indexmut`, `operators`, `traits`).
-  Stage 0 also prints `dyn` types as `dyn Trait@<trait id>` and drops
-  the reference layer on a `&mut dyn` receiver; both need reproducing.
+- Indexing operator dispatch — 2 files (`tests/generics/indexmut.zyl`,
+  `tests/generics/operators.zyl`): `p[i]` and `p[i] = v` on a type
+  with `Index`/`IndexMut` impls stays a raw indexed place, where stage
+  0 calls the impl's `index`/`index_mut`; the impls are never rooted or
+  printed.
 - Elision precision — 2 files (`bench/zyl/fannkuch.zyl`,
   `tests/book/collections.zyl`): stage 1 leaves `checked /`, `%`, `*`
   where stage 0 elides them, so an interval input is wider than stage
@@ -1192,7 +1253,7 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b23] (trait objects): `dyn` types as `dyn Trait@<id>`,
-`dyn_cast`/`call_dyn`, vtable slot targets and impl-method rooting
-(the largest measured group, 7 files); then contracts (7 files) and
-the two elision-precision files.
+Next: 1d-ii[b24] (contracts): `contract_check` emission for
+`requires`/`ensures`/`invariant`/refinement clauses (the largest
+measured group, 7 files); then indexing operator dispatch for
+`Index`/`IndexMut` impls (2 files) and the two elision-precision files.
