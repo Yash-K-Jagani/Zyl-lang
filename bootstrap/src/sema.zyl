@@ -371,6 +371,10 @@ struct Checker {
     mir_std_self_kinds: Vec<int>,
     mir_std_asyncs: Vec<bool>,
     mir_cur_std_mod: int,
+    mir_cur_fn_name: string,
+    mir_cur_fn_node: int,
+    mir_cur_fn_mod: int,
+    mir_cur_fn_level: int,
     mir_entry_generics: Vec<Vec<string>>,
     mir_entry_owner_tys: Vec<Ty>,
     mir_inst_entries: Vec<int>,
@@ -549,6 +553,46 @@ fn has_direct_token(parser: &crate::parser::Parser, node: int, token_kind: int) 
         i = i + 1;
     }
     false
+}
+
+fn first_node_child(parser: &crate::parser::Parser, node: int) -> int {
+    let count = parser.node_children(node);
+    let mut i = 0;
+    while i < count {
+        let el = parser.node_child(node, i);
+        if is_node_el(el) {
+            return el_node(el);
+        }
+        i = i + 1;
+    }
+    0 - 1
+}
+
+/// First significant token text of a `Contract` node (its word).
+fn mir_clause_word(parser: &crate::parser::Parser, node: int) -> string {
+    let count = parser.node_children(node);
+    let mut i = 0;
+    while i < count {
+        let el = parser.node_child(node, i);
+        if el >= 0 {
+            let tk = parser.token_kind(el);
+            if !crate::tokens::is_trivia(tk) && tk != crate::tokens::T_EOF {
+                return parser.token_text(el);
+            }
+        }
+        i = i + 1;
+    }
+    "".to_string()
+}
+
+/// First direct child node of a `Contract` node (its expression).
+fn mir_clause_expr(parser: &crate::parser::Parser, node: int) -> int {
+    first_node_child(parser, node)
+}
+
+fn mir_node_text_trimmed(parser: &crate::parser::Parser, node: int) -> string {
+    let raw = parser.text_range(parser.node_start(node), parser.node_end(node));
+    trim_text(raw.as_str())
 }
 
 fn first_ident(parser: &crate::parser::Parser, node: int) -> NameSpan {
@@ -1514,6 +1558,50 @@ fn int_literal_decimal(text: &str) -> string {
     while j > 0 {
         j = j - 1;
         out.push((48 + dec[j]) as char);
+    }
+    out
+}
+
+/// Decimal of a negative `int` masked to 64 bits (`2^64 + value`), as
+/// stage 0 renders `Constant::Int` after `mask_int` on a `u128` cast.
+fn mir_u64_decimal_of_negative(neg: int) -> string {
+    let base_str: string = "18446744073709551616".to_string();
+    let bb = base_str.bytes();
+    let mut digits: Vec<int> = Vec::new();
+    let mut i = 0;
+    while i < bb.len() {
+        digits.push((bb[bb.len() - 1 - i] - 48) as int);
+        i = i + 1;
+    }
+    let mag_str = int_str(0 - neg);
+    let mb = mag_str.bytes();
+    let mut j = 0;
+    while j < mb.len() {
+        let d = (mb[mb.len() - 1 - j] - 48) as int;
+        let mut k = j;
+        let mut borrow = d;
+        while borrow > 0 {
+            let cur = digits[k] - borrow;
+            if cur < 0 {
+                digits[k] = cur + 10;
+                borrow = 1;
+            } else {
+                digits[k] = cur;
+                borrow = 0;
+            }
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    let mut hi = digits.len();
+    while hi > 1 && digits[hi - 1] == 0 {
+        hi = hi - 1;
+    }
+    let mut out: string = "".to_string();
+    let mut p = hi;
+    while p > 0 {
+        p = p - 1;
+        out.push((48 + digits[p]) as char);
     }
     out
 }
@@ -4683,6 +4771,11 @@ impl Checker {
         }
         self.check_prelude_name(ns.name.as_str(), ns.start, ns.end);
         let is_pub = has_direct_token(&self.parser, node, crate::tokens::T_KW_PUB);
+        let bounds = self.mir_refinement_bounds(m, node);
+        if bounds.len() >= 2 {
+            self.register_item(m, ns.name.as_str(), K_ADT, is_pub, Vec::new(), ns.start, ns.end, 0);
+            return;
+        }
         let gc = generic_param_count(&self.parser, node);
         self.register_item(m, ns.name.as_str(), K_ALIAS, is_pub, Vec::new(), ns.start, ns.end, gc);
     }
@@ -6734,6 +6827,31 @@ impl Checker {
         // ADT name called like a function.
         let resolved = self.resolve_type_item(m, &segments);
         if resolved[0] >= 0 && self.mods[resolved[0]].items[resolved[1]].kind == K_ADT {
+            let rmod = resolved[0];
+            let ridx = resolved[1];
+            let raw_name = self.mods[rmod].items[ridx].name.to_string();
+            let anode = self.find_item_node(rmod, raw_name.as_str());
+            if anode >= 0
+                && self.parser.node_kind(anode) == crate::nodes::N_TYPE_ALIAS
+                && self.mir_refinement_bounds(rmod, anode).len() >= 2
+            {
+                if args.len() != 1 {
+                    let mut message: string = "expected 1 argument, found ".to_string();
+                    message.push_str(int_str(args.len()).as_str());
+                    let s = self.parser.node_start(callee);
+                    let e = self.parser.node_end(callee);
+                    let d = make_diag("E2006", s, e, "here", message.as_str());
+                    self.diags.push(d);
+                    self.walk_args(m, &args, env);
+                    return self.adt_ty(rmod, ridx, Vec::new());
+                }
+                let int_t = ty_prim("int");
+                let t = self.ty_expr(m, args[0], env, &int_t);
+                let s = self.parser.node_start(args[0]);
+                let e = self.parser.node_end(args[0]);
+                self.expect_ty(s, e, &t, &int_t);
+                return self.adt_ty(rmod, ridx, Vec::new());
+            }
             let adt_name = self.mods[resolved[0]].items[resolved[1]].name.to_string();
             let mut message: string = "`".to_string();
             message.push_str(adt_name.as_str());
@@ -7602,6 +7720,17 @@ impl Checker {
         let item_name = self.mods[module].items[item_index].name.to_string();
         let node = self.find_item_node(module, item_name.as_str());
         if node >= 0 {
+            if self.parser.node_kind(node) == crate::nodes::N_TYPE_ALIAS {
+                let rb = self.mir_refinement_bounds(module, node);
+                if rb.len() >= 2 {
+                    out.push(FieldInfo {
+                        name: "value".to_string(),
+                        ty: ty_prim("int"),
+                        is_pub: true,
+                    });
+                    return out;
+                }
+            }
             let list = first_child_of_kind(&self.parser, node, crate::nodes::N_FIELD_LIST);
             if list >= 0 {
                 let fields = child_nodes(&self.parser, list);
@@ -12055,6 +12184,326 @@ impl Checker {
         0 - 1
     }
 
+    /// `[found (0/1), value]` for an integer literal or negated literal.
+    fn mir_literal_int_node(&self, node: int) -> Vec<int> {
+        let mut out: Vec<int> = Vec::new();
+        out.push(0);
+        out.push(0);
+        if node < 0 {
+            return out;
+        }
+        let kind = self.parser.node_kind(node);
+        if kind == crate::nodes::N_LITERAL {
+            let tok = self.mir_first_token(node);
+            if tok >= 0 && self.parser.token_kind(tok) == crate::tokens::T_INT {
+                let parsed = parse_int_literal(self.parser.token_text(tok).as_str());
+                if parsed[0] == 0 {
+                    out[0] = 1;
+                    out[1] = parsed[1];
+                }
+            }
+            return out;
+        }
+        if kind == crate::nodes::N_UNARY {
+            let kids = child_nodes(&self.parser, node);
+            if kids.len() == 0 {
+                return out;
+            }
+            if !has_direct_token(&self.parser, node, crate::tokens::T_MINUS) {
+                return out;
+            }
+            let inner = self.mir_literal_int_node(kids[0]);
+            if inner[0] == 1 {
+                out[0] = 1;
+                out[1] = 0 - inner[1];
+            }
+        }
+        out
+    }
+
+    /// `[lo, hi]` when `node` is a well-formed refinement alias
+    /// (`type Name = int where lo..=hi;`), otherwise `[]`.
+    fn mir_refinement_bounds(&self, m: int, node: int) -> Vec<int> {
+        let mut out: Vec<int> = Vec::new();
+        if node < 0 || self.parser.node_kind(node) != crate::nodes::N_TYPE_ALIAS {
+            return out;
+        }
+        let clause = first_child_of_kind(&self.parser, node, crate::nodes::N_WHERE_CLAUSE);
+        if clause < 0 {
+            return out;
+        }
+        let expr = first_node_child(&self.parser, clause);
+        if expr < 0 || self.parser.node_kind(expr) != crate::nodes::N_RANGE {
+            return out;
+        }
+        let inclusive = has_direct_token(&self.parser, expr, crate::tokens::T_DOT_DOT_EQ);
+        let parts = child_nodes(&self.parser, expr);
+        if parts.len() < 2 {
+            return out;
+        }
+        let lo_r = self.mir_literal_int_node(parts[0]);
+        let hi_r = self.mir_literal_int_node(parts[1]);
+        if lo_r[0] != 1 || hi_r[0] != 1 {
+            return out;
+        }
+        let lo = lo_r[1];
+        let mut hi = hi_r[1];
+        if !inclusive {
+            hi = hi - 1;
+        }
+        if lo > hi {
+            return out;
+        }
+        let target = last_type_child_of(&self.parser, node);
+        if target < 0 {
+            return out;
+        }
+        let target_ty = self.ty_of_type_node(m, target);
+        if !(target_ty.kind == TY_PRIM && str_eq(target_ty.name.as_str(), "int")) {
+            return out;
+        }
+        if generic_param_count(&self.parser, node) > 0 {
+            return out;
+        }
+        out.push(lo);
+        out.push(hi);
+        out
+    }
+
+    fn mir_find_parent(&self, root: int, target: int) -> int {
+        let kids = child_nodes(&self.parser, root);
+        let mut i = 0;
+        while i < kids.len() {
+            let c = kids[i];
+            if c == target {
+                return root;
+            }
+            let found = self.mir_find_parent(c, target);
+            if found >= 0 {
+                return found;
+            }
+            i = i + 1;
+        }
+        0 - 1
+    }
+
+    fn mir_collect_idents(&self, node: int, out: &mut Vec<string>) -> () {
+        let count = self.parser.node_children(node);
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            if el >= 0 {
+                if self.parser.token_kind(el) == crate::tokens::T_IDENT {
+                    out.push(self.parser.token_text(el));
+                }
+            } else {
+                self.mir_collect_idents(el_node(el), out);
+            }
+            i = i + 1;
+        }
+    }
+
+    fn mir_has_sig_token(&self, node: int) -> bool {
+        let count = self.parser.node_children(node);
+        let mut i = 0;
+        while i < count {
+            let el = self.parser.node_child(node, i);
+            if el >= 0 {
+                let tk = self.parser.token_kind(el);
+                if !crate::tokens::is_trivia(tk) && tk != crate::tokens::T_EOF {
+                    return true;
+                }
+            } else if self.mir_has_sig_token(el_node(el)) {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Stage-0's `fn_level`: nearest preceding `@level(<word>)` attribute
+    /// (`check` = 0, `strict` = 1, `prove` = 2).
+    fn mir_fn_level(&self, node: int) -> int {
+        let root = self.parser.root();
+        let parent = self.mir_find_parent(root, node);
+        if parent < 0 {
+            return 0;
+        }
+        let kids = child_nodes(&self.parser, parent);
+        let mut idx = 0 - 1;
+        let mut i = 0;
+        while i < kids.len() {
+            if kids[i] == node {
+                idx = i;
+            }
+            i = i + 1;
+        }
+        if idx < 0 {
+            return 0;
+        }
+        let mut j = idx;
+        while j > 0 {
+            j = j - 1;
+            let sib = kids[j];
+            if self.parser.node_kind(sib) == crate::nodes::N_ATTRIBUTE {
+                let mut idents: Vec<string> = Vec::new();
+                self.mir_collect_idents(sib, &mut idents);
+                if idents.len() >= 1 && str_eq(idents[0].as_str(), "level") {
+                    if idents.len() >= 2 {
+                        if str_eq(idents[1].as_str(), "strict") {
+                            return 1;
+                        }
+                        if str_eq(idents[1].as_str(), "prove") {
+                            return 2;
+                        }
+                    }
+                    return 0;
+                }
+            } else if self.mir_has_sig_token(sib) {
+                break;
+            }
+        }
+        0
+    }
+
+    fn mir_emit_contract_check(&mut self, cond: int, message: &str) -> () {
+        if self.mir_terminated() {
+            return;
+        }
+        let mut text: string = "contract_check _".to_string();
+        text.push_str(int_str(cond).as_str());
+        text.push_str(" ");
+        text.push_str(mir_debug_str(message).as_str());
+        self.mir_push_stmt(text.as_str());
+    }
+
+    /// Entry `requires` (`ensures = false`) or return `ensures` checks for
+    /// the current function (stage 0's `emit_contract_checks`).
+    fn mir_emit_fn_contracts(&mut self, m: int, node: int, ensures: bool, result: int, ret: &Ty) -> () {
+        if node < 0 {
+            return;
+        }
+        let kids = child_nodes(&self.parser, node);
+        let mut i = 0;
+        while i < kids.len() {
+            let clause = kids[i];
+            if self.parser.node_kind(clause) == crate::nodes::N_CONTRACT {
+                let word = mir_clause_word(&self.parser, clause);
+                let is_ensures = str_eq(word.as_str(), "ensures");
+                if is_ensures == ensures {
+                    let expr = mir_clause_expr(&self.parser, clause);
+                    if expr >= 0 {
+                        let text = mir_node_text_trimmed(&self.parser, expr);
+                        let mut message: string = "contract violated: ".to_string();
+                        message.push_str(word.as_str());
+                        message.push_str(" ");
+                        message.push_str(text.as_str());
+                        message.push_str(" in `");
+                        message.push_str(self.mir_cur_fn_name.as_str());
+                        message.push_str("`");
+                        if is_ensures {
+                            self.mir_push_scope();
+                            let last = self.mir_scopes.len() - 1;
+                            self.mir_scopes[last].push(MirBinding {
+                                name: "result".to_string(),
+                                local: result,
+                                ty: ty_clone(ret),
+                                mutable: false,
+                            });
+                        }
+                        let bt = ty_bool_t();
+                        let cond = self.mir_lower_expr(m, expr, &bt);
+                        if is_ensures {
+                            self.mir_pop_scope();
+                        }
+                        self.mir_emit_contract_check(cond, message.as_str());
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    /// At `strict` (and `prove`) levels, callers re-check the callee's
+    /// `requires` clauses with its parameters bound to the argument locals
+    /// (stage 0's `emit_caller_requires`).
+    fn mir_emit_caller_requires(&mut self, callee_entry: int, arg_locals: &Vec<int>) -> () {
+        if self.mir_cur_fn_level < 1 || self.mir_cur_fn_mod < 0 {
+            return;
+        }
+        if self.mir_entry_is_generic(callee_entry) {
+            return;
+        }
+        let callee_mod = self.fns[callee_entry].module;
+        let callee_node = self.fns[callee_entry].node;
+        let caller_mod = self.mir_cur_fn_mod;
+        self.mir_ensure_parser(callee_mod);
+        let callee_name = item_name(&self.parser, callee_node).name;
+        let kids = child_nodes(&self.parser, callee_node);
+        let mut clauses: Vec<int> = Vec::new();
+        let mut i = 0;
+        while i < kids.len() {
+            let child = kids[i];
+            if self.parser.node_kind(child) == crate::nodes::N_CONTRACT {
+                let word = mir_clause_word(&self.parser, child);
+                if str_eq(word.as_str(), "requires") {
+                    clauses.push(child);
+                }
+            }
+            i = i + 1;
+        }
+        if clauses.len() == 0 {
+            self.mir_ensure_parser(caller_mod);
+            return;
+        }
+        self.mir_push_scope();
+        let list = first_child_of_kind(&self.parser, callee_node, crate::nodes::N_PARAM_LIST);
+        if list >= 0 {
+            let params = child_nodes(&self.parser, list);
+            let mut pi = 0;
+            while pi < params.len() && pi < arg_locals.len() {
+                let p = params[pi];
+                if self.parser.node_kind(p) == crate::nodes::N_PARAM {
+                    let ns = param_name(&self.parser, p);
+                    if ns.name.len() > 0 && !str_eq(ns.name.as_str(), "_") {
+                        let lty = self.mir_local_ty(arg_locals[pi]);
+                        let mutable = has_direct_token(&self.parser, p, crate::tokens::T_AMP) && has_direct_token(&self.parser, p, crate::tokens::T_KW_MUT);
+                        let last = self.mir_scopes.len() - 1;
+                        self.mir_scopes[last].push(MirBinding {
+                            name: ns.name.to_string(),
+                            local: arg_locals[pi],
+                            ty: lty,
+                            mutable: mutable,
+                        });
+                    }
+                }
+                pi = pi + 1;
+            }
+        }
+        let mut ci = 0;
+        while ci < clauses.len() {
+            let clause = clauses[ci];
+            let word = mir_clause_word(&self.parser, clause);
+            let expr = mir_clause_expr(&self.parser, clause);
+            if expr >= 0 {
+                let text = mir_node_text_trimmed(&self.parser, expr);
+                let mut message: string = "contract violated: ".to_string();
+                message.push_str(word.as_str());
+                message.push_str(" ");
+                message.push_str(text.as_str());
+                message.push_str(" in `");
+                message.push_str(callee_name.as_str());
+                message.push_str("`");
+                let bt = ty_bool_t();
+                let cond = self.mir_lower_expr(callee_mod, expr, &bt);
+                self.mir_emit_contract_check(cond, message.as_str());
+            }
+            ci = ci + 1;
+        }
+        self.mir_pop_scope();
+        self.mir_ensure_parser(caller_mod);
+    }
+
     fn mir_lower_block(&mut self, m: int, node: int, expected: &Ty) -> int {
         self.mir_push_scope();
         let kids = child_nodes(&self.parser, node);
@@ -12077,6 +12526,22 @@ impl Checker {
                         let et = ty_error();
                         self.mir_lower_expr(m, inner[0], &et);
                     }
+                }
+            } else if skind == crate::nodes::N_CONTRACT {
+                let word = mir_clause_word(&self.parser, stmt);
+                let expr = mir_clause_expr(&self.parser, stmt);
+                if word.len() > 0 && expr >= 0 {
+                    let text = mir_node_text_trimmed(&self.parser, expr);
+                    let mut message: string = "contract violated: ".to_string();
+                    message.push_str(word.as_str());
+                    message.push_str(" ");
+                    message.push_str(text.as_str());
+                    message.push_str(" in `");
+                    message.push_str(self.mir_cur_fn_name.as_str());
+                    message.push_str("`");
+                    let bt = ty_bool_t();
+                    let cond = self.mir_lower_expr(m, expr, &bt);
+                    self.mir_emit_contract_check(cond, message.as_str());
                 }
             }
             i = i + 1;
@@ -14479,6 +14944,75 @@ impl Checker {
                     return self.mir_lower_variant_call(m, rv0[1], rv0[2], rv0[3], &args, &et);
                 }
             }
+            let rres = self.resolve_type_item(m, &segs);
+            if rres[0] >= 0 && self.mods[rres[0]].items[rres[1]].kind == K_ADT {
+                let rmod = rres[0];
+                let ridx = rres[1];
+                let rname = self.mods[rmod].items[ridx].name.to_string();
+                self.mir_ensure_parser(rmod);
+                let anode = self.find_item_node(rmod, rname.as_str());
+                let mut rb: Vec<int> = Vec::new();
+                if anode >= 0 && self.parser.node_kind(anode) == crate::nodes::N_TYPE_ALIAS {
+                    rb = self.mir_refinement_bounds(rmod, anode);
+                }
+                self.mir_ensure_parser(m);
+                if rb.len() >= 2 {
+                    let lo = rb[0];
+                    let hi = rb[1];
+                    let et = ty_error();
+                    let value = if args.len() > 0 {
+                        self.mir_lower_expr(m, args[0], &et)
+                    } else {
+                        self.mir_unit_local()
+                    };
+                    let mut message: string = "refinement violated: value outside `".to_string();
+                    message.push_str(int_str(lo).as_str());
+                    message.push_str("..=");
+                    message.push_str(int_str(hi).as_str());
+                    message.push_str("` in `");
+                    message.push_str(rname.as_str());
+                    message.push_str("`");
+                    let int_ty = self.mir_int_ty();
+                    let lo_local = if lo < 0 {
+                        let dec = mir_u64_decimal_of_negative(lo);
+                        self.mir_const_local(dec.as_str(), &int_ty)
+                    } else {
+                        self.mir_int_local(lo, &int_ty)
+                    };
+                    let mut lt: string = "< _".to_string();
+                    lt.push_str(int_str(value).as_str());
+                    lt.push_str(", _");
+                    lt.push_str(int_str(lo_local).as_str());
+                    let bt = ty_bool_t();
+                    let below = self.mir_assign_new(&bt, lt.as_str());
+                    let mut nt: string = "!_".to_string();
+                    nt.push_str(int_str(below).as_str());
+                    let bt2 = ty_bool_t();
+                    let lo_ok_local = self.mir_assign_new(&bt2, nt.as_str());
+                    self.mir_emit_contract_check(lo_ok_local, message.as_str());
+                    let hi_local = if hi < 0 {
+                        let hdec = mir_u64_decimal_of_negative(hi);
+                        self.mir_const_local(hdec.as_str(), &int_ty)
+                    } else {
+                        self.mir_int_local(hi, &int_ty)
+                    };
+                    let mut ht: string = "<= _".to_string();
+                    ht.push_str(int_str(value).as_str());
+                    ht.push_str(", _");
+                    ht.push_str(int_str(hi_local).as_str());
+                    let bt3 = ty_bool_t();
+                    let hi_ok_local = self.mir_assign_new(&bt3, ht.as_str());
+                    self.mir_emit_contract_check(hi_ok_local, message.as_str());
+                    let mut stext: string = "struct ".to_string();
+                    let adt_id = self.mir_adt_id(rmod, ridx);
+                    stext.push_str(int_str(adt_id).as_str());
+                    stext.push_str("(_");
+                    stext.push_str(int_str(value).as_str());
+                    stext.push_str(")");
+                    let aty = self.adt_ty(rmod, ridx, Vec::new());
+                    return self.mir_assign_new(&aty, stext.as_str());
+                }
+            }
             let entry = self.mir_resolve_fn_entry(m, &segs);
             if entry >= 0 {
                 let em = self.fns[entry].module;
@@ -14527,6 +15061,8 @@ impl Checker {
                     }
                     return self.mir_error_unit();
                 }
+                let al_req = clone_ints(&arg_locals);
+                self.mir_emit_caller_requires(entry, &al_req);
                 // Async free call: spawn the body as a closure
                 // capturing the arguments (stage 0's stage-1 path).
                 if self.mir_fn_is_async(entry) && !self.fns[entry].is_method {
@@ -14730,6 +15266,11 @@ impl Checker {
             } else {
                 self.mir_unit_local()
             };
+            if self.mir_cur_fn_mod == m && self.mir_cur_fn_node >= 0 {
+                let enode = self.mir_cur_fn_node;
+                let rt = ty_clone(&self.mir_ret);
+                self.mir_emit_fn_contracts(m, enode, true, local, &rt);
+            }
             self.mir_emit_all_scope_drops();
             let mut text: string = "return _".to_string();
             text.push_str(int_str(local).as_str());
@@ -19494,6 +20035,10 @@ impl Checker {
         let owner_name = self.fns[entry_idx].owner_name.to_string();
         self.mir_reset_builder();
         self.mir_current_entry = entry_idx;
+        self.mir_cur_fn_name = item_name(&self.parser, node).name;
+        self.mir_cur_fn_node = node;
+        self.mir_cur_fn_mod = m;
+        self.mir_cur_fn_level = self.mir_fn_level(node);
         let mut owner_item = 0 - 1;
         let mut onames: Vec<string> = Vec::new();
         if is_method && owner_name.len() > 0 && owner_mod >= 0 {
@@ -19610,11 +20155,15 @@ impl Checker {
                 i = i + 1;
             }
         }
+        let rt_req = ty_clone(&ret_ty);
+        self.mir_emit_fn_contracts(m, node, false, 0 - 1, &rt_req);
         let block = first_child_of_kind(&self.parser, node, crate::nodes::N_BLOCK);
         if block >= 0 {
             let rt = ty_clone(&ret_ty);
             let tail = self.mir_lower_block(m, block, &rt);
             if !self.mir_terminated() && self.mir_reachable_from_entry(self.mir_current) {
+                let rt_ens = ty_clone(&ret_ty);
+                self.mir_emit_fn_contracts(m, node, true, tail, &rt_ens);
                 self.mir_emit_all_scope_drops();
                 let mut text: string = "return _".to_string();
                 text.push_str(int_str(tail).as_str());
@@ -21930,7 +22479,18 @@ impl Checker {
         let disp = self.module_display(self.root);
         out.push_str(disp.as_str());
         out.push_str(" ");
-        let is_struct = node >= 0 && self.parser.node_kind(node) == crate::nodes::N_STRUCT;
+        let mut is_struct = false;
+        if node >= 0 {
+            let nk = self.parser.node_kind(node);
+            if nk == crate::nodes::N_STRUCT {
+                is_struct = true;
+            } else if nk == crate::nodes::N_TYPE_ALIAS {
+                let rb = self.mir_refinement_bounds(self.root, node);
+                if rb.len() >= 2 {
+                    is_struct = true;
+                }
+            }
+        }
         if is_struct {
             out.push_str("struct ");
         } else {
@@ -22538,6 +23098,10 @@ pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
         mir_std_self_kinds: Vec::new(),
         mir_std_asyncs: Vec::new(),
         mir_cur_std_mod: 0 - 1,
+        mir_cur_fn_name: "".to_string(),
+        mir_cur_fn_node: 0 - 1,
+        mir_cur_fn_mod: 0 - 1,
+        mir_cur_fn_level: 0,
         mir_entry_generics: Vec::new(),
         mir_entry_owner_tys: Vec::new(),
         mir_inst_entries: Vec::new(),
@@ -22644,6 +23208,10 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         mir_std_self_kinds: Vec::new(),
         mir_std_asyncs: Vec::new(),
         mir_cur_std_mod: 0 - 1,
+        mir_cur_fn_name: "".to_string(),
+        mir_cur_fn_node: 0 - 1,
+        mir_cur_fn_mod: 0 - 1,
+        mir_cur_fn_level: 0,
         mir_entry_generics: Vec::new(),
         mir_entry_owner_tys: Vec::new(),
         mir_inst_entries: Vec::new(),

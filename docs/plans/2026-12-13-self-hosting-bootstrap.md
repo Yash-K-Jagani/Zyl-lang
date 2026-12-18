@@ -20,8 +20,9 @@ fidelity) and 1d-ii[b16] (vec windows/chunks) and 1d-ii[b17]
 (parse desugaring) and 1d-ii[b18] (lowering/elision perf) and
 1d-ii[b19] (trait-bound dispatch) and 1d-ii[b20] (elision
 fidelity) and 1d-ii[b21] (elision perf) and 1d-ii[b22] (extern
-declarations) and 1d-ii[b23] (dyn trait objects) also landed.
-Stages 1d-ii[b24]–1f and the
+declarations) and 1d-ii[b23] (dyn trait objects) and 1d-ii[b24]
+(contracts and refinements) also landed.
+Stages 1d-ii[b25]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -77,6 +78,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b21] | Elision perf: per-function local-range cache, allocation-free `mir_type_range` | Same gate (173 s, from 327 s); no new `tests/std` file claimed (perf) |
 | 1d-ii[b22] | Extern declarations seeded as `external` fns (`bootstrap/mir-corpus/ffi.zyl`) | Same gate; seven more files match: 3 `tests/ffi` and 4 `zyl-stdlib` sources (`fs`, `io`, `mem`, `process`) |
 | 1d-ii[b23] | Dyn trait objects: `dyn Trait@<id>`, vtables, `dyn_cast`/`box_dyn`, `call_dyn`, default methods and `Drop` slots (`bootstrap/mir-corpus/dyn.zyl`) | Same gate; five more files match: `tests/generics/{shapes,dynmut,boxdyn,boxdrop,traits}` |
+| 1d-ii[b24] | Contracts and refinements: `requires`/`ensures`/`invariant` checks, refinement newtypes, `@level(strict)` caller requires (`bootstrap/mir-corpus/contracts.zyl`) | Same gate; seven more files match: `tests/contracts/{div,invariant,refine,refine_runtime,strict,violate}` and `tests/ffi/raw.zyl` |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -1220,17 +1222,70 @@ Wide sweep rerun, unguarded (197 files, the new corpus file included):
 109 / 16 / 72). `tests/std` stays 41/41 and the gate is 7/7 green
 (277.79 s) with twenty-four corpus files.
 
-## Remaining work after 1d-ii[b23]
+## Stage 1d-ii[b24] — contracts and refinements (landed)
 
-Measured after b23, 11 files diverge (from 16):
+Seven files were the measured contract group; `tests/ffi/raw.zyl`
+was the last FFI divergence. Stage 0's reference behavior, reproduced
+here:
 
-- Contracts — 7 files (`tests/contracts/{div,invariant,refine,
-  refine_runtime,strict,violate}`, `tests/ffi/raw.zyl`): stage 1
-  ignores `requires`/`ensures`/`invariant`/refinement silently, so a
-  check condition becomes a plain local and no `contract_check` is
-  emitted. Stage 0's message is the prefix `contract violated: `, the
-  clause word and its source text, then ` in ` and the fn name in
-  backticks; `ensures` binds `result`.
+- `requires` clauses emit `contract_check` at function entry (after
+  parameters are bound, before the body). Every `N_CONTRACT` child of
+  the function whose word is not `ensures` participates. The message
+  is `contract violated: <word> <trimmed expr text> in `<fn>``.
+- `ensures` clauses emit at the fallthrough return (after the body and
+  before outer-scope drops, only when the current block is reachable
+  and not terminated) and on each explicit `return` (after lowering
+  the returned value and before drops). Each clause pushes a scope,
+  binds `result` directly to the return local without drop tracking,
+  lowers the condition as `bool`, pops the scope, then emits the
+  check.
+- A loop `invariant` is an `N_CONTRACT` statement inside a block: its
+  condition is lowered in place at that statement point and a
+  `contract_check` is emitted if the block is not terminated. The
+  message uses the enclosing function name.
+- A valid refinement alias (`type Name = int where lo..=hi;`, with
+  `..` inclusive or exclusive and integer/unary-minus bounds) is
+  registered as a single-field struct ADT (`value: int`, public,
+  zero generic params, module display prefix, struct line in the ADT
+  header). Calling the alias name lowers to two unchecked bounds
+  checks — `!(value < lo)` and `value <= hi` — with message
+  `refinement violated: value outside `<lo>..=<hi>` in `<Name>``,
+  then `struct <adt_id>(value)`. Negative bounds print their 64-bit
+  masked unsigned decimal as stage 0's `Constant::Int` does.
+  Accessing `.value` uses the synthetic field.
+- `@level(strict)` (and `prove`) callers re-check the callee's
+  `requires` clauses at the call site after lowering arguments: the
+  callee's module parser is swapped in, its parameters are bound
+  directly (no drop tracking) to the argument locals, each clause is
+  lowered with the callee's name in the message, and the caller
+  parser is restored. Generic callees are skipped.
+
+In stage 1: `Checker` tracks the current fn name/node/module/level;
+`mir_fn_level` reads preceding `@level(...)` attributes from the
+parsed tree; `mir_emit_fn_contracts`, `mir_emit_caller_requires`,
+`mir_refinement_bounds`, `mir_literal_int_node` and the `N_CONTRACT`
+block arm reproduce the checks; `declare_alias`, `adt_fields`,
+`mir_render_adt_line`, `mir_lower_call` and `ty_call` handle
+refinements. `bootstrap/mir-corpus/contracts.zyl` pins all of it:
+inclusive, exclusive and negative refinement bounds, entry
+`requires`, tail and explicit `ensures`, an invariant loop, a
+raw-pointer `requires`, and a `@level(strict)` caller.
+
+Deliberate current limits: `@level(prove)` discharge is not ported
+(stage 1 always emits `contract_check`, not `assume`), malformed
+refinements stay plain aliases without the `E6003` diagnostic, and
+caller-side `requires` are hooked for ordinary/async free calls only
+(not method calls or nursery direct calls).
+
+Wide sweep rerun, unguarded (198 files; no new corpus file yet in the
+main checkout): 122 match, 4 mismatch, 72 rejected by stage 0
+unchanged (was 114 / 11 / 72). `tests/std` stays 41/41 and the gate is
+7/7 green (106.31 s) with twenty-five corpus files.
+
+## Remaining work after 1d-ii[b24]
+
+Measured after b24, 4 files diverge (from 11):
+
 - Indexing operator dispatch — 2 files (`tests/generics/indexmut.zyl`,
   `tests/generics/operators.zyl`): `p[i]` and `p[i] = v` on a type
   with `Index`/`IndexMut` impls stays a raw indexed place, where stage
@@ -1253,7 +1308,6 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b24] (contracts): `contract_check` emission for
-`requires`/`ensures`/`invariant`/refinement clauses (the largest
-measured group, 7 files); then indexing operator dispatch for
-`Index`/`IndexMut` impls (2 files) and the two elision-precision files.
+Next: 1d-ii[b25] (indexing operator dispatch) for `Index`/`IndexMut`
+impls (2 files); then the two elision-precision files, then 1e
+(LLVM IR) and 1f.
