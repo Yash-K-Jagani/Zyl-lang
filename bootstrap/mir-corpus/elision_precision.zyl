@@ -1,0 +1,31 @@
+// Elision precision beyond the i64 interval domain:
+// `len * 0` and `x * 1` where the other endpoint fills the type
+// range, and `%` with a full-range divisor whose `|MIN|` endpoint
+// still bounds the remainder (`[0, MAX]`), proving a following `/`.
+
+fn zero_scale(s: string) -> int {
+    s.len() * 0
+}
+
+fn identity_scale(n: int) -> int {
+    n * 1
+}
+
+fn rem_div(div: int) -> int {
+    let r = 100 % div;
+    let q = r / div;
+    q
+}
+
+fn rem_neg(div: int) -> int {
+    let r = -100 % div;
+    let q = r / div;
+    q
+}
+
+fn main() -> () {
+    print(zero_scale("abc"));
+    print(identity_scale(7));
+    print(rem_div(7));
+    print(rem_neg(7));
+}

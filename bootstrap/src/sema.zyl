@@ -20952,16 +20952,52 @@ impl Checker {
         v - 1
     }
 
-    fn mir_mul_ok(&self, a: int, b: int) -> Vec<int> {
+    /// One endpoint of an interval product: `[below, above, value]`
+    /// like `mir_add_pt`. The exact product of two i64 endpoints fits
+    /// i128; the i64 domain saturates and flags a side that escaped it.
+    fn mir_mul_pt(&self, a: int, b: int) -> Vec<int> {
         let mut out: Vec<int> = Vec::new();
-        let bound = 3037000499;
-        if a > bound || a < 0 - bound || b > bound || b < 0 - bound {
+        let mx = self.mir_iv_max();
+        let mn = self.mir_iv_min();
+        let min_mag: u64 = 9223372036854775808;
+        if a == 0 || b == 0 {
+            out.push(0);
             out.push(0);
             out.push(0);
             return out;
         }
-        out.push(1);
-        out.push(a * b);
+        let a_neg = a < 0;
+        let b_neg = b < 0;
+        let mag_a: u64 = if a_neg { ((0 - (a + 1)) as u64) + 1 } else { a as u64 };
+        let mag_b: u64 = if b_neg { ((0 - (b + 1)) as u64) + 1 } else { b as u64 };
+        let pos = a_neg == b_neg;
+        let limit: u64 = if pos { min_mag - 1 } else { min_mag };
+        if mag_a > limit / mag_b {
+            if pos {
+                out.push(0);
+                out.push(1);
+                out.push(mx);
+            } else {
+                out.push(1);
+                out.push(0);
+                out.push(mn);
+            }
+            return out;
+        }
+        let p = mag_a * mag_b;
+        if pos {
+            out.push(0);
+            out.push(0);
+            out.push(p as int);
+        } else if p == min_mag {
+            out.push(0);
+            out.push(0);
+            out.push(mn);
+        } else {
+            out.push(0);
+            out.push(0);
+            out.push(0 - (p as int));
+        }
         out
     }
 
@@ -21071,25 +21107,18 @@ impl Checker {
             return out;
         }
         if op == 2 {
-            // Mul: a product that escapes the interval domain is left
-            // unmodelled (`Mul` narrowing is a documented 1d-ii[b] gap;
-            // it stays a miss, never an over-approximation).
-            let p1 = self.mir_mul_ok(llo, rlo);
-            let p2 = self.mir_mul_ok(llo, rhi);
-            let p3 = self.mir_mul_ok(lhi, rlo);
-            let p4 = self.mir_mul_ok(lhi, rhi);
-            if p1[0] == 0 || p2[0] == 0 || p3[0] == 0 || p4[0] == 0 {
-                out.push(1);
-                out.push(0);
-                out.push(0);
-                out.push(0);
-                return out;
-            }
+            // Mul: compute all four endpoint products in i128 as stage
+            // 0 does, saturating to the i64 domain and flagging the
+            // sides that escaped it (`mir_mul_pt`).
+            let p1 = self.mir_mul_pt(llo, rlo);
+            let p2 = self.mir_mul_pt(llo, rhi);
+            let p3 = self.mir_mul_pt(lhi, rlo);
+            let p4 = self.mir_mul_pt(lhi, rhi);
             let mut vals: Vec<int> = Vec::new();
-            vals.push(p1[1]);
-            vals.push(p2[1]);
-            vals.push(p3[1]);
-            vals.push(p4[1]);
+            vals.push(p1[2]);
+            vals.push(p2[2]);
+            vals.push(p3[2]);
+            vals.push(p4[2]);
             let mut mnv = vals[0];
             let mut mxv = vals[0];
             let mut i = 1;
@@ -21102,10 +21131,20 @@ impl Checker {
                 }
                 i = i + 1;
             }
+            let mut below = 0;
+            let mut above = 0;
+            if p1[0] == 1 || p2[0] == 1 || p3[0] == 1 || p4[0] == 1 {
+                below = 1;
+                mnv = mn;
+            }
+            if p1[1] == 1 || p2[1] == 1 || p3[1] == 1 || p4[1] == 1 {
+                above = 1;
+                mxv = mx;
+            }
             out.push(mnv);
             out.push(mxv);
-            out.push(0);
-            out.push(0);
+            out.push(below);
+            out.push(above);
             return out;
         }
         out.push(1);
@@ -21657,20 +21696,24 @@ impl Checker {
                             }
                         }
                     } else if op == 4 {
-                        let mut max_abs = 0;
+                        // `bound` is max(|d|) - 1 over the divisor
+                        // interval's nonzero endpoints. `|MIN|` is
+                        // 2^63, so its bound is MAX and stays
+                        // representable in the i64 domain.
+                        let mut bound = 0;
                         let mut any_nz = false;
                         let mut ei = 0;
                         while ei < 2 {
                             let d = if ei == 0 { rlo } else { rhi };
                             if d != 0 {
                                 any_nz = true;
-                                if d == self.mir_iv_min() {
-                                    none = true;
-                                } else {
+                                let mut cand = self.mir_iv_max();
+                                if d != self.mir_iv_min() {
                                     let ad = if d < 0 { 0 - d } else { d };
-                                    if ad > max_abs {
-                                        max_abs = ad;
-                                    }
+                                    cand = ad - 1;
+                                }
+                                if cand > bound {
+                                    bound = cand;
                                 }
                             }
                             ei = ei + 1;
@@ -21678,7 +21721,6 @@ impl Checker {
                         if !any_nz {
                             none = true;
                         }
-                        let bound = if max_abs > 0 { max_abs - 1 } else { 0 };
                         if llo >= 0 {
                             blo = 0;
                             bhi = bound;
@@ -21722,11 +21764,11 @@ impl Checker {
                                         let mut ok_sh = true;
                                         let mut rep_i = 0;
                                         while rep_i < sh {
-                                            let pr = self.mir_mul_ok(v, 2);
-                                            if pr[0] == 0 {
+                                            let pr = self.mir_mul_pt(v, 2);
+                                            if pr[0] == 1 || pr[1] == 1 {
                                                 ok_sh = false;
                                             } else {
-                                                v = pr[1];
+                                                v = pr[2];
                                             }
                                             rep_i = rep_i + 1;
                                         }

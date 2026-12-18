@@ -22,8 +22,8 @@ fidelity) and 1d-ii[b16] (vec windows/chunks) and 1d-ii[b17]
 fidelity) and 1d-ii[b21] (elision perf) and 1d-ii[b22] (extern
 declarations) and 1d-ii[b23] (dyn trait objects) and 1d-ii[b24]
 (contracts and refinements) and 1d-ii[b25] (indexing operator
-dispatch) also landed.
-Stages 1d-ii[b26]–1f and the
+dispatch) and 1d-ii[b26] (elision precision) also landed.
+Stages 1e (LLVM IR), 1f (lexer/parser diagnostics) and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -81,6 +81,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b23] | Dyn trait objects: `dyn Trait@<id>`, vtables, `dyn_cast`/`box_dyn`, `call_dyn`, default methods and `Drop` slots (`bootstrap/mir-corpus/dyn.zyl`) | Same gate; five more files match: `tests/generics/{shapes,dynmut,boxdyn,boxdrop,traits}` |
 | 1d-ii[b24] | Contracts and refinements: `requires`/`ensures`/`invariant` checks, refinement newtypes, `@level(strict)` caller requires (`bootstrap/mir-corpus/contracts.zyl`) | Same gate; seven more files match: `tests/contracts/{div,invariant,refine,refine_runtime,strict,violate}` and `tests/ffi/raw.zyl` |
 | 1d-ii[b25] | Indexing operator dispatch: `Index`/`IndexMut` impls on ADT bases (`bootstrap/mir-corpus/indexing.zyl`) | Same gate; `tests/generics/{indexmut,operators}` match |
+| 1d-ii[b26] | Elision precision: i128 endpoint products for `Mul` and the `|MIN|` divisor bound for `Rem` (`bootstrap/mir-corpus/elision_precision.zyl`) | Same gate; `bench/zyl/fannkuch.zyl` and `tests/book/collections.zyl` match |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -425,15 +426,14 @@ still holds:
   render by name outside ADT-declared field templates (`$i` only
   there), pending generic instantiation.
 - The elision pass runs on rendered text in an i64 interval domain
-  (stage 0's `i128` domain is emulated by saturating `Add`/`Sub`
+  (stage 0's `i128` domain is emulated by saturating `Add`/`Sub`/`Mul`
   endpoints and flagging the ones that escape: an escaped result still
   narrows like stage 0's clamp, while an escaped *wrapping* result
   falls back to the full range). `i128`/`u128` *types* never prove,
   div/rem/shift/bitwise evaluation is conservative (full range)
   outside the div/rem proven rule, `len` of an array local is its
-  declared count and every other `len` is `[0, MAX]`, and
-  multiplication that escapes the interval domain is left unmodelled
-  (a miss, never an over-approximation).
+  declared count and every other `len` is `[0, MAX]`, and `Rem` with a
+  divisor endpoint `MIN` keeps its `MAX` magnitude bound.
   It flips exactly the site stage 0 flips on the corpus
   (`Result::Ok(x + 1)` under `x > 100`). Sweeps run in reverse
   postorder rather than stage 0's id order (same least fixpoint;
@@ -1329,14 +1329,48 @@ file): 126 match, 2 mismatch, 72 rejected by stage 0 (was 122 / 4 /
 (170.57 s including the rebuild, 150.59 s test time) with
 twenty-six corpus files.
 
-## Remaining work after 1d-ii[b25]
+## Stage 1d-ii[b26] — elision precision (landed)
 
-Measured after b25, 2 files diverge:
+The two remaining differential files were both interval-domain
+precision gaps. Stage 0's reference behavior, reproduced here:
 
-- Elision precision — 2 files (`bench/zyl/fannkuch.zyl`,
-  `tests/book/collections.zyl`): stage 1 leaves `checked /`, `%`, `*`
-  where stage 0 elides them, so an interval input is wider than stage
-  0's (the b20/b21 elision work is sound but not this precise).
+- `Mul` computes all four endpoint products of the operand intervals
+  in i128 and then clamps to the destination type range. For i64
+  endpoints the products always fit i128, so `unknown * 0` and
+  `unknown * 1` are provably in range even when the other endpoint is
+  the type's minimum or maximum.
+- `Rem` bounds the result by `max(|divisor endpoints|) - 1`. When a
+  divisor endpoint is `MIN`, `|MIN|` is 2^63 in i128, so the bound is
+  `2^63 - 1 = MAX` rather than an unmodelled escape. With a
+  non-negative dividend (`[0, ...]`) the remainder interval is
+  `[0, MAX]`; with a non-positive dividend it is `[MIN + 1, 0]`, and
+  with mixed signs `[MIN + 1, MAX]`. Those lower bounds exceed `MIN`,
+  which is what proves a following checked division via stage 0's
+  `Div`/`Rem` rule (`l.lo > MIN || r.lo > -1 || r.hi < -1`).
+
+In stage 1: `mir_mul_ok` became `mir_mul_pt`, which computes the
+endpoint magnitude in `u64` (including `|MIN| = 2^63`), checks the
+product against `MAX` or `2^63` with a division test, and returns
+`[below, above, value]` like `mir_add_pt`; `mir_raw_math`'s `Mul`
+arm combines the four endpoints and their escape flags, and the
+shift-left emulation uses the same helper. The `Rem` arm now
+accumulates `max(|d|) - 1` directly across the divisor endpoints,
+mapping `MIN` to `MAX` instead of falling back to the full range.
+`bootstrap/mir-corpus/elision_precision.zyl` pins `len * 0`, `n * 1`,
+and `%` with a full-range divisor followed by `/` for positive and
+negative dividends.
+
+Wide sweep rerun, unguarded (201 files, including the new corpus
+file): 129 match, 0 mismatch, 72 rejected by stage 0 (was 126 / 2 /
+72 at b25). `tests/std` stays 41/41 and the gate is 7/7 green
+(178.73 s including the rebuild, 178.00 s test time) with
+twenty-seven corpus files.
+
+## Remaining work after 1d-ii[b26]
+
+No corpus file diverges after b26. The next stages are 1e (LLVM IR
+text emission and the driver) and 1f (lexer/parser diagnostics), then
+the stage-2 fixpoint.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
 text slicing and per-block state copies, worth revisiting only if a
@@ -1350,5 +1384,5 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: the two elision-precision files (`bench/zyl/fannkuch.zyl`,
-`tests/book/collections.zyl`), then 1e (LLVM IR) and 1f.
+Next: 1e (LLVM IR) and 1f (lexer/parser diagnostics), then the
+stage-2 fixpoint.

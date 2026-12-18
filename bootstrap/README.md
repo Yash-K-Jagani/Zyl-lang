@@ -40,7 +40,7 @@ The self-hosted Zyl compiler, written in Zyl.
   1d-ii[b21]: elision perf; stage 1d-ii[b22]: extern declarations;
   stage 1d-ii[b23]: dyn trait objects; stage 1d-ii[b24]:
   contracts and refinements; stage 1d-ii[b25]: indexing operator
-  dispatch),
+  dispatch; stage 1d-ii[b26]: elision precision),
   differentially gated
   against stage 0's `--emit=mir` over `mir-corpus/`.
 - `src/mir_dump.zyl` — stage 1d: prints MIR text for each input,
@@ -52,11 +52,11 @@ The self-hosted Zyl compiler, written in Zyl.
   1d-ii[b5], 1d-ii[b6], 1d-ii[b7], 1d-ii[b8], 1d-ii[b9] and
   1d-ii[b10], 1d-ii[b11], 1d-ii[b12] and 1d-ii[b13], 1d-ii[b14],
   1d-ii[b15], 1d-ii[b16], 1d-ii[b17], 1d-ii[b18], 1d-ii[b19],
-  1d-ii[b20], 1d-ii[b21], 1d-ii[b22], 1d-ii[b23], 1d-ii[b24] and
-  1d-ii[b25] are
+  1d-ii[b20], 1d-ii[b21], 1d-ii[b22], 1d-ii[b23], 1d-ii[b24],
+  1d-ii[b25] and 1d-ii[b26] are
   differentially gated by
   `cargo test -p zyl-driver --test bootstrap` (seven gates; the
-  last twenty-one extend the MIR gate's corpus, now twenty-six
+  last twenty-two extend the MIR gate's corpus, now twenty-seven
   files).
 
 Run one front end directly on one file (native; stage 0 compiles and
