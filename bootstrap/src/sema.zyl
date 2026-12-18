@@ -7154,6 +7154,16 @@ impl Checker {
             }
             return ty_error();
         }
+        if unwrapped.kind == TY_ADT {
+            let mut entry = self.find_trait_op_entry(&unwrapped, "Index", "index");
+            if entry < 0 {
+                entry = self.find_trait_op_entry(&unwrapped, "IndexMut", "index_mut");
+            }
+            if entry >= 0 {
+                let rt = self.mir_entry_ret_ty(entry);
+                return mir_deref_ty(&rt);
+            }
+        }
         if unwrapped.kind == TY_RAWPTR {
             if unwrapped.args.len() > 0 {
                 return ty_clone(&unwrapped.args[0]);
@@ -11833,6 +11843,51 @@ impl Checker {
                 base = self.mir_place_local(local);
             }
             base = self.mir_unboxed_place(base);
+            let base_ty = self.mir_place_ty(base);
+            let base_deref = mir_deref_ty(&base_ty);
+            if base_deref.kind == TY_ADT {
+                // Trait indexing on ADT bases (stage 0's `lower_place`):
+                // call `Index` or, when only that exists, `IndexMut`, then
+                // use the dereference of the returned reference as the place.
+                let mut entry = self.mir_trait_op_entry(&base_deref, "Index", "index");
+                let mut mutable = false;
+                if entry < 0 {
+                    entry = self.mir_trait_op_entry(&base_deref, "IndexMut", "index_mut");
+                    mutable = true;
+                }
+                if entry >= 0 {
+                    let emod = self.fns[entry].module;
+                    let enode = self.fns[entry].node;
+                    let caller_mod = if self.mir_cur_std_mod >= 0 {
+                        self.mir_cur_std_mod
+                    } else {
+                        self.root
+                    };
+                    self.mir_ensure_parser(emod);
+                    let self_kind = self.mir_self_kind_of(enode);
+                    let ret_decl = self.fn_ret_ty(emod, enode);
+                    self.mir_ensure_parser(caller_mod);
+                    let elem_ty = mir_deref_ty(&ret_decl);
+                    let recv_arg = if base_ty.kind == TY_REF || self_kind == MPK_SELF_VALUE {
+                        self.mir_copy_place(base, &base_ty)
+                    } else {
+                        let rty = self.mir_ref_ty(&base_ty, mutable);
+                        let mut text: string = "&".to_string();
+                        if mutable {
+                            text = "&mut ".to_string();
+                        }
+                        let pt = self.mir_place_text(base);
+                        text.push_str(pt.as_str());
+                        self.mir_assign_new(&rty, text.as_str())
+                    };
+                    let ret_ty = self.mir_ref_ty(&elem_ty, mutable);
+                    let mut oargs: Vec<int> = Vec::new();
+                    oargs.push(index_local);
+                    let call = self.mir_call_operator(entry, recv_arg, &oargs, &ret_ty);
+                    let call_place = self.mir_place_local(call);
+                    return self.mir_place_deref(call_place);
+                }
+            }
             return self.mir_place_index(base, index_local);
         }
         if kind == crate::nodes::N_PAREN {
@@ -12140,6 +12195,16 @@ impl Checker {
                 }
                 if d.kind == TY_ADT && str_eq(d.name.as_str(), "Vec") && d.args.len() > 0 {
                     return ty_clone(&d.args[0]);
+                }
+                if d.kind == TY_ADT {
+                    let mut entry = self.mir_trait_op_entry(&d, "Index", "index");
+                    if entry < 0 {
+                        entry = self.mir_trait_op_entry(&d, "IndexMut", "index_mut");
+                    }
+                    if entry >= 0 {
+                        let rt = self.mir_entry_ret_ty(entry);
+                        return mir_deref_ty(&rt);
+                    }
                 }
             }
             return ty_error();
@@ -13352,10 +13417,10 @@ impl Checker {
         self.mir_unit_local()
     }
 
-    /// Entry of the user trait impl method `trait_name::method` for
-    /// an ADT receiver (stage 0's `resolve_operator`), when it has a
-    /// seeded slot; generic or default impls are misses (-1).
-    fn mir_trait_op_entry(&self, recv_deref: &Ty, trait_name: &str, method: &str) -> int {
+    /// The non-declaration method entry named `method` implemented for
+    /// `recv_deref`'s ADT by the user trait `trait_name` (stage 0's
+    /// `resolve_operator`), ignoring whether it has been seeded yet.
+    fn find_trait_op_entry(&self, recv_deref: &Ty, trait_name: &str, method: &str) -> int {
         if recv_deref.kind != TY_ADT {
             return 0 - 1;
         }
@@ -13370,13 +13435,42 @@ impl Checker {
             if entry.is_method && !entry.is_trait_decl && entry.owner_mod == loc[0] && str_eq(entry.owner_name.as_str(), adt_name.as_str()) && str_eq(entry.trait_name.as_str(), trait_name) {
                 let ns_name = self.mir_entry_name(i);
                 if str_eq(ns_name.as_str(), method) {
-                    if i < self.mir_fn_map.len() && self.mir_fn_map[i] >= 0 {
-                        return i;
-                    }
-                    return 0 - 1;
+                    return i;
                 }
             }
             i = i + 1;
+        }
+        0 - 1
+    }
+
+    /// Return type of a fn entry with its module's parser loaded,
+    /// restoring the caller's parser afterwards.
+    fn mir_entry_ret_ty(&mut self, entry: int) -> Ty {
+        let emod = self.fns[entry].module;
+        let enode = self.fns[entry].node;
+        let saved_mod = if self.mir_cur_std_mod >= 0 {
+            self.mir_cur_std_mod
+        } else {
+            self.root
+        };
+        if emod == saved_mod {
+            return self.fn_ret_ty(emod, enode);
+        }
+        self.mir_ensure_parser(emod);
+        let ret = self.fn_ret_ty(emod, enode);
+        self.mir_ensure_parser(saved_mod);
+        ret
+    }
+
+    /// Entry of the user trait impl method `trait_name::method` for
+    /// an ADT receiver (stage 0's `resolve_operator`), when it has a
+    /// seeded slot; generic or default impls are misses (-1).
+    fn mir_trait_op_entry(&self, recv_deref: &Ty, trait_name: &str, method: &str) -> int {
+        let i = self.find_trait_op_entry(recv_deref, trait_name, method);
+        if i >= 0 {
+            if i < self.mir_fn_map.len() && self.mir_fn_map[i] >= 0 {
+                return i;
+            }
         }
         0 - 1
     }

@@ -1,0 +1,46 @@
+// Trait indexing: `Index` for reads and writes when present,
+// `IndexMut` fallback for write-only types, and the dereferenced
+// call result as the indexed place.
+struct Pair { a: int, b: int }
+
+impl Index<int> for Pair {
+    fn index(&self, i: int) -> &int {
+        if i == 0 { &self.a } else { &self.b }
+    }
+}
+
+impl IndexMut<int> for Pair {
+    fn index_mut(&mut self, i: int) -> &mut int {
+        if i == 0 { &mut self.a } else { &mut self.b }
+    }
+}
+
+struct Bag { a: int, b: int }
+
+impl Index<int> for Bag {
+    fn index(&self, i: int) -> &int {
+        if i == 0 { &self.a } else { &self.b }
+    }
+}
+
+struct Cell { v: int }
+
+impl IndexMut<int> for Cell {
+    fn index_mut(&mut self, i: int) -> &mut int {
+        &mut self.v
+    }
+}
+
+fn main() -> () {
+    let mut p = Pair { a: 1, b: 2 };
+    p[0] = 9;
+    p[1] = 7;
+    print(p[0]);
+    print(p[1]);
+    let bag = Bag { a: 3, b: 4 };
+    print(bag[0]);
+    print(bag[1]);
+    let mut c = Cell { v: 5 };
+    c[0] = 6;
+    print(c.v);
+}

@@ -21,8 +21,9 @@ fidelity) and 1d-ii[b16] (vec windows/chunks) and 1d-ii[b17]
 1d-ii[b19] (trait-bound dispatch) and 1d-ii[b20] (elision
 fidelity) and 1d-ii[b21] (elision perf) and 1d-ii[b22] (extern
 declarations) and 1d-ii[b23] (dyn trait objects) and 1d-ii[b24]
-(contracts and refinements) also landed.
-Stages 1d-ii[b25]–1f and the
+(contracts and refinements) and 1d-ii[b25] (indexing operator
+dispatch) also landed.
+Stages 1d-ii[b26]–1f and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -79,6 +80,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b22] | Extern declarations seeded as `external` fns (`bootstrap/mir-corpus/ffi.zyl`) | Same gate; seven more files match: 3 `tests/ffi` and 4 `zyl-stdlib` sources (`fs`, `io`, `mem`, `process`) |
 | 1d-ii[b23] | Dyn trait objects: `dyn Trait@<id>`, vtables, `dyn_cast`/`box_dyn`, `call_dyn`, default methods and `Drop` slots (`bootstrap/mir-corpus/dyn.zyl`) | Same gate; five more files match: `tests/generics/{shapes,dynmut,boxdyn,boxdrop,traits}` |
 | 1d-ii[b24] | Contracts and refinements: `requires`/`ensures`/`invariant` checks, refinement newtypes, `@level(strict)` caller requires (`bootstrap/mir-corpus/contracts.zyl`) | Same gate; seven more files match: `tests/contracts/{div,invariant,refine,refine_runtime,strict,violate}` and `tests/ffi/raw.zyl` |
+| 1d-ii[b25] | Indexing operator dispatch: `Index`/`IndexMut` impls on ADT bases (`bootstrap/mir-corpus/indexing.zyl`) | Same gate; `tests/generics/{indexmut,operators}` match |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
@@ -1282,15 +1284,55 @@ main checkout): 122 match, 4 mismatch, 72 rejected by stage 0
 unchanged (was 114 / 11 / 72). `tests/std` stays 41/41 and the gate is
 7/7 green (106.31 s) with twenty-five corpus files.
 
-## Remaining work after 1d-ii[b24]
+## Stage 1d-ii[b25] — indexing operator dispatch (landed)
 
-Measured after b24, 4 files diverge (from 11):
+Both remaining operator-dispatch files (`tests/generics/indexmut.zyl`
+and `tests/generics/operators.zyl`) differed only on ADT trait
+indexing. Stage 0's reference behavior, reproduced here:
 
-- Indexing operator dispatch — 2 files (`tests/generics/indexmut.zyl`,
-  `tests/generics/operators.zyl`): `p[i]` and `p[i] = v` on a type
-  with `Index`/`IndexMut` impls stays a raw indexed place, where stage
-  0 calls the impl's `index`/`index_mut`; the impls are never rooted or
-  printed.
+- `base[i]` on an ADT base resolves `Index::index` first and falls
+  back to `IndexMut::index_mut` only when no `Index` impl exists. The
+  lookup matches the concrete non-declaration impl method by owner
+  module/type, trait name and method name.
+- The index expression is lowered first, then the base place (unboxed).
+  The receiver argument mirrors operator calls: an existing `&T` place
+  or a by-value receiver copies the base place, otherwise `&base` (for
+  `Index`) or `&mut base` (for `IndexMut`) is assigned as a reference
+  temporary. The impl method is called with that receiver and the index
+  local; its returned reference local is dereferenced to form the
+  indexed place. Reads therefore copy `*_ref`, writes assign through
+  `*_ref = value`, and taking a reference borrows the dereferenced place.
+- Typing an indexed expression yields the element type obtained by
+  dereferencing the resolved impl method's declared return type.
+- Calling the impl roots the method through the call slot, so the
+  `Pair.index`/`Bag.index`/`Pair.index_mut` bodies are emitted as stage
+  0 emits them.
+
+In stage 1: `mir_lower_place`'s `N_INDEX` arm emits the trait call and
+returns `mir_place_deref(mir_place_local(call))`; `ty_index` and
+`mir_place_ty_of_expr` resolve the element type from the impl's return
+type. `find_trait_op_entry` was split out of `mir_trait_op_entry` so
+checking can resolve an impl before lowering seeds a slot, and
+`mir_entry_ret_ty` reads a method's return type with its module parser
+swapped in. `bootstrap/mir-corpus/indexing.zyl` pins `Index` reads and
+writes on a type with both impls, `Index`-only reads, and an
+`IndexMut`-only write.
+
+Deliberate current limits: indexing dispatch reuses the operator trait
+lookup and thus resolves concrete non-generic impl methods only
+(generic/default impls are misses), and the element type is read from
+the concrete impl signature without generic substitution.
+
+Wide sweep rerun, unguarded (200 files, including the new corpus
+file): 126 match, 2 mismatch, 72 rejected by stage 0 (was 122 / 4 /
+72 at b24). `tests/std` stays 41/41 and the gate is 7/7 green
+(170.57 s including the rebuild, 150.59 s test time) with
+twenty-six corpus files.
+
+## Remaining work after 1d-ii[b25]
+
+Measured after b25, 2 files diverge:
+
 - Elision precision — 2 files (`bench/zyl/fannkuch.zyl`,
   `tests/book/collections.zyl`): stage 1 leaves `checked /`, `%`, `*`
   where stage 0 elides them, so an interval input is wider than stage
@@ -1308,6 +1350,5 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1d-ii[b25] (indexing operator dispatch) for `Index`/`IndexMut`
-impls (2 files); then the two elision-precision files, then 1e
-(LLVM IR) and 1f.
+Next: the two elision-precision files (`bench/zyl/fannkuch.zyl`,
+`tests/book/collections.zyl`), then 1e (LLVM IR) and 1f.
