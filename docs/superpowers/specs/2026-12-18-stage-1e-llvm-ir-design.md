@@ -2,7 +2,8 @@
 
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
-first sub-slice only; the rest of `1e` is explicitly not started.
+start of the slice; 1e-a and 1e-b have landed, and later sub-slices
+extend this shape as recorded in the plan.
 
 ## Intent and why
 
@@ -42,11 +43,12 @@ binary behaves like a stage-0 binary.
 
 ## Non-goals (later 1e sub-slices)
 
-- Control flow (`goto`, `switch`), comparisons/bool, locals beyond
-  int/`()`, arrays/slices/Vec, strings, ADT/variant drops, dyn traits,
-  async, threads, contracts, bounds checks, debug info, optimization
-  levels. Panic spans are emitted as `(0, 0)` for now because the MIR
-  text does not carry source spans per statement.
+- Control flow (`goto`, `switch`) and comparisons/booleans landed in
+  1e-b; remaining: locals beyond int/bool/`()`, arrays/slices/Vec,
+  strings, ADT/variant drops, dyn traits, async, threads, contracts,
+  bounds checks, debug info, optimization levels. Panic spans are
+  emitted as `(0, 0)` for now because the MIR text does not carry
+  source spans per statement.
 
 ## Constraints
 
@@ -78,6 +80,30 @@ binary behaves like a stage-0 binary.
   block that calls `@zyl_cleanup_unwind` and `@zyl_panic`; `/` and `%`
   always check division by zero and, when checked, `MIN / -1`.
 - `llvm_dump.zyl`: driver mirroring `mir_dump.zyl`.
+
+## Implementation shape (1e-b)
+
+- `llvm_emit.zyl` gains the branch structure that the MIR text already
+  carries, so no `sema.zyl` change is needed: `goto bbN` becomes
+  `br label %bbN`; `switch _V, C -> bbT, ..., default -> bbD` becomes
+  an LLVM `switch` whose value and case constants take the switched
+  local's LLVM type (`i1` for `bool`, `i64` for `int`); empty or
+  `unreachable` terminators emit `unreachable`. Blocks keep using the
+  entry block's `alloca`s, which keeps MIR's non-SSA locals valid
+  across loops.
+- Comparisons (`== != < <= > >=`) lower to `icmp` with signed or
+  unsigned predicates chosen from the operand type (`bool` uses `i1`;
+  float operand types use `fcmp`), `!` lowers to `xor` with
+  `true`/`-1`, `const true/false` lower to `1`/`0`, and `print(bool)`
+  zero-extends to `i32` for `zyl_print_bool`.
+- `em_split_commas` treats the `>` in a `->` arrow as part of the
+  arrow rather than a closing generic bracket, so switch cases and
+  their block ids survive splitting.
+- Corpus adds `bootstrap/llvm-corpus/control_flow.zyl` (comparisons,
+  bool logic including `&&`/`||` via MIR `switch`, bool-returning
+  helpers, if/else chains, while sum and integer `match`) and
+  `loop_flow.zyl` (nested branches, `break`, `continue`, `loop`,
+  division/remainder inside conditions).
 
 ## Open points for later sub-slices
 

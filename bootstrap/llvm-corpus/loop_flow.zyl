@@ -1,0 +1,48 @@
+// Stage 1e-b corpus: nested control flow, break/continue and loop.
+fn collatz_steps(n: int) -> int {
+    let mut x: int = n;
+    let mut steps: int = 0;
+    while x != 1 {
+        if x % 2 == 0 {
+            x = x / 2;
+        } else {
+            x = 3 * x + 1;
+        }
+        steps = steps + 1;
+    }
+    steps
+}
+
+fn count_down(n: int) -> int {
+    let mut total: int = 0;
+    let mut i: int = 0;
+    while i < n {
+        if i == 2 {
+            i = i + 1;
+            continue;
+        }
+        if i == 6 {
+            break;
+        }
+        total = total + i;
+        i = i + 1;
+    }
+    total
+}
+
+fn loop_k() -> int {
+    let mut k: int = 0;
+    loop {
+        k = k + 1;
+        if k >= 3 {
+            break;
+        }
+    }
+    k
+}
+
+fn main() -> () {
+    print(collatz_steps(6));
+    print(count_down(10));
+    print(loop_k());
+}

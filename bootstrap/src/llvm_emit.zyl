@@ -201,7 +201,12 @@ fn em_split_commas(s: &str) -> Vec<string> {
         let c = b[i] as int;
         if c == 60 || c == 40 || c == 91 || c == 123 {
             depth = depth + 1;
-        } else if c == 62 || c == 41 || c == 93 || c == 125 {
+        } else if c == 62 {
+            let arrow = i > 0 && ((b[i - 1] as int) == 45 || (b[i - 1] as int) == 61);
+            if !arrow {
+                depth = depth - 1;
+            }
+        } else if c == 41 || c == 93 || c == 125 {
             depth = depth - 1;
         } else if c == 44 && depth == 0 {
             out.push(em_trim(em_slice(s, start, i).as_str()));
@@ -615,6 +620,109 @@ fn em_plain_arith(
     em_store(s, dest, "i64", t.as_str());
 }
 
+fn em_is_float_ty(t: &str) -> bool {
+    em_str_eq(t, "float") || em_str_eq(t, "f32")
+}
+
+fn em_is_signed_ty(t: &str) -> bool {
+    em_str_eq(t, "int")
+        || em_str_eq(t, "i8")
+        || em_str_eq(t, "i16")
+        || em_str_eq(t, "i32")
+        || em_str_eq(t, "i64")
+        || em_str_eq(t, "i128")
+}
+
+fn em_is_cmp_op(op: &str) -> bool {
+    em_str_eq(op, "==")
+        || em_str_eq(op, "!=")
+        || em_str_eq(op, "<")
+        || em_str_eq(op, "<=")
+        || em_str_eq(op, ">")
+        || em_str_eq(op, ">=")
+}
+
+fn em_compare(
+    s: &mut EmSink,
+    ty_text: &str,
+    op: &str,
+    lhs: &str,
+    rhs: &str,
+    dest: int,
+) -> () {
+    if em_is_float_ty(ty_text) {
+        let mut pred: string = "oeq".to_string();
+        if em_str_eq(op, "!=") {
+            pred = "one".to_string();
+        } else if em_str_eq(op, "<") {
+            pred = "olt".to_string();
+        } else if em_str_eq(op, "<=") {
+            pred = "ole".to_string();
+        } else if em_str_eq(op, ">") {
+            pred = "ogt".to_string();
+        } else if em_str_eq(op, ">=") {
+            pred = "oge".to_string();
+        }
+        let ty = em_llvm_ty(ty_text);
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = fcmp ");
+        s.put(pred.as_str());
+        s.put(" ");
+        s.put(ty.as_str());
+        s.put(" ");
+        s.put(lhs);
+        s.put(", ");
+        s.put(rhs);
+        s.put("\n");
+        em_store(s, dest, "i1", t.as_str());
+        return;
+    }
+    let mut pred: string = "eq".to_string();
+    if em_str_eq(op, "!=") {
+        pred = "ne".to_string();
+    } else if em_str_eq(op, "<") {
+        if em_is_signed_ty(ty_text) {
+            pred = "slt".to_string();
+        } else {
+            pred = "ult".to_string();
+        }
+    } else if em_str_eq(op, "<=") {
+        if em_is_signed_ty(ty_text) {
+            pred = "sle".to_string();
+        } else {
+            pred = "ule".to_string();
+        }
+    } else if em_str_eq(op, ">") {
+        if em_is_signed_ty(ty_text) {
+            pred = "sgt".to_string();
+        } else {
+            pred = "ugt".to_string();
+        }
+    } else if em_str_eq(op, ">=") {
+        if em_is_signed_ty(ty_text) {
+            pred = "sge".to_string();
+        } else {
+            pred = "uge".to_string();
+        }
+    }
+    let ty = em_llvm_ty(ty_text);
+    let t = s.temp_name();
+    s.put("  ");
+    s.put(t.as_str());
+    s.put(" = icmp ");
+    s.put(pred.as_str());
+    s.put(" ");
+    s.put(ty.as_str());
+    s.put(" ");
+    s.put(lhs);
+    s.put(", ");
+    s.put(rhs);
+    s.put("\n");
+    em_store(s, dest, "i1", t.as_str());
+}
+
 fn em_binary(
     s: &mut EmSink,
     f: &EmFn,
@@ -627,6 +735,11 @@ fn em_binary(
 ) -> () {
     let la = em_operand(s, &f.locals, a);
     let lb = em_operand(s, &f.locals, b);
+    if em_is_cmp_op(op) {
+        let lt = f.locals[a].as_str();
+        em_compare(s, lt, op, la.as_str(), lb.as_str(), dest);
+        return;
+    }
     if em_str_eq(op, "+") {
         if checked {
             em_checked_arith(s, "add", la.as_str(), lb.as_str(), dest, "integer overflow in `+`", path_len);
@@ -726,6 +839,25 @@ fn em_unary_neg(s: &mut EmSink, f: &EmFn, body: &str, dest: int, path_len: int) 
     em_checked_arith(s, "sub", "0", v.as_str(), dest, "integer overflow in `-`", path_len);
 }
 
+fn em_unary_not(s: &mut EmSink, f: &EmFn, body: &str, dest: int) -> () {
+    let id = em_local_id(em_slice(body, 1, em_blen(body)).as_str());
+    let v = em_operand(s, &f.locals, id);
+    let ty = em_llvm_ty(f.locals[id].as_str());
+    let t = s.temp_name();
+    s.put("  ");
+    s.put(t.as_str());
+    s.put(" = xor ");
+    s.put(ty.as_str());
+    s.put(" ");
+    s.put(v.as_str());
+    if em_str_eq(ty.as_str(), "i1") {
+        s.put(", true\n");
+    } else {
+        s.put(", -1\n");
+    }
+    em_store(s, dest, ty.as_str(), t.as_str());
+}
+
 fn em_build_args(s: &mut EmSink, f: &EmFn, args: &Vec<string>, out: &mut string) -> () {
     let mut i = 0;
     while i < args.len() {
@@ -773,6 +905,15 @@ fn em_call(
                 if em_str_eq(aty, "int") {
                     s.put("  call void @zyl_print_int(i64 ");
                     s.put(v.as_str());
+                    s.put(")\n");
+                } else if em_str_eq(aty, "bool") {
+                    let z = s.temp_name();
+                    s.put("  ");
+                    s.put(z.as_str());
+                    s.put(" = zext i1 ");
+                    s.put(v.as_str());
+                    s.put(" to i32\n  call void @zyl_print_bool(i32 ");
+                    s.put(z.as_str());
                     s.put(")\n");
                 }
             }
@@ -845,9 +986,14 @@ fn em_stmt(
         return;
     }
     if em_starts(rhs.as_str(), "const ") {
-        let val = em_trim(em_slice(rhs.as_str(), 6, em_blen(rhs.as_str())).as_str());
+        let mut val = em_trim(em_slice(rhs.as_str(), 6, em_blen(rhs.as_str())).as_str());
         if em_str_eq(val.as_str(), "()") {
             return;
+        }
+        if em_str_eq(val.as_str(), "true") {
+            val = "1".to_string();
+        } else if em_str_eq(val.as_str(), "false") {
+            val = "0".to_string();
         }
         em_store(s, dest, dest_ty.as_str(), val.as_str());
         return;
@@ -864,6 +1010,10 @@ fn em_stmt(
             let v = em_operand(s, &f.locals, src);
             em_store(s, dest, dest_ty.as_str(), v.as_str());
         }
+        return;
+    }
+    if em_starts(body.as_str(), "!_") {
+        em_unary_not(s, f, body.as_str(), dest);
         return;
     }
     if em_starts(body.as_str(), "-_") {
@@ -909,9 +1059,67 @@ fn em_term(s: &mut EmSink, f: &EmFn, term: &str) -> () {
         }
         return;
     }
+    if em_starts(term, "goto ") {
+        let id = em_parse_int(em_slice(term, 5, em_blen(term)).as_str());
+        s.put("  br label %bb");
+        s.push_int(id);
+        s.put("\n");
+        return;
+    }
+    if em_starts(term, "switch ") {
+        let rest = em_slice(term, 7, em_blen(term));
+        let parts = em_split_commas(rest.as_str());
+        if parts.len() < 2 {
+            s.put("  unreachable\n");
+            return;
+        }
+        let vid = em_local_id(parts[0].as_str());
+        if vid < 0 || vid >= f.locals.len() {
+            s.put("  unreachable\n");
+            return;
+        }
+        let vty = em_llvm_ty(f.locals[vid].as_str());
+        let v = em_operand(s, &f.locals, vid);
+        let last = parts[parts.len() - 1].as_str();
+        let lar = em_find_text(last, 0, "->");
+        let mut did = 0;
+        if lar >= 0 {
+            let dtxt = em_trim(em_slice(last, lar + 2, em_blen(last)).as_str());
+            did = em_parse_int(dtxt.as_str());
+        }
+        s.put("  switch ");
+        s.put(vty.as_str());
+        s.put(" ");
+        s.put(v.as_str());
+        s.put(", label %bb");
+        s.push_int(did);
+        s.put(" [\n");
+        let mut ci = 1;
+        while ci + 1 < parts.len() {
+            let part = parts[ci].as_str();
+            let ar = em_find_text(part, 0, "->");
+            if ar >= 0 {
+                let cval = em_trim(em_slice(part, 0, ar).as_str());
+                let ttxt = em_trim(em_slice(part, ar + 2, em_blen(part)).as_str());
+                let tgt = em_parse_int(ttxt.as_str());
+                s.put("    ");
+                s.put(vty.as_str());
+                s.put(" ");
+                s.put(cval.as_str());
+                s.put(", label %bb");
+                s.push_int(tgt);
+                s.put("\n");
+            }
+            ci = ci + 1;
+        }
+        s.put("  ]\n");
+        return;
+    }
     if em_str_eq(term, "unreachable") {
         s.put("  unreachable\n");
+        return;
     }
+    s.put("  unreachable\n");
 }
 
 fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
@@ -1038,6 +1246,7 @@ pub fn emit(mir: &str, path: &str) -> string {
     out.push_str("\n");
     out.push_str("declare void @zyl_panic(ptr, i64, i64, i64, ptr, i64)\n");
     out.push_str("declare void @zyl_print_int(i64)\n");
+    out.push_str("declare void @zyl_print_bool(i32)\n");
     out.push_str("declare void @zyl_cleanup_unwind()\n");
     out.push_str("declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\n");
     out.push_str("declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\n");

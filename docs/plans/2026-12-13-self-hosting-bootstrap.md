@@ -23,7 +23,8 @@ fidelity) and 1d-ii[b21] (elision perf) and 1d-ii[b22] (extern
 declarations) and 1d-ii[b23] (dyn trait objects) and 1d-ii[b24]
 (contracts and refinements) and 1d-ii[b25] (indexing operator
 dispatch) and 1d-ii[b26] (elision precision) and 1e-a (LLVM IR
-text emission, integer arithmetic core) also landed.
+text emission, integer arithmetic core) and 1e-b (control flow,
+comparisons and booleans) also landed.
 Stages 1e (remaining LLVM IR), 1f (lexer/parser diagnostics) and the
 stage-2 fixpoint are open.
 
@@ -86,6 +87,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e-a | LLVM IR text emission, integer arithmetic core (`bootstrap/llvm-corpus/{int_arith,print_call}.zyl`) | Emitted IR compiles with `clang` (the LLVM IR parser) and links against the runtime; the native binary matches the stage-0 native binary's exit code and stdout (`bootstrap_llvm_ir_compiles_and_runs`) |
+| 1e-b | LLVM IR control flow, comparisons and booleans (`bootstrap/llvm-corpus/{control_flow,loop_flow}.zyl`) | Same gate; emitted IR has `br`/`switch` blocks, `icmp`/`fcmp`, bool locals and `print(bool)` |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1408,10 +1410,42 @@ contracts, bounds checks, debug info or optimization. Panic spans are
 spans. `&str` `.to_string()` miscompiles in stage 0, so stage-1
 string copies from `&str` use a `push_str` copy helper.
 
-The full gate is 8/8 green (166.59 s test time on Windows,
-including the new LLVM gate).
+Gate on Windows after 1e-b: 8/8 green (152.52 s test time),
+with the `bootstrap_llvm_ir_compiles_and_runs` gate covering four
+corpus files (1e-a alone took 166.59 s).
 
-## Remaining work after 1e-a
+## Stage 1e-b — control flow, comparisons and booleans (landed)
+
+The second 1e sub-slice adds the branch structure the MIR text carries
+and the scalar type its conditions use:
+
+- `goto bbN` becomes `br label %bbN`, `switch _V, C -> bbT, ...,
+  default -> bbD` becomes an LLVM `switch` (case constants typed from
+  the switched local: `i1` for `bool`, `i64` for `int`), and empty or
+  `unreachable` terminators become `unreachable`. Everything is emitted
+  block-by-block with the entry block's `alloca`s, so MIR's non-SSA
+  locals work across loops.
+- Comparisons (`== != < <= > >=`) lower to `icmp` with signed/unsigned
+  predicates from the operand type (`bool` uses `i1`, floats use
+  `fcmp`), `!` lowers to `xor` with `true`/`-1`, `const true/false`
+  lower to `1`/`0`, and `print(bool)` zero-extends to `i32` for
+  `zyl_print_bool`.
+- Corpus: `bootstrap/llvm-corpus/control_flow.zyl` (comparisons, bool
+  logic including `&&`/`||` via MIR `switch`, bool-returning helpers,
+  if/else chains, while sum and integer `match` with negative and
+  or-patterns) and `loop_flow.zyl` (nested branches, `break`,
+  `continue`, `loop`, division/remainder inside conditions).
+- The MIR comma splitter no longer treats the `>` in `->` as a closing
+  generic bracket, which was hiding switch cases and truncating block
+  ids.
+
+Limits: arithmetic and `print` remain limited to `int` (and `print`
+for `bool`); unsigned/narrow integer arithmetic, pointers, aggregates,
+strings, drops and the runtime surface beyond `zyl_panic` /
+`zyl_cleanup_unwind` / `zyl_print_int` / `zyl_print_bool` are later
+slices.
+
+## Remaining work after 1e-b
 
 Stage 1e continues with later sub-slices; 1f (lexer/parser
 diagnostics) and the stage-2 fixpoint remain.

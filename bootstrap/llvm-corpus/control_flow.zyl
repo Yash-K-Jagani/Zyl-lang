@@ -1,0 +1,73 @@
+// Stage 1e-b corpus: comparisons, bool logic, if/else, while and match.
+fn cmp(a: int, b: int) -> () {
+    print(a == b);
+    print(a != b);
+    print(a < b);
+    print(a <= b);
+    print(a > b);
+    print(a >= b);
+}
+
+fn logic(a: bool, b: bool) -> () {
+    print(!a);
+    print(a && b);
+    print(a || b);
+    print(a == b);
+    print(a != b);
+}
+
+fn both(a: bool, b: bool) -> bool {
+    a && b
+}
+
+fn either(a: bool, b: bool) -> bool {
+    a || b
+}
+
+fn branch(x: int) -> int {
+    if x < 0 {
+        0 - x
+    } else if x == 0 {
+        1
+    } else {
+        x * 2
+    }
+}
+
+fn sum(n: int) -> int {
+    let mut i: int = 0;
+    let mut s: int = 0;
+    while i < n {
+        s = s + i;
+        i = i + 1;
+    }
+    s
+}
+
+fn classify(x: int) -> int {
+    match x {
+        0 => 10,
+        1 | 2 => 20,
+        -1 => 30,
+        _ => 40,
+    }
+}
+
+fn main() -> () {
+    cmp(2, 3);
+    cmp(3, 3);
+    logic(true, false);
+    logic(false, true);
+    logic(true, true);
+    print(both(true, false));
+    print(both(true, true));
+    print(either(false, true));
+    print(branch(-4));
+    print(branch(0));
+    print(branch(5));
+    print(sum(10));
+    print(classify(0));
+    print(classify(2));
+    print(classify(-1));
+    print(classify(7));
+}
