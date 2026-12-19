@@ -1,0 +1,132 @@
+// Stage 1e-c corpus: all integer widths, signedness, shifts and char.
+
+fn add_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+fn mul_i8(a: i8, b: i8) -> i8 {
+    a * b
+}
+
+fn div_i32(a: i32, b: i32) -> i32 {
+    a / b
+}
+
+fn rem_u32(a: u32, b: u32) -> u32 {
+    a % b
+}
+
+fn main() -> () {
+    let a: u8 = 200;
+    let b: u8 = 50;
+    print(add_u8(a, b));
+    print(a - b);
+    print(a / 7);
+    print(a % 7);
+    let c: u8 = 12;
+    let d: u8 = 10;
+    print(c * d);
+    let e: u8 = 240;
+    let f: u8 = 15;
+    print(e & f);
+    print(e | f);
+    print(e ^ f);
+    print(e >> 2);
+    print(f << 3);
+    print(!e);
+    print(a > b);
+    print(a == b);
+    print(a != b);
+
+    let s8: i8 = -100;
+    let t8: i8 = 3;
+    print(s8 + t8);
+    print(s8 - t8);
+    print(s8 / t8);
+    print(s8 % t8);
+    print(-s8);
+    print(!s8);
+    print(s8 < t8);
+    print(mul_i8(-10, 12));
+
+    let p: u16 = 60000;
+    let q: u16 = 5000;
+    print(p + q);
+    print(p - q);
+    print(p / 7);
+    print(p % 7);
+    print(p >> 3);
+    print(q << 2);
+    let r: i16 = -30000;
+    let s: i16 = 2000;
+    print(r + s);
+    print(r - s);
+    print(r / 7);
+    print(r % 7);
+    print(-s);
+    print(r);
+
+    let u32a: u32 = 4000000000;
+    let u32b: u32 = 200000000;
+    print(u32a + u32b);
+    print(u32a - u32b);
+    print(div_i32(-500000000 - 200000000, 7));
+    print(rem_u32(u32a, 7));
+    print(u32a >> 4);
+    print(!u32a);
+    let i32a: i32 = -2000000000;
+    let i32b: i32 = 500000000;
+    print(i32a + i32b);
+    print(i32a / 7);
+    print(i32a % 7);
+    print(-i32b);
+    print(i32b >> 3);
+    print(i32a < i32b);
+
+    let u64a: u64 = 18000000000000000000;
+    let u64b: u64 = 3;
+    print(u64a / u64b);
+    print(u64a % u64b);
+    print(u64a + 5);
+    print(u64a >> 1);
+    let one64: u64 = 1;
+    print(one64 << 40);
+    let big64: u64 = 6000000000000000000;
+    print(big64 + 1000000000000000000);
+
+    let i64a: int = -9000000000;
+    let i64b: int = 3;
+    print(i64a / i64b);
+    print(i64a % i64b);
+    print(-i64a);
+    print(i64a >> 2);
+    print(i64a < i64b);
+    let pos64: int = 5000000000;
+    print(pos64 * 2);
+    print(!pos64);
+
+    let big128: i128 = 100000000000000000000;
+    let three128: i128 = 3;
+    print(big128 / three128);
+    print(big128 % three128);
+    print(big128 + three128);
+    print(-big128);
+    let small128: i128 = 9000000000;
+    print(small128 / three128);
+    let ubig128: u128 = 300000000000000000000;
+    let ut128: u128 = three128 as u128;
+    print(ubig128 / ut128);
+    print(ubig128 % ut128);
+    print(ubig128 + ut128);
+
+    let ch: char = 'A';
+    print(ch);
+    print(ch == 'A');
+    print(ch != 'B');
+    print(ch < 'Z');
+    let nl: char = '\n';
+    print(nl);
+    let acc: char = 'é';
+    print(acc);
+    print(acc as u32);
+}

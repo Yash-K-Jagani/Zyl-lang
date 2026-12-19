@@ -1,0 +1,112 @@
+// Stage 1e-c corpus: scalar casts, floats/f32 and char conversions.
+
+fn scale(a: float, k: f32) -> float {
+    a * (k as float)
+}
+
+fn shift_char(c: char, n: u32) -> char {
+    (c as u32 + n) as char
+}
+
+fn main() -> () {
+    let x: i32 = -7;
+    let a: u8 = x as u8;
+    let b: i8 = x as i8;
+    let c: i16 = x as i16;
+    let d: int = x as int;
+    let e: u32 = x as u32;
+    print(a);
+    print(b);
+    print(c);
+    print(d);
+    print(e);
+
+    let u: u8 = 200;
+    let f: i32 = u as i32;
+    let g: u32 = u as u32;
+    let h: i8 = u as i8;
+    print(f);
+    print(g);
+    print(h);
+
+    let wide: u64 = 18000000000000000000;
+    let neg: i64 = wide as i64;
+    print(neg);
+    let back: u64 = neg as u64;
+    print(back);
+    let big32: u32 = 4000000000;
+    let low: u16 = big32 as u16;
+    let high: i8 = big32 as i8;
+    print(low);
+    print(high);
+
+    let fl: float = 3.75;
+    print(fl);
+    print(fl + 1.25);
+    print(fl - 4.5);
+    print(fl * 2.0);
+    print(fl / 1.5);
+    print(fl % 2.0);
+    print(-fl);
+    print(fl > 3.5);
+    print(fl == 3.75);
+    print(fl != 2.0);
+    print(fl < 4.0);
+    print(7.5 + 1.5);
+    print(fl as i32);
+    print(fl as u8);
+    let nfl: float = -3.75;
+    print(nfl as i32);
+    let i: i32 = -5;
+    print(i as float);
+    let ui: u32 = 4000000000;
+    print(ui as float);
+    let smallf: float = 0.25;
+    print(smallf as int);
+
+    let a1: float = 2.25;
+    let a2: float = 1.5;
+    let a3: float = 3.25;
+    let f1: f32 = a1 as f32;
+    let f2: f32 = a2 as f32;
+    let f3: f32 = a3 as f32;
+    let f4: f32 = a1 as f32;
+    let fi: f32 = 7 as f32;
+    print(f1);
+    print(f2);
+    print(f3);
+    print(f1 + f2);
+    print(f1 * f2);
+    print(f1 - f3);
+    print(f1 / f2);
+    print(f1 % f2);
+    print(-f2);
+    print(f1 > f2);
+    print(f1 == f4);
+    print(f1 != f2);
+    print(fi);
+    print(f1 as float);
+    print(f1 as i32);
+    print(scale(f3 as float, f2));
+
+    let ch: char = 'A';
+    print(ch);
+    print(ch as u32);
+    print(ch as i32);
+    let cp: u32 = 97;
+    print(cp as char);
+    let ii: i32 = 66;
+    print(ii as char);
+    print('\n');
+    print('\t');
+    print('\\');
+    print('\'');
+    let acc: char = 'é';
+    print(acc);
+    print(acc == 'é');
+    print(acc as u32);
+    let smile: char = '\u{1F600}';
+    print(smile);
+    print(smile as u32);
+    print(shift_char('A', 3));
+}

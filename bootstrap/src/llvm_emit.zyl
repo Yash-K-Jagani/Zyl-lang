@@ -4,10 +4,13 @@
 // It consumes the stage-1 MIR text (`sema::mir_text_std`) and emits
 // textual LLVM IR that the LLVM tools (`clang`, `llc`) compile and link
 // against `libzyl_runtime.a`, so the resulting native binary behaves
-// like a stage-0 binary.  Stage 1e-a covers integer parameters, `const`
-// locals, checked and unchecked integer arithmetic, unary minus,
-// `print(int)`, calls between Zyl functions and `return` of `int`/`()`.
-// The rest of the language follows in later 1e sub-slices.
+// like a stage-0 binary.  It covers all scalar types (integer widths
+// and signedness, `char`, `float`/`f32`, `bool`): `const` locals
+// including char/float literals, checked and unchecked arithmetic and
+// bitwise operators, unary minus and `!`, comparisons, `goto`/`switch`
+// control flow, casts, `print` for every scalar, calls between Zyl
+// functions, panics and `return`.  Pointers, strings and aggregates
+// follow in later 1e sub-slices.
 
 struct EmBlock {
     id: int,
@@ -567,6 +570,7 @@ fn em_store(s: &mut EmSink, dest: int, ty: &str, val: &str) -> () {
 
 fn em_checked_arith(
     s: &mut EmSink,
+    ty_text: &str,
     opname: &str,
     lhs: &str,
     rhs: &str,
@@ -574,50 +578,72 @@ fn em_checked_arith(
     msg: &str,
     path_len: int,
 ) -> () {
+    let llvm_ty = em_llvm_ty(ty_text);
     let t = s.temp_name();
     s.put("  ");
     s.put(t.as_str());
-    s.put(" = call { i64, i1 } @llvm.s");
+    s.put(" = call { ");
+    s.put(llvm_ty.as_str());
+    s.put(", i1 } @llvm.");
+    if em_is_signed_ty(ty_text) {
+        s.put("s");
+    } else {
+        s.put("u");
+    }
     s.put(opname);
-    s.put(".with.overflow.i64(i64 ");
+    s.put(".with.overflow.");
+    s.put(llvm_ty.as_str());
+    s.put("(");
+    s.put(llvm_ty.as_str());
+    s.put(" ");
     s.put(lhs);
-    s.put(", i64 ");
+    s.put(", ");
+    s.put(llvm_ty.as_str());
+    s.put(" ");
     s.put(rhs);
     s.put(")\n");
     let ovf = s.temp_name();
     s.put("  ");
     s.put(ovf.as_str());
-    s.put(" = extractvalue { i64, i1 } ");
+    s.put(" = extractvalue { ");
+    s.put(llvm_ty.as_str());
+    s.put(", i1 } ");
     s.put(t.as_str());
     s.put(", 1\n");
     let res = s.temp_name();
     s.put("  ");
     s.put(res.as_str());
-    s.put(" = extractvalue { i64, i1 } ");
+    s.put(" = extractvalue { ");
+    s.put(llvm_ty.as_str());
+    s.put(", i1 } ");
     s.put(t.as_str());
     s.put(", 0\n");
     em_panic_labels(s, msg, path_len, ovf.as_str());
-    em_store(s, dest, "i64", res.as_str());
+    em_store(s, dest, llvm_ty.as_str(), res.as_str());
 }
 
 fn em_plain_arith(
     s: &mut EmSink,
+    ty_text: &str,
     op: &str,
     lhs: &str,
     rhs: &str,
     dest: int,
 ) -> () {
+    let ty = em_llvm_ty(ty_text);
     let t = s.temp_name();
     s.put("  ");
     s.put(t.as_str());
     s.put(" = ");
     s.put(op);
-    s.put(" i64 ");
+    s.put(" ");
+    s.put(ty.as_str());
+    s.put(" ");
     s.put(lhs);
     s.put(", ");
     s.put(rhs);
     s.put("\n");
-    em_store(s, dest, "i64", t.as_str());
+    em_store(s, dest, ty.as_str(), t.as_str());
 }
 
 fn em_is_float_ty(t: &str) -> bool {
@@ -631,6 +657,275 @@ fn em_is_signed_ty(t: &str) -> bool {
         || em_str_eq(t, "i32")
         || em_str_eq(t, "i64")
         || em_str_eq(t, "i128")
+}
+
+fn em_is_unsigned_ty(t: &str) -> bool {
+    em_str_eq(t, "u8")
+        || em_str_eq(t, "u16")
+        || em_str_eq(t, "u32")
+        || em_str_eq(t, "u64")
+        || em_str_eq(t, "u128")
+        || em_str_eq(t, "char")
+}
+
+fn em_bits_of_ty(t: &str) -> int {
+    if em_str_eq(t, "i8") || em_str_eq(t, "u8") {
+        return 8;
+    }
+    if em_str_eq(t, "i16") || em_str_eq(t, "u16") {
+        return 16;
+    }
+    if em_str_eq(t, "i32")
+        || em_str_eq(t, "u32")
+        || em_str_eq(t, "char")
+        || em_str_eq(t, "f32")
+    {
+        return 32;
+    }
+    if em_str_eq(t, "i128") || em_str_eq(t, "u128") {
+        return 128;
+    }
+    if em_str_eq(t, "bool") {
+        return 1;
+    }
+    return 64
+}
+
+fn em_min_literal(t: &str) -> string {
+    if em_str_eq(t, "i8") {
+        return "-128".to_string();
+    }
+    if em_str_eq(t, "i16") {
+        return "-32768".to_string();
+    }
+    if em_str_eq(t, "i32") {
+        return "-2147483648".to_string();
+    }
+    if em_str_eq(t, "i128") {
+        return "-170141183460469231731687303715884105728".to_string();
+    }
+    return "-9223372036854775808".to_string()
+}
+
+fn em_hex_val(c: int) -> int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 97 + 10;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 65 + 10;
+    }
+    return -1
+}
+
+/// Decode the Rust `{:?}` char literal text (`'A'`, `'\n'`, `'\u{...}'`)
+/// carried by MIR `const` statements into its scalar code point.
+fn em_char_value(s: &str) -> int {
+    let b = s.bytes();
+    let n = b.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut i = 1;
+    let mut end = n;
+    if (b[end - 1] as int) == 39 {
+        end = end - 1;
+    }
+    if i >= end {
+        return 0;
+    }
+    if (b[i] as int) == 92 {
+        i = i + 1;
+        if i >= end {
+            return 0;
+        }
+        let c = b[i] as int;
+        if c == 110 {
+            return 10;
+        }
+        if c == 114 {
+            return 13;
+        }
+        if c == 116 {
+            return 9;
+        }
+        if c == 48 {
+            return 0;
+        }
+        if c == 92 {
+            return 92;
+        }
+        if c == 39 {
+            return 39;
+        }
+        if c == 34 {
+            return 34;
+        }
+        if c == 117 {
+            i = i + 1;
+            if i < end && (b[i] as int) == 123 {
+                i = i + 1;
+            }
+            let mut v = 0;
+            while i < end {
+                let d = b[i] as int;
+                if d == 125 {
+                    break;
+                }
+                let hv = em_hex_val(d);
+                if hv >= 0 {
+                    v = v * 16 + hv;
+                }
+                i = i + 1;
+            }
+            return v;
+        }
+        return c;
+    }
+    let first = b[i] as int;
+    if first < 128 {
+        return first;
+    }
+    if first >= 240 && i + 3 < end {
+        let a = (b[i + 1] as int) - 128;
+        let c2 = (b[i + 2] as int) - 128;
+        let c3 = (b[i + 3] as int) - 128;
+        return ((first - 240) << 18) | (a << 12) | (c2 << 6) | c3;
+    }
+    if first >= 224 && i + 2 < end {
+        let a = (b[i + 1] as int) - 128;
+        let c2 = (b[i + 2] as int) - 128;
+        return ((first - 224) << 12) | (a << 6) | c2;
+    }
+    if first >= 192 && i + 1 < end {
+        let a = (b[i + 1] as int) - 128;
+        return ((first - 192) << 6) | a;
+    }
+    first
+}
+
+fn em_decl_overflow(out: &mut string, sign: &str, op: &str, w: &str) -> () {
+    out.push_str("declare { i");
+    out.push_str(w);
+    out.push_str(", i1 } @llvm.");
+    out.push_str(sign);
+    out.push_str(op);
+    out.push_str(".with.overflow.i");
+    out.push_str(w);
+    out.push_str("(i");
+    out.push_str(w);
+    out.push_str(", i");
+    out.push_str(w);
+    out.push_str(")\n");
+}
+
+fn em_decl_overflow_all(out: &mut string) -> () {
+    let mut ws: Vec<string> = Vec::new();
+    ws.push("8".to_string());
+    ws.push("16".to_string());
+    ws.push("32".to_string());
+    ws.push("64".to_string());
+    ws.push("128".to_string());
+    let mut i = 0;
+    while i < ws.len() {
+        let w = ws[i].as_str();
+        em_decl_overflow(out, "s", "add", w);
+        em_decl_overflow(out, "s", "sub", w);
+        em_decl_overflow(out, "s", "mul", w);
+        em_decl_overflow(out, "u", "add", w);
+        em_decl_overflow(out, "u", "sub", w);
+        em_decl_overflow(out, "u", "mul", w);
+        i = i + 1;
+    }
+}
+
+fn em_print_value(s: &mut EmSink, ty_text: &str, v: &str) -> () {
+    if em_str_eq(ty_text, "()") {
+        return;
+    }
+    if em_str_eq(ty_text, "bool") {
+        let z = s.temp_name();
+        s.put("  ");
+        s.put(z.as_str());
+        s.put(" = zext i1 ");
+        s.put(v);
+        s.put(" to i32\n  call void @zyl_print_bool(i32 ");
+        s.put(z.as_str());
+        s.put(")\n");
+        return;
+    }
+    if em_str_eq(ty_text, "char") {
+        s.put("  call void @zyl_print_char(i32 ");
+        s.put(v);
+        s.put(")\n");
+        return;
+    }
+    if em_str_eq(ty_text, "float") {
+        s.put("  call void @zyl_print_float(double ");
+        s.put(v);
+        s.put(")\n");
+        return;
+    }
+    if em_str_eq(ty_text, "f32") {
+        let d = s.temp_name();
+        s.put("  ");
+        s.put(d.as_str());
+        s.put(" = fpext float ");
+        s.put(v);
+        s.put(" to double\n  call void @zyl_print_float(double ");
+        s.put(d.as_str());
+        s.put(")\n");
+        return;
+    }
+    if em_is_signed_ty(ty_text) {
+        let bits = em_bits_of_ty(ty_text);
+        let ty = em_llvm_ty(ty_text);
+        let arg = em_i64_operand(s, v, ty.as_str(), bits, true);
+        s.put("  call void @zyl_print_int(i64 ");
+        s.put(arg.as_str());
+        s.put(")\n");
+        return;
+    }
+    if em_is_unsigned_ty(ty_text) {
+        let bits = em_bits_of_ty(ty_text);
+        let ty = em_llvm_ty(ty_text);
+        let arg = em_i64_operand(s, v, ty.as_str(), bits, false);
+        s.put("  call void @zyl_print_uint(i64 ");
+        s.put(arg.as_str());
+        s.put(")\n");
+        return;
+    }
+}
+
+/// Sign- or zero-extend (or truncate) an integer value of `bits` to i64.
+fn em_i64_operand(
+    s: &mut EmSink,
+    v: &str,
+    llvm_ty: &str,
+    bits: int,
+    signed: bool,
+) -> string {
+    if bits == 64 {
+        return em_dup(v);
+    }
+    let t = s.temp_name();
+    s.put("  ");
+    s.put(t.as_str());
+    s.put(" = ");
+    if bits > 64 {
+        s.put("trunc ");
+    } else if signed {
+        s.put("sext ");
+    } else {
+        s.put("zext ");
+    }
+    s.put(llvm_ty);
+    s.put(" ");
+    s.put(v);
+    s.put(" to i64\n");
+    t
 }
 
 fn em_is_cmp_op(op: &str) -> bool {
@@ -733,34 +1028,52 @@ fn em_binary(
     dest: int,
     path_len: int,
 ) -> () {
+    let ty_text = f.locals[a].as_str();
+    let ty_llvm = em_llvm_ty(ty_text);
     let la = em_operand(s, &f.locals, a);
     let lb = em_operand(s, &f.locals, b);
     if em_is_cmp_op(op) {
-        let lt = f.locals[a].as_str();
-        em_compare(s, lt, op, la.as_str(), lb.as_str(), dest);
+        em_compare(s, ty_text, op, la.as_str(), lb.as_str(), dest);
+        return;
+    }
+    if em_is_float_ty(ty_text) {
+        if em_str_eq(op, "+") {
+            em_plain_arith(s, ty_text, "fadd", la.as_str(), lb.as_str(), dest);
+        } else if em_str_eq(op, "-") {
+            em_plain_arith(s, ty_text, "fsub", la.as_str(), lb.as_str(), dest);
+        } else if em_str_eq(op, "*") {
+            em_plain_arith(s, ty_text, "fmul", la.as_str(), lb.as_str(), dest);
+        } else if em_str_eq(op, "/") {
+            em_plain_arith(s, ty_text, "fdiv", la.as_str(), lb.as_str(), dest);
+        } else if em_str_eq(op, "%") {
+            em_plain_arith(s, ty_text, "frem", la.as_str(), lb.as_str(), dest);
+        }
+        return;
+    }
+    if em_str_eq(ty_text, "bool") {
         return;
     }
     if em_str_eq(op, "+") {
         if checked {
-            em_checked_arith(s, "add", la.as_str(), lb.as_str(), dest, "integer overflow in `+`", path_len);
+            em_checked_arith(s, ty_text, "add", la.as_str(), lb.as_str(), dest, "integer overflow in `+`", path_len);
         } else {
-            em_plain_arith(s, "add", la.as_str(), lb.as_str(), dest);
+            em_plain_arith(s, ty_text, "add", la.as_str(), lb.as_str(), dest);
         }
         return;
     }
     if em_str_eq(op, "-") {
         if checked {
-            em_checked_arith(s, "sub", la.as_str(), lb.as_str(), dest, "integer overflow in `-`", path_len);
+            em_checked_arith(s, ty_text, "sub", la.as_str(), lb.as_str(), dest, "integer overflow in `-`", path_len);
         } else {
-            em_plain_arith(s, "sub", la.as_str(), lb.as_str(), dest);
+            em_plain_arith(s, ty_text, "sub", la.as_str(), lb.as_str(), dest);
         }
         return;
     }
     if em_str_eq(op, "*") {
         if checked {
-            em_checked_arith(s, "mul", la.as_str(), lb.as_str(), dest, "integer overflow in `*`", path_len);
+            em_checked_arith(s, ty_text, "mul", la.as_str(), lb.as_str(), dest, "integer overflow in `*`", path_len);
         } else {
-            em_plain_arith(s, "mul", la.as_str(), lb.as_str(), dest);
+            em_plain_arith(s, ty_text, "mul", la.as_str(), lb.as_str(), dest);
         }
         return;
     }
@@ -769,7 +1082,9 @@ fn em_binary(
         let tz = s.temp_name();
         s.put("  ");
         s.put(tz.as_str());
-        s.put(" = icmp eq i64 ");
+        s.put(" = icmp eq ");
+        s.put(ty_llvm.as_str());
+        s.put(" ");
         s.put(lb.as_str());
         s.put(", 0\n");
         if is_div {
@@ -777,17 +1092,25 @@ fn em_binary(
         } else {
             em_panic_labels(s, "division by zero in `%`", path_len, tz.as_str());
         }
-        if checked {
+        let signed = em_is_signed_ty(ty_text);
+        if signed && checked {
+            let minlit = em_min_literal(ty_text);
             let tmin = s.temp_name();
             s.put("  ");
             s.put(tmin.as_str());
-            s.put(" = icmp eq i64 ");
+            s.put(" = icmp eq ");
+            s.put(ty_llvm.as_str());
+            s.put(" ");
             s.put(la.as_str());
-            s.put(", -9223372036854775808\n");
+            s.put(", ");
+            s.put(minlit.as_str());
+            s.put("\n");
             let tneg = s.temp_name();
             s.put("  ");
             s.put(tneg.as_str());
-            s.put(" = icmp eq i64 ");
+            s.put(" = icmp eq ");
+            s.put(ty_llvm.as_str());
+            s.put(" ");
             s.put(lb.as_str());
             s.put(", -1\n");
             let tbad = s.temp_name();
@@ -805,38 +1128,68 @@ fn em_binary(
             }
         }
         if is_div {
-            em_plain_arith(s, "sdiv", la.as_str(), lb.as_str(), dest);
+            if signed {
+                em_plain_arith(s, ty_text, "sdiv", la.as_str(), lb.as_str(), dest);
+            } else {
+                em_plain_arith(s, ty_text, "udiv", la.as_str(), lb.as_str(), dest);
+            }
         } else {
-            em_plain_arith(s, "srem", la.as_str(), lb.as_str(), dest);
+            if signed {
+                em_plain_arith(s, ty_text, "srem", la.as_str(), lb.as_str(), dest);
+            } else {
+                em_plain_arith(s, ty_text, "urem", la.as_str(), lb.as_str(), dest);
+            }
         }
         return;
     }
     if em_str_eq(op, "&") {
-        em_plain_arith(s, "and", la.as_str(), lb.as_str(), dest);
+        em_plain_arith(s, ty_text, "and", la.as_str(), lb.as_str(), dest);
         return;
     }
     if em_str_eq(op, "|") {
-        em_plain_arith(s, "or", la.as_str(), lb.as_str(), dest);
+        em_plain_arith(s, ty_text, "or", la.as_str(), lb.as_str(), dest);
         return;
     }
     if em_str_eq(op, "^") {
-        em_plain_arith(s, "xor", la.as_str(), lb.as_str(), dest);
+        em_plain_arith(s, ty_text, "xor", la.as_str(), lb.as_str(), dest);
         return;
     }
     if em_str_eq(op, "<<") {
-        em_plain_arith(s, "shl", la.as_str(), lb.as_str(), dest);
+        em_plain_arith(s, ty_text, "shl", la.as_str(), lb.as_str(), dest);
         return;
     }
     if em_str_eq(op, ">>") {
-        em_plain_arith(s, "ashr", la.as_str(), lb.as_str(), dest);
+        if em_is_signed_ty(ty_text) {
+            em_plain_arith(s, ty_text, "ashr", la.as_str(), lb.as_str(), dest);
+        } else {
+            em_plain_arith(s, ty_text, "lshr", la.as_str(), lb.as_str(), dest);
+        }
         return;
     }
 }
 
 fn em_unary_neg(s: &mut EmSink, f: &EmFn, body: &str, dest: int, path_len: int) -> () {
     let id = em_local_id(em_slice(body, 1, em_blen(body)).as_str());
+    let ty_text = f.locals[id].as_str();
     let v = em_operand(s, &f.locals, id);
-    em_checked_arith(s, "sub", "0", v.as_str(), dest, "integer overflow in `-`", path_len);
+    if em_is_float_ty(ty_text) {
+        let ty = em_llvm_ty(ty_text);
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = fneg ");
+        s.put(ty.as_str());
+        s.put(" ");
+        s.put(v.as_str());
+        s.put("\n");
+        em_store(s, dest, ty.as_str(), t.as_str());
+        return;
+    }
+    if em_is_signed_ty(ty_text) {
+        em_checked_arith(s, ty_text, "sub", "0", v.as_str(), dest, "integer overflow in `-`", path_len);
+    } else {
+        em_plain_arith(s, ty_text, "sub", "0", v.as_str(), dest);
+    }
 }
 
 fn em_unary_not(s: &mut EmSink, f: &EmFn, body: &str, dest: int) -> () {
@@ -856,6 +1209,120 @@ fn em_unary_not(s: &mut EmSink, f: &EmFn, body: &str, dest: int) -> () {
         s.put(", -1\n");
     }
     em_store(s, dest, ty.as_str(), t.as_str());
+}
+
+fn em_cast(s: &mut EmSink, f: &EmFn, body: &str, dest: int) -> () {
+    let after = em_trim(em_slice(body, 5, em_blen(body)).as_str());
+    let sp = em_find(after.as_str(), 0, 32);
+    if sp < 0 {
+        return;
+    }
+    let src = em_local_id(em_trim(em_slice(after.as_str(), 0, sp).as_str()).as_str());
+    if src < 0 || src >= f.locals.len() {
+        return;
+    }
+    let as_pos = em_find_text(after.as_str(), sp, " as ");
+    if as_pos < 0 {
+        return;
+    }
+    let to_ty = em_trim(em_slice(after.as_str(), as_pos + 4, em_blen(after.as_str())).as_str());
+    let from_ty = f.locals[src].as_str();
+    let v = em_operand(s, &f.locals, src);
+    let from_llvm = em_llvm_ty(from_ty);
+    let to_llvm = em_llvm_ty(to_ty.as_str());
+    if em_str_eq(from_ty, to_ty.as_str()) {
+        em_store(s, dest, to_llvm.as_str(), v.as_str());
+        return;
+    }
+    if em_is_float_ty(from_ty) && em_is_float_ty(to_ty.as_str()) {
+        let op = if em_str_eq(from_ty, "float") {
+            "fptrunc"
+        } else {
+            "fpext"
+        };
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = ");
+        s.put(op);
+        s.put(" ");
+        s.put(from_llvm.as_str());
+        s.put(" ");
+        s.put(v.as_str());
+        s.put(" to ");
+        s.put(to_llvm.as_str());
+        s.put("\n");
+        em_store(s, dest, to_llvm.as_str(), t.as_str());
+        return;
+    }
+    if em_is_float_ty(to_ty.as_str()) {
+        let op = if em_is_signed_ty(from_ty) {
+            "sitofp"
+        } else {
+            "uitofp"
+        };
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = ");
+        s.put(op);
+        s.put(" ");
+        s.put(from_llvm.as_str());
+        s.put(" ");
+        s.put(v.as_str());
+        s.put(" to ");
+        s.put(to_llvm.as_str());
+        s.put("\n");
+        em_store(s, dest, to_llvm.as_str(), t.as_str());
+        return;
+    }
+    if em_is_float_ty(from_ty) {
+        let op = if em_is_signed_ty(to_ty.as_str()) {
+            "fptosi"
+        } else {
+            "fptoui"
+        };
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = ");
+        s.put(op);
+        s.put(" ");
+        s.put(from_llvm.as_str());
+        s.put(" ");
+        s.put(v.as_str());
+        s.put(" to ");
+        s.put(to_llvm.as_str());
+        s.put("\n");
+        em_store(s, dest, to_llvm.as_str(), t.as_str());
+        return;
+    }
+    let fb = em_bits_of_ty(from_ty);
+    let tb = em_bits_of_ty(to_ty.as_str());
+    if tb == fb {
+        em_store(s, dest, to_llvm.as_str(), v.as_str());
+        return;
+    }
+    let t = s.temp_name();
+    s.put("  ");
+    s.put(t.as_str());
+    s.put(" = ");
+    if tb > fb {
+        if em_is_signed_ty(from_ty) {
+            s.put("sext ");
+        } else {
+            s.put("zext ");
+        }
+    } else {
+        s.put("trunc ");
+    }
+    s.put(from_llvm.as_str());
+    s.put(" ");
+    s.put(v.as_str());
+    s.put(" to ");
+    s.put(to_llvm.as_str());
+    s.put("\n");
+    em_store(s, dest, to_llvm.as_str(), t.as_str());
 }
 
 fn em_build_args(s: &mut EmSink, f: &EmFn, args: &Vec<string>, out: &mut string) -> () {
@@ -902,20 +1369,7 @@ fn em_call(
             if aid >= 0 && aid < f.locals.len() {
                 let aty = f.locals[aid].as_str();
                 let v = em_operand(s, &f.locals, aid);
-                if em_str_eq(aty, "int") {
-                    s.put("  call void @zyl_print_int(i64 ");
-                    s.put(v.as_str());
-                    s.put(")\n");
-                } else if em_str_eq(aty, "bool") {
-                    let z = s.temp_name();
-                    s.put("  ");
-                    s.put(z.as_str());
-                    s.put(" = zext i1 ");
-                    s.put(v.as_str());
-                    s.put(" to i32\n  call void @zyl_print_bool(i32 ");
-                    s.put(z.as_str());
-                    s.put(")\n");
-                }
+                em_print_value(s, aty, v.as_str());
             }
         }
         return;
@@ -977,9 +1431,14 @@ fn em_stmt(
     if dest < 0 || dest >= f.locals.len() {
         return;
     }
-    let dest_ty = em_llvm_ty(f.locals[dest].as_str());
+    let dest_mir = f.locals[dest].as_str();
+    let dest_ty = em_llvm_ty(dest_mir);
     if em_starts(rhs.as_str(), "call ") {
         em_call(s, fns, f, rhs.as_str(), dest, path_len);
+        return;
+    }
+    if em_starts(rhs.as_str(), "cast ") {
+        em_cast(s, f, rhs.as_str(), dest);
         return;
     }
     if em_str_eq(dest_ty.as_str(), "{}") {
@@ -994,6 +1453,8 @@ fn em_stmt(
             val = "1".to_string();
         } else if em_str_eq(val.as_str(), "false") {
             val = "0".to_string();
+        } else if em_str_eq(dest_mir, "char") {
+            val = em_int_str(em_char_value(val.as_str()));
         }
         em_store(s, dest, dest_ty.as_str(), val.as_str());
         return;
@@ -1246,11 +1707,13 @@ pub fn emit(mir: &str, path: &str) -> string {
     out.push_str("\n");
     out.push_str("declare void @zyl_panic(ptr, i64, i64, i64, ptr, i64)\n");
     out.push_str("declare void @zyl_print_int(i64)\n");
+    out.push_str("declare void @zyl_print_uint(i64)\n");
+    out.push_str("declare void @zyl_print_float(double)\n");
     out.push_str("declare void @zyl_print_bool(i32)\n");
+    out.push_str("declare void @zyl_print_char(i32)\n");
     out.push_str("declare void @zyl_cleanup_unwind()\n");
-    out.push_str("declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\n");
-    out.push_str("declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\n");
-    out.push_str("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n\n");
+    em_decl_overflow_all(&mut out);
+    out.push_str("\n");
     out.push_str(sink.out.as_str());
     if main_idx >= 0 {
         let mret = em_llvm_ty(fns[main_idx].ret.as_str());

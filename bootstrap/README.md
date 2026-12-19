@@ -45,14 +45,15 @@ The self-hosted Zyl compiler, written in Zyl.
   against stage 0's `--emit=mir` over `mir-corpus/`.
 - `src/mir_dump.zyl` — stage 1d: prints MIR text for each input,
   byte-identical to stage 0's `zyl build --emit=mir` on the corpus.
-- `src/llvm_emit.zyl` — stage 1e-a/1e-b: emits textual LLVM IR from
-  the stage-1 MIR text (integer parameters/booleans, `const` locals,
-  checked and unchecked integer arithmetic, unary minus and `!`,
-  comparisons, `goto`/`switch` control flow, `print(int)` and
-  `print(bool)`, calls between Zyl functions, panics via `zyl_panic`,
-  the `zyl_main` wrapper). The IR is plain, unoptimized and portable
-  (no target triple/data layout), meant to be compiled by the LLVM
-  tools and linked against `libzyl_runtime.a`.
+- `src/llvm_emit.zyl` — stage 1e-a/1e-b/1e-c: emits textual LLVM IR
+  from the stage-1 MIR text (all scalar types: integer widths and
+  signedness, `char`, `float`/`f32`, `bool`; `const` locals including
+  char/float literals, checked and unchecked arithmetic and bitwise
+  operators, unary minus and `!`, comparisons, `goto`/`switch` control
+  flow, casts, `print` for all scalars, calls between Zyl functions,
+  panics via `zyl_panic`, the `zyl_main` wrapper). The IR is plain,
+  unoptimized and portable (no target triple/data layout), meant to be
+  compiled by the LLVM tools and linked against `libzyl_runtime.a`.
 - `src/llvm_dump.zyl` — stage 1e: prints that LLVM IR for each input;
   behaviorally gated against stage-0 native binaries over
   `llvm-corpus/`.
@@ -64,11 +65,11 @@ The self-hosted Zyl compiler, written in Zyl.
   1d-ii[b10], 1d-ii[b11], 1d-ii[b12] and 1d-ii[b13], 1d-ii[b14],
   1d-ii[b15], 1d-ii[b16], 1d-ii[b17], 1d-ii[b18], 1d-ii[b19],
   1d-ii[b20], 1d-ii[b21], 1d-ii[b22], 1d-ii[b23], 1d-ii[b24],
-  1d-ii[b25], 1d-ii[b26], 1e-a and 1e-b are
+  1d-ii[b25], 1d-ii[b26], 1e-a, 1e-b and 1e-c are
   differentially gated by
   `cargo test -p zyl-driver --test bootstrap` (eight gates; the
   MIR gate's corpus is now twenty-seven files and the LLVM gate has
-  four behavioral corpus files).
+  six behavioral corpus files).
 
 Run one front end directly on one file (native; stage 0 compiles and
 executes it):

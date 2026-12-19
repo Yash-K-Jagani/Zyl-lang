@@ -2,8 +2,8 @@
 
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
-start of the slice; 1e-a and 1e-b have landed, and later sub-slices
-extend this shape as recorded in the plan.
+start of the slice; 1e-a, 1e-b and 1e-c have landed, and later
+sub-slices extend this shape as recorded in the plan.
 
 ## Intent and why
 
@@ -44,11 +44,12 @@ binary behaves like a stage-0 binary.
 ## Non-goals (later 1e sub-slices)
 
 - Control flow (`goto`, `switch`) and comparisons/booleans landed in
-  1e-b; remaining: locals beyond int/bool/`()`, arrays/slices/Vec,
-  strings, ADT/variant drops, dyn traits, async, threads, contracts,
-  bounds checks, debug info, optimization levels. Panic spans are
-  emitted as `(0, 0)` for now because the MIR text does not carry
-  source spans per statement.
+  1e-b; scalar typing (integer widths/signedness, `char`, floats),
+  casts and scalar `print` landed in 1e-c; remaining: strings,
+  arrays/slices/Vec, ADT/variant drops, dyn traits, async, threads,
+  contracts, bounds checks, debug info, optimization levels. Panic
+  spans are emitted as `(0, 0)` for now because the MIR text does not
+  carry source spans per statement.
 
 ## Constraints
 
@@ -61,8 +62,9 @@ binary behaves like a stage-0 binary.
 
 1. **Faithful incremental port (chosen).** Port `emit.rs` construct by
    construct into stage-1 Zyl: 1e-a int arithmetic core, then 1e-b
-   control flow, 1e-c calls/consts/strings, 1e-d drops, etc. Each
-   sub-slice is gated by compiling and running the emitted IR.
+   control flow, 1e-c scalars/casts/print, 1e-d strings/aggregates,
+   drops, etc. Each sub-slice is gated by compiling and running the
+   emitted IR.
 2. Single monolithic port: infeasible under the slice workflow (one
    slice per gate).
 3. Stage-1 delegates to the stage-0 binary: violates the
@@ -104,6 +106,40 @@ binary behaves like a stage-0 binary.
   helpers, if/else chains, while sum and integer `match`) and
   `loop_flow.zyl` (nested branches, `break`, `continue`, `loop`,
   division/remainder inside conditions).
+
+## Implementation shape (1e-c)
+
+- `llvm_emit.zyl`: `em_llvm_ty` types every scalar (`i8`/`i16`/`i32`/
+  `i64`/`i128` with signedness only in the operation/print choice,
+  `char` as `i32`, `float` as `double`, `f32` as `float`, `bool` as
+  `i1`). `em_bits_of_ty`/`em_is_signed_ty`/`em_is_unsigned_ty` drive
+  width- and sign-dependent lowering of arithmetic, comparisons,
+  casts and print.
+- Checked `+ - *` call
+  `@llvm.{s,u}{add,sub,mul}.with.overflow.<width>` for widths
+  8/16/32/64/128; division/remainder check zero unconditionally and
+  checked signed division also checks `MIN / -1` using the per-type
+  minimum literal. Unchecked ops are plain `add`/`sub`/`mul`; shifts
+  and bitwise ops use the operand width (`>>` is `ashr`/`lshr` by
+  signedness). Unary `-` is `fneg` on floats, checked `0 - x` on signed
+  integers, plain `sub 0, x` on unsigned; `!` XORs with `-1` (or
+  `true` for `i1`).
+- `em_cast` follows stage 0's `gen_cast`: `fptrunc`/`fpext`,
+  `sitofp`/`uitofp` (source signedness), `fptosi`/`fptoui` (target
+  signedness), `sext`/`zext`/`trunc` for int→int with equal-width
+  stores.
+- MIR `const` text is decoded by destination type: `char` from Rust's
+  `{:?}` literal text (escapes, `\u{...}`, UTF-8) to its scalar code
+  point; floats stored as LLVM double/float literals.
+- `em_print_value` dispatches on the scalar type: `char` →
+  `zyl_print_char`, `float`/`f32` → `zyl_print_float` (`fpext` for
+  `f32`), signed ints `sext`/`trunc` to `i64` → `zyl_print_int`,
+  unsigned ints and `char` `zext`/`trunc` → `zyl_print_uint`,
+  `bool` `zext i1` → `i32` → `zyl_print_bool`.
+- Corpus adds `bootstrap/llvm-corpus/scalar_int.zyl` and
+  `scalar_casts.zyl`. Raw `f32` literal constants trigger a stage-0
+  `undef` bug, so the corpus converts `float` literals to `f32` by
+  cast.
 
 ## Open points for later sub-slices
 

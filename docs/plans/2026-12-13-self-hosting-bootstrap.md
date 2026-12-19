@@ -24,7 +24,8 @@ declarations) and 1d-ii[b23] (dyn trait objects) and 1d-ii[b24]
 (contracts and refinements) and 1d-ii[b25] (indexing operator
 dispatch) and 1d-ii[b26] (elision precision) and 1e-a (LLVM IR
 text emission, integer arithmetic core) and 1e-b (control flow,
-comparisons and booleans) also landed.
+comparisons and booleans) and 1e-c (scalar types, casts and print)
+also landed.
 Stages 1e (remaining LLVM IR), 1f (lexer/parser diagnostics) and the
 stage-2 fixpoint are open.
 
@@ -88,6 +89,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e-a | LLVM IR text emission, integer arithmetic core (`bootstrap/llvm-corpus/{int_arith,print_call}.zyl`) | Emitted IR compiles with `clang` (the LLVM IR parser) and links against the runtime; the native binary matches the stage-0 native binary's exit code and stdout (`bootstrap_llvm_ir_compiles_and_runs`) |
 | 1e-b | LLVM IR control flow, comparisons and booleans (`bootstrap/llvm-corpus/{control_flow,loop_flow}.zyl`) | Same gate; emitted IR has `br`/`switch` blocks, `icmp`/`fcmp`, bool locals and `print(bool)` |
+| 1e-c | LLVM IR scalar types, casts and print (`bootstrap/llvm-corpus/{scalar_int,scalar_casts}.zyl`) | Same gate; all integer widths/signedness, `char`, `float`/`f32`, casts and `print` for all scalars |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1445,9 +1447,60 @@ strings, drops and the runtime surface beyond `zyl_panic` /
 `zyl_cleanup_unwind` / `zyl_print_int` / `zyl_print_bool` are later
 slices.
 
-## Remaining work after 1e-b
+## Stage 1e-c — scalar types, casts and print (landed)
 
-Stage 1e continues with later sub-slices; 1f (lexer/parser
+The third 1e sub-slice widens the type surface from `int`/`bool` to
+all scalars, following stage 0's `gen_cast` / `gen_print` /
+`gen_checked_arith_op`:
+
+- `llvm_emit.zyl`: `em_llvm_ty` maps every integer width and signedness
+  to `i8`/`i16`/`i32`/`i64`/`i128`, `char` to `i32`, `float` to
+  `double`, `f32` to `float` and `bool` to `i1`. Locals, loads, stores,
+  calls and returns are all typed from the MIR local table, so once the
+  local has its MIR type the same lowering applies at every width.
+- Checked `+ - *` use `@llvm.{s,u}{add,sub,mul}.with.overflow.<ty>`
+  chosen by signedness and width (declared for 8/16/32/64/128).
+  Unchecked arithmetic lowers to plain `add`/`sub`/`mul`. Division and
+  remainder always test the divisor against zero (the panic message
+  names the operator, `/` or `%`), and checked signed
+  division also tests `MIN / -1` using the per-type minimum literal;
+  unsigned division uses `udiv/urem`, signed uses `sdiv/srem`. `>>`
+  uses `ashr` for signed and `lshr` for unsigned; `<<` and the bitwise
+  operators use the operand width. Unary `-` is `fneg` for floats,
+  checked `0 - x` for signed integers and wrapping plain `sub 0, x` for
+  unsigned types. `!` XORs with `-1` at the operand width (`true` for
+  `i1`).
+- Casts (`cast _N as T`): float↔float uses `fptrunc`/`fpext`,
+  int→float picks `sitofp`/`uitofp` from the source type, float→int
+  picks `fptosi`/`fptoui` from the target type, and int→int widens with
+  `sext` from signed sources or `zext` otherwise and truncates when
+  narrowing; equal-width casts are plain stores.
+- Constants: `char` literals decode Rust's `{:?}` text (including
+  `\n`, `\t`, `\\`, `\'`, `\u{...}` and UTF-8 scalar values) to the
+  `i32` code point; float text is stored as an LLVM `double`/`float`
+  literal.
+- Print: `char` calls `zyl_print_char(i32)`, `float` calls
+  `zyl_print_float(double)`, `f32` is `fpext`ed to `double` first,
+  signed integers sign-extend (or truncate from `i128`) to `i64` for
+  `zyl_print_int`, and unsigned integers/`char` zero-extend (or
+  truncate) for `zyl_print_uint`. `print(bool)` still zero-extends to
+  `i32` for `zyl_print_bool`.
+- Corpus: `bootstrap/llvm-corpus/scalar_int.zyl` (every integer width
+  signed/unsigned: checked add/sub/mul, plain wrapping, div/rem, shifts,
+  bitwise, unary minus/not, comparisons and `char` printing/ordering)
+  and `scalar_casts.zyl` (all int→int widening/narrowing/sign casts,
+  int↔float, float/f32 arithmetic/remainders/comparisons/negation,
+  `f32` casts, char casts and escape/Unicode literals).
+
+Gate on Windows after 1e-c: 8/8 green (216.68 s test time), with the
+LLVM gate covering six corpus files. Note: raw `f32` literal
+constants hit a stage-0 bug (the emitted IR prints `undef`), so the
+corpus exercises `f32` through `float` casts as stage-0 users can.
+
+## Remaining work after 1e-c
+
+Stage 1e continues with later sub-slices (strings, aggregates/Vec,
+drops and the remaining runtime surface); 1f (lexer/parser
 diagnostics) and the stage-2 fixpoint remain.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
