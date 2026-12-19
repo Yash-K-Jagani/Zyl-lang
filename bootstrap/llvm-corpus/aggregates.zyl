@@ -1,0 +1,150 @@
+// Stage 1e-e corpus: structs, tuples, arrays and references to them.
+
+struct Point {
+    x: int,
+    y: int,
+}
+
+struct Rect {
+    origin: Point,
+    size: [int; 2],
+}
+
+fn make_point(x: int, y: int) -> Point {
+    Point { x: x, y: y }
+}
+
+fn point_sum(p: &Point) -> int {
+    p.x + p.y
+}
+
+fn bump(p: &mut Point) -> () {
+    p.x = p.x + 1;
+    p.y = p.y + 2;
+}
+
+fn sum_array(a: [int; 4]) -> int {
+    let mut total = 0;
+    let mut i = 0;
+    while i < 4 {
+        total = total + a[i];
+        i = i + 1;
+    }
+    total
+}
+
+fn fill(a: &mut [int; 3]) -> () {
+    a[0] = 7;
+    a[2] = a[0] + a[1];
+}
+
+fn array_len(a: &[int; 3]) -> int {
+    a.len()
+}
+
+fn pair_sum(t: (int, int)) -> int {
+    t.0 + t.1
+}
+
+fn make_pair(x: int, y: int) -> (int, int) {
+    (x, y)
+}
+
+fn make_array() -> [int; 3] {
+    [4, 5, 6]
+}
+
+fn main() -> () {
+    let p: Point = make_point(1, 2);
+    print(p.x);
+    print(" ");
+    print(p.y);
+    print(" ");
+    let q: Point = p;
+    q.x = 9;
+    print(q.x);
+    print(" ");
+    print(p.x);
+    print("\n");
+    bump(&mut p);
+    print(p.x);
+    print(" ");
+    print(p.y);
+    print(" ");
+    print(point_sum(&p));
+    print("\n");
+    let r: Rect = Rect { origin: p, size: [10, 20] };
+    print(r.origin.x);
+    print(" ");
+    print(r.origin.y);
+    print(" ");
+    print(r.size[1]);
+    print(" ");
+    print(r.size.len());
+    print("\n");
+    r.size[0] = 30;
+    r.origin.y = 12;
+    print(r.size[0] + r.size[1]);
+    print(" ");
+    print(point_sum(&r.origin));
+    print("\n");
+    let a: [int; 4] = [1, 2, 3, 4];
+    print(a[0]);
+    print(" ");
+    print(a[3]);
+    print(" ");
+    print(a.len());
+    print(" ");
+    print(sum_array(a));
+    print("\n");
+    let mut b: [int; 3] = [1, 2, 3];
+    let c: [int; 3] = b;
+    b[1] = 40;
+    print(c[1]);
+    print(" ");
+    print(b[1]);
+    print(" ");
+    print(b[0] + b[1] + b[2]);
+    print("\n");
+    fill(&mut b);
+    print(b[0]);
+    print(" ");
+    print(b[1]);
+    print(" ");
+    print(b[2]);
+    print(" ");
+    print(array_len(&b));
+    print("\n");
+    let t: (int, int) = (10, 20);
+    let u: (int, int) = t;
+    print(t.0);
+    print(" ");
+    print(u.1);
+    print(" ");
+    print(pair_sum(t));
+    print(" ");
+    let v: (int, int) = make_pair(4, 6);
+    print(v.0 + v.1);
+    print("\n");
+    let n: (int, (int, int)) = (1, (2, 3));
+    print(n.0);
+    print(" ");
+    print((n.1).0);
+    print(" ");
+    print((n.1).1);
+    print("\n");
+    let m: (Point, [int; 2]) = (p, [8, 9]);
+    print(m.0.x);
+    print(" ");
+    print(m.1[1]);
+    print(" ");
+    print(m.1.len());
+    print("\n");
+    let w: [int; 3] = make_array();
+    print(w[0]);
+    print(" ");
+    print(w[1]);
+    print(" ");
+    print(w[2]);
+    print("\n");
+}

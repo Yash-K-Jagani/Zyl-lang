@@ -91,6 +91,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-b | LLVM IR control flow, comparisons and booleans (`bootstrap/llvm-corpus/{control_flow,loop_flow}.zyl`) | Same gate; emitted IR has `br`/`switch` blocks, `icmp`/`fcmp`, bool locals and `print(bool)` |
 | 1e-c | LLVM IR scalar types, casts and print (`bootstrap/llvm-corpus/{scalar_int,scalar_casts}.zyl`) | Same gate; all integer widths/signedness, `char`, `float`/`f32`, casts and `print` for all scalars |
 | 1e-d | LLVM IR strings and references (`bootstrap/llvm-corpus/strings_refs.zyl`) | Same gate; string literals, `string`/`str`/`&str`/`&string`/`&mut string`, string `print`/`len`/`==`/`!=`, `push_str`/`push_char`, `as_str`, `&`/`&mut`/`*` |
+| 1e-e | LLVM IR aggregates (`bootstrap/llvm-corpus/aggregates.zyl`) | Same gate; named struct types, tuples and fixed arrays, aggregate literals, field/index reads and writes, aggregate parameters/returns and copies, array `len` |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1544,12 +1545,52 @@ stage-1 MIR text already carries:
 Gate on Windows after 1e-d: 8/8 green (166.49 s test time), with the
 LLVM gate covering seven corpus files.
 
-## Remaining work after 1e-d
+## Stage 1e-e — aggregates (landed)
 
-Stage 1e continues with later sub-slices (arrays/slices/Vec, ADT
-drops, dyn traits, async, threads, contracts, bounds checks, debug
-info and optimization levels); 1f (lexer/parser diagnostics) and the
-stage-2 fixpoint remain.
+The fifth 1e sub-slice adds structs, tuples and fixed-size arrays,
+using the same layout conventions as stage 0 (`%zyt_<name>` named
+structs, literal `{ T1, T2 }` tuple structs and `[N x T]` arrays):
+
+- `em_parse_types` reads the MIR `adt <id> <name> ... struct ... {
+  field: ty, ... }` lines into `EmTy { name, fields }` and the module
+  preamble emits each `%zyt_<sanitized>` named struct type before the
+  runtime declarations and function definitions. Nested field types
+  recurse through `em_llvm_ty`.
+- `em_llvm_ty` maps tuple types `(T, ...)` to literal struct types
+  (with `()` as `{}`), arrays `[T; N]` to `[N x T]`, and other plain
+  named types to `%zyt_<sanitized>`; the `_` placeholder keeps the
+  previous `i64` fallback. The function header parser now matches the
+  parameter list's closing `)` by balanced parentheses so tuple/array
+  parameter and return types parse correctly.
+- Places (`em_place_of`) support field/index chains: `_N.k`/`_N[_I]`
+  and nested combinations resolve through `getelementptr` using types
+  from the `EmTy` table, tuple parts or array elements; a reference
+  base is loaded first (`em_deref_place`) and `*_N` derefs load the
+  pointer before further chaining.
+- Aggregate literals (`struct <id>(...)`, `tuple(...)`,
+  `array[...]`) lower to `insertvalue` chains from `undef` and store
+  into the destination local. Element types come from the destination
+  type (`EmSink.types`/tuple parts/array element). Aggregate copies
+  and place initializers go through `em_place_value`; writes to field
+  and index places store through the computed address.
+- `len` yields the static count for array places (after stripping
+  references) and the string length otherwise. `drop` on plain
+  aggregates stays a no-op. No new runtime declarations are needed.
+- Corpus: `bootstrap/llvm-corpus/aggregates.zyl` (named structs with
+  nested struct/array fields, field and array mutation through
+  `&mut` references, by-value array/struct/tuple parameters and
+  returns, tuple and array copies remaining independent, nested
+  tuples, tuple of struct/array, array `len` and aggregate drops).
+
+Gate on Windows after 1e-e: 8/8 green (143.03 s test time), with the
+LLVM gate covering eight corpus files.
+
+## Remaining work after 1e-e
+
+Stage 1e continues with later sub-slices (slices/Vec, ADT variants
+and drops, dyn traits, async, threads, contracts, bounds checks,
+debug info and optimization levels); 1f (lexer/parser diagnostics) and
+the stage-2 fixpoint remain.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
 text slicing and per-block state copies, worth revisiting only if a

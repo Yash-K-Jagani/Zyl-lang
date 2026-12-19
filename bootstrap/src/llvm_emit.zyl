@@ -46,6 +46,11 @@ struct EmStrView {
     cap: string,
 }
 
+struct EmTy {
+    name: string,
+    fields: Vec<string>,
+}
+
 // -- small string helpers (stage-1 code only uses the existing surface) --
 
 fn em_blen(s: &str) -> int {
@@ -288,6 +293,38 @@ fn em_llvm_ty(t: &str) -> string {
     if em_starts(t, "&") || em_starts(t, "*") {
         return "ptr".to_string();
     }
+    if em_starts(t, "(") && em_ends(t, ")") {
+        if em_blen(t) == 2 {
+            return "{}".to_string();
+        }
+        let inner = em_slice(t, 1, em_blen(t) - 1);
+        let parts = em_split_commas(inner.as_str());
+        let mut out: string = "{ ".to_string();
+        let mut i = 0;
+        while i < parts.len() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(em_llvm_ty(parts[i].as_str()).as_str());
+            i = i + 1;
+        }
+        out.push_str(" }");
+        return out;
+    }
+    if em_starts(t, "[") && em_ends(t, "]") {
+        let inner = em_slice(t, 1, em_blen(t) - 1);
+        let semi = em_top_semi(inner.as_str());
+        if semi >= 0 {
+            let elem = em_trim(em_slice(inner.as_str(), 0, semi).as_str());
+            let count = em_parse_int(em_trim(em_slice(inner.as_str(), semi + 1, em_blen(inner.as_str())).as_str()).as_str());
+            let mut out: string = "[".to_string();
+            out.push_str(em_int_str(count).as_str());
+            out.push_str(" x ");
+            out.push_str(em_llvm_ty(elem.as_str()).as_str());
+            out.push_str("]");
+            return out;
+        }
+    }
     if em_str_eq(t, "str") {
         return "{ ptr, i64 }".to_string();
     }
@@ -321,10 +358,117 @@ fn em_llvm_ty(t: &str) -> string {
     if em_str_eq(t, "float") || em_str_eq(t, "f64") {
         return "double".to_string();
     }
-    if em_str_eq(t, "never") {
-        return "void".to_string();
+    if em_str_eq(t, "never") || em_str_eq(t, "_") {
+        return if em_str_eq(t, "never") { "void".to_string() } else { "i64".to_string() };
+    }
+    if em_blen(t) > 0 {
+        let b = t.bytes();
+        let mut i = 0;
+        let mut named = true;
+        while i < b.len() {
+            let c = b[i] as int;
+            if c == 60 || c == 62 || c == 32 || c == 123 || c == 125 || c == 44 {
+                named = false;
+            }
+            i = i + 1;
+        }
+        if named {
+            let mut out: string = "%zyt_".to_string();
+            out.push_str(em_sanitize(t).as_str());
+            return out;
+        }
     }
     return "i64".to_string()
+}
+
+fn em_sanitize(text: &str) -> string {
+    let b = text.bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as int;
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+            out.push(b[i]);
+        } else {
+            out.push(95 as u8);
+        }
+        i = i + 1;
+    }
+    match from_bytes(out.iter()) {
+        Option::Some(text) => text,
+        Option::None => "".to_string(),
+    }
+}
+
+/// Find the top-level `;` inside an array type `elem; count`.
+fn em_top_semi(s: &str) -> int {
+    let b = s.bytes();
+    let mut depth = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as int;
+        if c == 91 || c == 40 || c == 123 || c == 60 {
+            depth = depth + 1;
+        } else if c == 93 || c == 41 || c == 125 || c == 62 {
+            depth = depth - 1;
+        } else if c == 59 && depth == 0 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1
+}
+
+fn em_array_parts(t: &str) -> (string, int) {
+    let inner = em_slice(t, 1, em_blen(t) - 1);
+    let semi = em_top_semi(inner.as_str());
+    if semi < 0 {
+        return ("".to_string(), 0);
+    }
+    let elem = em_trim(em_slice(inner.as_str(), 0, semi).as_str());
+    let count = em_parse_int(em_trim(em_slice(inner.as_str(), semi + 1, em_blen(inner.as_str())).as_str()).as_str());
+    return (elem, count)
+}
+
+fn em_array_elem(t: &str) -> string {
+    let parts = em_array_parts(t);
+    parts.0
+}
+
+fn em_array_count(t: &str) -> int {
+    let parts = em_array_parts(t);
+    parts.1
+}
+
+fn em_last_byte(s: &str, ch: int) -> int {
+    let b = s.bytes();
+    let mut i = b.len() - 1;
+    while i >= 0 {
+        if (b[i] as int) == ch {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1
+}
+
+fn em_match_lbracket(s: &str) -> int {
+    let b = s.bytes();
+    let mut depth = 0;
+    let mut i = b.len() - 1;
+    while i >= 0 {
+        let c = b[i] as int;
+        if c == 93 {
+            depth = depth + 1;
+        } else if c == 91 {
+            depth = depth - 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i = i - 1;
+    }
+    return -1
 }
 
 fn em_dup(s: &str) -> string {
@@ -399,11 +543,139 @@ fn em_str_field(s: &mut EmSink, ty_text: &str, v: &str, idx: int) -> string {
     f
 }
 
-/// Resolve a MIR place (`_N` or `*_N`) to the address of its storage and
-/// the type of the stored value.  For a deref place the reference local
-/// is loaded first; its pointee type is the place type.
+/// Field or tuple element type of `ty_text` at `idx` (stripping any
+/// reference layers first).
+fn em_field_ty(types: &Vec<EmTy>, ty_text: &str, idx: int) -> string {
+    let mut base = em_dup(ty_text);
+    while em_starts(base.as_str(), "&") || em_starts(base.as_str(), "*") {
+        base = em_ref_inner(base.as_str());
+    }
+    if em_starts(base.as_str(), "(") && em_ends(base.as_str(), ")") {
+        let inner = em_slice(base.as_str(), 1, em_blen(base.as_str()) - 1);
+        let parts = em_split_commas(inner.as_str());
+        if idx >= 0 && idx < parts.len() {
+            return em_dup(parts[idx].as_str());
+        }
+        return "".to_string();
+    }
+    let mut i = 0;
+    while i < types.len() {
+        if em_str_eq(types[i].name.as_str(), base.as_str()) {
+            if idx >= 0 && idx < types[i].fields.len() {
+                return em_dup(types[i].fields[idx].as_str());
+            }
+            return "".to_string();
+        }
+        i = i + 1;
+    }
+    "".to_string()
+}
+
+/// Element type of an aggregate constructor destination (array element,
+/// tuple slot or struct field).
+fn em_elem_ty(types: &Vec<EmTy>, agg_ty: &str, idx: int) -> string {
+    let mut base = em_dup(agg_ty);
+    while em_starts(base.as_str(), "&") || em_starts(base.as_str(), "*") {
+        base = em_ref_inner(base.as_str());
+    }
+    if em_starts(base.as_str(), "[") && em_ends(base.as_str(), "]") {
+        return em_array_elem(base.as_str());
+    }
+    em_field_ty(types, base.as_str(), idx)
+}
+
+/// If `p` is a reference local, load its pointer so aggregate field/index
+/// addressing starts at the pointee.
+fn em_deref_place(s: &mut EmSink, p: EmPlace) -> EmPlace {
+    if em_starts(p.ty.as_str(), "&") || em_starts(p.ty.as_str(), "*") {
+        let loaded = s.temp_name();
+        s.put("  ");
+        s.put(loaded.as_str());
+        s.put(" = load ptr, ptr ");
+        s.put(p.addr.as_str());
+        s.put("\n");
+        let inner = em_ref_inner(p.ty.as_str());
+        return EmPlace { addr: loaded, ty: inner };
+    }
+    p
+}
+
+fn em_index_value(s: &mut EmSink, f: &EmFn, text: &str) -> string {
+    let id = em_local_id(text);
+    if id >= 0 && id < f.locals.len() {
+        let ty = em_dup(f.locals[id].as_str());
+        let raw = em_operand(s, &f.locals, id);
+        if em_str_eq(ty.as_str(), "int") || em_str_eq(ty.as_str(), "i64") || em_str_eq(ty.as_str(), "u64") {
+            return raw;
+        }
+        let bits = em_bits_of_ty(ty.as_str());
+        let signed = em_is_signed_ty(ty.as_str());
+        let llvm = em_llvm_ty(ty.as_str());
+        return em_i64_operand(s, raw.as_str(), llvm.as_str(), bits, signed);
+    }
+    em_int_str(em_parse_int(em_trim(text).as_str()))
+}
+
+/// Resolve a MIR place (`_N`, `*_N`, `_N.k`, `_N[_i]`, and chains) to the
+/// address of its storage and the type of the stored value.
 fn em_place_of(s: &mut EmSink, f: &EmFn, text: &str) -> EmPlace {
     let t = em_trim(text);
+    if em_ends(t.as_str(), "]") {
+        let lb = em_match_lbracket(t.as_str());
+        if lb > 0 {
+            let base_txt = em_trim(em_slice(t.as_str(), 0, lb).as_str());
+            let idx_txt = em_trim(em_slice(t.as_str(), lb + 1, em_blen(t.as_str()) - 1).as_str());
+            let bp = em_place_of(s, f, base_txt.as_str());
+            let ap = em_deref_place(s, bp);
+            let elem_ty = em_array_elem(ap.ty.as_str());
+            let arr_llvm = em_llvm_ty(ap.ty.as_str());
+            let idx = em_index_value(s, f, idx_txt.as_str());
+            let addr = s.temp_name();
+            s.put("  ");
+            s.put(addr.as_str());
+            s.put(" = getelementptr ");
+            s.put(arr_llvm.as_str());
+            s.put(", ptr ");
+            s.put(ap.addr.as_str());
+            s.put(", i64 0, i64 ");
+            s.put(idx.as_str());
+            s.put("\n");
+            return EmPlace { addr: addr, ty: elem_ty };
+        }
+    }
+    let dot = em_last_byte(t.as_str(), 46);
+    if dot > 0 {
+        let suffix = em_slice(t.as_str(), dot + 1, em_blen(t.as_str()));
+        let sb = suffix.bytes();
+        let mut all_digits = sb.len() > 0;
+        let mut si = 0;
+        while si < sb.len() {
+            let c = sb[si] as int;
+            if c < 48 || c > 57 {
+                all_digits = false;
+            }
+            si = si + 1;
+        }
+        if all_digits {
+            let base_txt = em_trim(em_slice(t.as_str(), 0, dot).as_str());
+            let bp = em_place_of(s, f, base_txt.as_str());
+            let ap = em_deref_place(s, bp);
+            let idx = em_parse_int(suffix.as_str());
+            let fty = em_field_ty(&s.types, ap.ty.as_str(), idx);
+            let agg_llvm = em_llvm_ty(ap.ty.as_str());
+            let addr = s.temp_name();
+            s.put("  ");
+            s.put(addr.as_str());
+            s.put(" = getelementptr ");
+            s.put(agg_llvm.as_str());
+            s.put(", ptr ");
+            s.put(ap.addr.as_str());
+            s.put(", i32 0, i32 ");
+            s.push_int(idx);
+            s.put("\n");
+            return EmPlace { addr: addr, ty: fty };
+        }
+    }
     if em_starts(t.as_str(), "*") {
         let rest = em_trim(em_slice(t.as_str(), 1, em_blen(t.as_str())).as_str());
         let base = em_place_of(s, f, rest.as_str());
@@ -706,13 +978,82 @@ fn em_parse(mir: &str) -> Vec<EmFn> {
     fns
 }
 
+/// Parse the struct ADT declarations from the MIR text so local types can
+/// map to named LLVM structs and field indices resolve their field types.
+fn em_parse_types(mir: &str) -> Vec<EmTy> {
+    let lines = em_lines(mir);
+    let mut out: Vec<EmTy> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].as_str();
+        if em_starts(line, "adt ") {
+            let st = em_find_text(line, 0, " struct ");
+            if st >= 0 {
+                let b = line.bytes();
+                let mut ns = 4;
+                while ns < b.len() && (b[ns] as int) != 32 {
+                    ns = ns + 1;
+                }
+                while ns < b.len() && (b[ns] as int) == 32 {
+                    ns = ns + 1;
+                }
+                let mut ne = ns;
+                while ne < b.len() && (b[ne] as int) != 32 {
+                    ne = ne + 1;
+                }
+                let name = em_slice(line, ns, ne);
+                let mut fields: Vec<string> = Vec::new();
+                let lb = em_find_text(line, st, "{");
+                if lb >= 0 {
+                    let rb = em_find(line, lb, 125);
+                    if rb > lb + 1 {
+                        let body = em_slice(line, lb + 1, rb);
+                        let parts = em_split_commas(body.as_str());
+                        let mut pi = 0;
+                        while pi < parts.len() {
+                            let part = parts[pi].as_str();
+                            let colon = em_find(part, 0, 58);
+                            if colon >= 0 {
+                                fields.push(em_trim(em_slice(part, colon + 1, em_blen(part)).as_str()));
+                            }
+                            pi = pi + 1;
+                        }
+                    }
+                }
+                out.push(EmTy { name: name, fields: fields });
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn em_match_rparen(s: &str, open: int) -> int {
+    let b = s.bytes();
+    let mut depth = 0;
+    let mut i = open;
+    while i < b.len() {
+        let c = b[i] as int;
+        if c == 40 {
+            depth = depth + 1;
+        } else if c == 41 {
+            depth = depth - 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1
+}
+
 fn em_parse_fn(lines: &Vec<string>, start: int, fns: &mut Vec<EmFn>) -> int {
     let header = lines[start].as_str();
     let sp = em_find(header, 3, 32);
     let index = em_parse_int(em_slice(header, 3, sp).as_str());
     let lp = em_find(header, sp, 40);
     let symbol = em_trim(em_slice(header, sp + 1, lp).as_str());
-    let rp = em_find(header, lp, 41);
+    let rp = em_match_rparen(header, lp);
     let params_text = em_slice(header, lp + 1, rp);
     let mut ret: string = "()".to_string();
     let arrow = em_find_text(header, rp, "->");
@@ -815,6 +1156,7 @@ struct EmSink {
     label: int,
     msgs: Vec<string>,
     ustrs: Vec<string>,
+    types: Vec<EmTy>,
 }
 
 impl EmSink {
@@ -2079,8 +2421,70 @@ fn em_str_as_str(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int) -> () {
 fn em_len_op(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int) -> () {
     let place = em_trim(em_slice(rhs, 4, em_blen(rhs)).as_str());
     let p = em_place_of(s, f, place.as_str());
+    let mut ty = em_dup(p.ty.as_str());
+    while em_starts(ty.as_str(), "&") || em_starts(ty.as_str(), "*") {
+        ty = em_ref_inner(ty.as_str());
+    }
+    if em_starts(ty.as_str(), "[") && em_ends(ty.as_str(), "]") {
+        em_store(s, dest, "i64", em_int_str(em_array_count(ty.as_str())).as_str());
+        return;
+    }
     let view = em_str_view(s, p.ty.as_str(), p.addr.as_str());
     em_store(s, dest, "i64", view.len.as_str());
+}
+
+fn em_aggregate_ctor(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let mut lb = -1;
+    let mut rb = -1;
+    if em_starts(rhs, "array[") {
+        lb = em_find(rhs, 0, 91);
+        rb = em_find(rhs, lb, 93);
+    } else {
+        lb = em_find(rhs, 0, 40);
+        rb = em_find(rhs, lb, 41);
+    }
+    if lb < 0 || rb <= lb {
+        return;
+    }
+    let args_text = em_slice(rhs, lb + 1, rb);
+    let parts = em_split_commas(args_text.as_str());
+    let dest_llvm = em_llvm_ty(dest_mir);
+    if parts.len() == 0 {
+        em_store(s, dest, dest_llvm.as_str(), "undef");
+        return;
+    }
+    let mut cur: string = "undef".to_string();
+    let mut i = 0;
+    while i < parts.len() {
+        let part = parts[i].as_str();
+        let aid = em_local_id(part);
+        let mut val: string = "".to_string();
+        if aid >= 0 && aid < f.locals.len() {
+            val = em_operand(s, &f.locals, aid);
+        } else {
+            let pv = em_place_value(s, f, part);
+            val = pv.val;
+        }
+        let ety = em_elem_ty(&s.types, dest_mir, i);
+        let elty = em_llvm_ty(ety.as_str());
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = insertvalue ");
+        s.put(dest_llvm.as_str());
+        s.put(" ");
+        s.put(cur.as_str());
+        s.put(", ");
+        s.put(elty.as_str());
+        s.put(" ");
+        s.put(val.as_str());
+        s.put(", ");
+        s.push_int(i);
+        s.put("\n");
+        cur = t;
+        i = i + 1;
+    }
+    em_store(s, dest, dest_llvm.as_str(), cur.as_str());
 }
 
 fn em_stmt(
@@ -2096,14 +2500,17 @@ fn em_stmt(
     }
     let lhs = em_trim(em_slice(stmt, 0, eq).as_str());
     let rhs = em_trim(em_slice(stmt, eq + 1, em_blen(stmt)).as_str());
-    if em_starts(lhs.as_str(), "*_") {
+    if em_starts(lhs.as_str(), "*_") || (em_starts(lhs.as_str(), "_") && em_local_id(lhs.as_str()) < 0) {
         let p = em_place_of(s, f, lhs.as_str());
         let lt = em_llvm_ty(p.ty.as_str());
-        if !em_str_eq(lt.as_str(), "{}") && em_starts(rhs.as_str(), "_") {
+        if !em_str_eq(lt.as_str(), "{}") {
             let rid = em_local_id(rhs.as_str());
             if rid >= 0 && rid < f.locals.len() {
                 let rv = em_operand(s, &f.locals, rid);
                 em_store_addr(s, p.addr.as_str(), lt.as_str(), rv.as_str());
+            } else if em_starts(rhs.as_str(), "_") || em_starts(rhs.as_str(), "*_") {
+                let pv = em_place_value(s, f, rhs.as_str());
+                em_store_addr(s, p.addr.as_str(), lt.as_str(), pv.val.as_str());
             }
         }
         return;
@@ -2144,6 +2551,10 @@ fn em_stmt(
             val = em_int_str(em_char_value(val.as_str()));
         }
         em_store(s, dest, dest_ty.as_str(), val.as_str());
+        return;
+    }
+    if em_starts(rhs.as_str(), "struct ") || em_starts(rhs.as_str(), "tuple(") || em_starts(rhs.as_str(), "array[") {
+        em_aggregate_ctor(s, f, rhs.as_str(), dest, dest_mir);
         return;
     }
     if em_starts(rhs.as_str(), "len ") {
@@ -2208,6 +2619,9 @@ fn em_stmt(
         if src >= 0 && src < f.locals.len() {
             let v = em_operand(s, &f.locals, src);
             em_store(s, dest, dest_ty.as_str(), v.as_str());
+        } else {
+            let pv = em_place_value(s, f, body.as_str());
+            em_store(s, dest, dest_ty.as_str(), pv.val.as_str());
         }
         return;
     }
@@ -2427,6 +2841,7 @@ fn em_ustr_global(idx: int, text: &str) -> string {
 
 pub fn emit(mir: &str, path: &str) -> string {
     let fns = em_parse(mir);
+    let types = em_parse_types(mir);
     let path_len = em_blen(path) + 1;
     let mut sink = EmSink {
         out: "".to_string(),
@@ -2434,6 +2849,7 @@ pub fn emit(mir: &str, path: &str) -> string {
         label: 0,
         msgs: Vec::new(),
         ustrs: Vec::new(),
+        types: types,
     };
     let mut fi = 0;
     while fi < fns.len() {
@@ -2460,6 +2876,22 @@ pub fn emit(mir: &str, path: &str) -> string {
     while ui < sink.ustrs.len() {
         out.push_str(em_ustr_global(ui, sink.ustrs[ui].as_str()).as_str());
         ui = ui + 1;
+    }
+    let mut ti = 0;
+    while ti < sink.types.len() {
+        out.push_str("%zyt_");
+        out.push_str(em_sanitize(sink.types[ti].name.as_str()).as_str());
+        out.push_str(" = type {");
+        let mut fj = 0;
+        while fj < sink.types[ti].fields.len() {
+            if fj > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(em_llvm_ty(sink.types[ti].fields[fj].as_str()).as_str());
+            fj = fj + 1;
+        }
+        out.push_str("}\n");
+        ti = ti + 1;
     }
     out.push_str("\n");
     out.push_str("declare void @zyl_panic(ptr, i64, i64, i64, ptr, i64)\n");

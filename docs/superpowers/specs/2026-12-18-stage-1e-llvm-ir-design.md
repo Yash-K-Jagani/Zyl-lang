@@ -2,8 +2,8 @@
 
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
-start of the slice; 1e-a, 1e-b, 1e-c and 1e-d have landed, and later
-sub-slices extend this shape as recorded in the plan.
+start of the slice; 1e-a, 1e-b, 1e-c, 1e-d and 1e-e have landed, and
+later sub-slices extend this shape as recorded in the plan.
 
 ## Intent and why
 
@@ -46,9 +46,9 @@ binary behaves like a stage-0 binary.
 - Control flow (`goto`, `switch`) and comparisons/booleans landed in
   1e-b; scalar typing (integer widths/signedness, `char`, floats),
   casts and scalar `print` landed in 1e-c; strings and references
-  landed in 1e-d; remaining: arrays/slices/Vec, ADT/variant drops,
-  dyn traits, async, threads, contracts, bounds checks, debug info,
-  optimization levels. Panic
+  landed in 1e-d; structs, tuples and arrays landed in 1e-e; remaining:
+  slices/Vec, ADT variants/drops, dyn traits, async, threads,
+  contracts, bounds checks, debug info, optimization levels. Panic
   spans are emitted as `(0, 0)` for now because the MIR text does not
   carry source spans per statement.
 
@@ -173,6 +173,28 @@ binary behaves like a stage-0 binary.
   `zyl_print_str`, `zyl_bytes_eq`, `zyl_str_push_str` and
   `zyl_str_push_char`.
 - Corpus adds `bootstrap/llvm-corpus/strings_refs.zyl`.
+
+## Implementation shape (1e-e)
+
+- `llvm_emit.zyl`: `em_parse_types` parses MIR `adt ... struct`
+  declarations into `EmTy { name, fields }` on `EmSink.types`; the
+  module emits `%zyt_<sanitized>` named struct definitions before the
+  runtime declarations. `em_llvm_ty` maps tuples to literal struct
+  types (`()` to `{}`), arrays `[T; N]` to `[N x T]`, and named
+  types to `%zyt_<sanitized>`.
+- Aggregate places: `em_place_of` resolves `_N.k` and `_N[_I]` chains
+  with `getelementptr`, taking field types from `EmTy`/tuple parts
+  and array elements, loading through references (`em_deref_place`)
+  and `*` first. Aggregate constructors (`struct <id>(...)`,
+  `tuple(...)`, `array[...]`) lower to `insertvalue` chains from
+  `undef` stored into the destination local; copies and place
+  initializers flow through `em_place_value`, and stores to field or
+  index places write through the computed address.
+- `len` returns an array's static count (through references) or a
+  string's byte length; plain aggregate `drop` stays a no-op. The
+  function-header parser matches the closing `)` with balanced
+  parentheses so tuple/array parameter and return types parse.
+- Corpus adds `bootstrap/llvm-corpus/aggregates.zyl`.
 
 ## Open points for later sub-slices
 
