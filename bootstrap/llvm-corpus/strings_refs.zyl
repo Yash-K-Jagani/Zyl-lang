@@ -1,0 +1,136 @@
+// Stage 1e-d corpus: strings, string views and references.
+
+fn greet(name: &str) -> () {
+    print(name);
+    print(":");
+    print(name.len());
+    print(" ");
+    print(name == "Zyl");
+    print(" ");
+    print(name != "Zyl");
+    print("\n");
+}
+
+fn bump(r: &mut int) -> () {
+    *r = *r + 1;
+}
+
+fn show(r: &int) -> () {
+    print(*r);
+    print(" ");
+    print(r);
+    print("\n");
+}
+
+fn repeat(s: &str, n: int) -> string {
+    let mut out: string = "".to_string();
+    let mut i = 0;
+    while i < n {
+        out.push_str(s);
+        i = i + 1;
+    }
+    out
+}
+
+fn make_greeting(name: &str) -> string {
+    let mut out: string = "Hello, ".to_string();
+    out.push_str(name);
+    out.push('!');
+    out
+}
+
+fn append_parts(target: &mut string, name: &str) -> () {
+    target.push_str(name);
+    target.push(' ');
+    target.push('é');
+    target.push('中');
+    let copy: string = "t".to_string();
+    target.push_str(copy.as_str());
+    let view: &string = &*target;
+    print(view);
+    print(" ");
+    print(view.len());
+    print("\n");
+    let sview: &str = target.as_str();
+    print(sview);
+    print(" ");
+    print(sview.len());
+    print(" ");
+    print(sview == "head é中t");
+    print("\n");
+}
+
+fn by_value(text: string) -> int {
+    print(text);
+    print(" ");
+    text.len()
+}
+
+fn main() -> () {
+    greet("Zyl");
+    greet("Zylx");
+    let u: &str = "héllo\t\"quoted\"\\";
+    greet(u);
+    print(u);
+    print(" ");
+    print(u.len());
+    print("\n");
+    let s: string = "abc";
+    print(s);
+    print(" ");
+    print(s.len());
+    print(" ");
+    print(s == "abc");
+    print(" ");
+    print(s != "abd");
+    print("\n");
+    let alias: &string = &s;
+    print(alias);
+    print(" ");
+    print(alias.len());
+    print("\n");
+    print("a\nb\tc\0d".len());
+    print("\n");
+    print("\0" == "\0");
+    print(" ");
+    print("" == "");
+    print(" ");
+    print("x" == "y");
+    print("\n");
+    let mut total: int = 5;
+    bump(&mut total);
+    bump(&mut total);
+    show(&total);
+    let r: &int = &total;
+    print(*r);
+    print(" ");
+    print(*r == total);
+    print("\n");
+    let rep: string = repeat("ab", 3);
+    print(rep);
+    print(" ");
+    print(rep.len());
+    print("\n");
+    print(rep == "ababab");
+    print("\n");
+    let g: string = make_greeting("Zyl");
+    print(g);
+    print(" ");
+    print(g == "Hello, Zyl!");
+    print("\n");
+    let mut target: string = "h".to_string();
+    append_parts(&mut target, "ead");
+    print(target);
+    print(" ");
+    print(target.len());
+    print("\n");
+    let n: int = by_value("passed");
+    print(" ");
+    print(n);
+    print("\n");
+    let empty: string = "";
+    print(empty);
+    print(empty.len());
+    print(empty == "");
+    print("\n");
+}

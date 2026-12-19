@@ -2,7 +2,7 @@
 
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
-start of the slice; 1e-a, 1e-b and 1e-c have landed, and later
+start of the slice; 1e-a, 1e-b, 1e-c and 1e-d have landed, and later
 sub-slices extend this shape as recorded in the plan.
 
 ## Intent and why
@@ -45,9 +45,10 @@ binary behaves like a stage-0 binary.
 
 - Control flow (`goto`, `switch`) and comparisons/booleans landed in
   1e-b; scalar typing (integer widths/signedness, `char`, floats),
-  casts and scalar `print` landed in 1e-c; remaining: strings,
-  arrays/slices/Vec, ADT/variant drops, dyn traits, async, threads,
-  contracts, bounds checks, debug info, optimization levels. Panic
+  casts and scalar `print` landed in 1e-c; strings and references
+  landed in 1e-d; remaining: arrays/slices/Vec, ADT/variant drops,
+  dyn traits, async, threads, contracts, bounds checks, debug info,
+  optimization levels. Panic
   spans are emitted as `(0, 0)` for now because the MIR text does not
   carry source spans per statement.
 
@@ -62,9 +63,9 @@ binary behaves like a stage-0 binary.
 
 1. **Faithful incremental port (chosen).** Port `emit.rs` construct by
    construct into stage-1 Zyl: 1e-a int arithmetic core, then 1e-b
-   control flow, 1e-c scalars/casts/print, 1e-d strings/aggregates,
-   drops, etc. Each sub-slice is gated by compiling and running the
-   emitted IR.
+   control flow, 1e-c scalars/casts/print, 1e-d strings/references,
+   aggregates, drops, etc. Each sub-slice is gated by compiling and
+   running the emitted IR.
 2. Single monolithic port: infeasible under the slice workflow (one
    slice per gate).
 3. Stage-1 delegates to the stage-0 binary: violates the
@@ -140,6 +141,38 @@ binary behaves like a stage-0 binary.
   `scalar_casts.zyl`. Raw `f32` literal constants trigger a stage-0
   `undef` bug, so the corpus converts `float` literals to `f32` by
   cast.
+
+## Implementation shape (1e-d)
+
+- `llvm_emit.zyl`: `em_llvm_ty` maps `string` to `{ ptr, i64, i64 }`,
+  `str` to `{ ptr, i64 }` and references to `ptr`. Helpers
+  `em_is_ref_ty`, `em_ref_inner`, `em_place_of`, `em_place_value`,
+  `em_str_view` and `em_str_field` resolve places (locals, `*p`,
+  through references) and extract `{ptr, len, cap}` uniformly.
+- String literals are decoded from MIR escape text into `@ustrN`
+  private globals. `string` constants store `{ptr, len, 0}`, `str`
+  constants `{ptr, len}`, and `&str` constants allocate a heap
+  `{ptr, i64}` fat slot through `zyl_alloc(16, 8)`.
+- `em_print_value` prints strings through `zyl_print_str(ptr, i64)`
+  and recursively loads pointees for references. String equality in
+  `em_string_compare` compares lengths, selects an empty view for
+  mismatched lengths, calls `zyl_bytes_eq`, and combines the tests;
+  `!=` inverts. `len` extracts the length (loading through
+  references).
+- `str_push_str`/`str_push_char` call `zyl_str_push_str`/
+  `zyl_str_push_char` with the receiver aggregate (loading through
+  `&mut string`), read the new capacity/length from scratch
+  `%sc0`/`%sc1` allocas, and store the new aggregate to both the
+  receiver place and the MIR destination. Calling the runtime
+  unconditionally is equivalent to stage 0's capacity fast path.
+- References: `&`/`&mut` take place addresses (`&` of a `str` local
+  copies the pair into a heap fat slot, matching stage 0's escaping
+  fat-value rule), deref reads/writes load/store through the pointer,
+  and `str_as_str` allocates a heap `{ptr, i64}` slot. `drop` on
+  strings/references is a no-op. Runtime declarations add `zyl_alloc`,
+  `zyl_print_str`, `zyl_bytes_eq`, `zyl_str_push_str` and
+  `zyl_str_push_char`.
+- Corpus adds `bootstrap/llvm-corpus/strings_refs.zyl`.
 
 ## Open points for later sub-slices
 

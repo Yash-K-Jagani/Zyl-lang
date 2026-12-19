@@ -90,6 +90,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-a | LLVM IR text emission, integer arithmetic core (`bootstrap/llvm-corpus/{int_arith,print_call}.zyl`) | Emitted IR compiles with `clang` (the LLVM IR parser) and links against the runtime; the native binary matches the stage-0 native binary's exit code and stdout (`bootstrap_llvm_ir_compiles_and_runs`) |
 | 1e-b | LLVM IR control flow, comparisons and booleans (`bootstrap/llvm-corpus/{control_flow,loop_flow}.zyl`) | Same gate; emitted IR has `br`/`switch` blocks, `icmp`/`fcmp`, bool locals and `print(bool)` |
 | 1e-c | LLVM IR scalar types, casts and print (`bootstrap/llvm-corpus/{scalar_int,scalar_casts}.zyl`) | Same gate; all integer widths/signedness, `char`, `float`/`f32`, casts and `print` for all scalars |
+| 1e-d | LLVM IR strings and references (`bootstrap/llvm-corpus/strings_refs.zyl`) | Same gate; string literals, `string`/`str`/`&str`/`&string`/`&mut string`, string `print`/`len`/`==`/`!=`, `push_str`/`push_char`, `as_str`, `&`/`&mut`/`*` |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1497,11 +1498,58 @@ LLVM gate covering six corpus files. Note: raw `f32` literal
 constants hit a stage-0 bug (the emitted IR prints `undef`), so the
 corpus exercises `f32` through `float` casts as stage-0 users can.
 
-## Remaining work after 1e-c
+## Stage 1e-d — strings and references (landed)
 
-Stage 1e continues with later sub-slices (strings, aggregates/Vec,
-drops and the remaining runtime surface); 1f (lexer/parser
-diagnostics) and the stage-2 fixpoint remain.
+The fourth 1e sub-slice adds the string and reference families the
+stage-1 MIR text already carries:
+
+- `llvm_emit.zyl`: `em_llvm_ty` maps `string` to `{ ptr, i64, i64 }`,
+  `str` to `{ ptr, i64 }`, and references (`&T`, `&mut T`, `&str`,
+  `&string`, `&mut string`) to `ptr`. `string`/`str` locals are inline
+  aggregate allocas; reference locals hold a `ptr` to the pointee.
+- String literals become `@ustrN` private globals after decoding the
+  MIR literal escapes (including `\0`, quotes, backslashes, UTF-8).
+  A `string` constant stores `{ptr, len, 0}`, a `str` constant stores
+  `{ptr, len}`, and a `&str` constant allocates a heap `{ptr, i64}`
+  fat slot via `zyl_alloc(16, 8)`, matching stage 0's fat-slot policy.
+- `print` on `string`/`str`/`&str`/`&string` extracts the data pointer
+  and length and calls `zyl_print_str`; `print` on a reference loads
+  the pointee and prints it as its type.
+- String `==`/`!=` compare lengths, use a zero-length view when the
+  lengths differ, call `zyl_bytes_eq`, and combine the length test
+  with it; `!=` inverts the result. `len` on any string-like place
+  (loading through `&`/`&mut` references) yields its byte length.
+- `push_str`/`push_char` call `zyl_str_push_str`/`zyl_str_push_char`
+  with the receiver's `{ptr, len, cap}` (loading through references),
+  read the result and the runtime-written capacity/length from scratch
+  `%sc0`/`%sc1` allocas, and store the updated aggregate both back to
+  the receiver and to the MIR destination local. The call is
+  unconditional: `zyl_vec_ensure` returns the same buffer when it
+  already has capacity, so stage 0's fast-path branch is an
+  optimization rather than a semantic difference.
+- References: `&_N`/`&mut _N` store the place address (`&` of a `str`
+  local copies the pair into a heap fat slot like stage 0, so an
+  escaping view stays valid); `&*_N` yields the loaded pointer; `*_N`
+  loads or stores through the pointer. `str_as_str` extracts the view
+  and allocates a heap `{ptr, i64}` fat slot via `zyl_alloc(16, 8)`.
+  `drop` on strings and references is emitted as a no-op.
+- Runtime declarations added: `zyl_alloc`, `zyl_print_str`,
+  `zyl_bytes_eq`, `zyl_str_push_str`, `zyl_str_push_char`.
+- Corpus: `bootstrap/llvm-corpus/strings_refs.zyl` (escapes and UTF-8
+  lengths, `&str` parameters and returns, empty strings, string
+  equality, `print` through references, `&mut int` mutation, string
+  `push_str`/`push_char` on `string` and through `&mut string`,
+  `as_str` views, `&string` len/print, and `string` passed by value).
+
+Gate on Windows after 1e-d: 8/8 green (166.49 s test time), with the
+LLVM gate covering seven corpus files.
+
+## Remaining work after 1e-d
+
+Stage 1e continues with later sub-slices (arrays/slices/Vec, ADT
+drops, dyn traits, async, threads, contracts, bounds checks, debug
+info and optimization levels); 1f (lexer/parser diagnostics) and the
+stage-2 fixpoint remain.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
 text slicing and per-block state copies, worth revisiting only if a
