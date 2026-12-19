@@ -2,8 +2,8 @@
 
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
-start of the slice; 1e-a, 1e-b, 1e-c, 1e-d and 1e-e have landed, and
-later sub-slices extend this shape as recorded in the plan.
+start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e and 1e-f have
+landed, and later sub-slices extend this shape as recorded in the plan.
 
 ## Intent and why
 
@@ -46,9 +46,10 @@ binary behaves like a stage-0 binary.
 - Control flow (`goto`, `switch`) and comparisons/booleans landed in
   1e-b; scalar typing (integer widths/signedness, `char`, floats),
   casts and scalar `print` landed in 1e-c; strings and references
-  landed in 1e-d; structs, tuples and arrays landed in 1e-e; remaining:
-  slices/Vec, ADT variants/drops, dyn traits, async, threads,
-  contracts, bounds checks, debug info, optimization levels. Panic
+  landed in 1e-d; structs, tuples and arrays landed in 1e-e; slices
+  and `Vec` landed in 1e-f; remaining: ADT variants/drop glue, dyn
+  traits, async, threads, contracts, bounds checks, debug info,
+  optimization levels. Panic
   spans are emitted as `(0, 0)` for now because the MIR text does not
   carry source spans per statement.
 
@@ -195,6 +196,33 @@ binary behaves like a stage-0 binary.
   function-header parser matches the closing `)` with balanced
   parentheses so tuple/array parameter and return types parse.
 - Corpus adds `bootstrap/llvm-corpus/aggregates.zyl`.
+
+## Implementation shape (1e-f)
+
+- `llvm_emit.zyl`: `em_llvm_ty` maps slices `[T]` to `{ ptr, i64 }` and
+  generic prelude layouts (`Vec`/`Map` `{ ptr, i64, i64 }`, `ArenaVec`
+  `{ ptr, ptr, i64, i64 }`, `Box` `ptr`) inline. `em_size_align`
+  returns an `EmSize { size, align }` recursively over scalars,
+  pointers, strings, slices, arrays, tuples, generic aggregates and
+  `EmTy` struct fields (a struct-returning helper avoids a stage-0
+  parser quirk with loops in tuple-returning functions).
+- Places: index resolution dispatches on the base type — array GEP,
+  slice `{ ptr, i64 }` data-pointer GEP, `Vec<T>` data-pointer GEP with
+  the generic element type (aggregate elements and `v[i].field` chains
+  included), and `str`/`string` `u8` byte access. `slice _N` builds a
+  `{ ptr, count }` value from an array place; `len` only uses the
+  static array count when a top-level `;` is present, otherwise
+  extracts the aggregate length (handling `*_v`/`&Vec` and slice
+  references through the existing view helper).
+- `vec_new(T)` stores `{ ptr null, i64 0, i64 0 }`. `vec_push` loads
+  the pushed value before the growth call, calls
+  `zyl_vec_ensure(ptr, len, cap, elem_size, elem_align, needed, %sc0)`
+  unconditionally (equivalent to stage 0's capacity fast path), stores
+  the element at `new_ptr[len]`, rebuilds the vector aggregate with
+  `em_make_str3` and stores it to both the vector place and the MIR
+  destination. Declares `zyl_vec_ensure(ptr, i64, i64, i64, i64, i64,
+  ptr)`. `Vec` drop is still a no-op until drop glue lands.
+- Corpus adds `bootstrap/llvm-corpus/slices_vec.zyl`.
 
 ## Open points for later sub-slices
 

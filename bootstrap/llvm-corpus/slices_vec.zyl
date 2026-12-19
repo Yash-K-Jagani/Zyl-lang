@@ -1,0 +1,104 @@
+// Stage 1e-f corpus: slices and Vec (including aggregate/string elements).
+
+struct Point {
+    x: int,
+    y: int,
+}
+
+fn sum_slice(xs: &[int]) -> int {
+    let mut s = 0;
+    let mut i = 0;
+    while i < xs.len() {
+        s = s + xs[i];
+        i = i + 1;
+    }
+    s
+}
+
+fn scale_slice(xs: &mut [int], factor: int) -> () {
+    let mut i = 0;
+    while i < xs.len() {
+        xs[i] = xs[i] * factor;
+        i = i + 1;
+    }
+}
+
+fn slice_len(xs: &[int]) -> int {
+    xs.len()
+}
+
+fn sum_vec(v: &Vec<int>) -> int {
+    let mut s = 0;
+    let mut i = 0;
+    while i < v.len() {
+        s = s + v[i];
+        i = i + 1;
+    }
+    s
+}
+
+fn main() -> () {
+    let a: [int; 4] = [3, 1, 4, 2];
+    print(sum_slice(&a));
+    print(" ");
+    print(slice_len(&a));
+    print("\n");
+    let mut b: [int; 5] = [1, 2, 3, 4, 5];
+    scale_slice(&mut b, 3);
+    print(b[0]);
+    print(" ");
+    print(b[4]);
+    print(" ");
+    print(sum_slice(&b));
+    print("\n");
+
+    let mut v: Vec<int> = Vec::new();
+    print(v.is_empty());
+    let mut i = 0;
+    while i < 10 {
+        v.push(i * 2);
+        i = i + 1;
+    }
+    print(v.len());
+    print(" ");
+    print(v.is_empty());
+    print(" ");
+    print(sum_vec(&v));
+    v[4] = 50;
+    v.push(v[4] - 5);
+    print(" ");
+    print(v.len());
+    print(" ");
+    print(v[4]);
+    print(" ");
+    print(v[10]);
+    print(" ");
+    print(sum_vec(&v));
+    print("\n");
+
+    let mut pts: Vec<Point> = Vec::new();
+    pts.push(Point { x: 10, y: 20 });
+    pts.push(Point { x: 30, y: 40 });
+    pts[1].x = 99;
+    print(pts.len());
+    print(" ");
+    print(pts[0].x + pts[0].y);
+    print(" ");
+    print(pts[1].x);
+    print(" ");
+    print(pts[1].y);
+    print("\n");
+
+    let mut ws: Vec<string> = Vec::new();
+    ws.push("alpha");
+    ws.push("beta");
+    ws.push("gamma");
+    print(ws.len());
+    print(" ");
+    print(ws[1].len());
+    print(" ");
+    print(ws[0]);
+    print(" ");
+    print(ws[2]);
+    print("\n");
+}

@@ -8,9 +8,12 @@
 // and signedness, `char`, `float`/`f32`, `bool`): `const` locals
 // including char/float literals, checked and unchecked arithmetic and
 // bitwise operators, unary minus and `!`, comparisons, `goto`/`switch`
-// control flow, casts, `print` for every scalar, calls between Zyl
-// functions, panics and `return`.  Pointers, strings and aggregates
-// follow in later 1e sub-slices.
+// control flow, casts, strings and references (print/len/equality/
+// push/as_str), named structs, tuples and fixed arrays, slices and
+// `Vec` (len/index/push), print for scalars and strings, calls between
+// Zyl functions, panics and `return`.  Remaining 1e sub-slices cover
+// ADT variants/drops, dyn traits, async, threads, contracts, bounds
+// checks, debug info and optimization levels.
 
 struct EmBlock {
     id: int,
@@ -49,6 +52,11 @@ struct EmStrView {
 struct EmTy {
     name: string,
     fields: Vec<string>,
+}
+
+struct EmSize {
+    size: int,
+    align: int,
 }
 
 // -- small string helpers (stage-1 code only uses the existing surface) --
@@ -301,7 +309,7 @@ fn em_llvm_ty(t: &str) -> string {
         let parts = em_split_commas(inner.as_str());
         let mut out: string = "{ ".to_string();
         let mut i = 0;
-        while i < parts.len() {
+        while (i < parts.len()) {
             if i > 0 {
                 out.push_str(", ");
             }
@@ -323,6 +331,18 @@ fn em_llvm_ty(t: &str) -> string {
             out.push_str(em_llvm_ty(elem.as_str()).as_str());
             out.push_str("]");
             return out;
+        }
+        return "{ ptr, i64 }".to_string();
+    }
+    if em_ends(t, ">") {
+        if em_starts(t, "Vec<") || em_starts(t, "Map<") {
+            return "{ ptr, i64, i64 }".to_string();
+        }
+        if em_starts(t, "ArenaVec<") {
+            return "{ ptr, ptr, i64, i64 }".to_string();
+        }
+        if em_starts(t, "Box<") {
+            return "ptr".to_string();
         }
     }
     if em_str_eq(t, "str") {
@@ -438,6 +458,126 @@ fn em_array_elem(t: &str) -> string {
 fn em_array_count(t: &str) -> int {
     let parts = em_array_parts(t);
     parts.1
+}
+
+fn em_slice_elem(t: &str) -> string {
+    let inner = em_slice(t, 1, em_blen(t) - 1);
+    em_trim(inner.as_str())
+}
+
+fn em_vec_inner(t: &str) -> string {
+    if em_starts(t, "Vec<") && em_ends(t, ">") {
+        let inner = em_slice(t, 4, em_blen(t) - 1);
+        return em_trim(inner.as_str());
+    }
+    "".to_string()
+}
+
+fn em_align_up(v: int, a: int) -> int {
+    if a <= 1 {
+        return v;
+    }
+    let r = v % a;
+    if r == 0 {
+        return v;
+    }
+    v + (a - r)
+}
+
+/// Byte size and ABI alignment of a MIR type, recursively following
+/// struct fields so runtime allocation calls (Vec) get stage-0's layout.
+fn em_size_align(types: &Vec<EmTy>, t: &str) -> EmSize {
+    let base = em_trim(t);
+    if em_starts(base, "&") || em_starts(base, "*") {
+        return EmSize { size: 8, align: 8 };
+    }
+    if em_starts(base, "(") && em_ends(base, ")") {
+        let inner = em_slice(base, 1, em_blen(base) - 1);
+        if em_blen(em_trim(inner.as_str()).as_str()) == 0 {
+            return EmSize { size: 0, align: 1 };
+        }
+        let parts = em_split_commas(inner.as_str());
+        let mut off = 0;
+        let mut maxa = 1;
+        let mut i = 0;
+        while i < parts.len() {
+            let sa = em_size_align(types, parts[i].as_str());
+            let fs = sa.size;
+            let fa = sa.align;
+            off = em_align_up(off, fa);
+            off = off + fs;
+            if fa > maxa {
+                maxa = fa;
+            }
+            i = i + 1;
+        }
+        let total = em_align_up(off, maxa);
+        return EmSize { size: total, align: maxa };
+    }
+    if em_starts(base, "[") && em_ends(base, "]") {
+        let inner = em_slice(base, 1, em_blen(base) - 1);
+        let semi = em_top_semi(inner.as_str());
+        if semi >= 0 {
+            let elem = em_trim(em_slice(inner.as_str(), 0, semi).as_str());
+            let count = em_parse_int(em_trim(em_slice(inner.as_str(), semi + 1, em_blen(inner.as_str())).as_str()).as_str());
+            let sa = em_size_align(types, elem.as_str());
+            return EmSize { size: sa.size * count, align: sa.align };
+        }
+        return EmSize { size: 16, align: 8 };
+    }
+    if em_str_eq(base, "str") {
+        return EmSize { size: 16, align: 8 };
+    }
+    if em_str_eq(base, "string") {
+        return EmSize { size: 24, align: 8 };
+    }
+    if em_starts(base, "Vec<") || em_starts(base, "Map<") {
+        return EmSize { size: 24, align: 8 };
+    }
+    if em_starts(base, "ArenaVec<") {
+        return EmSize { size: 32, align: 8 };
+    }
+    if em_starts(base, "Box<") {
+        return EmSize { size: 8, align: 8 };
+    }
+    if em_str_eq(base, "bool") || em_str_eq(base, "u8") || em_str_eq(base, "i8") {
+        return EmSize { size: 1, align: 1 };
+    }
+    if em_str_eq(base, "u16") || em_str_eq(base, "i16") {
+        return EmSize { size: 2, align: 2 };
+    }
+    if em_str_eq(base, "u32") || em_str_eq(base, "i32") || em_str_eq(base, "char") || em_str_eq(base, "f32") {
+        return EmSize { size: 4, align: 4 };
+    }
+    if em_str_eq(base, "int") || em_str_eq(base, "u64") || em_str_eq(base, "i64") || em_str_eq(base, "float") || em_str_eq(base, "f64") {
+        return EmSize { size: 8, align: 8 };
+    }
+    if em_str_eq(base, "u128") || em_str_eq(base, "i128") {
+        return EmSize { size: 16, align: 16 };
+    }
+    let mut i = 0;
+    while i < types.len() {
+        if em_str_eq(types[i].name.as_str(), base) {
+            let mut off = 0;
+            let mut maxa = 1;
+            let mut fi = 0;
+            while fi < types[i].fields.len() {
+                let sa = em_size_align(types, types[i].fields[fi].as_str());
+                let fs = sa.size;
+                let fa = sa.align;
+                off = em_align_up(off, fa);
+                off = off + fs;
+                if fa > maxa {
+                    maxa = fa;
+                }
+                fi = fi + 1;
+            }
+            let total = em_align_up(off, maxa);
+            return EmSize { size: total, align: maxa };
+        }
+        i = i + 1;
+    }
+    EmSize { size: 8, align: 8 }
 }
 
 fn em_last_byte(s: &str, ch: int) -> int {
@@ -559,7 +699,7 @@ fn em_field_ty(types: &Vec<EmTy>, ty_text: &str, idx: int) -> string {
         return "".to_string();
     }
     let mut i = 0;
-    while i < types.len() {
+    while (i < types.len()) {
         if em_str_eq(types[i].name.as_str(), base.as_str()) {
             if idx >= 0 && idx < types[i].fields.len() {
                 return em_dup(types[i].fields[idx].as_str());
@@ -627,20 +767,90 @@ fn em_place_of(s: &mut EmSink, f: &EmFn, text: &str) -> EmPlace {
             let idx_txt = em_trim(em_slice(t.as_str(), lb + 1, em_blen(t.as_str()) - 1).as_str());
             let bp = em_place_of(s, f, base_txt.as_str());
             let ap = em_deref_place(s, bp);
-            let elem_ty = em_array_elem(ap.ty.as_str());
-            let arr_llvm = em_llvm_ty(ap.ty.as_str());
             let idx = em_index_value(s, f, idx_txt.as_str());
-            let addr = s.temp_name();
-            s.put("  ");
-            s.put(addr.as_str());
-            s.put(" = getelementptr ");
-            s.put(arr_llvm.as_str());
-            s.put(", ptr ");
-            s.put(ap.addr.as_str());
-            s.put(", i64 0, i64 ");
-            s.put(idx.as_str());
-            s.put("\n");
-            return EmPlace { addr: addr, ty: elem_ty };
+            if em_starts(ap.ty.as_str(), "[") && em_ends(ap.ty.as_str(), "]") {
+                let inner = em_slice(ap.ty.as_str(), 1, em_blen(ap.ty.as_str()) - 1);
+                if em_top_semi(inner.as_str()) >= 0 {
+                    let elem_ty = em_array_elem(ap.ty.as_str());
+                    let arr_llvm = em_llvm_ty(ap.ty.as_str());
+                    let addr = s.temp_name();
+                    s.put("  ");
+                    s.put(addr.as_str());
+                    s.put(" = getelementptr ");
+                    s.put(arr_llvm.as_str());
+                    s.put(", ptr ");
+                    s.put(ap.addr.as_str());
+                    s.put(", i64 0, i64 ");
+                    s.put(idx.as_str());
+                    s.put("\n");
+                    return EmPlace { addr: addr, ty: elem_ty };
+                }
+                let elem_ty = em_slice_elem(ap.ty.as_str());
+                let agg = s.temp_name();
+                s.put("  ");
+                s.put(agg.as_str());
+                s.put(" = load { ptr, i64 }, ptr ");
+                s.put(ap.addr.as_str());
+                s.put("\n");
+                let data = s.temp_name();
+                s.put("  ");
+                s.put(data.as_str());
+                s.put(" = extractvalue { ptr, i64 } ");
+                s.put(agg.as_str());
+                s.put(", 0\n");
+                let elem_llvm = em_llvm_ty(elem_ty.as_str());
+                let addr = s.temp_name();
+                s.put("  ");
+                s.put(addr.as_str());
+                s.put(" = getelementptr ");
+                s.put(elem_llvm.as_str());
+                s.put(", ptr ");
+                s.put(data.as_str());
+                s.put(", i64 ");
+                s.put(idx.as_str());
+                s.put("\n");
+                return EmPlace { addr: addr, ty: elem_ty };
+            }
+            if em_starts(ap.ty.as_str(), "Vec<") && em_ends(ap.ty.as_str(), ">") {
+                let elem_ty = em_vec_inner(ap.ty.as_str());
+                let agg = s.temp_name();
+                s.put("  ");
+                s.put(agg.as_str());
+                s.put(" = load { ptr, i64, i64 }, ptr ");
+                s.put(ap.addr.as_str());
+                s.put("\n");
+                let data = s.temp_name();
+                s.put("  ");
+                s.put(data.as_str());
+                s.put(" = extractvalue { ptr, i64, i64 } ");
+                s.put(agg.as_str());
+                s.put(", 0\n");
+                let elem_llvm = em_llvm_ty(elem_ty.as_str());
+                let addr = s.temp_name();
+                s.put("  ");
+                s.put(addr.as_str());
+                s.put(" = getelementptr ");
+                s.put(elem_llvm.as_str());
+                s.put(", ptr ");
+                s.put(data.as_str());
+                s.put(", i64 ");
+                s.put(idx.as_str());
+                s.put("\n");
+                return EmPlace { addr: addr, ty: elem_ty };
+            }
+            if em_str_eq(ap.ty.as_str(), "str") || em_str_eq(ap.ty.as_str(), "string") {
+                let view = em_str_view(s, ap.ty.as_str(), ap.addr.as_str());
+                let elem_ty = "u8".to_string();
+                let addr = s.temp_name();
+                s.put("  ");
+                s.put(addr.as_str());
+                s.put(" = getelementptr i8, ptr ");
+                s.put(view.ptr.as_str());
+                s.put(", i64 ");
+                s.put(idx.as_str());
+                s.put("\n");
+                return EmPlace { addr: addr, ty: elem_ty };
+            }
         }
     }
     let dot = em_last_byte(t.as_str(), 46);
@@ -2426,11 +2636,147 @@ fn em_len_op(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int) -> () {
         ty = em_ref_inner(ty.as_str());
     }
     if em_starts(ty.as_str(), "[") && em_ends(ty.as_str(), "]") {
-        em_store(s, dest, "i64", em_int_str(em_array_count(ty.as_str())).as_str());
-        return;
+        let inner = em_slice(ty.as_str(), 1, em_blen(ty.as_str()) - 1);
+        if em_top_semi(inner.as_str()) >= 0 {
+            em_store(s, dest, "i64", em_int_str(em_array_count(ty.as_str())).as_str());
+            return;
+        }
     }
     let view = em_str_view(s, p.ty.as_str(), p.addr.as_str());
     em_store(s, dest, "i64", view.len.as_str());
+}
+
+/// `slice _N` unsizes an array place into a `{ptr, len}` slice value.
+fn em_make_slice(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let place = em_trim(em_slice(rhs, 6, em_blen(rhs)).as_str());
+    let p = em_place_of(s, f, place.as_str());
+    let ap = em_deref_place(s, p);
+    let dest_llvm = em_llvm_ty(dest_mir);
+    if em_starts(ap.ty.as_str(), "[") && em_ends(ap.ty.as_str(), "]") {
+        let inner = em_slice(ap.ty.as_str(), 1, em_blen(ap.ty.as_str()) - 1);
+        if em_top_semi(inner.as_str()) >= 0 {
+            let agg_llvm = em_llvm_ty(ap.ty.as_str());
+            let first = s.temp_name();
+            s.put("  ");
+            s.put(first.as_str());
+            s.put(" = getelementptr ");
+            s.put(agg_llvm.as_str());
+            s.put(", ptr ");
+            s.put(ap.addr.as_str());
+            s.put(", i64 0, i64 0\n");
+            let count = em_int_str(em_array_count(ap.ty.as_str()));
+            let agg = em_make_str2(s, first.as_str(), count.as_str());
+            em_store(s, dest, dest_llvm.as_str(), agg.as_str());
+            return;
+        }
+        let agg = s.temp_name();
+        s.put("  ");
+        s.put(agg.as_str());
+        s.put(" = load { ptr, i64 }, ptr ");
+        s.put(ap.addr.as_str());
+        s.put("\n");
+        em_store(s, dest, dest_llvm.as_str(), agg.as_str());
+        return;
+    }
+    em_store(s, dest, dest_llvm.as_str(), "undef");
+}
+
+fn em_vec_push(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 2 {
+        return;
+    }
+    let vec_p = em_place_of(s, f, parts[0].as_str());
+    let vp = em_deref_place(s, vec_p);
+    let elem_ty = em_vec_inner(vp.ty.as_str());
+    let elem_llvm = em_llvm_ty(elem_ty.as_str());
+    let sz = em_size_align(&s.types, elem_ty.as_str());
+    let size = sz.size;
+    let align = sz.align;
+    let vec_agg = s.temp_name();
+    s.put("  ");
+    s.put(vec_agg.as_str());
+    s.put(" = load { ptr, i64, i64 }, ptr ");
+    s.put(vp.addr.as_str());
+    s.put("\n");
+    let ptr = s.temp_name();
+    s.put("  ");
+    s.put(ptr.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(vec_agg.as_str());
+    s.put(", 0\n");
+    let len = s.temp_name();
+    s.put("  ");
+    s.put(len.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(vec_agg.as_str());
+    s.put(", 1\n");
+    let cap = s.temp_name();
+    s.put("  ");
+    s.put(cap.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(vec_agg.as_str());
+    s.put(", 2\n");
+    let mut val: string = "".to_string();
+    let vid = em_local_id(parts[1].as_str());
+    if vid >= 0 && vid < f.locals.len() {
+        val = em_operand(s, &f.locals, vid);
+    } else {
+        let pv = em_place_value(s, f, parts[1].as_str());
+        val = pv.val;
+    }
+    let needed = s.temp_name();
+    s.put("  ");
+    s.put(needed.as_str());
+    s.put(" = add i64 ");
+    s.put(len.as_str());
+    s.put(", 1\n");
+    let newp = s.temp_name();
+    s.put("  ");
+    s.put(newp.as_str());
+    s.put(" = call ptr @zyl_vec_ensure(ptr ");
+    s.put(ptr.as_str());
+    s.put(", i64 ");
+    s.put(len.as_str());
+    s.put(", i64 ");
+    s.put(cap.as_str());
+    s.put(", i64 ");
+    s.put(em_int_str(size).as_str());
+    s.put(", i64 ");
+    s.put(em_int_str(align).as_str());
+    s.put(", i64 ");
+    s.put(needed.as_str());
+    s.put(", ptr %sc0)\n");
+    let newcap = s.temp_name();
+    s.put("  ");
+    s.put(newcap.as_str());
+    s.put(" = load i64, ptr %sc0\n");
+    let slot = s.temp_name();
+    s.put("  ");
+    s.put(slot.as_str());
+    s.put(" = getelementptr ");
+    s.put(elem_llvm.as_str());
+    s.put(", ptr ");
+    s.put(newp.as_str());
+    s.put(", i64 ");
+    s.put(len.as_str());
+    s.put("\n");
+    s.put("  store ");
+    s.put(elem_llvm.as_str());
+    s.put(" ");
+    s.put(val.as_str());
+    s.put(", ptr ");
+    s.put(slot.as_str());
+    s.put("\n");
+    let agg = em_make_str3(s, newp.as_str(), needed.as_str(), newcap.as_str());
+    s.put("  store { ptr, i64, i64 } ");
+    s.put(agg.as_str());
+    s.put(", ptr ");
+    s.put(vp.addr.as_str());
+    s.put("\n");
+    let dest_llvm = em_llvm_ty(dest_mir);
+    em_store(s, dest, dest_llvm.as_str(), agg.as_str());
 }
 
 fn em_aggregate_ctor(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
@@ -2530,6 +2876,18 @@ fn em_stmt(
         return;
     }
     if em_str_eq(dest_ty.as_str(), "{}") {
+        return;
+    }
+    if em_starts(rhs.as_str(), "vec_new(") {
+        em_store(s, dest, dest_ty.as_str(), "{ ptr null, i64 0, i64 0 }");
+        return;
+    }
+    if em_starts(rhs.as_str(), "vec_push(") {
+        em_vec_push(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "slice ") {
+        em_make_slice(s, f, rhs.as_str(), dest, dest_mir);
         return;
     }
     if em_starts(rhs.as_str(), "const ") {
@@ -2905,6 +3263,7 @@ pub fn emit(mir: &str, path: &str) -> string {
     out.push_str("declare i32 @zyl_bytes_eq(ptr, ptr, i64)\n");
     out.push_str("declare ptr @zyl_str_push_char(ptr, i64, i64, i32, ptr, ptr)\n");
     out.push_str("declare ptr @zyl_str_push_str(ptr, i64, i64, ptr, i64, ptr)\n");
+    out.push_str("declare ptr @zyl_vec_ensure(ptr, i64, i64, i64, i64, i64, ptr)\n");
     out.push_str("declare void @zyl_cleanup_unwind()\n");
     em_decl_overflow_all(&mut out);
     out.push_str("\n");

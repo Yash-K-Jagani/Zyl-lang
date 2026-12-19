@@ -92,6 +92,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-c | LLVM IR scalar types, casts and print (`bootstrap/llvm-corpus/{scalar_int,scalar_casts}.zyl`) | Same gate; all integer widths/signedness, `char`, `float`/`f32`, casts and `print` for all scalars |
 | 1e-d | LLVM IR strings and references (`bootstrap/llvm-corpus/strings_refs.zyl`) | Same gate; string literals, `string`/`str`/`&str`/`&string`/`&mut string`, string `print`/`len`/`==`/`!=`, `push_str`/`push_char`, `as_str`, `&`/`&mut`/`*` |
 | 1e-e | LLVM IR aggregates (`bootstrap/llvm-corpus/aggregates.zyl`) | Same gate; named struct types, tuples and fixed arrays, aggregate literals, field/index reads and writes, aggregate parameters/returns and copies, array `len` |
+| 1e-f | LLVM IR slices and `Vec` (`bootstrap/llvm-corpus/slices_vec.zyl`) | Same gate; slice unsizing (`&[T]`/`&mut [T]`), slice/`Vec` `len` and indexing, `Vec::new`/`push` via `zyl_vec_ensure`, aggregate/string elements |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1585,12 +1586,53 @@ structs, literal `{ T1, T2 }` tuple structs and `[N x T]` arrays):
 Gate on Windows after 1e-e: 8/8 green (143.03 s test time), with the
 LLVM gate covering eight corpus files.
 
-## Remaining work after 1e-e
+## Stage 1e-f — slices and Vec (landed)
 
-Stage 1e continues with later sub-slices (slices/Vec, ADT variants
-and drops, dyn traits, async, threads, contracts, bounds checks,
-debug info and optimization levels); 1f (lexer/parser diagnostics) and
-the stage-2 fixpoint remain.
+The sixth 1e sub-slice adds slices and the prelude `Vec<T>`:
+
+- `em_llvm_ty` maps slices `[T]` to `{ ptr, i64 }` and generic prelude
+  aggregates to their stage-0 inline layouts: `Vec<T>`/`Map<K, V>` to
+  `{ ptr, i64, i64 }`, `ArenaVec<T>` to `{ ptr, ptr, i64, i64 }` and
+  `Box<T>` to `ptr`. `em_size_align` computes byte size/alignment
+  recursively (scalars, pointers, strings, slices, generic aggregates,
+  tuples, arrays and named structs through `EmTy`) for runtime
+  allocation calls.
+- `slice _N` unsizes an array place into `{ ptr, len }`, pointing at
+  the array's first element with the static count; a slice base copies
+  the existing value.
+- Indexed places now dispatch on the resolved base type: arrays use the
+  array GEP, slices load `{ ptr, i64 }` and index the data pointer,
+  `Vec<T>` loads the vector and indexes by its generic element type
+  (including aggregate elements and field chains like `v[i].x`), and
+  `str`/`string` byte indexing yields `u8`.
+- `len` distinguishes a fixed array (top-level `;`) from a slice and
+  otherwise extracts the aggregate length field, so slices, `Vec`,
+  `*_v`/`&Vec` references and strings all share the same lowering.
+- `vec_new(T)` stores `{ null, 0, 0 }`. `vec_push(v, x)` loads the
+  element value before growing, calls
+  `zyl_vec_ensure(ptr, len, cap, elem_size, elem_align, needed, %sc0)`
+  unconditionally (the runtime returns the same buffer/capacity when
+  capacity suffices, matching stage 0's fast path), stores the element
+  at `new_ptr[len]`, rebuilds the `{ ptr, len, new_cap }` aggregate and
+  writes it back to the vector place and destination local. The runtime
+  declaration `zyl_vec_ensure(ptr, i64, i64, i64, i64, i64, ptr)` is
+  added. `drop` on `Vec` remains a no-op until the ADT/drop-glue
+  sub-slice (stage 0 calls `zyl_vec_free`).
+- Corpus: `bootstrap/llvm-corpus/slices_vec.zyl` (`&[int]` and
+  `&mut [int]` coercions, slice `len` and indexing reads/writes,
+  `Vec<int>` growth over ten pushes, length/index mutation and
+  `&Vec<int>` parameters, `Vec<Point>` aggregate pushes and field
+  mutation, `Vec<string>` elements with `len`/`print`).
+
+Gate on Windows after 1e-f: 8/8 green (146.57 s test time), with the
+LLVM gate covering nine corpus files.
+
+## Remaining work after 1e-f
+
+Stage 1e continues with later sub-slices (ADT variants and drop glue
+including `Vec` drop, dyn traits, async, threads, contracts, bounds
+checks, debug info and optimization levels); 1f (lexer/parser
+diagnostics) and the stage-2 fixpoint remain.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
 text slicing and per-block state copies, worth revisiting only if a
