@@ -553,3 +553,143 @@ fn bootstrap_mir_matches_stage0() {
         report_mismatch("mir", &expected, &actual, "zyl-bootstrap-mir-debug");
     }
 }
+
+fn find_clang() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "clang.exe" } else { "clang" };
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn run_native(exe: &Path) -> (Option<i32>, String, String) {
+    let output = Command::new(exe)
+        .output()
+        .unwrap_or_else(|error| panic!("run {}: {error}", exe.display()));
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Stage 1e-a: the LLVM IR text emitted by `bootstrap/src/llvm_dump.zyl`
+/// compiles with clang (the LLVM IR parser `llc` also uses) and links
+/// against the runtime, and the native binary behaves like the stage-0
+/// native binary over `bootstrap/llvm-corpus`.
+#[test]
+fn bootstrap_llvm_ir_compiles_and_runs() {
+    if !bootstrap_gate_available() {
+        return;
+    }
+    let clang = match find_clang() {
+        Some(path) => path,
+        None => {
+            eprintln!("skipping bootstrap llvm gate: no clang on PATH");
+            return;
+        }
+    };
+    let exe = build_bootstrap("bootstrap/src/llvm_dump.zyl", "llvm-dump");
+
+    let corpus_root = repo_root().join("bootstrap/llvm-corpus");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&corpus_root)
+        .unwrap_or_else(|error| panic!("read_dir {}: {error}", corpus_root.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "zyl"))
+        .collect();
+    files.sort();
+    assert!(
+        files.len() >= 1,
+        "bootstrap/llvm-corpus unexpectedly small: {} files",
+        files.len()
+    );
+
+    let std_dir = repo_root().join("crates/zyl-stdlib/src");
+    let scratch = std::env::temp_dir().join("zyl-bootstrap-llvm-gate");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).expect("create llvm gate scratch dir");
+
+    for (index, path) in files.iter().enumerate() {
+        let args = vec![
+            "--std".to_string(),
+            std_dir.display().to_string(),
+            path.display().to_string(),
+        ];
+        let ir = run_bootstrap_args(&exe, &args);
+        assert!(
+            ir.contains("define "),
+            "stage-1 LLVM IR for {} has no function definition:\n{ir}",
+            path.display()
+        );
+
+        let dir = scratch.join(format!("case{index}"));
+        std::fs::create_dir_all(&dir).expect("create llvm gate case dir");
+        let ll = dir.join("main.ll");
+        std::fs::write(&ll, &ir).expect("write stage-1 IR");
+
+        let obj = dir.join(if cfg!(windows) { "main.obj" } else { "main.o" });
+        let compile = Command::new(&clang)
+            .arg("-c")
+            .arg(&ll)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap_or_else(|error| panic!("run {}: {error}", clang.display()));
+        assert!(
+            compile.status.success(),
+            "clang rejected stage-1 IR for {}:\n{}\n--- IR ---\n{ir}",
+            path.display(),
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let stage1_bin = dir.join(if cfg!(windows) { "stage1.exe" } else { "stage1" });
+        zyl_driver::link::link(&obj, &stage1_bin, false)
+            .unwrap_or_else(|error| panic!("link stage-1 binary for {}: {error}", path.display()));
+        let stage1 = run_native(&stage1_bin);
+
+        let stage0_bin = dir.join(if cfg!(windows) { "stage0.exe" } else { "stage0" });
+        match zyl_driver::run::build_path(
+            path,
+            zyl_driver::run::EmitMode::Binary,
+            Some(stage0_bin.clone()),
+            false,
+            false,
+            None,
+            None,
+            None,
+        ) {
+            Ok(outcome) => assert_eq!(
+                outcome.exit_code, 0,
+                "stage-0 build failed for {}:\n{}",
+                path.display(),
+                outcome.stderr
+            ),
+            Err(zyl_driver::run::Failure::Diagnostics(_, diagnostics)) => {
+                panic!("stage-0 build of {}: {diagnostics:?}", path.display())
+            }
+            Err(zyl_driver::run::Failure::Internal(message)) => {
+                panic!("stage-0 build of {}: {message}", path.display())
+            }
+        }
+        let stage0 = run_native(&stage0_bin);
+
+        assert_eq!(
+            stage1.0,
+            stage0.0,
+            "exit code differs from stage 0 for {}\nstage-1 stderr: {}\nstage-0 stderr: {}",
+            path.display(),
+            stage1.2,
+            stage0.2
+        );
+        assert_eq!(
+            stage1.1,
+            stage0.1,
+            "stdout differs from stage 0 for {}\n--- stage-1 IR ---\n{ir}",
+            path.display()
+        );
+    }
+}

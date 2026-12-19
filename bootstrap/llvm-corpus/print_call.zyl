@@ -1,0 +1,14 @@
+// Stage 1e-a corpus: calls between Zyl functions and unit-returning main.
+fn one(x: int) -> int {
+    x + 1
+}
+
+fn twice(x: int) -> int {
+    one(x) + one(x)
+}
+
+fn main() -> () {
+    let v: int = twice(20);
+    print(v);
+    print(one(v));
+}

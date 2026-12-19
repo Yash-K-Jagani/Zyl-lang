@@ -1,0 +1,1053 @@
+// The stage-1 LLVM IR text emitter (stage 1e of the self-hosting
+// bootstrap).
+//
+// It consumes the stage-1 MIR text (`sema::mir_text_std`) and emits
+// textual LLVM IR that the LLVM tools (`clang`, `llc`) compile and link
+// against `libzyl_runtime.a`, so the resulting native binary behaves
+// like a stage-0 binary.  Stage 1e-a covers integer parameters, `const`
+// locals, checked and unchecked integer arithmetic, unary minus,
+// `print(int)`, calls between Zyl functions and `return` of `int`/`()`.
+// The rest of the language follows in later 1e sub-slices.
+
+struct EmBlock {
+    id: int,
+    stmts: Vec<string>,
+    term: string,
+}
+
+struct EmFn {
+    index: int,
+    symbol: string,
+    params: Vec<string>,
+    ret: string,
+    locals: Vec<string>,
+    blocks: Vec<EmBlock>,
+    is_extern: bool,
+}
+
+// -- small string helpers (stage-1 code only uses the existing surface) --
+
+fn em_blen(s: &str) -> int {
+    let b = s.bytes();
+    b.len()
+}
+
+fn em_int_str(v: int) -> string {
+    v.to_string()
+}
+
+fn em_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn em_is_space(c: int) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn em_slice(s: &str, lo: int, hi: int) -> string {
+    let b = s.bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = lo;
+    while i < hi && i < b.len() {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    match from_bytes(out.iter()) {
+        Option::Some(text) => text,
+        Option::None => "".to_string(),
+    }
+}
+
+fn em_trim(s: &str) -> string {
+    let b = s.bytes();
+    let mut lo = 0;
+    let mut hi = b.len();
+    while lo < hi && em_is_space(b[lo] as int) {
+        lo = lo + 1;
+    }
+    while hi > lo && em_is_space(b[hi - 1] as int) {
+        hi = hi - 1;
+    }
+    em_slice(s, lo, hi)
+}
+
+fn em_starts(s: &str, p: &str) -> bool {
+    let sb = s.bytes();
+    let pb = p.bytes();
+    if sb.len() < pb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < pb.len() {
+        if sb[i] != pb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn em_ends(s: &str, p: &str) -> bool {
+    let sb = s.bytes();
+    let pb = p.bytes();
+    if sb.len() < pb.len() {
+        return false;
+    }
+    let mut i = 0;
+    let off = sb.len() - pb.len();
+    while i < pb.len() {
+        if sb[off + i] != pb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn em_find(s: &str, from: int, ch: int) -> int {
+    let b = s.bytes();
+    let mut i = from;
+    while i < b.len() {
+        if (b[i] as int) == ch {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1
+}
+
+fn em_find_text(s: &str, from: int, p: &str) -> int {
+    let b = s.bytes();
+    let pb = p.bytes();
+    let mut i = from;
+    while i + pb.len() <= b.len() {
+        let mut ok = true;
+        let mut j = 0;
+        while j < pb.len() {
+            if b[i + j] != pb[j] {
+                ok = false;
+                j = pb.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if ok {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1
+}
+
+fn em_parse_int(s: &str) -> int {
+    let b = s.bytes();
+    let mut i = 0;
+    let mut neg = false;
+    if i < b.len() && (b[i] as int) == 45 {
+        neg = true;
+        i = i + 1;
+    }
+    let mut v = 0;
+    while i < b.len() {
+        let c = b[i] as int;
+        if c >= 48 && c <= 57 {
+            v = v * 10 + (c - 48);
+        }
+        i = i + 1;
+    }
+    if neg {
+        return 0 - v;
+    }
+    v
+}
+
+fn em_local_id(s: &str) -> int {
+    // `_123` -> 123
+    let b = s.bytes();
+    if b.len() < 2 {
+        return -1;
+    }
+    let mut i = 1;
+    let mut v = 0;
+    while i < b.len() {
+        let c = b[i] as int;
+        if c >= 48 && c <= 57 {
+            v = v * 10 + (c - 48);
+        }
+        i = i + 1;
+    }
+    v
+}
+
+fn em_split_commas(s: &str) -> Vec<string> {
+    let b = s.bytes();
+    let mut out: Vec<string> = Vec::new();
+    let mut start = 0;
+    let mut depth = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as int;
+        if c == 60 || c == 40 || c == 91 || c == 123 {
+            depth = depth + 1;
+        } else if c == 62 || c == 41 || c == 93 || c == 125 {
+            depth = depth - 1;
+        } else if c == 44 && depth == 0 {
+            out.push(em_trim(em_slice(s, start, i).as_str()));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    let last = em_trim(em_slice(s, start, b.len()).as_str());
+    if em_blen(last.as_str()) > 0 {
+        out.push(last);
+    }
+    out
+}
+
+fn em_hex_digit(d: int) -> u8 {
+    if d < 10 {
+        return (48 + d) as u8;
+    }
+    return (65 + d - 10) as u8
+}
+
+/// Escape `s` for an LLVM IR `c"..."` string literal (the caller adds
+/// the implicit trailing NUL to the declared size).
+fn em_escape(s: &str) -> string {
+    let b = s.bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as int;
+        if c == 92 {
+            out.push(92);
+            out.push(92);
+        } else if c == 34 {
+            out.push(92);
+            out.push(50);
+            out.push(50);
+        } else if c >= 32 && c < 127 {
+            out.push(b[i]);
+        } else {
+            out.push(92);
+            out.push(em_hex_digit(c / 16));
+            out.push(em_hex_digit(c % 16));
+        }
+        i = i + 1;
+    }
+    match from_bytes(out.iter()) {
+        Option::Some(text) => text,
+        Option::None => "".to_string(),
+    }
+}
+
+fn em_llvm_ty(t: &str) -> string {
+    if em_str_eq(t, "int") || em_str_eq(t, "u64") {
+        return "i64".to_string();
+    }
+    if em_str_eq(t, "bool") {
+        return "i1".to_string();
+    }
+    if em_str_eq(t, "()") {
+        return "{}".to_string();
+    }
+    if em_str_eq(t, "u8") || em_str_eq(t, "i8") {
+        return "i8".to_string();
+    }
+    if em_str_eq(t, "u16") || em_str_eq(t, "i16") {
+        return "i16".to_string();
+    }
+    if em_str_eq(t, "u32") || em_str_eq(t, "i32") || em_str_eq(t, "char") {
+        return "i32".to_string();
+    }
+    if em_str_eq(t, "u128") || em_str_eq(t, "i128") {
+        return "i128".to_string();
+    }
+    if em_str_eq(t, "f32") {
+        return "float".to_string();
+    }
+    if em_str_eq(t, "float") || em_str_eq(t, "f64") {
+        return "double".to_string();
+    }
+    if em_str_eq(t, "never") {
+        return "void".to_string();
+    }
+    return "i64".to_string()
+}
+
+fn em_dup(s: &str) -> string {
+    let mut out: string = "".to_string();
+    out.push_str(s);
+    out
+}
+
+/// An LLVM symbol: bare when it only uses identifier characters,
+/// quoted otherwise (e.g. std paths with `::` in a later slice).
+fn em_sym(name: &str) -> string {
+    let b = name.bytes();
+    let mut ok = b.len() > 0;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as int;
+        let good = (c >= 48 && c <= 57)
+            || (c >= 65 && c <= 90)
+            || (c >= 97 && c <= 122)
+            || c == 95
+            || c == 46
+            || c == 36
+            || c == 45;
+        if !good {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    if ok {
+        return em_dup(name);
+    }
+    let mut out: string = "\"".to_string();
+    out.push_str(name);
+    out.push_str("\"");
+    out
+}
+
+// -- MIR text parser ------------------------------------------------------
+
+fn em_lines(text: &str) -> Vec<string> {
+    let b = text.bytes();
+    let mut out: Vec<string> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if (b[i] as int) == 10 {
+            let mut end = i;
+            if end > start && (b[end - 1] as int) == 13 {
+                end = end - 1;
+            }
+            out.push(em_slice(text, start, end));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < b.len() {
+        out.push(em_slice(text, start, b.len()));
+    }
+    out
+}
+
+fn em_parse(mir: &str) -> Vec<EmFn> {
+    let lines = em_lines(mir);
+    let mut fns: Vec<EmFn> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].as_str();
+        if em_starts(line, "fn ") {
+            i = em_parse_fn(&lines, i, &mut fns);
+        } else {
+            i = i + 1;
+        }
+    }
+    fns
+}
+
+fn em_parse_fn(lines: &Vec<string>, start: int, fns: &mut Vec<EmFn>) -> int {
+    let header = lines[start].as_str();
+    let sp = em_find(header, 3, 32);
+    let index = em_parse_int(em_slice(header, 3, sp).as_str());
+    let lp = em_find(header, sp, 40);
+    let symbol = em_trim(em_slice(header, sp + 1, lp).as_str());
+    let rp = em_find(header, lp, 41);
+    let params_text = em_slice(header, lp + 1, rp);
+    let mut ret: string = "()".to_string();
+    let arrow = em_find_text(header, rp, "->");
+    if arrow >= 0 {
+        let brace = em_find(header, arrow + 2, 123);
+        if brace >= 0 {
+            ret = em_trim(em_slice(header, arrow + 2, brace).as_str());
+        } else {
+            ret = em_trim(em_slice(header, arrow + 2, em_blen(header)).as_str());
+        }
+    }
+    let mut params: Vec<string> = Vec::new();
+    let param_parts = em_split_commas(params_text.as_str());
+    let mut pi = 0;
+    while pi < param_parts.len() {
+        let part = param_parts[pi].as_str();
+        let colon = em_find(part, 0, 58);
+        if colon >= 0 {
+            params.push(em_trim(em_slice(part, colon + 1, em_blen(part)).as_str()));
+        }
+        pi = pi + 1;
+    }
+    let mut locals: Vec<string> = Vec::new();
+    let mut blocks: Vec<EmBlock> = Vec::new();
+    let mut is_extern = false;
+    let mut j = start + 1;
+    while j < lines.len() {
+        let line = lines[j].as_str();
+        let t = em_trim(line);
+        if em_str_eq(t.as_str(), "}") {
+            j = j + 1;
+            break;
+        }
+        if em_starts(t.as_str(), "external") {
+            is_extern = true;
+            j = j + 1;
+            continue;
+        }
+        if em_starts(t.as_str(), "local ") {
+            let colon = em_find(t.as_str(), 0, 58);
+            if colon >= 0 {
+                let q = em_find(t.as_str(), colon + 1, 34);
+                let mut ty = t;
+                if q >= 0 {
+                    ty = em_trim(em_slice(t.as_str(), colon + 1, q).as_str());
+                } else {
+                    ty = em_trim(em_slice(t.as_str(), colon + 1, em_blen(t.as_str())).as_str());
+                }
+                if em_ends(ty.as_str(), " mut") {
+                    ty = em_trim(em_slice(ty.as_str(), 0, em_blen(ty.as_str()) - 4).as_str());
+                }
+                locals.push(ty);
+            }
+            j = j + 1;
+            continue;
+        }
+        if em_starts(t.as_str(), "bb") && em_ends(t.as_str(), ":") {
+            let id = em_parse_int(em_slice(t.as_str(), 2, em_blen(t.as_str()) - 1).as_str());
+            let stmts: Vec<string> = Vec::new();
+            blocks.push(EmBlock {
+                id: id,
+                stmts: stmts,
+                term: "".to_string(),
+            });
+            j = j + 1;
+            continue;
+        }
+        if blocks.len() > 0 {
+            let bi = blocks.len() - 1;
+            if em_starts(t.as_str(), "return ")
+                || em_starts(t.as_str(), "goto ")
+                || em_starts(t.as_str(), "switch ")
+                || em_starts(t.as_str(), "br ")
+                || em_str_eq(t.as_str(), "unreachable")
+            {
+                blocks[bi].term = t;
+            } else if em_blen(t.as_str()) > 0 {
+                blocks[bi].stmts.push(t);
+            }
+        }
+        j = j + 1;
+    }
+    fns.push(EmFn {
+        index: index,
+        symbol: symbol,
+        params: params,
+        ret: ret,
+        locals: locals,
+        blocks: blocks,
+        is_extern: is_extern,
+    });
+    j
+}
+
+// -- emission -------------------------------------------------------------
+
+struct EmSink {
+    out: string,
+    temp: int,
+    label: int,
+    msgs: Vec<string>,
+}
+
+impl EmSink {
+    fn put(&mut self, text: &str) -> () {
+        self.out.push_str(text);
+    }
+
+    fn next_temp(&mut self) -> int {
+        let t = self.temp;
+        self.temp = t + 1;
+        t
+    }
+
+    fn temp_name(&mut self) -> string {
+        let t = self.next_temp();
+        let mut name: string = "%t".to_string();
+        name.push_str(em_int_str(t).as_str());
+        name
+    }
+
+    fn next_label(&mut self) -> int {
+        let k = self.label;
+        self.label = k + 1;
+        k
+    }
+
+    fn push_int(&mut self, v: int) -> () {
+        self.out.push_str(em_int_str(v).as_str());
+    }
+}
+
+fn em_msg_index(s: &mut EmSink, msg: &str) -> int {
+    let mut i = 0;
+    while i < s.msgs.len() {
+        if em_str_eq(s.msgs[i].as_str(), msg) {
+            return i;
+        }
+        i = i + 1;
+    }
+    s.msgs.push(em_dup(msg));
+    s.msgs.len() - 1
+}
+
+/// Emit `br i1 <cond>, label %panicK, label %okK`, the panic block with
+/// `zyl_panic` on `msg`, and the `okK:` label the caller continues in.
+fn em_panic_labels(s: &mut EmSink, msg: &str, path_len: int, cond: &str) -> () {
+    let k = s.next_label();
+    s.put("  br i1 ");
+    s.put(cond);
+    s.put(", label %panic");
+    s.push_int(k);
+    s.put(", label %ok");
+    s.push_int(k);
+    s.put("\npanic");
+    s.push_int(k);
+    s.put(":\n  call void @zyl_cleanup_unwind()\n  call void @zyl_panic(ptr @str0, i64 ");
+    s.push_int(path_len);
+    s.put(", i64 0, i64 0, ptr @str");
+    let mi = em_msg_index(s, msg);
+    s.push_int(mi + 1);
+    s.put(", i64 ");
+    s.push_int(em_blen(msg) + 1);
+    s.put(")\n  unreachable\nok");
+    s.push_int(k);
+    s.put(":\n");
+}
+
+/// Load the current value of local `id`; its type decides the load type.
+fn em_operand(s: &mut EmSink, locals: &Vec<string>, id: int) -> string {
+    let ty = em_llvm_ty(locals[id].as_str());
+    let name = s.temp_name();
+    s.put("  ");
+    s.put(name.as_str());
+    s.put(" = load ");
+    s.put(ty.as_str());
+    s.put(", ptr %s");
+    s.push_int(id);
+    s.put("\n");
+    name
+}
+
+fn em_store(s: &mut EmSink, dest: int, ty: &str, val: &str) -> () {
+    s.put("  store ");
+    s.put(ty);
+    s.put(" ");
+    s.put(val);
+    s.put(", ptr %s");
+    s.push_int(dest);
+    s.put("\n");
+}
+
+fn em_checked_arith(
+    s: &mut EmSink,
+    opname: &str,
+    lhs: &str,
+    rhs: &str,
+    dest: int,
+    msg: &str,
+    path_len: int,
+) -> () {
+    let t = s.temp_name();
+    s.put("  ");
+    s.put(t.as_str());
+    s.put(" = call { i64, i1 } @llvm.s");
+    s.put(opname);
+    s.put(".with.overflow.i64(i64 ");
+    s.put(lhs);
+    s.put(", i64 ");
+    s.put(rhs);
+    s.put(")\n");
+    let ovf = s.temp_name();
+    s.put("  ");
+    s.put(ovf.as_str());
+    s.put(" = extractvalue { i64, i1 } ");
+    s.put(t.as_str());
+    s.put(", 1\n");
+    let res = s.temp_name();
+    s.put("  ");
+    s.put(res.as_str());
+    s.put(" = extractvalue { i64, i1 } ");
+    s.put(t.as_str());
+    s.put(", 0\n");
+    em_panic_labels(s, msg, path_len, ovf.as_str());
+    em_store(s, dest, "i64", res.as_str());
+}
+
+fn em_plain_arith(
+    s: &mut EmSink,
+    op: &str,
+    lhs: &str,
+    rhs: &str,
+    dest: int,
+) -> () {
+    let t = s.temp_name();
+    s.put("  ");
+    s.put(t.as_str());
+    s.put(" = ");
+    s.put(op);
+    s.put(" i64 ");
+    s.put(lhs);
+    s.put(", ");
+    s.put(rhs);
+    s.put("\n");
+    em_store(s, dest, "i64", t.as_str());
+}
+
+fn em_binary(
+    s: &mut EmSink,
+    f: &EmFn,
+    op: &str,
+    checked: bool,
+    a: int,
+    b: int,
+    dest: int,
+    path_len: int,
+) -> () {
+    let la = em_operand(s, &f.locals, a);
+    let lb = em_operand(s, &f.locals, b);
+    if em_str_eq(op, "+") {
+        if checked {
+            em_checked_arith(s, "add", la.as_str(), lb.as_str(), dest, "integer overflow in `+`", path_len);
+        } else {
+            em_plain_arith(s, "add", la.as_str(), lb.as_str(), dest);
+        }
+        return;
+    }
+    if em_str_eq(op, "-") {
+        if checked {
+            em_checked_arith(s, "sub", la.as_str(), lb.as_str(), dest, "integer overflow in `-`", path_len);
+        } else {
+            em_plain_arith(s, "sub", la.as_str(), lb.as_str(), dest);
+        }
+        return;
+    }
+    if em_str_eq(op, "*") {
+        if checked {
+            em_checked_arith(s, "mul", la.as_str(), lb.as_str(), dest, "integer overflow in `*`", path_len);
+        } else {
+            em_plain_arith(s, "mul", la.as_str(), lb.as_str(), dest);
+        }
+        return;
+    }
+    if em_str_eq(op, "/") || em_str_eq(op, "%") {
+        let is_div = em_str_eq(op, "/");
+        let tz = s.temp_name();
+        s.put("  ");
+        s.put(tz.as_str());
+        s.put(" = icmp eq i64 ");
+        s.put(lb.as_str());
+        s.put(", 0\n");
+        if is_div {
+            em_panic_labels(s, "division by zero in `/`", path_len, tz.as_str());
+        } else {
+            em_panic_labels(s, "division by zero in `%`", path_len, tz.as_str());
+        }
+        if checked {
+            let tmin = s.temp_name();
+            s.put("  ");
+            s.put(tmin.as_str());
+            s.put(" = icmp eq i64 ");
+            s.put(la.as_str());
+            s.put(", -9223372036854775808\n");
+            let tneg = s.temp_name();
+            s.put("  ");
+            s.put(tneg.as_str());
+            s.put(" = icmp eq i64 ");
+            s.put(lb.as_str());
+            s.put(", -1\n");
+            let tbad = s.temp_name();
+            s.put("  ");
+            s.put(tbad.as_str());
+            s.put(" = and i1 ");
+            s.put(tmin.as_str());
+            s.put(", ");
+            s.put(tneg.as_str());
+            s.put("\n");
+            if is_div {
+                em_panic_labels(s, "integer overflow in `/`", path_len, tbad.as_str());
+            } else {
+                em_panic_labels(s, "integer overflow in `%`", path_len, tbad.as_str());
+            }
+        }
+        if is_div {
+            em_plain_arith(s, "sdiv", la.as_str(), lb.as_str(), dest);
+        } else {
+            em_plain_arith(s, "srem", la.as_str(), lb.as_str(), dest);
+        }
+        return;
+    }
+    if em_str_eq(op, "&") {
+        em_plain_arith(s, "and", la.as_str(), lb.as_str(), dest);
+        return;
+    }
+    if em_str_eq(op, "|") {
+        em_plain_arith(s, "or", la.as_str(), lb.as_str(), dest);
+        return;
+    }
+    if em_str_eq(op, "^") {
+        em_plain_arith(s, "xor", la.as_str(), lb.as_str(), dest);
+        return;
+    }
+    if em_str_eq(op, "<<") {
+        em_plain_arith(s, "shl", la.as_str(), lb.as_str(), dest);
+        return;
+    }
+    if em_str_eq(op, ">>") {
+        em_plain_arith(s, "ashr", la.as_str(), lb.as_str(), dest);
+        return;
+    }
+}
+
+fn em_unary_neg(s: &mut EmSink, f: &EmFn, body: &str, dest: int, path_len: int) -> () {
+    let id = em_local_id(em_slice(body, 1, em_blen(body)).as_str());
+    let v = em_operand(s, &f.locals, id);
+    em_checked_arith(s, "sub", "0", v.as_str(), dest, "integer overflow in `-`", path_len);
+}
+
+fn em_build_args(s: &mut EmSink, f: &EmFn, args: &Vec<string>, out: &mut string) -> () {
+    let mut i = 0;
+    while i < args.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let aid = em_local_id(args[i].as_str());
+        if aid >= 0 && aid < f.locals.len() {
+            let ty = em_llvm_ty(f.locals[aid].as_str());
+            let v = em_operand(s, &f.locals, aid);
+            out.push_str(ty.as_str());
+            out.push_str(" ");
+            out.push_str(v.as_str());
+        }
+        i = i + 1;
+    }
+}
+
+fn em_call(
+    s: &mut EmSink,
+    fns: &Vec<EmFn>,
+    f: &EmFn,
+    rhs: &str,
+    dest: int,
+    path_len: int,
+) -> () {
+    let after = em_trim(em_slice(rhs, 5, em_blen(rhs)).as_str());
+    let lp = em_find(after.as_str(), 0, 40);
+    if lp < 0 {
+        return;
+    }
+    let name = em_slice(after.as_str(), 0, lp);
+    let rp = em_find(after.as_str(), lp, 41);
+    let mut args_text: string = "".to_string();
+    if rp > lp {
+        args_text = em_slice(after.as_str(), lp + 1, rp);
+    }
+    let args = em_split_commas(args_text.as_str());
+    if em_str_eq(name.as_str(), "print") {
+        if args.len() > 0 {
+            let aid = em_local_id(args[0].as_str());
+            if aid >= 0 && aid < f.locals.len() {
+                let aty = f.locals[aid].as_str();
+                let v = em_operand(s, &f.locals, aid);
+                if em_str_eq(aty, "int") {
+                    s.put("  call void @zyl_print_int(i64 ");
+                    s.put(v.as_str());
+                    s.put(")\n");
+                }
+            }
+        }
+        return;
+    }
+    if em_starts(name.as_str(), "@") {
+        let tid = em_parse_int(em_slice(name.as_str(), 1, em_blen(name.as_str())).as_str());
+        let mut ti = 0;
+        let mut found = -1;
+        while ti < fns.len() {
+            if fns[ti].index == tid {
+                found = ti;
+            }
+            ti = ti + 1;
+        }
+        if found < 0 {
+            return;
+        }
+        let tgt = &fns[found];
+        let mut args_out: string = "".to_string();
+        em_build_args(s, f, &args, &mut args_out);
+        let rty = em_llvm_ty(tgt.ret.as_str());
+        let sym = em_sym(tgt.symbol.as_str());
+        if em_str_eq(rty.as_str(), "{}") {
+            s.put("  call {} @");
+            s.put(sym.as_str());
+            s.put("(");
+            s.put(args_out.as_str());
+            s.put(")\n");
+        } else {
+            let t = s.temp_name();
+            s.put("  ");
+            s.put(t.as_str());
+            s.put(" = call ");
+            s.put(rty.as_str());
+            s.put(" @");
+            s.put(sym.as_str());
+            s.put("(");
+            s.put(args_out.as_str());
+            s.put(")\n");
+            em_store(s, dest, rty.as_str(), t.as_str());
+        }
+    }
+}
+
+fn em_stmt(
+    s: &mut EmSink,
+    fns: &Vec<EmFn>,
+    f: &EmFn,
+    stmt: &str,
+    path_len: int,
+) -> () {
+    let eq = em_find(stmt, 0, 61);
+    if eq < 0 {
+        return;
+    }
+    let lhs = em_trim(em_slice(stmt, 0, eq).as_str());
+    let rhs = em_trim(em_slice(stmt, eq + 1, em_blen(stmt)).as_str());
+    let dest = em_local_id(lhs.as_str());
+    if dest < 0 || dest >= f.locals.len() {
+        return;
+    }
+    let dest_ty = em_llvm_ty(f.locals[dest].as_str());
+    if em_starts(rhs.as_str(), "call ") {
+        em_call(s, fns, f, rhs.as_str(), dest, path_len);
+        return;
+    }
+    if em_str_eq(dest_ty.as_str(), "{}") {
+        return;
+    }
+    if em_starts(rhs.as_str(), "const ") {
+        let val = em_trim(em_slice(rhs.as_str(), 6, em_blen(rhs.as_str())).as_str());
+        if em_str_eq(val.as_str(), "()") {
+            return;
+        }
+        em_store(s, dest, dest_ty.as_str(), val.as_str());
+        return;
+    }
+    let mut body = rhs;
+    let mut checked = false;
+    if em_starts(body.as_str(), "checked ") {
+        checked = true;
+        body = em_trim(em_slice(body.as_str(), 8, em_blen(body.as_str())).as_str());
+    }
+    if em_starts(body.as_str(), "_") {
+        let src = em_local_id(body.as_str());
+        if src >= 0 && src < f.locals.len() {
+            let v = em_operand(s, &f.locals, src);
+            em_store(s, dest, dest_ty.as_str(), v.as_str());
+        }
+        return;
+    }
+    if em_starts(body.as_str(), "-_") {
+        em_unary_neg(s, f, body.as_str(), dest, path_len);
+        return;
+    }
+    let sp = em_find(body.as_str(), 0, 32);
+    if sp < 0 {
+        return;
+    }
+    let op = em_slice(body.as_str(), 0, sp);
+    let rest = em_trim(em_slice(body.as_str(), sp + 1, em_blen(body.as_str())).as_str());
+    let comma = em_find(rest.as_str(), 0, 44);
+    if comma < 0 {
+        return;
+    }
+    let a = em_local_id(em_trim(em_slice(rest.as_str(), 0, comma).as_str()).as_str());
+    let b = em_local_id(em_trim(em_slice(rest.as_str(), comma + 1, em_blen(rest.as_str())).as_str()).as_str());
+    if a < 0 || b < 0 || a >= f.locals.len() || b >= f.locals.len() {
+        return;
+    }
+    em_binary(s, f, op.as_str(), checked, a, b, dest, path_len);
+}
+
+fn em_term(s: &mut EmSink, f: &EmFn, term: &str) -> () {
+    if em_starts(term, "return ") {
+        let t = em_trim(em_slice(term, 7, em_blen(term)).as_str());
+        let id = em_local_id(t.as_str());
+        if id < 0 || id >= f.locals.len() {
+            s.put("  unreachable\n");
+            return;
+        }
+        let ty = em_llvm_ty(f.locals[id].as_str());
+        if em_str_eq(ty.as_str(), "{}") {
+            s.put("  ret {} undef\n");
+        } else {
+            let v = em_operand(s, &f.locals, id);
+            s.put("  ret ");
+            s.put(ty.as_str());
+            s.put(" ");
+            s.put(v.as_str());
+            s.put("\n");
+        }
+        return;
+    }
+    if em_str_eq(term, "unreachable") {
+        s.put("  unreachable\n");
+    }
+}
+
+fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
+    let f = &fns[fi];
+    let rty = em_llvm_ty(f.ret.as_str());
+    let sym = em_sym(f.symbol.as_str());
+    if f.is_extern {
+        s.put("declare ");
+        s.put(rty.as_str());
+        s.put(" @");
+        s.put(sym.as_str());
+        s.put("(");
+        let mut pi = 0;
+        while pi < f.params.len() {
+            if pi > 0 {
+                s.put(", ");
+            }
+            let pty = em_llvm_ty(f.params[pi].as_str());
+            s.put(pty.as_str());
+            pi = pi + 1;
+        }
+        s.put(")\n");
+        return;
+    }
+    s.put("define ");
+    s.put(rty.as_str());
+    s.put(" @");
+    s.put(sym.as_str());
+    s.put("(");
+    let mut pi = 0;
+    while pi < f.params.len() {
+        if pi > 0 {
+            s.put(", ");
+        }
+        let pty = em_llvm_ty(f.params[pi].as_str());
+        s.put(pty.as_str());
+        s.put(" %");
+        s.push_int(pi);
+        pi = pi + 1;
+    }
+    s.put(") {\n");
+    let mut bi = 0;
+    while bi < f.blocks.len() {
+        let b = &f.blocks[bi];
+        s.put("bb");
+        s.push_int(b.id);
+        s.put(":\n");
+        if bi == 0 {
+            let mut li = 0;
+            while li < f.locals.len() {
+                let lt = em_llvm_ty(f.locals[li].as_str());
+                if !em_str_eq(lt.as_str(), "{}") {
+                    s.put("  %s");
+                    s.push_int(li);
+                    s.put(" = alloca ");
+                    s.put(lt.as_str());
+                    s.put("\n");
+                    if li < f.params.len() {
+                        s.put("  store ");
+                        s.put(lt.as_str());
+                        s.put(" %");
+                        s.push_int(li);
+                        s.put(", ptr %s");
+                        s.push_int(li);
+                        s.put("\n");
+                    }
+                }
+                li = li + 1;
+            }
+        }
+        let mut si = 0;
+        while si < b.stmts.len() {
+            em_stmt(s, fns, f, b.stmts[si].as_str(), path_len);
+            si = si + 1;
+        }
+        em_term(s, f, b.term.as_str());
+        bi = bi + 1;
+    }
+    s.put("}\n\n");
+}
+
+fn em_str_global(idx: int, text: &str) -> string {
+    let mut line: string = "@str".to_string();
+    line.push_str(em_int_str(idx).as_str());
+    line.push_str(" = internal constant [");
+    line.push_str(em_int_str(em_blen(text) + 1).as_str());
+    line.push_str(" x i8] c\"");
+    let esc = em_escape(text);
+    line.push_str(esc.as_str());
+    line.push_str("\\00\"\n");
+    line
+}
+
+pub fn emit(mir: &str, path: &str) -> string {
+    let fns = em_parse(mir);
+    let path_len = em_blen(path) + 1;
+    let mut sink = EmSink {
+        out: "".to_string(),
+        temp: 0,
+        label: 0,
+        msgs: Vec::new(),
+    };
+    let mut fi = 0;
+    while fi < fns.len() {
+        em_emit_fn(&fns, fi, path_len, &mut sink);
+        fi = fi + 1;
+    }
+    let mut main_idx = -1;
+    let mut mi = 0;
+    while mi < fns.len() {
+        if em_str_eq(fns[mi].symbol.as_str(), "crate.main") {
+            main_idx = mi;
+        }
+        mi = mi + 1;
+    }
+    let mut out: string = "; ModuleID = 'main'\n".to_string();
+    out.push_str("source_filename = \"main\"\n\n");
+    out.push_str(em_str_global(0, path).as_str());
+    let mut gi = 0;
+    while gi < sink.msgs.len() {
+        out.push_str(em_str_global(gi + 1, sink.msgs[gi].as_str()).as_str());
+        gi = gi + 1;
+    }
+    out.push_str("\n");
+    out.push_str("declare void @zyl_panic(ptr, i64, i64, i64, ptr, i64)\n");
+    out.push_str("declare void @zyl_print_int(i64)\n");
+    out.push_str("declare void @zyl_cleanup_unwind()\n");
+    out.push_str("declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\n");
+    out.push_str("declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\n");
+    out.push_str("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n\n");
+    out.push_str(sink.out.as_str());
+    if main_idx >= 0 {
+        let mret = em_llvm_ty(fns[main_idx].ret.as_str());
+        out.push_str("define i32 @zyl_main() {\nentry:\n  call ");
+        out.push_str(mret.as_str());
+        out.push_str(" @crate.main()\n  ret i32 0\n}\n");
+    }
+    out
+}

@@ -1,0 +1,88 @@
+# Design: stage-1e — stage-1 LLVM IR text emission (approach A, incremental)
+
+Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
+numbered sub-slices follow the b1–b26 pattern). This design covers the
+first sub-slice only; the rest of `1e` is explicitly not started.
+
+## Intent and why
+
+Stage 0 defines the observable behavior and compiles Zyl through MIR
+to LLVM IR (`crates/zyl-codegen/src/emit.rs`). The bootstrap's purpose
+is the stage-2 fixpoint: stage 1 (the Zyl bootstrap in `bootstrap/src/`)
+must reproduce stage 0's observable behavior, and the plan's ladder
+row is "`--emit=llvm-ir` output compiles with `llc`; native binaries
+pass `tests/std` like stage-0 binaries". Stage 1 currently has no
+LLVM emission at all, so this slice starts the port.
+
+The gate is behavioral, not textual: stage 0's `--emit=llvm-ir` text is
+LLVM-optimized output (`OptLevel::O2` by default), so byte equality
+with it is neither achievable nor required. The plan's acceptance is
+that the emitted IR compiles with the LLVM IR parser (`llc`; `clang -c`
+is the host tool that uses the same parser) and that the linked native
+binary behaves like a stage-0 binary.
+
+## Goals
+
+- Stage-1 (new driver `bootstrap/src/llvm_dump.zyl`, mirroring
+  `mir_dump.zyl`) consumes the stage-1 MIR text (`sema::mir_text_std`)
+  and emits LLVM IR text.
+- First sub-slice (`1e-a`): int parameters, `const int`, checked and
+  unchecked integer arithmetic (`+ - * / % & | ^ << >>`), unary minus,
+  returns, `print(int)` calls, calls between Zyl functions, checked
+  arithmetic panic blocks with the `zyl_panic`/`zyl_cleanup_unwind`
+  runtime calls, the runtime declarations, the `@str` string globals,
+  and the `zyl_main` wrapper entry.
+- Corpus: `bootstrap/llvm-corpus/*.zyl`.
+- Gate: new test `bootstrap_llvm_ir_compiles_and_runs` in
+  `crates/zyl-driver/tests/bootstrap.rs`: for each corpus file, run
+  stage-1 `llvm_dump`, compile the IR with `clang -c`, link with
+  `zyl_driver::link::link` against `libzyl_runtime.a`, run the binary,
+  and require the same exit code and stdout as the stage-0 native
+  binary built from the same source.
+
+## Non-goals (later 1e sub-slices)
+
+- Control flow (`goto`, `switch`), comparisons/bool, locals beyond
+  int/`()`, arrays/slices/Vec, strings, ADT/variant drops, dyn traits,
+  async, threads, contracts, bounds checks, debug info, optimization
+  levels. Panic spans are emitted as `(0, 0)` for now because the MIR
+  text does not carry source spans per statement.
+
+## Constraints
+
+- Stage 1 may only use the existing Zyl surface (stage-0 language
+  features are the prerequisite set; no new language features).
+- Stage 1 must not invoke stage 0 (self-hosting rule).
+- Each slice lands only when its differential gate is green.
+
+## Approaches considered
+
+1. **Faithful incremental port (chosen).** Port `emit.rs` construct by
+   construct into stage-1 Zyl: 1e-a int arithmetic core, then 1e-b
+   control flow, 1e-c calls/consts/strings, 1e-d drops, etc. Each
+   sub-slice is gated by compiling and running the emitted IR.
+2. Single monolithic port: infeasible under the slice workflow (one
+   slice per gate).
+3. Stage-1 delegates to the stage-0 binary: violates the
+   self-hosting rule.
+
+## Implementation shape (1e-a)
+
+- `sema.zyl`: `mir_text_std` returns the stage-1 MIR text instead of
+  printing it; `mir_file_std` prints it as before.
+- `llvm_emit.zyl`: line-oriented MIR text parser (`em_parse`) and a
+  memory-backed emitter (`EmSink`). Locals become `alloca` slots
+  (parameters are stored on entry), so the non-SSA MIR form (reassigned
+  locals in loops) stays valid; checked arithmetic uses
+  `@llvm.sadd/ssub/smul.with.overflow.i64` plus a branch to a panic
+  block that calls `@zyl_cleanup_unwind` and `@zyl_panic`; `/` and `%`
+  always check division by zero and, when checked, `MIN / -1`.
+- `llvm_dump.zyl`: driver mirroring `mir_dump.zyl`.
+
+## Open points for later sub-slices
+
+- Source spans for panic locations: the stage-1 MIR text has none; a
+  later slice can either extend the in-memory MIR model or accept the
+  span-less panic text.
+- Quoting/sanitizing types and symbols beyond the primitive integer
+  and `()` types (ADT layouts, std paths, vtable globals).

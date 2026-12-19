@@ -1,0 +1,67 @@
+// The stage-1 LLVM IR front end (stage 1e of the self-hosting bootstrap).
+//
+// Usage: llvm-dump [--std <dir>] <file>...
+//
+// For every input this prints the LLVM IR text `llvm_emit.zyl` produces
+// from the stage-1 MIR text (the `sema::mir_text_std` output that
+// `mir_dump.zyl` prints).  The emitted module is plain textual LLVM IR
+// meant to be compiled by the LLVM tools (`clang`/`llc`) and linked
+// against `libzyl_runtime.a`, so a native binary built from it behaves
+// like a stage-0 binary.
+//
+// Native-only by construction: reading files uses `std::io`.
+mod tokens;
+mod nodes;
+mod parser;
+mod sema;
+mod llvm_emit;
+
+fn arg_eq(a: &str, b: &str) -> bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn main() -> () {
+    let args = std::env::args();
+    let mut std_dir: string = "".to_string();
+    let mut files: Vec<string> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if arg_eq(&args[i], "--std") {
+            i = i + 1;
+            if i < args.len() {
+                std_dir = args[i].to_string();
+            }
+        } else {
+            files.push(args[i].to_string());
+        }
+        i = i + 1;
+    }
+    let mut std_mods: Vec<sema::ModInfo> = Vec::new();
+    if std_dir.len() > 0 {
+        std_mods = sema::mount_std(std_dir.as_str());
+    }
+    let mut f = 0;
+    while f < files.len() {
+        match std::io::read_file(files[f].as_str()) {
+            Result::Ok(text) => {
+                let mir = sema::mir_text_std(&std_mods, text.as_str());
+                let out = llvm_emit::emit(mir.as_str(), files[f].as_str());
+                print(out);
+            },
+            Result::Err(_code) => {},
+        }
+        f = f + 1;
+    }
+}

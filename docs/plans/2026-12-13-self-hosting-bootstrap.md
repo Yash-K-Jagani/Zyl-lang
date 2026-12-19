@@ -22,8 +22,9 @@ fidelity) and 1d-ii[b16] (vec windows/chunks) and 1d-ii[b17]
 fidelity) and 1d-ii[b21] (elision perf) and 1d-ii[b22] (extern
 declarations) and 1d-ii[b23] (dyn trait objects) and 1d-ii[b24]
 (contracts and refinements) and 1d-ii[b25] (indexing operator
-dispatch) and 1d-ii[b26] (elision precision) also landed.
-Stages 1e (LLVM IR), 1f (lexer/parser diagnostics) and the
+dispatch) and 1d-ii[b26] (elision precision) and 1e-a (LLVM IR
+text emission, integer arithmetic core) also landed.
+Stages 1e (remaining LLVM IR), 1f (lexer/parser diagnostics) and the
 stage-2 fixpoint are open.
 
 ## Terms
@@ -84,6 +85,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b26] | Elision precision: i128 endpoint products for `Mul` and the `|MIN|` divisor bound for `Rem` (`bootstrap/mir-corpus/elision_precision.zyl`) | Same gate; `bench/zyl/fannkuch.zyl` and `tests/book/collections.zyl` match |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
+| 1e-a | LLVM IR text emission, integer arithmetic core (`bootstrap/llvm-corpus/{int_arith,print_call}.zyl`) | Emitted IR compiles with `clang` (the LLVM IR parser) and links against the runtime; the native binary matches the stage-0 native binary's exit code and stdout (`bootstrap_llvm_ir_compiles_and_runs`) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1366,11 +1368,53 @@ file): 129 match, 0 mismatch, 72 rejected by stage 0 (was 126 / 2 /
 (178.73 s including the rebuild, 178.00 s test time) with
 twenty-seven corpus files.
 
-## Remaining work after 1d-ii[b26]
+## Stage 1e-a — LLVM IR text emission, integer arithmetic core (landed)
 
-No corpus file diverges after b26. The next stages are 1e (LLVM IR
-text emission and the driver) and 1f (lexer/parser diagnostics), then
-the stage-2 fixpoint.
+Stage 1e starts emitting textual LLVM IR, following the faithful
+incremental port (see
+`docs/superpowers/specs/2026-12-18-stage-1e-llvm-ir-design.md`).
+The stage-0 `--emit=llvm-ir` text is post-O2 LLVM output, so the gate
+is behavioral rather than byte equality: the emitted IR must be
+accepted by the LLVM IR parser and the linked binary must behave like
+a stage-0 binary.
+
+- `sema.zyl`: `mir_text_std` exposes the stage-1 MIR text as a
+  returned string; `mir_file_std` prints it as before.
+- `llvm_emit.zyl`: parses the stage-1 MIR text and emits portable
+  LLVM IR (no target triple or data layout): all non-`()` locals
+  become `alloca` slots, parameters are stored on entry, and temps
+  are numbered `%tK`. Checked `+ - *` use
+  `@llvm.{sadd,ssub,smul}.with.overflow.i64` and branch to panic
+  blocks calling `@zyl_cleanup_unwind` and
+  `@zyl_panic(ptr, i64, i64, i64, ptr, i64)` (span `0, 0`; panic
+  message strings are deduplicated in `@str1...` after the path
+  `@str0`). `/` and `%` always check division by zero and, when
+  checked, `MIN / -1`; unary minus is checked `0 - x`. `& | ^ << >>`
+  lower to `and/or/xor/shl/ashr`. `print(int)` calls
+  `@zyl_print_int`, user calls use the MIR symbol (`@N` resolved by
+  function index), and a `zyl_main` wrapper calls `crate.main`.
+- `llvm_dump.zyl`: driver mirroring `mir_dump.zyl` (`--std <dir>`).
+- Corpus: `bootstrap/llvm-corpus/int_arith.zyl` and `print_call.zyl`.
+- Gate: `bootstrap_llvm_ir_compiles_and_runs` in
+  `crates/zyl-driver/tests/bootstrap.rs` compiles each emitted module
+  with `clang -c`, links with `zyl_driver::link::link`, runs the
+  binary and compares exit code and stdout with the stage-0 native
+  binary. It skips cleanly when clang/link tools/runtime are absent.
+
+Limits (later 1e sub-slices): no control flow, comparisons/`bool`,
+non-int types, strings, arrays/Vec, ADT drops, dyn traits, async,
+contracts, bounds checks, debug info or optimization. Panic spans are
+`(0, 0)` because the stage-1 MIR text carries no per-statement source
+spans. `&str` `.to_string()` miscompiles in stage 0, so stage-1
+string copies from `&str` use a `push_str` copy helper.
+
+The full gate is 8/8 green (166.59 s test time on Windows,
+including the new LLVM gate).
+
+## Remaining work after 1e-a
+
+Stage 1e continues with later sub-slices; 1f (lexer/parser
+diagnostics) and the stage-2 fixpoint remain.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
 text slicing and per-block state copies, worth revisiting only if a
@@ -1384,5 +1428,5 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: 1e (LLVM IR) and 1f (lexer/parser diagnostics), then the
-stage-2 fixpoint.
+Next: remaining 1e sub-slices and 1f (lexer/parser diagnostics), then
+the stage-2 fixpoint.

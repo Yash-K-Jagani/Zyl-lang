@@ -45,6 +45,16 @@ The self-hosted Zyl compiler, written in Zyl.
   against stage 0's `--emit=mir` over `mir-corpus/`.
 - `src/mir_dump.zyl` — stage 1d: prints MIR text for each input,
   byte-identical to stage 0's `zyl build --emit=mir` on the corpus.
+- `src/llvm_emit.zyl` — stage 1e-a: emits textual LLVM IR from the
+  stage-1 MIR text (integer parameters, `const` locals, checked and
+  unchecked integer arithmetic, unary minus, `print(int)`, calls
+  between Zyl functions, panics via `zyl_panic`, the `zyl_main`
+  wrapper). The IR is plain, unoptimized and portable (no target
+  triple/data layout), meant to be compiled by the LLVM tools and
+  linked against `libzyl_runtime.a`.
+- `src/llvm_dump.zyl` — stage 1e-a: prints that LLVM IR for each input;
+  behaviorally gated against stage-0 native binaries over
+  `llvm-corpus/`.
 - The plan, the slice ladder and the stage-1 limits live in
   `docs/plans/2026-12-13-self-hosting-bootstrap.md`.
 - Stages 1a, 1b, 1c-i, 1c-ii[a], 1c-ii[b1], 1c-ii[b2], 1d-i,
@@ -53,11 +63,11 @@ The self-hosted Zyl compiler, written in Zyl.
   1d-ii[b10], 1d-ii[b11], 1d-ii[b12] and 1d-ii[b13], 1d-ii[b14],
   1d-ii[b15], 1d-ii[b16], 1d-ii[b17], 1d-ii[b18], 1d-ii[b19],
   1d-ii[b20], 1d-ii[b21], 1d-ii[b22], 1d-ii[b23], 1d-ii[b24],
-  1d-ii[b25] and 1d-ii[b26] are
+  1d-ii[b25], 1d-ii[b26] and 1e-a are
   differentially gated by
-  `cargo test -p zyl-driver --test bootstrap` (seven gates; the
-  last twenty-two extend the MIR gate's corpus, now twenty-seven
-  files).
+  `cargo test -p zyl-driver --test bootstrap` (eight gates; the
+  MIR gate's corpus is now twenty-seven files and the LLVM gate has
+  two behavioral corpus files).
 
 Run one front end directly on one file (native; stage 0 compiles and
 executes it):
@@ -67,6 +77,7 @@ zyl run --engine=native bootstrap/src/lexer.zyl -- tests/std/sync.zyl
 zyl run --engine=native bootstrap/src/parse_dump.zyl -- tests/std/sync.zyl
 zyl run --engine=native bootstrap/src/check_dump.zyl -- --std crates/zyl-stdlib/src tests/std/sync.zyl
 zyl run --engine=native bootstrap/src/mir_dump.zyl -- bootstrap/mir-corpus/calls.zyl
+zyl run --engine=native bootstrap/src/llvm_dump.zyl -- bootstrap/llvm-corpus/int_arith.zyl
 ```
 
 The lexer prints `@@ <path>` followed by `Kind<TAB>start<TAB>end` per

@@ -23174,6 +23174,13 @@ fn mir_needed_std_stems(mods: &Vec<ModInfo>, root_text: &str) -> Vec<string> {
 /// std modules' parsers were discarded at mount time; their ADT
 /// header text was captured then).
 pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
+    let out = mir_text_std(std_mods, text);
+    print(out);
+}
+
+/// The stage-1 MIR text for one source file, returned instead of printed
+/// so the LLVM IR emitter (stage 1e) can consume it.
+pub fn mir_text_std(std_mods: &Vec<ModInfo>, text: &str) -> string {
     let mut mods = clone_mods(std_mods);
     let mut bytes: Vec<u8> = Vec::new();
     bytes.extend(text.bytes());
@@ -23266,8 +23273,7 @@ pub fn mir_file_std(std_mods: &Vec<ModInfo>, text: &str) -> () {
     checker.mir_root_src.extend(text.bytes());
     checker.mir_needed_stems = mir_needed_std_stems(&checker.mods, text);
     checker.run();
-    let out = checker.mir_run();
-    print(out);
+    checker.mir_run()
 }
 
 /// Diagnostics sort by `(start, code, message)`, matching stage 0.

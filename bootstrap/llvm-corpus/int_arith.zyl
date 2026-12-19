@@ -1,0 +1,40 @@
+// Stage 1e-a corpus: integer arithmetic, unary minus and print(int).
+fn add(a: int, b: int) -> int {
+    a + b
+}
+
+fn sub(a: int, b: int) -> int {
+    a - b
+}
+
+fn mul(a: int, b: int) -> int {
+    a * b
+}
+
+fn div(a: int, b: int) -> int {
+    a / b
+}
+
+fn rem(a: int, b: int) -> int {
+    a % b
+}
+
+fn bits(a: int, b: int) -> int {
+    (a & b) + (a | b) + (a ^ b) + (a << 2) + (a >> 1)
+}
+
+fn neg(x: int) -> int {
+    -x
+}
+
+fn main() -> () {
+    let a: int = 20;
+    let b: int = 3;
+    print(add(a, b));
+    print(sub(a, b));
+    print(mul(a, b));
+    print(div(a, b));
+    print(rem(a, b));
+    print(bits(a, b));
+    print(neg(a));
+}
