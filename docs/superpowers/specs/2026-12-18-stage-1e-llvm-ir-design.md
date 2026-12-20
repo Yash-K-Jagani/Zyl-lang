@@ -2,7 +2,7 @@
 
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
-start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e and 1e-f have
+start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f and 1e-g have
 landed, and later sub-slices extend this shape as recorded in the plan.
 
 ## Intent and why
@@ -47,9 +47,10 @@ binary behaves like a stage-0 binary.
   1e-b; scalar typing (integer widths/signedness, `char`, floats),
   casts and scalar `print` landed in 1e-c; strings and references
   landed in 1e-d; structs, tuples and arrays landed in 1e-e; slices
-  and `Vec` landed in 1e-f; remaining: ADT variants/drop glue, dyn
-  traits, async, threads, contracts, bounds checks, debug info,
-  optimization levels. Panic
+  and `Vec` landed in 1e-f; ADT variants, generic ADTs and drop glue
+  landed in 1e-g; remaining: user `Drop` impl dispatch, dyn traits,
+  async, threads, contracts, bounds checks, debug info, optimization
+  levels. Panic
   spans are emitted as `(0, 0)` for now because the MIR text does not
   carry source spans per statement.
 
@@ -223,6 +224,35 @@ binary behaves like a stage-0 binary.
   destination. Declares `zyl_vec_ensure(ptr, i64, i64, i64, i64, i64,
   ptr)`. `Vec` drop is still a no-op until drop glue lands.
 - Corpus adds `bootstrap/llvm-corpus/slices_vec.zyl`.
+
+## Implementation shape (1e-g)
+
+- `llvm_emit.zyl`: `EmTy` gains `id`, `kind`, `params` and `variants`
+  (`EmVar` field templates); `em_parse_types` parses struct/enum/opaque
+  `adt` lines, including tuple, named and unit enum variants.
+  `em_subst_tmpl` substitutes `$N` parameters and prelude `_` variant
+  placeholders through refs/tuples/arrays/generics; `em_collect_type`
+  gathers the concrete ADTs reachable from params/returns/locals and
+  emits `%zyt_<sanitized>` definitions via `em_type_def` (enums as
+  `{ i8, [max_payload x i8] }`, structs with concrete fields).
+- Enum values: `variant <adt>.<v>(...)` constructors store the tag byte
+  and payload fields at tuple offsets (`em_variant_ctor`); `tag`
+  (`em_enum_tag_rd`) and `payload` (`em_enum_payload_rd`) reads load
+  from the tag/payload bytes; `payload(base, variant, index)` places
+  back `&payload` tuple references. `em_size_align` computes enum
+  payload sizes, field offsets and concrete generic ADT sizes.
+- Drop glue: `em_needs_drop` mirrors stage 0's `ty_needs_drop_action`
+  (`Vec`/`Map`/`ArenaVec`/`Box`, arrays over 8192 bytes, transparent
+  tuples and enums with a recursion guard). A MIR `drop` statement runs
+  `em_drop_place`/`em_drop_at`: `Vec` drops elements front to back and
+  frees the buffer with `zyl_vec_free`; `Map` drops keys/values and
+  frees; `ArenaVec` drops elements only; `Box` drops the pointee and
+  frees with `zyl_free(ptr, size, 16)`; enums switch on the tag and
+  drop the live variant's fields; large arrays are heap-allocated in
+  the function prologue with `zyl_alloc` and freed with `zyl_free`;
+  strings, scalars and plain structs are no-ops. Runtime declarations
+  add `zyl_free` and `zyl_vec_free`.
+- Corpus adds `bootstrap/llvm-corpus/enums_drop.zyl`.
 
 ## Open points for later sub-slices
 

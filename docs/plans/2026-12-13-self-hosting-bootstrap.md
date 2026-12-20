@@ -93,6 +93,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-d | LLVM IR strings and references (`bootstrap/llvm-corpus/strings_refs.zyl`) | Same gate; string literals, `string`/`str`/`&str`/`&string`/`&mut string`, string `print`/`len`/`==`/`!=`, `push_str`/`push_char`, `as_str`, `&`/`&mut`/`*` |
 | 1e-e | LLVM IR aggregates (`bootstrap/llvm-corpus/aggregates.zyl`) | Same gate; named struct types, tuples and fixed arrays, aggregate literals, field/index reads and writes, aggregate parameters/returns and copies, array `len` |
 | 1e-f | LLVM IR slices and `Vec` (`bootstrap/llvm-corpus/slices_vec.zyl`) | Same gate; slice unsizing (`&[T]`/`&mut [T]`), slice/`Vec` `len` and indexing, `Vec::new`/`push` via `zyl_vec_ensure`, aggregate/string elements |
+| 1e-g | LLVM IR ADT variants and drop glue (`bootstrap/llvm-corpus/enums_drop.zyl`) | Same gate; enum tag/payload layout and constructors, `tag`/`payload` reads and `&payload` places, generic ADT instantiation, `Vec`/`Map`/`ArenaVec`/`Box`/enum/tuple/large-array drop glue |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1627,12 +1628,54 @@ The sixth 1e sub-slice adds slices and the prelude `Vec<T>`:
 Gate on Windows after 1e-f: 8/8 green (146.57 s test time), with the
 LLVM gate covering nine corpus files.
 
-## Remaining work after 1e-f
+## Stage 1e-g — ADT variants and drop glue (landed)
 
-Stage 1e continues with later sub-slices (ADT variants and drop glue
-including `Vec` drop, dyn traits, async, threads, contracts, bounds
-checks, debug info and optimization levels); 1f (lexer/parser
-diagnostics) and the stage-2 fixpoint remain.
+The seventh 1e sub-slice adds user enums, generic ADTs and drop glue:
+
+- `EmTy` carries the declaration id, kind and generic parameter count
+  plus variant field templates (`EmVar`). `em_parse_types` reads tuple,
+  named and unit variants from the MIR `adt` line; `em_subst_tmpl`
+  substitutes `$N` type parameters and the prelude `_` payload
+  placeholder per variant, recursively through references, tuples,
+  arrays and generic types. `em_collect_type` walks function
+  parameters, returns and locals (and each concrete ADT's fields) to
+  gather every concrete type reachable from the program, and
+  `em_type_def` emits `%zyt_<sanitized>` definitions: structs with
+  substituted fields and enums as `{ i8, [N x i8] }` (tag byte plus the
+  largest variant payload, stage 0's layout).
+- `em_variant_ctor` stores the tag byte and each payload field at its
+  tuple offset (loading operands before writing so reassignment across
+  operands is safe). `em_enum_tag_rd` zero-extends/truncates the tag
+  byte, `em_enum_payload_rd` loads a payload field, and `em_place_of`
+  gains `payload(base, variant, index)` places for `&payload(*_v, ...)`
+  references in patterns. `em_size_align`/`em_enum_payload_size`/
+  `em_field_offset` compute enum payload sizes and field offsets.
+- Drop glue mirrors stage 0's `ty_needs_drop_action`: `em_needs_drop`
+  treats `Vec`/`Map`/`ArenaVec`/`Box`, large arrays (> 8192 bytes),
+  tuples and recursive enums (with a visiting set) as needing a drop;
+  `em_stmt` lowers MIR `drop` statements through `em_drop_place` and
+  `em_drop_at`. `Vec` frees its elements front to back then calls
+  `zyl_vec_free`; `Map` drops keys/values then frees the entry buffer;
+  `ArenaVec` drops elements only; `Box` drops the pointee then calls
+  `zyl_free(ptr, size, 16)`; tuples and enums drop the live variant's
+  fields at their offsets; large array locals are heap-allocated with
+  `zyl_alloc(size, align)` and freed with `zyl_free`. Plain structs stay
+  a no-op (stage 0 treats struct fields as user-responsible).
+- Corpus: `bootstrap/llvm-corpus/enums_drop.zyl` (user enums with unit
+  and tuple variants matched by value, `Option`/`Result` including a
+  nested `Option<Option<int>>` and struct payloads, generic
+  `Pair<T, U>`/`Wrap<T>`, `Vec<Option<int>>` and `Vec<Vec<int>>`
+  element drop loops, and a 2048-element heap array).
+
+Gate on Windows after 1e-g: 8/8 green (183.02 s test time), with the
+LLVM gate covering ten corpus files.
+
+## Remaining work after 1e-g
+
+Stage 1e continues with later sub-slices (user `Drop` impl dispatch,
+dyn traits, async, threads, contracts, bounds checks, debug info and
+optimization levels); 1f (lexer/parser diagnostics) and the stage-2
+fixpoint remain.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
 text slicing and per-block state copies, worth revisiting only if a

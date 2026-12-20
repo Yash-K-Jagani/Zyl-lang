@@ -1,0 +1,133 @@
+// Stage 1e-g corpus: ADT variants, generic ADTs and drop glue.
+
+struct Point {
+    x: int,
+    y: int,
+}
+
+enum Shape {
+    Dot,
+    Circle(int),
+    Rect(int, int),
+}
+
+enum Pair<T, U> {
+    Left(T),
+    Both(T, U),
+    Empty,
+}
+
+struct Wrap<T> {
+    v: T,
+}
+
+fn maybe(n: int) -> Option<int> {
+    if n > 0 {
+        return Option::Some(n);
+    }
+    Option::None
+}
+
+fn describe(s: Shape) -> int {
+    match s {
+        Shape::Dot => 0,
+        Shape::Circle(r) => 3 * r * r,
+        Shape::Rect(w, h) => w * h,
+    }
+}
+
+fn main() -> () {
+    let d: Shape = Shape::Dot;
+    let c: Shape = Shape::Circle(3);
+    let r: Shape = Shape::Rect(2, 5);
+    print(describe(d));
+    print(" ");
+    print(describe(c));
+    print(" ");
+    print(describe(r));
+    print("\n");
+
+    let a: Option<int> = maybe(3);
+    match a {
+        Option::Some(v) => print(v),
+        Option::None => print(0),
+    }
+    print(" ");
+    let b: Option<int> = maybe(-1);
+    match b {
+        Option::Some(v) => print(v),
+        Option::None => print(9),
+    }
+    print("\n");
+
+    let mut o: Option<Point> = Option::Some(Point { x: 1, y: 2 });
+    match o {
+        Option::Some(p) => print(p.x + p.y),
+        Option::None => print(0),
+    }
+    print(" ");
+    o = Option::None;
+    match o {
+        Option::Some(p) => print(p.x),
+        Option::None => print(7),
+    }
+    print("\n");
+
+    let res: Result<(), int> = Result::Ok(());
+    match res {
+        Result::Ok(u) => print(1),
+        Result::Err(x) => print(x),
+    }
+    print("\n");
+
+    let pr: Pair<int, string> = Pair::Both(3, "hi");
+    match pr {
+        Pair::Left(x) => print(x),
+        Pair::Both(x, y) => { print(x); print(y); },
+        Pair::Empty => print(0),
+    }
+    print("\n");
+
+    let w: Wrap<int> = Wrap { v: 9 };
+    print(w.v);
+    print("\n");
+
+    let nested: Option<Option<int>> = Option::Some(Option::Some(4));
+    match nested {
+        Option::Some(inner) => match inner {
+            Option::Some(v) => print(v),
+            Option::None => print(0),
+        },
+        Option::None => print(0),
+    }
+    print("\n");
+
+    let mut vo: Vec<Option<int>> = Vec::new();
+    vo.push(Option::Some(5));
+    let non: Option<int> = Option::None;
+    vo.push(non);
+    match vo[0] {
+        Option::Some(v) => print(v),
+        Option::None => print(0),
+    }
+    print(" ");
+    match vo[1] {
+        Option::Some(v) => print(v),
+        Option::None => print(6),
+    }
+    print("\n");
+
+    let mut vv: Vec<Vec<int>> = Vec::new();
+    let mut inner: Vec<int> = Vec::new();
+    inner.push(3);
+    inner.push(4);
+    vv.push(inner);
+    print(vv[0][0] + vv[0][1]);
+    print("\n");
+
+    let mut big: [int; 2048] = [0; 2048];
+    big[0] = 7;
+    big[2047] = 9;
+    print(big[0] + big[2047]);
+    print("\n");
+}
