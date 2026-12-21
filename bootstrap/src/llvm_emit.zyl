@@ -1136,6 +1136,7 @@ fn em_place_of(s: &mut EmSink, f: &EmFn, text: &str) -> EmPlace {
                 if em_top_semi(inner.as_str()) >= 0 {
                     let elem_ty = em_array_elem(ap.ty.as_str());
                     let arr_llvm = em_llvm_ty(ap.ty.as_str());
+                    em_bounds_check(s, idx.as_str(), em_int_str(em_array_count(ap.ty.as_str())).as_str());
                     let addr = s.temp_name();
                     s.put("  ");
                     s.put(addr.as_str());
@@ -1161,6 +1162,13 @@ fn em_place_of(s: &mut EmSink, f: &EmFn, text: &str) -> EmPlace {
                 s.put(" = extractvalue { ptr, i64 } ");
                 s.put(agg.as_str());
                 s.put(", 0\n");
+                let len = s.temp_name();
+                s.put("  ");
+                s.put(len.as_str());
+                s.put(" = extractvalue { ptr, i64 } ");
+                s.put(agg.as_str());
+                s.put(", 1\n");
+                em_bounds_check(s, idx.as_str(), len.as_str());
                 let elem_llvm = em_llvm_ty(elem_ty.as_str());
                 let addr = s.temp_name();
                 s.put("  ");
@@ -1188,6 +1196,13 @@ fn em_place_of(s: &mut EmSink, f: &EmFn, text: &str) -> EmPlace {
                 s.put(" = extractvalue { ptr, i64, i64 } ");
                 s.put(agg.as_str());
                 s.put(", 0\n");
+                let len = s.temp_name();
+                s.put("  ");
+                s.put(len.as_str());
+                s.put(" = extractvalue { ptr, i64, i64 } ");
+                s.put(agg.as_str());
+                s.put(", 1\n");
+                em_bounds_check(s, idx.as_str(), len.as_str());
                 let elem_llvm = em_llvm_ty(elem_ty.as_str());
                 let addr = s.temp_name();
                 s.put("  ");
@@ -1204,6 +1219,7 @@ fn em_place_of(s: &mut EmSink, f: &EmFn, text: &str) -> EmPlace {
             if em_str_eq(ap.ty.as_str(), "str") || em_str_eq(ap.ty.as_str(), "string") {
                 let view = em_str_view(s, ap.ty.as_str(), ap.addr.as_str());
                 let elem_ty = "u8".to_string();
+                em_bounds_check(s, idx.as_str(), view.len.as_str());
                 let addr = s.temp_name();
                 s.put("  ");
                 s.put(addr.as_str());
@@ -1926,6 +1942,8 @@ struct EmSink {
     types: Vec<EmTy>,
     drops: Vec<EmDrop>,
     vtables: Vec<EmVTable>,
+    path_len: int,
+    glues: Vec<string>,
 }
 
 impl EmSink {
@@ -4164,6 +4182,97 @@ fn em_needs_drop(types: &Vec<EmTy>, drops: &Vec<EmDrop>, t: &str) -> bool {
     em_needs_drop_inner(types, drops, t, &mut visiting)
 }
 
+/// Stage-0 `is_drop_local_ty`: only containers, user-`Drop` ADTs and large
+/// heap arrays register cleanup entries for panic unwinding (Box and
+/// composite values are dropped by explicit `drop` statements instead).
+fn em_deref_once(t: &str) -> string {
+    let x = em_trim(t);
+    if em_starts(x.as_str(), "&") || em_starts(x.as_str(), "*") {
+        return em_ref_inner(x.as_str());
+    }
+    em_dup(x)
+}
+
+fn em_is_cleanup_ty(types: &Vec<EmTy>, drops: &Vec<EmDrop>, t: &str) -> bool {
+    let base = em_deref_once(t);
+    if em_starts(base.as_str(), "[") && em_ends(base.as_str(), "]") {
+        let inner = em_slice(base.as_str(), 1, em_blen(base.as_str()) - 1);
+        if em_top_semi(inner.as_str()) >= 0 {
+            let sa = em_size_align(types, base.as_str());
+            return sa.size > 8192;
+        }
+        return false;
+    }
+    let gbase = em_generic_base(base.as_str());
+    if em_str_eq(gbase.as_str(), "Vec")
+        || em_str_eq(gbase.as_str(), "Map")
+        || em_str_eq(gbase.as_str(), "ArenaVec")
+    {
+        return true;
+    }
+    em_drop_index(drops, base.as_str()) >= 0
+}
+
+fn em_cleanup_glue(s: &mut EmSink, t: &str) -> string {
+    let mut i = 0;
+    while i < s.glues.len() {
+        if em_str_eq(s.glues[i].as_str(), t) {
+            let mut name: string = "zyl_drop_glue".to_string();
+            name.push_str(em_int_str(i).as_str());
+            return name;
+        }
+        i = i + 1;
+    }
+    s.glues.push(em_dup(t));
+    let mut name: string = "zyl_drop_glue".to_string();
+    name.push_str(em_int_str(s.glues.len() - 1).as_str());
+    name
+}
+
+fn em_cleanup_push(s: &mut EmSink, t: &str, data: &str) -> () {
+    let glue = em_cleanup_glue(s, t);
+    s.put("  call void @zyl_cleanup_push(ptr @");
+    s.put(glue.as_str());
+    s.put(", ptr ");
+    s.put(data);
+    s.put(", ptr %frametag)\n");
+}
+
+fn em_cleanup_remove(s: &mut EmSink, data: &str) -> () {
+    s.put("  call void @zyl_cleanup_remove(ptr ");
+    s.put(data);
+    s.put(")\n");
+}
+
+fn em_bounds_check(s: &mut EmSink, idx: &str, len: &str) -> () {
+    let ok = s.temp_name();
+    s.put("  ");
+    s.put(ok.as_str());
+    s.put(" = icmp ult i64 ");
+    s.put(idx);
+    s.put(", ");
+    s.put(len);
+    s.put("\n");
+    let k = s.next_label();
+    s.put("  br i1 ");
+    s.put(ok.as_str());
+    s.put(", label %bounds.ok");
+    s.push_int(k);
+    s.put(", label %panic.bounds");
+    s.push_int(k);
+    s.put("\npanic.bounds");
+    s.push_int(k);
+    s.put(":\n  call void @zyl_cleanup_unwind()\n  call void @zyl_panic_bounds(i64 ");
+    s.put(idx);
+    s.put(", i64 ");
+    s.put(len);
+    s.put(", ptr @str0, i64 ");
+    s.push_int(s.path_len);
+    s.put(", i64 0, i64 0)\n  unreachable\nbounds.ok");
+    s.push_int(k);
+    s.put(":\n");
+}
+
 fn em_drop_place(s: &mut EmSink, f: &EmFn, ptxt: &str) -> () {
     let p = em_place_of(s, f, ptxt);
     if !em_needs_drop(&s.types, &s.drops, p.ty.as_str()) {
@@ -4778,7 +4887,7 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
     // Plain structs and opaque prelude types have no automatic drop.
 }
 
-fn em_stmt(
+fn em_stmt_inner(
     s: &mut EmSink,
     fns: &Vec<EmFn>,
     f: &EmFn,
@@ -5009,13 +5118,51 @@ fn em_stmt(
     em_binary(s, f, op.as_str(), checked, a, b, dest, path_len);
 }
 
-fn em_term(s: &mut EmSink, f: &EmFn, term: &str) -> () {
+fn em_stmt(
+    s: &mut EmSink,
+    fns: &Vec<EmFn>,
+    f: &EmFn,
+    stmt: &str,
+    path_len: int,
+    pushed: &mut Vec<int>,
+) -> () {
+    em_stmt_inner(s, fns, f, stmt, path_len);
+    if em_starts(stmt, "drop ") {
+        let ptxt = em_trim(em_slice(stmt, 5, em_blen(stmt)).as_str());
+        let id = em_local_id(ptxt.as_str());
+        if id >= 0 && id < f.locals.len() && em_is_cleanup_ty(&s.types, &s.drops, f.locals[id].as_str()) {
+            let mut data: string = "%s".to_string();
+            data.push_str(em_int_str(id).as_str());
+            em_cleanup_remove(s, data.as_str());
+        }
+        return;
+    }
+    let eq = em_find(stmt, 0, 61);
+    if eq > 0 {
+        let lhs = em_trim(em_slice(stmt, 0, eq).as_str());
+        let dest = em_local_id(lhs.as_str());
+        if dest >= 0 && dest < f.locals.len() {
+            let dt = f.locals[dest].as_str();
+            if em_is_cleanup_ty(&s.types, &s.drops, dt) && !em_has_int(pushed, dest) {
+                let mut data: string = "%s".to_string();
+                data.push_str(em_int_str(dest).as_str());
+                em_cleanup_push(s, dt, data.as_str());
+                pushed.push(dest);
+            }
+        }
+    }
+}
+
+fn em_term(s: &mut EmSink, f: &EmFn, term: &str, cleanup_pop: bool) -> () {
     if em_starts(term, "return ") {
         let t = em_trim(em_slice(term, 7, em_blen(term)).as_str());
         let id = em_local_id(t.as_str());
         if id < 0 || id >= f.locals.len() {
             s.put("  unreachable\n");
             return;
+        }
+        if cleanup_pop {
+            s.put("  call void @zyl_cleanup_pop_frame(ptr %frametag)\n");
         }
         let ty = em_llvm_ty(f.locals[id].as_str());
         if em_str_eq(ty.as_str(), "{}") {
@@ -5132,6 +5279,22 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
         pi = pi + 1;
     }
     s.put(") {\n");
+    let mut needs_pop = false;
+    let mut pci = 0;
+    while pci < f.params.len() {
+        if em_is_cleanup_ty(&s.types, &s.drops, f.params[pci].as_str()) {
+            needs_pop = true;
+        }
+        pci = pci + 1;
+    }
+    let mut lci = 0;
+    while lci < f.locals.len() {
+        if em_is_cleanup_ty(&s.types, &s.drops, f.locals[lci].as_str()) {
+            needs_pop = true;
+        }
+        lci = lci + 1;
+    }
+    let mut pushed: Vec<int> = Vec::new();
     let mut bi = 0;
     while bi < f.blocks.len() {
         let b = &f.blocks[bi];
@@ -5139,6 +5302,7 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
         s.push_int(b.id);
         s.put(":\n");
         if bi == 0 {
+            s.put("  %frametag = alloca i8\n");
             let mut li = 0;
             while li < f.locals.len() {
                 let lt = em_llvm_ty(f.locals[li].as_str());
@@ -5192,16 +5356,22 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
                         s.put("\n");
                     }
                 }
+                if li < f.params.len() && em_is_cleanup_ty(&s.types, &s.drops, lmir) {
+                    let mut data: string = "%s".to_string();
+                    data.push_str(em_int_str(li).as_str());
+                    em_cleanup_push(s, lmir, data.as_str());
+                    pushed.push(li);
+                }
                 li = li + 1;
             }
             s.put("  %sc0 = alloca i64\n  %sc1 = alloca i64\n");
         }
         let mut si = 0;
         while si < b.stmts.len() {
-            em_stmt(s, fns, f, b.stmts[si].as_str(), path_len);
+            em_stmt(s, fns, f, b.stmts[si].as_str(), path_len, &mut pushed);
             si = si + 1;
         }
-        em_term(s, f, b.term.as_str());
+        em_term(s, f, b.term.as_str(), needs_pop);
         bi = bi + 1;
     }
     s.put("}\n\n");
@@ -5246,11 +5416,24 @@ pub fn emit(mir: &str, path: &str) -> string {
         types: types,
         drops: drops,
         vtables: vtables,
+        path_len: path_len,
+        glues: Vec::new(),
     };
     let mut fi = 0;
     while fi < fns.len() {
         em_emit_fn(&fns, fi, path_len, &mut sink);
         fi = fi + 1;
+    }
+    let mut glgi = 0;
+    while glgi < sink.glues.len() {
+        let gt = sink.glues[glgi].to_string();
+        sink.put("define void @zyl_drop_glue");
+        sink.push_int(glgi);
+        sink.put("(ptr %dropdata) {\nentry:\n");
+        let mut visiting: Vec<int> = Vec::new();
+        em_drop_at(&mut sink, gt.as_str(), "%dropdata", &mut visiting);
+        sink.put("  ret void\n}\n\n");
+        glgi = glgi + 1;
     }
     let mut main_idx = -1;
     let mut mi = 0;
@@ -5297,6 +5480,7 @@ pub fn emit(mir: &str, path: &str) -> string {
     }
     out.push_str("\n");
     out.push_str("declare void @zyl_panic(ptr, i64, i64, i64, ptr, i64)\n");
+    out.push_str("declare void @zyl_panic_bounds(i64, i64, ptr, i64, i64, i64)\n");
     out.push_str("declare void @zyl_print_int(i64)\n");
     out.push_str("declare void @zyl_print_uint(i64)\n");
     out.push_str("declare void @zyl_print_float(double)\n");
@@ -5311,6 +5495,9 @@ pub fn emit(mir: &str, path: &str) -> string {
     out.push_str("declare ptr @zyl_str_push_str(ptr, i64, i64, ptr, i64, ptr)\n");
     out.push_str("declare ptr @zyl_vec_ensure(ptr, i64, i64, i64, i64, i64, ptr)\n");
     out.push_str("declare void @zyl_cleanup_unwind()\n");
+    out.push_str("declare void @zyl_cleanup_push(ptr, ptr, ptr)\n");
+    out.push_str("declare void @zyl_cleanup_remove(ptr)\n");
+    out.push_str("declare void @zyl_cleanup_pop_frame(ptr)\n");
     em_decl_overflow_all(&mut out);
     out.push_str("\n");
     out.push_str(sink.out.as_str());

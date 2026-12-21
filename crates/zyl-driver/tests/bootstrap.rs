@@ -577,7 +577,7 @@ fn run_native(exe: &Path) -> (Option<i32>, String, String) {
     )
 }
 
-/// Stage 1e-a/1e-b/1e-c/1e-d/1e-e/1e-f/1e-g/1e-h/1e-i/1e-j: the LLVM IR text emitted by
+/// Stage 1e-a/1e-b/1e-c/1e-d/1e-e/1e-f/1e-g/1e-h/1e-i/1e-j/1e-k: the LLVM IR text emitted by
 /// `bootstrap/src/llvm_dump.zyl` compiles with clang (the LLVM IR
 /// parser `llc` also uses) and links against the runtime, and the
 /// native binary behaves like the stage-0 native binary over

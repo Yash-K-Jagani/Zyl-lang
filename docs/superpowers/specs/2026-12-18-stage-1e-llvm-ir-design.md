@@ -3,8 +3,8 @@
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
 start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g, 1e-h,
-1e-i and 1e-j have landed, and later sub-slices extend this shape as
-recorded in the plan.
+1e-i, 1e-j and 1e-k have landed, and later sub-slices extend this shape
+as recorded in the plan.
 
 ## Intent and why
 
@@ -51,7 +51,8 @@ binary behaves like a stage-0 binary.
   and `Vec` landed in 1e-f; ADT variants, generic ADTs and drop glue
   landed in 1e-g; user `Drop` impls landed in 1e-h; dyn trait objects
   landed in 1e-i; runtime contracts and refinements landed in 1e-j;
-  remaining: async, threads, bounds checks, debug info, optimization
+  bounds checks and panic cleanup unwinding landed in 1e-k; remaining:
+  async, threads, debug info, optimization
   levels. Panic
   spans are emitted as `(0, 0)` for now because the MIR text does not
   carry source spans per statement.
@@ -313,6 +314,36 @@ binary behaves like a stage-0 binary.
 - Corpus adds `bootstrap/llvm-corpus/contracts.zyl` (entry/return
   contracts, loop invariants, refinement bounds, strict caller checks,
   raw-pointer requires and a failing requires panic path).
+
+## Implementation shape (1e-k)
+
+- `em_place_of` bounds-checks indexing before the GEP: fixed arrays
+  against their constant element count, slices against the loaded
+  `{ ptr, i64 }` length, `Vec<T>` against the loaded `{ ptr, i64, i64 }`
+  length, and `str`/`string` against their view length. The check is
+  `icmp ult i64 idx, len`, branching to a panic block that calls
+  `zyl_cleanup_unwind` and `zyl_panic_bounds(idx, len, ptr @str0,
+  path_len, 0, 0)` with an `unreachable` terminator before the
+  `bounds.okNN` continuation.
+- Cleanup registration mirrors stage-0 `is_drop_local_ty`:
+  `em_is_cleanup_ty` accepts `Vec`/`Map`/`ArenaVec`, ADTs with a user
+  `Drop` impl, and arrays larger than 8192 bytes after unwrapping one
+  reference layer. Each function allocates `%frametag = alloca i8` in
+  its entry block and records `needs_pop` when any parameter or local
+  matches.
+- Parameters matching cleanup are pushed after their stores. Locals are
+  pushed after the first assignment in linear block order (tracked by a
+  per-function pushed-local list), matching stage-0 reassignment reuse.
+  An explicit `drop _N` removes the local's entry after running its
+  drop; returns call `zyl_cleanup_pop_frame(%frametag)` when `needs_pop`.
+  `em_cleanup_glue` deduplicates glue per type and defers bodies until
+  after all functions, calling `em_drop_at` from
+  `define void @zyl_drop_glueN(ptr %dropdata)`.
+- Corpus adds `bootstrap/llvm-corpus/bounds.zyl` (in-range array, slice
+  and `Vec` indexing reads and writes) and
+  `bootstrap/llvm-corpus/bounds_unwind.zyl` (out-of-bounds slice index
+  panics after unwinding live `Drop` guards innermost first, without
+  repeating a guard already dropped by a normal scope exit).
 
 ## Open points for later sub-slices
 

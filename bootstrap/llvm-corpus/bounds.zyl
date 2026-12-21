@@ -1,0 +1,57 @@
+// Stage 1e-k corpus: runtime bounds checks on array, slice and Vec
+// indexing (all accesses here are in range, so the program exits 0).
+
+fn sum_slice(xs: &[int]) -> int {
+    let mut total = 0;
+    let mut i = 0;
+    while i < xs.len() {
+        total = total + xs[i];
+        i = i + 1;
+    }
+    total
+}
+
+fn scale_slice(xs: &mut [int], factor: int) -> () {
+    let mut i = 0;
+    while i < xs.len() {
+        xs[i] = xs[i] * factor;
+        i = i + 1;
+    }
+}
+
+fn sum_vec(v: &Vec<int>) -> int {
+    let mut total = 0;
+    let mut i = 0;
+    while i < v.len() {
+        total = total + v[i];
+        i = i + 1;
+    }
+    total
+}
+
+fn main() -> () {
+    let a: [int; 4] = [3, 1, 4, 2];
+    let mut idx = 2;
+    print(a[idx]);
+    print(" ");
+    print(a[0]);
+    print("\n");
+    print(sum_slice(&a));
+    print("\n");
+    let mut b: [int; 3] = [5, 6, 7];
+    scale_slice(&mut b, 2);
+    print(b[0]);
+    print(" ");
+    print(b[2]);
+    print("\n");
+    let mut v: Vec<int> = Vec::new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    v[1] = 25;
+    print(v[1]);
+    print(" ");
+    print(sum_vec(&v));
+    print("\n");
+    print("ok\n");
+}

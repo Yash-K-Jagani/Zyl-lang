@@ -97,6 +97,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-h | LLVM IR user `Drop` impls (`bootstrap/llvm-corpus/user_drop.zyl`) | Same gate; `Drop::drop` forcing in stage-1 MIR reachability/pruning and drop glue dispatch before structural fields (structs, generics, enums, std sync types) |
 | 1e-i | LLVM IR dyn trait objects (`bootstrap/llvm-corpus/dyn_traits.zyl`) | Same gate; `dyn`/`Box<dyn>` fat pointers, vtable globals with header slots, `dyn_cast`/`box_dyn`/`box`, `call_dyn` dispatch, default trait methods and vtable-driven `Box<dyn>` drop |
 | 1e-j | LLVM IR runtime contracts and refinements (`bootstrap/llvm-corpus/contracts.zyl`) | Same gate; `contract_check` entry/return/invariant/refinement/strict-caller checks panic on false, `assume` elides, raw-pointer casts lower through `inttoptr`/`ptrtoint` |
+| 1e-k | LLVM IR runtime bounds checks and panic cleanup unwinding (`bootstrap/llvm-corpus/{bounds,bounds_unwind}.zyl`) | Same gate; array/slice/`Vec`/string indexing checks panic through `zyl_panic_bounds`, live drop-type locals register cleanup glue, scoped drops remove entries, and panic unwinds innermost first |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1761,11 +1762,41 @@ stage-1 MIR:
 Gate on Windows after 1e-j: 8/8 green (189.98 s test time), with the
 LLVM gate covering thirteen corpus files.
 
-## Remaining work after 1e-j
+## Stage 1e-k — runtime bounds checks and panic cleanup unwinding (landed)
 
-Stage 1e continues with later sub-slices (async, threads, bounds checks
-and cleanup unwinding, debug info and optimization levels); 1f
-(lexer/parser diagnostics) and the stage-2 fixpoint remain.
+The eleventh 1e sub-slice mirrors stage-0 indexing checks and the
+panic cleanup stack:
+
+- `em_place_of` checks indices before each GEP: fixed arrays against
+  the constant element count, slices against the loaded length, `Vec`
+  against its stored length and `str`/`string` against the string view
+  length. `em_bounds_check` emits `icmp ult i64 idx, len` and a panic
+  block calling `zyl_cleanup_unwind` then `zyl_panic_bounds` with the
+  index, length and interned source path before branching to the
+  `bounds.ok` continuation.
+- Cleanup eligibility mirrors stage-0 `is_drop_local_ty`
+  (`Vec`/`Map`/`ArenaVec`, ADTs with a user `Drop` impl, and arrays
+  over 8192 bytes, after one reference unwrap). Each function gets a
+  `%frametag` alloca and registers eligible parameters and first-assigned
+  locals with `zyl_cleanup_push`; explicit local `drop` removes the
+  entry with `zyl_cleanup_remove`, and returns pop the frame when the
+  function could have registered entries.
+- Glue functions are deduplicated per type by `em_cleanup_glue` and
+  emitted after all Zyl functions as `zyl_drop_glueN(ptr %dropdata)`
+  bodies delegating to `em_drop_at`.
+- Corpus: `bootstrap/llvm-corpus/bounds.zyl` (in-range array, slice and
+  `Vec` reads/writes) and `bootstrap/llvm-corpus/bounds_unwind.zyl`
+  (failing slice index panics after live `Drop` guards unwind
+  innermost first; a scope-dropped guard is not repeated).
+
+Gate on Windows after 1e-k: 8/8 green (200.44 s test time), with the
+LLVM gate covering fifteen corpus files.
+
+## Remaining work after 1e-k
+
+Stage 1e continues with later sub-slices (async, threads, debug info and
+optimization levels); 1f (lexer/parser diagnostics) and the stage-2
+fixpoint remain.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
 text slicing and per-block state copies, worth revisiting only if a
