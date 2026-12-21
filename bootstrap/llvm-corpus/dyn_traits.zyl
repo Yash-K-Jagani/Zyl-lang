@@ -1,0 +1,104 @@
+// Stage 1e-i corpus: trait objects. `&dyn`/`&mut dyn`/`Box<dyn>` casts,
+// vtable dispatch through `call_dyn`, default methods, trait methods
+// with arguments and unit returns, vtable Drop slots and plain Box
+// autoderef/drop.
+
+trait Shape {
+    fn area(&self) -> float;
+    fn is_empty(&self) -> bool { self.area() == 0.0 }
+}
+
+struct Circle { r: float }
+struct Rect { w: float, h: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { 3.14159 * self.r * self.r }
+}
+impl Shape for Rect {
+    fn area(&self) -> float { self.w * self.h }
+    fn is_empty(&self) -> bool { self.w == 0.0 }
+}
+impl Drop for Rect {
+    fn drop(&mut self) -> () { print("D"); }
+}
+
+trait Counter {
+    fn bump(&mut self) -> int;
+    fn describe(&self) -> int { self.bump() * 10 }
+}
+
+struct Up { n: int }
+impl Counter for Up {
+    fn bump(&mut self) -> int {
+        self.n = self.n + 1;
+        self.n
+    }
+}
+
+trait Sink {
+    fn add(&mut self, n: int) -> ();
+    fn total(&self) -> int;
+}
+
+struct Acc { sum: int }
+impl Sink for Acc {
+    fn add(&mut self, n: int) -> () { self.sum = self.sum + n; }
+    fn total(&self) -> int { self.sum }
+}
+
+struct Guard { c: char }
+impl Drop for Guard {
+    fn drop(&mut self) -> () { print(self.c); }
+}
+impl Guard {
+    fn get(&self) -> char { self.c }
+    fn set(&mut self, c: char) -> () { self.c = c; }
+}
+
+fn show(s: &dyn Shape) -> float { s.area() }
+fn use_it(c: &mut dyn Counter) -> int { c.describe() }
+fn feed(s: &mut dyn Sink, n: int) -> () { s.add(n); }
+fn read_total(s: &dyn Sink) -> int { s.total() }
+
+fn main() -> () {
+    let c = Circle { r: 1.0 };
+    let r = Rect { w: 3.0, h: 4.0 };
+    print(show(&c as &dyn Shape));
+    print("\n");
+    print(show(&r as &dyn Shape));
+    print("\n");
+    print(c.is_empty());
+    print("\n");
+    print(r.is_empty());
+    print("\n");
+    let b = c as Box<dyn Shape>;
+    print(b.area());
+    print("\n");
+    {
+        let rb = Rect { w: 0.0, h: 5.0 } as Box<dyn Shape>;
+        print(rb.is_empty());
+        print("\n");
+    }
+    let mut u = Up { n: 4 };
+    let d = &mut u as &mut dyn Counter;
+    print(use_it(d));
+    print("\n");
+    print(u.n);
+    print("\n");
+    let mut a = Acc { sum: 0 };
+    let sd = &mut a as &mut dyn Sink;
+    feed(sd, 3);
+    feed(sd, 4);
+    print(read_total(&a as &dyn Sink));
+    print("\n");
+    let g = Guard { c: 'a' };
+    let mut gb = g as Box<Guard>;
+    print((*gb).c);
+    print(gb.c);
+    print(gb.get());
+    print("\n");
+    gb.set('z');
+    print(gb.get());
+    print("\n");
+    print("end\n");
+}

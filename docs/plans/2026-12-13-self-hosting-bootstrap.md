@@ -95,6 +95,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-f | LLVM IR slices and `Vec` (`bootstrap/llvm-corpus/slices_vec.zyl`) | Same gate; slice unsizing (`&[T]`/`&mut [T]`), slice/`Vec` `len` and indexing, `Vec::new`/`push` via `zyl_vec_ensure`, aggregate/string elements |
 | 1e-g | LLVM IR ADT variants and drop glue (`bootstrap/llvm-corpus/enums_drop.zyl`) | Same gate; enum tag/payload layout and constructors, `tag`/`payload` reads and `&payload` places, generic ADT instantiation, `Vec`/`Map`/`ArenaVec`/`Box`/enum/tuple/large-array drop glue |
 | 1e-h | LLVM IR user `Drop` impls (`bootstrap/llvm-corpus/user_drop.zyl`) | Same gate; `Drop::drop` forcing in stage-1 MIR reachability/pruning and drop glue dispatch before structural fields (structs, generics, enums, std sync types) |
+| 1e-i | LLVM IR dyn trait objects (`bootstrap/llvm-corpus/dyn_traits.zyl`) | Same gate; `dyn`/`Box<dyn>` fat pointers, vtable globals with header slots, `dyn_cast`/`box_dyn`/`box`, `call_dyn` dispatch, default trait methods and vtable-driven `Box<dyn>` drop |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1700,10 +1701,44 @@ needs the stage-1 MIR reachability/pruning to agree with stage 0:
 Gate on Windows after 1e-h: 8/8 green (160.43 s test time), with the
 LLVM gate covering eleven corpus files.
 
-## Remaining work after 1e-h
+## Stage 1e-i — dyn trait objects (landed)
 
-Stage 1e continues with later sub-slices (dyn traits, async, threads,
-contracts, bounds checks, debug info and optimization levels); 1f
+The ninth 1e sub-slice adds trait objects on top of the existing MIR
+vtable lines (stage-1 MIR already emits `dyn Trait@id`, `dyn_cast`,
+`box_dyn`, `call_dyn` and `vtable` declarations):
+
+- `em_llvm_ty`/`em_size_align` map `dyn Trait@id` and `Box<dyn …>` to
+  the 16-byte `{ ptr, ptr }` fat pair (data + vtable), while plain
+  `Box<T>` remains one pointer and `Box<Concrete>` place dereferences
+  (`*_box`, field/autoderef places and drops) peel the boxed type.
+- `EmVTable`/`em_parse_vtables` parse `vtable Trait@id SelfTy [slots]
+  drop <fn|none>` lines into slot/drop symbols; `em_vtable_ref` and
+  `em_vtable_global_line` emit one `@zytv<index>_<self>` constant array
+  of pointers with the stage-0 header layout `[drop_fn|null, size,
+  align, method slots...]`, sizes/aligns as `inttoptr` constants.
+- `em_dyn_cast` builds the fat pair from the reference operand and
+  vtable global; `em_box_cast` handles `box_dyn` (allocate with
+  `zyl_alloc(size, 16)`, store the concrete value, build `{ heap,
+  vtable }`) and plain `box` (allocate, store, keep the heap pointer).
+- `em_call_dyn` extracts data/vtable, loads the method pointer at
+  `vtable[slot + 3]`, and calls it with `(data, args...)` using the
+  destination local's return type (including empty `{}` returns).
+- `em_drop_at` special-cases `Box<dyn …>`: it reads the vtable header
+  slots (drop hook, size, align), calls the hook when non-null, then
+  frees the data with the recorded layout; plain `dyn` drops stay a
+  no-op.
+- Corpus: `bootstrap/llvm-corpus/dyn_traits.zyl` (`&dyn`/`&mut dyn`/
+  `Box<dyn>` casts, default and overridden methods, trait methods with
+  arguments and unit returns, vtable `Drop` slots and plain `Box`
+  autoderef/method/drop paths).
+
+Gate on Windows after 1e-i: 8/8 green (255.35 s test time), with the
+LLVM gate covering twelve corpus files.
+
+## Remaining work after 1e-i
+
+Stage 1e continues with later sub-slices (async, threads, contracts,
+bounds checks, debug info and optimization levels); 1f
 (lexer/parser diagnostics) and the stage-2 fixpoint remain.
 
 The elision-cost note from b21 still stands: remaining sweep cost is

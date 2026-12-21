@@ -10,10 +10,11 @@
 // bitwise operators, unary minus and `!`, comparisons, `goto`/`switch`
 // control flow, casts, strings and references (print/len/equality/
 // push/as_str), named structs, tuples and fixed arrays, slices and
-// `Vec` (len/index/push), print for scalars and strings, calls between
-// Zyl functions, panics and `return`.  Remaining 1e sub-slices cover
-// ADT variants/drops, dyn traits, async, threads, contracts, bounds
-// checks, debug info and optimization levels.
+// `Vec` (len/index/push), ADT enums and generics, drop glue and user
+// `Drop` impls, dyn trait objects and `Box`, print for scalars and
+// strings, calls between Zyl functions, panics and `return`.  Remaining
+// 1e sub-slices cover async, threads, contracts, bounds checks, debug
+// info and optimization levels.
 
 struct EmBlock {
     id: int,
@@ -72,6 +73,16 @@ struct EmTy {
 
 struct EmVar {
     fields: Vec<string>,
+}
+
+/// A trait-object vtable from the MIR `vtable` line: concrete self type,
+/// slot target symbols in object-safe order and the optional user drop
+/// hook symbol ("" when the concrete type has no `Drop` impl).
+struct EmVTable {
+    index: int,
+    self_ty: string,
+    slots: Vec<string>,
+    drop_sym: string,
 }
 
 struct EmSize {
@@ -317,9 +328,25 @@ fn em_escape(s: &str) -> string {
     }
 }
 
+fn em_is_dyn_ty(t: &str) -> bool {
+    let base = em_trim(t);
+    em_starts(base.as_str(), "dyn ")
+}
+
+fn em_box_inner(t: &str) -> string {
+    if em_starts(t, "Box<") && em_ends(t, ">") {
+        let inner = em_slice(t, 4, em_blen(t) - 1);
+        return em_trim(inner.as_str());
+    }
+    "".to_string()
+}
+
 fn em_llvm_ty(t: &str) -> string {
     if em_starts(t, "&") || em_starts(t, "*") {
         return "ptr".to_string();
+    }
+    if em_is_dyn_ty(t) {
+        return "{ ptr, ptr }".to_string();
     }
     if em_starts(t, "(") && em_ends(t, ")") {
         if em_blen(t) == 2 {
@@ -362,6 +389,9 @@ fn em_llvm_ty(t: &str) -> string {
             return "{ ptr, ptr, i64, i64 }".to_string();
         }
         if em_starts(t, "Box<") {
+            if em_is_dyn_ty(em_box_inner(t).as_str()) {
+                return "{ ptr, ptr }".to_string();
+            }
             return "ptr".to_string();
         }
         let lt = em_find(t, 0, 60);
@@ -852,7 +882,13 @@ fn em_size_align(types: &Vec<EmTy>, t: &str) -> EmSize {
         return EmSize { size: 32, align: 8 };
     }
     if em_starts(base, "Box<") {
+        if em_is_dyn_ty(em_box_inner(base).as_str()) {
+            return EmSize { size: 16, align: 8 };
+        }
         return EmSize { size: 8, align: 8 };
+    }
+    if em_is_dyn_ty(base) {
+        return EmSize { size: 16, align: 8 };
     }
     if em_str_eq(base, "bool") || em_str_eq(base, "u8") || em_str_eq(base, "i8") {
         return EmSize { size: 1, align: 1 };
@@ -1249,7 +1285,13 @@ fn em_place_of(s: &mut EmSink, f: &EmFn, text: &str) -> EmPlace {
         s.put(" = load ptr, ptr ");
         s.put(base.addr.as_str());
         s.put(", align 1\n");
-        let pointee = em_ref_inner(base.ty.as_str());
+        let mut pointee = em_ref_inner(base.ty.as_str());
+        if em_starts(base.ty.as_str(), "Box<") {
+            let inner = em_box_inner(base.ty.as_str());
+            if em_blen(inner.as_str()) > 0 {
+                pointee = inner;
+            }
+        }
         return EmPlace { addr: loaded, ty: pointee };
     }
     let id = em_local_id(t.as_str());
@@ -1808,6 +1850,71 @@ fn em_parse_fn(lines: &Vec<string>, start: int, fns: &mut Vec<EmFn>) -> int {
     j
 }
 
+/// Map a MIR function index to its symbol, or "" when it was pruned.
+fn em_fn_symbol_at(fns: &Vec<EmFn>, index: int) -> string {
+    let mut i = 0;
+    while i < fns.len() {
+        if fns[i].index == index {
+            return em_dup(fns[i].symbol.as_str());
+        }
+        i = i + 1;
+    }
+    "".to_string()
+}
+
+/// Parse the `vtable Trait@id SelfTy [slots] drop <fn|none>` lines into
+/// concrete tables of slot/drop symbols.  Line order is the vtable index
+/// used by `dyn_cast`/`box_dyn` and the header slot shift.
+fn em_parse_vtables(mir: &str, fns: &Vec<EmFn>) -> Vec<EmVTable> {
+    let lines = em_lines(mir);
+    let mut out: Vec<EmVTable> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].as_str();
+        if em_starts(line, "vtable ") {
+            let at = em_find(line, 7, 64);
+            if at >= 0 {
+                let sp = em_find(line, at, 32);
+                if sp >= 0 {
+                    let lb = em_find_text(line, sp, " [");
+                    let rb = em_find(line, lb, 93);
+                    if lb > sp && rb > lb {
+                        let self_ty = em_trim(em_slice(line, sp + 1, lb).as_str());
+                        let slots_txt = em_slice(line, lb + 2, rb);
+                        let mut slots: Vec<string> = Vec::new();
+                        let parts = em_split_commas(slots_txt.as_str());
+                        let mut pi = 0;
+                        while pi < parts.len() {
+                            let pt = em_trim(parts[pi].as_str());
+                            if em_blen(pt.as_str()) > 0 {
+                                let sid = em_parse_int(pt.as_str());
+                                slots.push(em_fn_symbol_at(fns, sid));
+                            }
+                            pi = pi + 1;
+                        }
+                        let mut drop_sym = "".to_string();
+                        let drop_pos = em_find_text(line, rb, " drop ");
+                        if drop_pos >= 0 {
+                            let dt = em_trim(em_slice(line, drop_pos + 6, em_blen(line)).as_str());
+                            if !em_str_eq(dt.as_str(), "none") {
+                                drop_sym = em_fn_symbol_at(fns, em_parse_int(dt.as_str()));
+                            }
+                        }
+                        out.push(EmVTable {
+                            index: out.len(),
+                            self_ty: self_ty,
+                            slots: slots,
+                            drop_sym: drop_sym,
+                        });
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
 // -- emission -------------------------------------------------------------
 
 struct EmSink {
@@ -1818,6 +1925,7 @@ struct EmSink {
     ustrs: Vec<string>,
     types: Vec<EmTy>,
     drops: Vec<EmDrop>,
+    vtables: Vec<EmVTable>,
 }
 
 impl EmSink {
@@ -3284,6 +3392,264 @@ fn em_aggregate_ctor(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &
     em_store(s, dest, dest_llvm.as_str(), cur.as_str());
 }
 
+// -- trait-object vtables and casts (1e-i) --------------------------------
+
+fn em_vtable_global_name(vt: &EmVTable) -> string {
+    let mut out: string = "@zytv".to_string();
+    out.push_str(em_int_str(vt.index).as_str());
+    out.push_str("_");
+    out.push_str(em_sanitize(vt.self_ty.as_str()).as_str());
+    out
+}
+
+fn em_vtable_ref(s: &mut EmSink, index: int) -> string {
+    let mut i = 0;
+    while i < s.vtables.len() {
+        if s.vtables[i].index == index {
+            return em_vtable_global_name(&s.vtables[i]);
+        }
+        i = i + 1;
+    }
+    "null".to_string()
+}
+
+fn em_vtable_global_line(vt: &EmVTable, types: &Vec<EmTy>) -> string {
+    let sa = em_size_align(types, vt.self_ty.as_str());
+    let mut line = em_vtable_global_name(vt);
+    line.push_str(" = internal constant [");
+    line.push_str(em_int_str(vt.slots.len() + 3).as_str());
+    line.push_str(" x ptr] [ptr ");
+    if em_blen(vt.drop_sym.as_str()) > 0 {
+        line.push_str("@");
+        line.push_str(em_sym(vt.drop_sym.as_str()).as_str());
+    } else {
+        line.push_str("null");
+    }
+    line.push_str(", ptr inttoptr (i64 ");
+    line.push_str(em_int_str(sa.size).as_str());
+    line.push_str(" to ptr), ptr inttoptr (i64 ");
+    line.push_str(em_int_str(sa.align).as_str());
+    line.push_str(" to ptr)");
+    let mut i = 0;
+    while i < vt.slots.len() {
+        line.push_str(", ptr ");
+        if em_blen(vt.slots[i].as_str()) > 0 {
+            line.push_str("@");
+            line.push_str(em_sym(vt.slots[i].as_str()).as_str());
+        } else {
+            line.push_str("null");
+        }
+        i = i + 1;
+    }
+    line.push_str("]\n");
+    line
+}
+
+fn em_dyn_cast(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let after = em_trim(em_slice(rhs, 9, em_blen(rhs)).as_str());
+    let sp = em_find(after.as_str(), 0, 32);
+    if sp < 0 {
+        return;
+    }
+    let src = em_local_id(em_trim(em_slice(after.as_str(), 0, sp).as_str()).as_str());
+    if src < 0 || src >= f.locals.len() {
+        return;
+    }
+    let as_pos = em_find_text(after.as_str(), sp, " as vtable ");
+    if as_pos < 0 {
+        return;
+    }
+    let vt_idx = em_parse_int(em_trim(em_slice(after.as_str(), as_pos + 11, em_blen(after.as_str())).as_str()).as_str());
+    let data = em_operand(s, &f.locals, src);
+    let vref = em_vtable_ref(s, vt_idx);
+    let agg_ty = em_llvm_ty(dest_mir);
+    let t0 = s.temp_name();
+    s.put("  ");
+    s.put(t0.as_str());
+    s.put(" = insertvalue ");
+    s.put(agg_ty.as_str());
+    s.put(" undef, ptr ");
+    s.put(data.as_str());
+    s.put(", 0\n");
+    let t1 = s.temp_name();
+    s.put("  ");
+    s.put(t1.as_str());
+    s.put(" = insertvalue ");
+    s.put(agg_ty.as_str());
+    s.put(" ");
+    s.put(t0.as_str());
+    s.put(", ptr ");
+    s.put(vref.as_str());
+    s.put(", 1\n");
+    em_store(s, dest, agg_ty.as_str(), t1.as_str());
+}
+
+fn em_box_cast(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str, has_vtable: bool) -> () {
+    let mut start = 4;
+    if has_vtable {
+        start = 8;
+    }
+    let after = em_trim(em_slice(rhs, start, em_blen(rhs)).as_str());
+    let sp = em_find(after.as_str(), 0, 32);
+    if sp < 0 {
+        return;
+    }
+    let src = em_local_id(em_trim(em_slice(after.as_str(), 0, sp).as_str()).as_str());
+    if src < 0 || src >= f.locals.len() {
+        return;
+    }
+    let lp = em_find(after.as_str(), sp, 40);
+    if lp < 0 {
+        return;
+    }
+    let rp = em_last_byte(after.as_str(), 41);
+    if rp <= lp {
+        return;
+    }
+    let self_ty = em_trim(em_slice(after.as_str(), lp + 1, rp).as_str());
+    let mut vt_idx = 0;
+    if has_vtable {
+        let as_pos = em_find_text(after.as_str(), sp, " as vtable ");
+        if as_pos < 0 {
+            return;
+        }
+        let vt_txt = em_trim(em_slice(after.as_str(), as_pos + 11, lp).as_str());
+        vt_idx = em_parse_int(vt_txt.as_str());
+    }
+    let src_llvm = em_llvm_ty(f.locals[src].as_str());
+    let val = em_operand(s, &f.locals, src);
+    let sa = em_size_align(&s.types, self_ty.as_str());
+    let heap = s.temp_name();
+    s.put("  ");
+    s.put(heap.as_str());
+    s.put(" = call ptr @zyl_alloc(i64 ");
+    s.push_int(sa.size);
+    s.put(", i64 16)\n");
+    if !em_str_eq(src_llvm.as_str(), "{}") {
+        s.put("  store ");
+        s.put(src_llvm.as_str());
+        s.put(" ");
+        s.put(val.as_str());
+        s.put(", ptr ");
+        s.put(heap.as_str());
+        s.put("\n");
+    }
+    let dest_ty = em_llvm_ty(dest_mir);
+    if has_vtable {
+        let vref = em_vtable_ref(s, vt_idx);
+        let agg_ty = "{ ptr, ptr }";
+        let t0 = s.temp_name();
+        s.put("  ");
+        s.put(t0.as_str());
+        s.put(" = insertvalue ");
+        s.put(agg_ty);
+        s.put(" undef, ptr ");
+        s.put(heap.as_str());
+        s.put(", 0\n");
+        let t1 = s.temp_name();
+        s.put("  ");
+        s.put(t1.as_str());
+        s.put(" = insertvalue ");
+        s.put(agg_ty);
+        s.put(" ");
+        s.put(t0.as_str());
+        s.put(", ptr ");
+        s.put(vref.as_str());
+        s.put(", 1\n");
+        em_store(s, dest, dest_ty.as_str(), t1.as_str());
+    } else {
+        em_store(s, dest, dest_ty.as_str(), heap.as_str());
+    }
+}
+
+fn em_call_dyn(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let after = em_trim(em_slice(rhs, 9, em_blen(rhs)).as_str());
+    let dot = em_find(after.as_str(), 0, 46);
+    if dot < 0 {
+        return;
+    }
+    let recv = em_local_id(em_trim(em_slice(after.as_str(), 0, dot).as_str()).as_str());
+    if recv < 0 || recv >= f.locals.len() {
+        return;
+    }
+    let lp = em_find(after.as_str(), dot, 40);
+    if lp < 0 {
+        return;
+    }
+    let rp = em_match_rparen(after.as_str(), lp);
+    if rp < 0 {
+        return;
+    }
+    let slot = em_parse_int(em_trim(em_slice(after.as_str(), dot + 1, lp).as_str()).as_str());
+    let fat = em_operand(s, &f.locals, recv);
+    let data = s.temp_name();
+    s.put("  ");
+    s.put(data.as_str());
+    s.put(" = extractvalue { ptr, ptr } ");
+    s.put(fat.as_str());
+    s.put(", 0\n");
+    let vt = s.temp_name();
+    s.put("  ");
+    s.put(vt.as_str());
+    s.put(" = extractvalue { ptr, ptr } ");
+    s.put(fat.as_str());
+    s.put(", 1\n");
+    let slot_addr = s.temp_name();
+    s.put("  ");
+    s.put(slot_addr.as_str());
+    s.put(" = getelementptr ptr, ptr ");
+    s.put(vt.as_str());
+    s.put(", i64 ");
+    s.push_int(slot + 3);
+    s.put("\n");
+    let fnp = s.temp_name();
+    s.put("  ");
+    s.put(fnp.as_str());
+    s.put(" = load ptr, ptr ");
+    s.put(slot_addr.as_str());
+    s.put("\n");
+    let args_text = em_slice(after.as_str(), lp + 1, rp);
+    let args = em_split_commas(args_text.as_str());
+    let mut call_args: string = "ptr ".to_string();
+    call_args.push_str(data.as_str());
+    let mut ai = 0;
+    while ai < args.len() {
+        let at = em_trim(args[ai].as_str());
+        if em_blen(at.as_str()) > 0 {
+            let aid = em_local_id(at.as_str());
+            if aid >= 0 && aid < f.locals.len() {
+                let aty = em_llvm_ty(f.locals[aid].as_str());
+                let av = em_operand(s, &f.locals, aid);
+                call_args.push_str(", ");
+                call_args.push_str(aty.as_str());
+                call_args.push_str(" ");
+                call_args.push_str(av.as_str());
+            }
+        }
+        ai = ai + 1;
+    }
+    let ret_ty = em_llvm_ty(dest_mir);
+    if em_str_eq(ret_ty.as_str(), "{}") {
+        s.put("  call {} ");
+        s.put(fnp.as_str());
+        s.put("(");
+        s.put(call_args.as_str());
+        s.put(")\n");
+    } else {
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = call ");
+        s.put(ret_ty.as_str());
+        s.put(" ");
+        s.put(fnp.as_str());
+        s.put("(");
+        s.put(call_args.as_str());
+        s.put(")\n");
+        em_store(s, dest, ret_ty.as_str(), t.as_str());
+    }
+}
+
 // -- ADT construction, inspection and drop glue (1e-g) --------------------
 
 /// Address of the storage of a local's value.  A reference local holds a
@@ -3473,6 +3839,9 @@ fn em_has_name(list: &mut Vec<string>, name: &str) -> bool {
 fn em_collect_type(types: &Vec<EmTy>, t: &str, out: &mut Vec<string>, seen: &mut Vec<string>) -> () {
     let base = em_strip_refs(t);
     if em_blen(base.as_str()) == 0 {
+        return;
+    }
+    if em_is_dyn_ty(base.as_str()) {
         return;
     }
     if em_starts(base.as_str(), "(") && em_ends(base.as_str(), ")") {
@@ -4114,6 +4483,109 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
         if args.len() > 0 {
             inner_ty = em_dup(args[0].as_str());
         }
+        if em_is_dyn_ty(inner_ty.as_str()) {
+            let loaded = s.temp_name();
+            s.put("  ");
+            s.put(loaded.as_str());
+            s.put(" = load { ptr, ptr }, ptr ");
+            s.put(addr);
+            s.put(", align 1\n");
+            let data = s.temp_name();
+            s.put("  ");
+            s.put(data.as_str());
+            s.put(" = extractvalue { ptr, ptr } ");
+            s.put(loaded.as_str());
+            s.put(", 0\n");
+            let vtable = s.temp_name();
+            s.put("  ");
+            s.put(vtable.as_str());
+            s.put(" = extractvalue { ptr, ptr } ");
+            s.put(loaded.as_str());
+            s.put(", 1\n");
+            let a0 = s.temp_name();
+            s.put("  ");
+            s.put(a0.as_str());
+            s.put(" = getelementptr ptr, ptr ");
+            s.put(vtable.as_str());
+            s.put(", i64 0\n");
+            let drop_fn = s.temp_name();
+            s.put("  ");
+            s.put(drop_fn.as_str());
+            s.put(" = load ptr, ptr ");
+            s.put(a0.as_str());
+            s.put("\n");
+            let a1 = s.temp_name();
+            s.put("  ");
+            s.put(a1.as_str());
+            s.put(" = getelementptr ptr, ptr ");
+            s.put(vtable.as_str());
+            s.put(", i64 1\n");
+            let size_bits = s.temp_name();
+            s.put("  ");
+            s.put(size_bits.as_str());
+            s.put(" = load ptr, ptr ");
+            s.put(a1.as_str());
+            s.put("\n");
+            let size = s.temp_name();
+            s.put("  ");
+            s.put(size.as_str());
+            s.put(" = ptrtoint ptr ");
+            s.put(size_bits.as_str());
+            s.put(" to i64\n");
+            let a2 = s.temp_name();
+            s.put("  ");
+            s.put(a2.as_str());
+            s.put(" = getelementptr ptr, ptr ");
+            s.put(vtable.as_str());
+            s.put(", i64 2\n");
+            let align_bits = s.temp_name();
+            s.put("  ");
+            s.put(align_bits.as_str());
+            s.put(" = load ptr, ptr ");
+            s.put(a2.as_str());
+            s.put("\n");
+            let align = s.temp_name();
+            s.put("  ");
+            s.put(align.as_str());
+            s.put(" = ptrtoint ptr ");
+            s.put(align_bits.as_str());
+            s.put(" to i64\n");
+            let has = s.temp_name();
+            s.put("  ");
+            s.put(has.as_str());
+            s.put(" = icmp ne ptr ");
+            s.put(drop_fn.as_str());
+            s.put(", null\n");
+            let k = s.next_label();
+            let mut callblk: string = "dyndrop.call".to_string();
+            callblk.push_str(em_int_str(k).as_str());
+            let mut joinblk: string = "dyndrop.join".to_string();
+            joinblk.push_str(em_int_str(k).as_str());
+            s.put("  br i1 ");
+            s.put(has.as_str());
+            s.put(", label %");
+            s.put(callblk.as_str());
+            s.put(", label %");
+            s.put(joinblk.as_str());
+            s.put("\n");
+            s.put(callblk.as_str());
+            s.put(":\n  call void ");
+            s.put(drop_fn.as_str());
+            s.put("(ptr ");
+            s.put(data.as_str());
+            s.put(")\n  br label %");
+            s.put(joinblk.as_str());
+            s.put("\n");
+            s.put(joinblk.as_str());
+            s.put(":\n  call void @zyl_free(ptr ");
+            s.put(data.as_str());
+            s.put(", i64 ");
+            s.put(size.as_str());
+            s.put(", i64 ");
+            s.put(align.as_str());
+            s.put(")\n");
+            return;
+        }
         let data = s.temp_name();
         s.put("  ");
         s.put(data.as_str());
@@ -4280,6 +4752,22 @@ fn em_stmt(
     }
     if em_starts(rhs.as_str(), "cast ") {
         em_cast(s, f, rhs.as_str(), dest);
+        return;
+    }
+    if em_starts(rhs.as_str(), "dyn_cast ") {
+        em_dyn_cast(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "box_dyn ") {
+        em_box_cast(s, f, rhs.as_str(), dest, dest_mir, true);
+        return;
+    }
+    if em_starts(rhs.as_str(), "box ") {
+        em_box_cast(s, f, rhs.as_str(), dest, dest_mir, false);
+        return;
+    }
+    if em_starts(rhs.as_str(), "call_dyn ") {
+        em_call_dyn(s, f, rhs.as_str(), dest, dest_mir);
         return;
     }
     if em_str_eq(dest_ty.as_str(), "{}") {
@@ -4654,6 +5142,7 @@ pub fn emit(mir: &str, path: &str) -> string {
     let fns = em_parse(mir);
     let types = em_parse_types(mir);
     let drops = em_collect_drops(&fns);
+    let vtables = em_parse_vtables(mir, &fns);
     let path_len = em_blen(path) + 1;
     let mut sink = EmSink {
         out: "".to_string(),
@@ -4663,6 +5152,7 @@ pub fn emit(mir: &str, path: &str) -> string {
         ustrs: Vec::new(),
         types: types,
         drops: drops,
+        vtables: vtables,
     };
     let mut fi = 0;
     while fi < fns.len() {
@@ -4731,6 +5221,12 @@ pub fn emit(mir: &str, path: &str) -> string {
     em_decl_overflow_all(&mut out);
     out.push_str("\n");
     out.push_str(sink.out.as_str());
+    let mut vti = 0;
+    while vti < sink.vtables.len() {
+        out.push_str(em_vtable_global_line(&sink.vtables[vti], &sink.types).as_str());
+        vti = vti + 1;
+    }
+    out.push_str("\n");
     if main_idx >= 0 {
         let mret = em_llvm_ty(fns[main_idx].ret.as_str());
         out.push_str("define i32 @zyl_main() {\nentry:\n  call ");

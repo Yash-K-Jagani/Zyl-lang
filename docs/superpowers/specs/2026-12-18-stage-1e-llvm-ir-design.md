@@ -2,9 +2,9 @@
 
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
-start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g and 1e-h
-have landed, and later sub-slices extend this shape as recorded in the
-plan.
+start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g, 1e-h and
+1e-i have landed, and later sub-slices extend this shape as recorded in
+the plan.
 
 ## Intent and why
 
@@ -49,9 +49,9 @@ binary behaves like a stage-0 binary.
   casts and scalar `print` landed in 1e-c; strings and references
   landed in 1e-d; structs, tuples and arrays landed in 1e-e; slices
   and `Vec` landed in 1e-f; ADT variants, generic ADTs and drop glue
-  landed in 1e-g; user `Drop` impls landed in 1e-h; remaining: dyn
-  traits, async, threads, contracts, bounds checks, debug info,
-  optimization levels. Panic
+  landed in 1e-g; user `Drop` impls landed in 1e-h; dyn trait objects
+  landed in 1e-i; remaining: async, threads, contracts, bounds checks,
+  debug info, optimization levels. Panic
   spans are emitted as `(0, 0)` for now because the MIR text does not
   carry source spans per statement.
 
@@ -275,10 +275,32 @@ binary behaves like a stage-0 binary.
 - Corpus adds `bootstrap/llvm-corpus/user_drop.zyl` (own drop
   suppresses field/payload drops).
 
+## Implementation shape (1e-i)
+
+- `em_llvm_ty`/`em_size_align` map `dyn Trait@id` and `Box<dyn …>` to
+  `{ ptr, ptr }` (16 bytes, align 8); plain `Box<T>` stays one pointer
+  and `Box<Concrete>` dereference places peel the boxed type.
+- `EmVTable`/`em_parse_vtables` parse the MIR `vtable` lines into slot
+  and drop symbols (`em_fn_symbol_at`); `em_vtable_ref` and
+  `em_vtable_global_line` emit `@zytv<index>_<sanitized self>` constant
+  pointer arrays with the stage-0 header `[drop_fn|null, size, align,
+  methods...]` (size/align as `inttoptr` constants, functions as `ptr`
+  constants).
+- `em_dyn_cast` builds `{ data, vtable }` from the operand pointer;
+  `em_box_cast` covers `box_dyn` (allocate `size(self_ty)` at align 16,
+  store the concrete value, build `{ heap, vtable }`) and plain `box`
+  (allocate, store, keep the heap pointer). `em_call_dyn` extracts
+  data/vtable, loads `vtable[slot + 3]`, and calls `(data, args...)`
+  with the destination local's return type (bare `call {}` for unit).
+- `em_drop_at` handles `Box<dyn …>` through the vtable header: load
+  slots 0/1/2, call the drop hook when non-null, then
+  `zyl_free(data, size, align)`; plain `dyn` drops remain no-ops.
+- Corpus adds `bootstrap/llvm-corpus/dyn_traits.zyl`.
+
 ## Open points for later sub-slices
 
 - Source spans for panic locations: the stage-1 MIR text has none; a
   later slice can either extend the in-memory MIR model or accept the
   span-less panic text.
 - Quoting/sanitizing types and symbols beyond the primitive integer
-  and `()` types (ADT layouts, std paths, vtable globals).
+  and `()` types (ADT layouts and std paths).
