@@ -1,0 +1,38 @@
+// Stage 1e-n corpus: poll-transformed async tasks on the shared executor.
+async fn producer(tx: std::sync::Sender<int>) -> int {
+    std::thread::sleep_ms(2);
+    match tx.send(41) {
+        Result::Ok(()) => 1,
+        Result::Err(_) => 0,
+    }
+}
+
+async fn consumer(rx: std::sync::Receiver<int>) -> int {
+    match rx.recv() {
+        Option::Some(v) => v + 1,
+        Option::None => 0,
+    }
+}
+
+async fn nap(x: int) -> int {
+    std::thread::sleep_ms(1);
+    x
+}
+
+fn main() -> () {
+    let (tx, rx) = std::sync::channel::<int>(1);
+    let mut n: std::thread::Nursery<int> = std::thread::Nursery::new();
+    n.spawn_async(consumer(rx));
+    n.spawn_async(producer(tx));
+    let results = n.join_all();
+    print(results[0] + results[1]);
+    print("\n");
+    let mut n2: std::thread::Nursery<int> = std::thread::Nursery::new();
+    n2.spawn_async(nap(7));
+    n2.spawn_async(nap(9));
+    let r2 = n2.join_all();
+    print(r2.len());
+    print(" ");
+    print(r2[0] + r2[1]);
+    print("\n");
+}

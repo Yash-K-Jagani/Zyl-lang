@@ -94,6 +94,32 @@ struct EmSize {
     align: int,
 }
 
+/// The `make_closure` site that built a closure local in the current
+/// function: target function index and captured local ids.
+struct EmClosureSite {
+    found: bool,
+    fidx: int,
+    caps: Vec<int>,
+}
+
+/// A generated thread-spawn adapter `(ptr ctx) -> ptr`.
+struct EmAdapter {
+    key: string,
+    name: string,
+    closure_ty: string,
+    cap_tys: Vec<string>,
+    env_drop: bool,
+}
+
+/// A generated poll-state drop glue `(ptr state) -> void`.
+struct EmPollDrop {
+    key: string,
+    name: string,
+    state_ty: string,
+    cap_tys: Vec<string>,
+    drop_caps: bool,
+}
+
 // -- small string helpers (stage-1 code only uses the existing surface) --
 
 fn em_blen(s: &str) -> int {
@@ -1969,6 +1995,8 @@ struct EmSink {
     vtables: Vec<EmVTable>,
     path_len: int,
     glues: Vec<string>,
+    adapters: Vec<EmAdapter>,
+    polldrops: Vec<EmPollDrop>,
 }
 
 impl EmSink {
@@ -5159,6 +5187,1909 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
     // Plain structs and opaque prelude types have no automatic drop.
 }
 
+fn em_slot(dest: int) -> string {
+    let mut out: string = "%s".to_string();
+    out.push_str(em_int_str(dest).as_str());
+    out
+}
+
+fn em_str_contains(a: &str, b: &str) -> bool {
+    if em_blen(b.as_str()) == 0 {
+        return true;
+    }
+    em_find_text(a, 0, b) >= 0
+}
+
+fn em_field_addr(s: &mut EmSink, base_ty: &str, base_ptr: &str, idx: int) -> string {
+    let t = s.temp_name();
+    s.put("  ");
+    s.put(t.as_str());
+    s.put(" = getelementptr ");
+    s.put(base_ty);
+    s.put(", ptr ");
+    s.put(base_ptr);
+    s.put(", i32 0, i32 ");
+    s.push_int(idx);
+    s.put("\n");
+    t
+}
+
+fn em_load_field(
+    s: &mut EmSink,
+    base_ty: &str,
+    base_ptr: &str,
+    idx: int,
+    field_ty: &str,
+) -> string {
+    let a = em_field_addr(s, base_ty, base_ptr, idx);
+    let v = s.temp_name();
+    s.put("  ");
+    s.put(v.as_str());
+    s.put(" = load ");
+    s.put(field_ty);
+    s.put(", ptr ");
+    s.put(a.as_str());
+    s.put(", align 1\n");
+    v
+}
+
+fn em_store_field(
+    s: &mut EmSink,
+    base_ty: &str,
+    base_ptr: &str,
+    idx: int,
+    field_ty: &str,
+    val: &str,
+) -> () {
+    let a = em_field_addr(s, base_ty, base_ptr, idx);
+    s.put("  store ");
+    s.put(field_ty);
+    s.put(" ");
+    s.put(val);
+    s.put(", ptr ");
+    s.put(a.as_str());
+    s.put(", align 1\n");
+}
+
+fn em_fn_sig_params(t: &str) -> Vec<string> {
+    let lp = em_find(t, 0, 40);
+    if lp < 0 {
+        return Vec::new();
+    }
+    let rp = em_match_rparen(t, lp);
+    if rp < 0 {
+        return Vec::new();
+    }
+    let inner = em_trim(em_slice(t, lp + 1, rp).as_str());
+    if em_blen(inner.as_str()) == 0 {
+        return Vec::new();
+    }
+    em_split_commas(inner.as_str())
+}
+
+fn em_closure_site(f: &EmFn, closure: int) -> EmClosureSite {
+    let mut found = false;
+    let mut fidx = -1;
+    let mut caps: Vec<int> = Vec::new();
+    let mut bi = 0;
+    while bi < f.blocks.len() && !found {
+        let b = &f.blocks[bi];
+        let mut si = 0;
+        while si < b.stmts.len() && !found {
+            let stmt = b.stmts[si].as_str();
+            let eq = em_find(stmt, 0, 61);
+            if eq > 0 {
+                let lhs = em_trim(em_slice(stmt, 0, eq).as_str());
+                let rhs = em_trim(em_slice(stmt, eq + 1, em_blen(stmt)).as_str());
+                if em_local_id(lhs.as_str()) == closure && em_starts(rhs.as_str(), "make_closure(") {
+                    let lp = em_find(rhs.as_str(), 0, 40);
+                    if lp >= 0 {
+                        let rp = em_match_rparen(rhs.as_str(), lp);
+                        if rp > lp {
+                            let inner = em_slice(rhs.as_str(), lp + 1, rp);
+                            let parts = em_split_commas(inner.as_str());
+                            if parts.len() > 0 {
+                                fidx = em_parse_int(em_trim(parts[0].as_str()).as_str());
+                                let mut pi = 1;
+                                while pi < parts.len() {
+                                    let cid = em_local_id(em_trim(parts[pi].as_str()).as_str());
+                                    if cid >= 0 {
+                                        caps.push(cid);
+                                    }
+                                    pi = pi + 1;
+                                }
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+            si = si + 1;
+        }
+        bi = bi + 1;
+    }
+    EmClosureSite { found: found, fidx: fidx, caps: caps }
+}
+
+fn em_is_poll_fn(fns: &Vec<EmFn>, fidx: int) -> bool {
+    let mut i = 0;
+    while i < fns.len() {
+        if fns[i].index == fidx {
+            if em_str_contains(fns[i].symbol.as_str(), "#poll") {
+                return true;
+            }
+            if fns[i].params.len() > 0 && em_str_contains(fns[i].params[0].as_str(), "$pollstate") {
+                return true;
+            }
+            return false;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn em_order_byte(s: &mut EmSink, f: &EmFn, oid: int) -> string {
+    let mut lty: string = "Ordering".to_string();
+    if oid >= 0 && oid < f.locals.len() {
+        lty = em_dup(f.locals[oid].as_str());
+    }
+    let v = em_operand(s, &f.locals, oid);
+    let t = s.temp_name();
+    s.put("  ");
+    s.put(t.as_str());
+    s.put(" = extractvalue ");
+    s.put(em_llvm_ty(lty.as_str()).as_str());
+    s.put(" ");
+    s.put(v.as_str());
+    s.put(", 0\n");
+    t
+}
+
+fn em_sync_new(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let vid = em_local_id(em_trim(em_paren_inner(rhs).as_str()).as_str());
+    let base = em_strip_refs(dest_mir);
+    let gbase = em_generic_base(base.as_str());
+    let args = em_generic_args(base.as_str());
+    let mut elem: string = "int".to_string();
+    if args.len() > 0 {
+        elem = em_dup(args[0].as_str());
+    }
+    let sa = em_size_align(&s.types, elem.as_str());
+    let mut size = sa.size;
+    if size < 1 {
+        size = 1;
+    }
+    let mut align = sa.align;
+    if align < 1 {
+        align = 1;
+    }
+    let storage = s.temp_name();
+    s.put("  ");
+    s.put(storage.as_str());
+    s.put(" = call ptr @zyl_alloc(i64 ");
+    s.push_int(size);
+    s.put(", i64 ");
+    s.push_int(align);
+    s.put(")\n");
+    if vid >= 0 && vid < f.locals.len() {
+        let elem_llvm = em_llvm_ty(elem.as_str());
+        let v = em_operand(s, &f.locals, vid);
+        s.put("  store ");
+        s.put(elem_llvm.as_str());
+        s.put(" ");
+        s.put(v.as_str());
+        s.put(", ptr ");
+        s.put(storage.as_str());
+        s.put(", align 1\n");
+    }
+    let mut newfn: string = "zyl_mutex_new".to_string();
+    if em_str_eq(gbase.as_str(), "RwLock") {
+        newfn = "zyl_rwlock_new".to_string();
+    }
+    let raw = s.temp_name();
+    s.put("  ");
+    s.put(raw.as_str());
+    s.put(" = call ptr @");
+    s.put(newfn.as_str());
+    s.put("()\n");
+    let dl = em_llvm_ty(dest_mir);
+    let dp = em_slot(dest);
+    em_store_field(s, dl.as_str(), dp.as_str(), 0, "ptr", raw.as_str());
+    em_store_field(s, dl.as_str(), dp.as_str(), 1, "ptr", storage.as_str());
+}
+
+fn em_sync_lock(
+    s: &mut EmSink,
+    f: &EmFn,
+    rhs: &str,
+    dest: int,
+    dest_mir: &str,
+    write: bool,
+) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let pty = em_dup(ap.ty.as_str());
+    let pl = em_llvm_ty(pty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let data = em_load_field(s, pl.as_str(), ap.addr.as_str(), 1, "ptr");
+    let gbase = em_generic_base(em_strip_refs(pty.as_str()).as_str());
+    let mut fnname: string = "zyl_mutex_lock".to_string();
+    if em_str_eq(gbase.as_str(), "RwLock") {
+        if write {
+            fnname = "zyl_rwlock_write_lock".to_string();
+        } else {
+            fnname = "zyl_rwlock_read_lock".to_string();
+        }
+    }
+    s.put("  call void @");
+    s.put(fnname.as_str());
+    s.put("(ptr ");
+    s.put(raw.as_str());
+    s.put(")\n");
+    let dl = em_llvm_ty(dest_mir);
+    let dp = em_slot(dest);
+    em_store_field(s, dl.as_str(), dp.as_str(), 0, "ptr", raw.as_str());
+    em_store_field(s, dl.as_str(), dp.as_str(), 1, "ptr", data.as_str());
+    em_store_field(s, dl.as_str(), dp.as_str(), 2, "i1", "true");
+}
+
+fn em_guard_data(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let pl = em_llvm_ty(ap.ty.as_str());
+    let data = em_load_field(s, pl.as_str(), ap.addr.as_str(), 1, "ptr");
+    let dl = em_llvm_ty(dest_mir);
+    em_store(s, dest, dl.as_str(), data.as_str());
+}
+
+fn em_guard_unlock(
+    s: &mut EmSink,
+    f: &EmFn,
+    rhs: &str,
+    write: bool,
+) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let pty = em_dup(ap.ty.as_str());
+    let pl = em_llvm_ty(pty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let active = em_load_field(s, pl.as_str(), ap.addr.as_str(), 2, "i1");
+    let gbase = em_generic_base(em_strip_refs(pty.as_str()).as_str());
+    let mut fnname: string = "zyl_mutex_unlock".to_string();
+    if em_str_eq(gbase.as_str(), "RwWriteGuard") && write {
+        fnname = "zyl_rwlock_write_unlock".to_string();
+    } else if em_str_eq(gbase.as_str(), "RwReadGuard") && !write {
+        fnname = "zyl_rwlock_read_unlock".to_string();
+    }
+    let k = s.next_label();
+    let mut do_lbl: string = "guarddo".to_string();
+    do_lbl.push_str(em_int_str(k).as_str());
+    let mut ex_lbl: string = "guardex".to_string();
+    ex_lbl.push_str(em_int_str(k).as_str());
+    s.put("  br i1 ");
+    s.put(active.as_str());
+    s.put(", label %");
+    s.put(do_lbl.as_str());
+    s.put(", label %");
+    s.put(ex_lbl.as_str());
+    s.put("\n");
+    s.put(do_lbl.as_str());
+    s.put(":\n  call void @");
+    s.put(fnname.as_str());
+    s.put("(ptr ");
+    s.put(raw.as_str());
+    s.put(")\n");
+    let fa = em_field_addr(s, pl.as_str(), ap.addr.as_str(), 2);
+    s.put("  store i1 false, ptr ");
+    s.put(fa.as_str());
+    s.put(", align 1\n  br label %");
+    s.put(ex_lbl.as_str());
+    s.put("\n");
+    s.put(ex_lbl.as_str());
+    s.put(":\n");
+}
+
+fn em_atomic_new(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let vid = em_local_id(em_trim(em_paren_inner(rhs).as_str()).as_str());
+    let base = em_strip_refs(dest_mir);
+    let is_bool = em_str_eq(em_generic_base(base.as_str()).as_str(), "AtomicBool");
+    let storage = s.temp_name();
+    s.put("  ");
+    s.put(storage.as_str());
+    s.put(" = call ptr @zyl_alloc(i64 8, i64 8)\n");
+    if vid >= 0 && vid < f.locals.len() {
+        let v0 = em_operand(s, &f.locals, vid);
+        let mut v = v0;
+        if is_bool {
+            let z = s.temp_name();
+            s.put("  ");
+            s.put(z.as_str());
+            s.put(" = zext i1 ");
+            s.put(v.as_str());
+            s.put(" to i64\n");
+            v = z;
+        }
+        s.put("  store i64 ");
+        s.put(v.as_str());
+        s.put(", ptr ");
+        s.put(storage.as_str());
+        s.put(", align 1\n");
+    }
+    let dl = em_llvm_ty(dest_mir);
+    let dp = em_slot(dest);
+    em_store_field(s, dl.as_str(), dp.as_str(), 0, "ptr", storage.as_str());
+}
+
+fn em_atomic_load(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 2 {
+        return;
+    }
+    let p = em_place_of(s, f, parts[0].as_str());
+    let ap = em_deref_place(s, p);
+    let pty = em_dup(ap.ty.as_str());
+    let pl = em_llvm_ty(pty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let oid = em_local_id(em_trim(parts[1].as_str()).as_str());
+    let ord = em_order_byte(s, f, oid);
+    let loaded = s.temp_name();
+    s.put("  ");
+    s.put(loaded.as_str());
+    s.put(" = call i64 @zyl_atomic_load_i64(ptr ");
+    s.put(raw.as_str());
+    s.put(", i8 ");
+    s.put(ord.as_str());
+    s.put(")\n");
+    let is_bool = em_str_eq(em_generic_base(em_strip_refs(pty.as_str()).as_str()).as_str(), "AtomicBool");
+    let dl = em_llvm_ty(dest_mir);
+    if is_bool {
+        let b = s.temp_name();
+        s.put("  ");
+        s.put(b.as_str());
+        s.put(" = icmp ne i64 ");
+        s.put(loaded.as_str());
+        s.put(", 0\n");
+        em_store(s, dest, dl.as_str(), b.as_str());
+    } else {
+        em_store(s, dest, dl.as_str(), loaded.as_str());
+    }
+}
+
+fn em_atomic_store(s: &mut EmSink, f: &EmFn, rhs: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 3 {
+        return;
+    }
+    let p = em_place_of(s, f, parts[0].as_str());
+    let ap = em_deref_place(s, p);
+    let pty = em_dup(ap.ty.as_str());
+    let pl = em_llvm_ty(pty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let vid = em_local_id(em_trim(parts[1].as_str()).as_str());
+    let mut v = em_operand(s, &f.locals, vid);
+    let is_bool = em_str_eq(em_generic_base(em_strip_refs(pty.as_str()).as_str()).as_str(), "AtomicBool");
+    if is_bool {
+        let z = s.temp_name();
+        s.put("  ");
+        s.put(z.as_str());
+        s.put(" = zext i1 ");
+        s.put(v.as_str());
+        s.put(" to i64\n");
+        v = z;
+    }
+    let oid = em_local_id(em_trim(parts[2].as_str()).as_str());
+    let ord = em_order_byte(s, f, oid);
+    s.put("  call void @zyl_atomic_store_i64(ptr ");
+    s.put(raw.as_str());
+    s.put(", i64 ");
+    s.put(v.as_str());
+    s.put(", i8 ");
+    s.put(ord.as_str());
+    s.put(")\n");
+}
+
+fn em_atomic_fetch_add(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 3 {
+        return;
+    }
+    let p = em_place_of(s, f, parts[0].as_str());
+    let ap = em_deref_place(s, p);
+    let pl = em_llvm_ty(ap.ty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let vid = em_local_id(em_trim(parts[1].as_str()).as_str());
+    let v = em_operand(s, &f.locals, vid);
+    let oid = em_local_id(em_trim(parts[2].as_str()).as_str());
+    let ord = em_order_byte(s, f, oid);
+    let old = s.temp_name();
+    s.put("  ");
+    s.put(old.as_str());
+    s.put(" = call i64 @zyl_atomic_fetch_add_i64(ptr ");
+    s.put(raw.as_str());
+    s.put(", i64 ");
+    s.put(v.as_str());
+    s.put(", i8 ");
+    s.put(ord.as_str());
+    s.put(")\n");
+    let dl = em_llvm_ty(dest_mir);
+    em_store(s, dest, dl.as_str(), old.as_str());
+}
+
+fn em_atomic_cas(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 4 {
+        return;
+    }
+    let p = em_place_of(s, f, parts[0].as_str());
+    let ap = em_deref_place(s, p);
+    let pty = em_dup(ap.ty.as_str());
+    let pl = em_llvm_ty(pty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let is_bool = em_str_eq(em_generic_base(em_strip_refs(pty.as_str()).as_str()).as_str(), "AtomicBool");
+    let eid = em_local_id(em_trim(parts[1].as_str()).as_str());
+    let vid = em_local_id(em_trim(parts[2].as_str()).as_str());
+    let mut exp_v = em_operand(s, &f.locals, eid);
+    let mut new_v = em_operand(s, &f.locals, vid);
+    if is_bool {
+        let ze = s.temp_name();
+        s.put("  ");
+        s.put(ze.as_str());
+        s.put(" = zext i1 ");
+        s.put(exp_v.as_str());
+        s.put(" to i64\n");
+        exp_v = ze;
+        let zn = s.temp_name();
+        s.put("  ");
+        s.put(zn.as_str());
+        s.put(" = zext i1 ");
+        s.put(new_v.as_str());
+        s.put(" to i64\n");
+        new_v = zn;
+    }
+    let oid = em_local_id(em_trim(parts[3].as_str()).as_str());
+    let ord = em_order_byte(s, f, oid);
+    let old = s.temp_name();
+    s.put("  ");
+    s.put(old.as_str());
+    s.put(" = call i64 @zyl_atomic_cas_i64(ptr ");
+    s.put(raw.as_str());
+    s.put(", i64 ");
+    s.put(exp_v.as_str());
+    s.put(", i64 ");
+    s.put(new_v.as_str());
+    s.put(", i8 ");
+    s.put(ord.as_str());
+    s.put(")\n");
+    let swapped = s.temp_name();
+    s.put("  ");
+    s.put(swapped.as_str());
+    s.put(" = icmp eq i64 ");
+    s.put(old.as_str());
+    s.put(", ");
+    s.put(exp_v.as_str());
+    s.put("\n");
+    let mut old_out = em_dup(old.as_str());
+    let mut old_llvm: string = "i64".to_string();
+    if is_bool {
+        let b = s.temp_name();
+        s.put("  ");
+        s.put(b.as_str());
+        s.put(" = icmp ne i64 ");
+        s.put(old.as_str());
+        s.put(", 0\n");
+        old_out = b;
+        old_llvm = "i1".to_string();
+    }
+    let dl = em_llvm_ty(dest_mir);
+    let dp = em_slot(dest);
+    em_store_field(s, dl.as_str(), dp.as_str(), 0, old_llvm.as_str(), old_out.as_str());
+    em_store_field(s, dl.as_str(), dp.as_str(), 1, "i1", swapped.as_str());
+}
+
+fn em_chan_new(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 2 {
+        return;
+    }
+    let cid = em_local_id(em_trim(parts[1].as_str()).as_str());
+    let cap = em_operand(s, &f.locals, cid);
+    let raw = s.temp_name();
+    s.put("  ");
+    s.put(raw.as_str());
+    s.put(" = call ptr @zyl_channel_new(i64 ");
+    s.put(cap.as_str());
+    s.put(")\n");
+    let dl = em_llvm_ty(dest_mir);
+    let dp = em_slot(dest);
+    let s0 = em_field_addr(s, dl.as_str(), dp.as_str(), 0);
+    let fty0 = em_field_ty(&s.types, dest_mir, 0);
+    let ll0 = em_llvm_ty(fty0.as_str());
+    em_store_field(s, ll0.as_str(), s0.as_str(), 0, "ptr", raw.as_str());
+    em_store_field(s, ll0.as_str(), s0.as_str(), 1, "ptr", "null");
+    let s1 = em_field_addr(s, dl.as_str(), dp.as_str(), 1);
+    let fty1 = em_field_ty(&s.types, dest_mir, 1);
+    let ll1 = em_llvm_ty(fty1.as_str());
+    em_store_field(s, ll1.as_str(), s1.as_str(), 0, "ptr", raw.as_str());
+    em_store_field(s, ll1.as_str(), s1.as_str(), 1, "ptr", "null");
+}
+
+fn em_chan_send(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 2 {
+        return;
+    }
+    let p = em_place_of(s, f, parts[0].as_str());
+    let ap = em_deref_place(s, p);
+    let pty = em_dup(ap.ty.as_str());
+    let pl = em_llvm_ty(pty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let args = em_generic_args(em_strip_refs(pty.as_str()).as_str());
+    let mut elem: string = "int".to_string();
+    if args.len() > 0 {
+        elem = em_dup(args[0].as_str());
+    }
+    let elem_llvm = em_llvm_ty(elem.as_str());
+    let is_unit = em_str_eq(elem_llvm.as_str(), "{}");
+    let sa = em_size_align(&s.types, elem.as_str());
+    let mut size = sa.size;
+    if size < 1 {
+        size = 1;
+    }
+    let mut slot: string = "%sc1".to_string();
+    let mut slot_owned = false;
+    if !is_unit {
+        slot = s.temp_name();
+        s.put("  ");
+        s.put(slot.as_str());
+        s.put(" = call ptr @zyl_alloc(i64 ");
+        s.push_int(size);
+        s.put(", i64 ");
+        s.push_int(sa.align);
+        s.put(")\n");
+        slot_owned = true;
+        let vid = em_local_id(em_trim(parts[1].as_str()).as_str());
+        let v = em_operand(s, &f.locals, vid);
+        s.put("  store ");
+        s.put(elem_llvm.as_str());
+        s.put(" ");
+        s.put(v.as_str());
+        s.put(", ptr ");
+        s.put(slot.as_str());
+        s.put(", align 1\n");
+    }
+    let sent = s.temp_name();
+    s.put("  ");
+    s.put(sent.as_str());
+    s.put(" = call i32 @zyl_channel_send(ptr ");
+    s.put(raw.as_str());
+    s.put(", ptr ");
+    s.put(slot.as_str());
+    s.put(", i64 ");
+    s.push_int(size);
+    s.put(")\n");
+    let ok = s.temp_name();
+    s.put("  ");
+    s.put(ok.as_str());
+    s.put(" = icmp ne i32 ");
+    s.put(sent.as_str());
+    s.put(", 0\n");
+    let k = s.next_label();
+    let mut ok_lbl: string = "csok".to_string();
+    ok_lbl.push_str(em_int_str(k).as_str());
+    let mut err_lbl: string = "cserr".to_string();
+    err_lbl.push_str(em_int_str(k).as_str());
+    let mut done_lbl: string = "csdone".to_string();
+    done_lbl.push_str(em_int_str(k).as_str());
+    let dp = em_slot(dest);
+    s.put("  br i1 ");
+    s.put(ok.as_str());
+    s.put(", label %");
+    s.put(ok_lbl.as_str());
+    s.put(", label %");
+    s.put(err_lbl.as_str());
+    s.put("\n");
+    s.put(ok_lbl.as_str());
+    s.put(":\n  store i8 0, ptr ");
+    s.put(dp.as_str());
+    s.put(", align 1\n  br label %");
+    s.put(done_lbl.as_str());
+    s.put("\n");
+    s.put(err_lbl.as_str());
+    s.put(":\n  store i8 1, ptr ");
+    s.put(dp.as_str());
+    s.put(", align 1\n");
+    if !is_unit {
+        let re = s.temp_name();
+        s.put("  ");
+        s.put(re.as_str());
+        s.put(" = load ");
+        s.put(elem_llvm.as_str());
+        s.put(", ptr ");
+        s.put(slot.as_str());
+        s.put(", align 1\n");
+        let fields = em_concrete_variant_fields(&s.types, dest_mir, 1);
+        let off = em_field_offset(&s.types, &fields, 0);
+        let pa = s.temp_name();
+        s.put("  ");
+        s.put(pa.as_str());
+        s.put(" = getelementptr i8, ptr ");
+        s.put(dp.as_str());
+        s.put(", i64 ");
+        s.push_int(1 + off);
+        s.put("\n  store ");
+        s.put(elem_llvm.as_str());
+        s.put(" ");
+        s.put(re.as_str());
+        s.put(", ptr ");
+        s.put(pa.as_str());
+        s.put(", align 1\n");
+    }
+    s.put("  br label %");
+    s.put(done_lbl.as_str());
+    s.put("\n");
+    s.put(done_lbl.as_str());
+    s.put(":\n");
+    if slot_owned {
+        s.put("  call void @zyl_free(ptr ");
+        s.put(slot.as_str());
+        s.put(", i64 ");
+        s.push_int(size);
+        s.put(", i64 ");
+        s.push_int(sa.align);
+        s.put(")\n");
+    }
+}
+
+fn em_chan_recv(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let pl = em_llvm_ty(ap.ty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let args = em_generic_args(em_strip_refs(dest_mir).as_str());
+    let mut elem: string = "int".to_string();
+    if args.len() > 0 {
+        elem = em_dup(args[0].as_str());
+    }
+    let elem_llvm = em_llvm_ty(elem.as_str());
+    let is_unit = em_str_eq(elem_llvm.as_str(), "{}");
+    let sa = em_size_align(&s.types, elem.as_str());
+    let mut size = sa.size;
+    if size < 1 {
+        size = 1;
+    }
+    let mut slot: string = "%sc1".to_string();
+    let mut slot_owned = false;
+    if !is_unit {
+        slot = s.temp_name();
+        s.put("  ");
+        s.put(slot.as_str());
+        s.put(" = call ptr @zyl_alloc(i64 ");
+        s.push_int(size);
+        s.put(", i64 ");
+        s.push_int(sa.align);
+        s.put(")\n");
+        slot_owned = true;
+    }
+    let got = s.temp_name();
+    s.put("  ");
+    s.put(got.as_str());
+    s.put(" = call i32 @zyl_channel_recv(ptr ");
+    s.put(raw.as_str());
+    s.put(", ptr ");
+    s.put(slot.as_str());
+    s.put(", i64 ");
+    s.push_int(size);
+    s.put(")\n");
+    let ok = s.temp_name();
+    s.put("  ");
+    s.put(ok.as_str());
+    s.put(" = icmp ne i32 ");
+    s.put(got.as_str());
+    s.put(", 0\n");
+    let k = s.next_label();
+    let mut ok_lbl: string = "crok".to_string();
+    ok_lbl.push_str(em_int_str(k).as_str());
+    let mut none_lbl: string = "crnone".to_string();
+    none_lbl.push_str(em_int_str(k).as_str());
+    let mut done_lbl: string = "crdone".to_string();
+    done_lbl.push_str(em_int_str(k).as_str());
+    let dp = em_slot(dest);
+    s.put("  br i1 ");
+    s.put(ok.as_str());
+    s.put(", label %");
+    s.put(ok_lbl.as_str());
+    s.put(", label %");
+    s.put(none_lbl.as_str());
+    s.put("\n");
+    s.put(ok_lbl.as_str());
+    s.put(":\n  store i8 0, ptr ");
+    s.put(dp.as_str());
+    s.put(", align 1\n");
+    if !is_unit {
+        let ev = s.temp_name();
+        s.put("  ");
+        s.put(ev.as_str());
+        s.put(" = load ");
+        s.put(elem_llvm.as_str());
+        s.put(", ptr ");
+        s.put(slot.as_str());
+        s.put(", align 1\n");
+        let fields = em_concrete_variant_fields(&s.types, dest_mir, 0);
+        let off = em_field_offset(&s.types, &fields, 0);
+        let pa = s.temp_name();
+        s.put("  ");
+        s.put(pa.as_str());
+        s.put(" = getelementptr i8, ptr ");
+        s.put(dp.as_str());
+        s.put(", i64 ");
+        s.push_int(1 + off);
+        s.put("\n  store ");
+        s.put(elem_llvm.as_str());
+        s.put(" ");
+        s.put(ev.as_str());
+        s.put(", ptr ");
+        s.put(pa.as_str());
+        s.put(", align 1\n");
+    }
+    s.put("  br label %");
+    s.put(done_lbl.as_str());
+    s.put("\n");
+    s.put(none_lbl.as_str());
+    s.put(":\n  store i8 1, ptr ");
+    s.put(dp.as_str());
+    s.put(", align 1\n  br label %");
+    s.put(done_lbl.as_str());
+    s.put("\n");
+    s.put(done_lbl.as_str());
+    s.put(":\n");
+    if slot_owned {
+        s.put("  call void @zyl_free(ptr ");
+        s.put(slot.as_str());
+        s.put(", i64 ");
+        s.push_int(size);
+        s.put(", i64 ");
+        s.push_int(sa.align);
+        s.put(")\n");
+    }
+}
+
+fn em_chan_close(s: &mut EmSink, f: &EmFn, rhs: &str) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let pl = em_llvm_ty(ap.ty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    s.put("  call void @zyl_channel_close(ptr ");
+    s.put(raw.as_str());
+    s.put(")\n");
+}
+
+fn em_try_ready(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str, fnname: &str) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let pl = em_llvm_ty(ap.ty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let got = s.temp_name();
+    s.put("  ");
+    s.put(got.as_str());
+    s.put(" = call i32 @");
+    s.put(fnname);
+    s.put("(ptr ");
+    s.put(raw.as_str());
+    s.put(")\n");
+    let ok = s.temp_name();
+    s.put("  ");
+    s.put(ok.as_str());
+    s.put(" = icmp ne i32 ");
+    s.put(got.as_str());
+    s.put(", 0\n");
+    let dl = em_llvm_ty(dest_mir);
+    em_store(s, dest, dl.as_str(), ok.as_str());
+}
+
+fn em_rc_new(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let vid = em_local_id(em_trim(em_paren_inner(rhs).as_str()).as_str());
+    let args = em_generic_args(em_strip_refs(dest_mir).as_str());
+    let mut elem: string = "int".to_string();
+    if args.len() > 0 {
+        elem = em_dup(args[0].as_str());
+    }
+    let sa = em_size_align(&s.types, elem.as_str());
+    let size = 16 + sa.size;
+    let mut align = sa.align;
+    if align < 8 {
+        align = 8;
+    }
+    let block = s.temp_name();
+    s.put("  ");
+    s.put(block.as_str());
+    s.put(" = call ptr @zyl_alloc(i64 ");
+    s.push_int(size);
+    s.put(", i64 ");
+    s.push_int(align);
+    s.put(")\n  store i64 1, ptr ");
+    s.put(block.as_str());
+    s.put(", align 1\n");
+    let data = s.temp_name();
+    s.put("  ");
+    s.put(data.as_str());
+    s.put(" = getelementptr i8, ptr ");
+    s.put(block.as_str());
+    s.put(", i64 16\n");
+    if vid >= 0 && vid < f.locals.len() {
+        let elem_llvm = em_llvm_ty(elem.as_str());
+        if !em_str_eq(elem_llvm.as_str(), "{}") {
+            let v = em_operand(s, &f.locals, vid);
+            s.put("  store ");
+            s.put(elem_llvm.as_str());
+            s.put(" ");
+            s.put(v.as_str());
+            s.put(", ptr ");
+            s.put(data.as_str());
+            s.put(", align 1\n");
+        }
+    }
+    let dl = em_llvm_ty(dest_mir);
+    let dp = em_slot(dest);
+    em_store_field(s, dl.as_str(), dp.as_str(), 0, "ptr", block.as_str());
+    em_store_field(s, dl.as_str(), dp.as_str(), 1, "ptr", data.as_str());
+    em_store_field(s, dl.as_str(), dp.as_str(), 2, "i1", "true");
+}
+
+fn em_rc_clone(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let pty = em_dup(ap.ty.as_str());
+    let pl = em_llvm_ty(pty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let data = em_load_field(s, pl.as_str(), ap.addr.as_str(), 1, "ptr");
+    let count = s.temp_name();
+    s.put("  ");
+    s.put(count.as_str());
+    s.put(" = load i64, ptr ");
+    s.put(raw.as_str());
+    s.put(", align 1\n");
+    let next = s.temp_name();
+    s.put("  ");
+    s.put(next.as_str());
+    s.put(" = add i64 ");
+    s.put(count.as_str());
+    s.put(", 1\n  store i64 ");
+    s.put(next.as_str());
+    s.put(", ptr ");
+    s.put(raw.as_str());
+    s.put(", align 1\n");
+    let dl = em_llvm_ty(dest_mir);
+    let dp = em_slot(dest);
+    em_store_field(s, dl.as_str(), dp.as_str(), 0, "ptr", raw.as_str());
+    em_store_field(s, dl.as_str(), dp.as_str(), 1, "ptr", data.as_str());
+    em_store_field(s, dl.as_str(), dp.as_str(), 2, "i1", "true");
+}
+
+fn em_rc_data(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let pl = em_llvm_ty(ap.ty.as_str());
+    let data = em_load_field(s, pl.as_str(), ap.addr.as_str(), 1, "ptr");
+    let dl = em_llvm_ty(dest_mir);
+    em_store(s, dest, dl.as_str(), data.as_str());
+}
+
+fn em_rc_release(s: &mut EmSink, f: &EmFn, rhs: &str) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let pty = em_dup(ap.ty.as_str());
+    let pl = em_llvm_ty(pty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let active = em_load_field(s, pl.as_str(), ap.addr.as_str(), 2, "i1");
+    let args = em_generic_args(em_strip_refs(pty.as_str()).as_str());
+    let mut elem: string = "int".to_string();
+    if args.len() > 0 {
+        elem = em_dup(args[0].as_str());
+    }
+    let sa = em_size_align(&s.types, elem.as_str());
+    let size = 16 + sa.size;
+    let mut align = sa.align;
+    if align < 8 {
+        align = 8;
+    }
+    let k = s.next_label();
+    let mut dec_lbl: string = "rcdec".to_string();
+    dec_lbl.push_str(em_int_str(k).as_str());
+    let mut skip_lbl: string = "rcskip".to_string();
+    skip_lbl.push_str(em_int_str(k).as_str());
+    let mut free_lbl: string = "rcfree".to_string();
+    free_lbl.push_str(em_int_str(k).as_str());
+    let mut ex_lbl: string = "rcex".to_string();
+    ex_lbl.push_str(em_int_str(k).as_str());
+    s.put("  br i1 ");
+    s.put(active.as_str());
+    s.put(", label %");
+    s.put(dec_lbl.as_str());
+    s.put(", label %");
+    s.put(skip_lbl.as_str());
+    s.put("\n");
+    s.put(dec_lbl.as_str());
+    s.put(":\n");
+    let fa = em_field_addr(s, pl.as_str(), ap.addr.as_str(), 2);
+    s.put("  store i1 false, ptr ");
+    s.put(fa.as_str());
+    s.put(", align 1\n");
+    let count = s.temp_name();
+    s.put("  ");
+    s.put(count.as_str());
+    s.put(" = load i64, ptr ");
+    s.put(raw.as_str());
+    s.put(", align 1\n");
+    let next = s.temp_name();
+    s.put("  ");
+    s.put(next.as_str());
+    s.put(" = sub i64 ");
+    s.put(count.as_str());
+    s.put(", 1\n  store i64 ");
+    s.put(next.as_str());
+    s.put(", ptr ");
+    s.put(raw.as_str());
+    s.put(", align 1\n");
+    let isz = s.temp_name();
+    s.put("  ");
+    s.put(isz.as_str());
+    s.put(" = icmp eq i64 ");
+    s.put(next.as_str());
+    s.put(", 0\n  br i1 ");
+    s.put(isz.as_str());
+    s.put(", label %");
+    s.put(free_lbl.as_str());
+    s.put(", label %");
+    s.put(ex_lbl.as_str());
+    s.put("\n");
+    s.put(free_lbl.as_str());
+    s.put(":\n  call void @zyl_free(ptr ");
+    s.put(raw.as_str());
+    s.put(", i64 ");
+    s.push_int(size);
+    s.put(", i64 ");
+    s.push_int(align);
+    s.put(")\n  br label %");
+    s.put(ex_lbl.as_str());
+    s.put("\n");
+    s.put(skip_lbl.as_str());
+    s.put(":\n  br label %");
+    s.put(ex_lbl.as_str());
+    s.put("\n");
+    s.put(ex_lbl.as_str());
+    s.put(":\n");
+}
+
+fn em_spawn_adapter(
+    s: &mut EmSink,
+    closure_ty: &str,
+    caps: &Vec<string>,
+    env_drop: bool,
+) -> string {
+    let mut key: string = "spawn|".to_string();
+    key.push_str(closure_ty);
+    if env_drop {
+        key.push_str("|envdrop:");
+        let mut ci = 0;
+        while ci < caps.len() {
+            if ci > 0 {
+                key.push_str(",");
+            }
+            key.push_str(caps[ci].as_str());
+            ci = ci + 1;
+        }
+    }
+    let mut i = 0;
+    while i < s.adapters.len() {
+        if em_str_eq(s.adapters[i].key.as_str(), key.as_str()) {
+            return em_dup(s.adapters[i].name.as_str());
+        }
+        i = i + 1;
+    }
+    let mut name: string = "zyl_em_spawn".to_string();
+    name.push_str(em_int_str(s.adapters.len()).as_str());
+    let mut caps2: Vec<string> = Vec::new();
+    let mut ci = 0;
+    while ci < caps.len() {
+        caps2.push(em_dup(caps[ci].as_str()));
+        ci = ci + 1;
+    }
+    s.adapters.push(EmAdapter {
+        key: key,
+        name: em_dup(name.as_str()),
+        closure_ty: em_dup(closure_ty),
+        cap_tys: caps2,
+        env_drop: env_drop,
+    });
+    name
+}
+
+fn em_adapter_emit(s: &mut EmSink, ai: int) -> () {
+    let name = em_dup(s.adapters[ai].name.as_str());
+    let cty = em_dup(s.adapters[ai].closure_ty.as_str());
+    let env_drop = s.adapters[ai].env_drop;
+    let mut caps: Vec<string> = Vec::new();
+    let mut ci = 0;
+    while ci < s.adapters[ai].cap_tys.len() {
+        caps.push(em_dup(s.adapters[ai].cap_tys[ci].as_str()));
+        ci = ci + 1;
+    }
+    let params = em_fn_sig_params(cty.as_str());
+    let ret = em_fn_sig_ret(cty.as_str());
+    let ret_llvm = em_llvm_ty(ret.as_str());
+    let rsa = em_size_align(&s.types, ret.as_str());
+    let mut rsize = rsa.size;
+    if rsize < 1 {
+        rsize = 1;
+    }
+    let mut ralign = rsa.align;
+    if ralign < 1 {
+        ralign = 1;
+    }
+    s.put("define ptr @");
+    s.put(name.as_str());
+    s.put("(ptr %0) {\nentry:\n");
+    let obj = s.temp_name();
+    s.put("  ");
+    s.put(obj.as_str());
+    s.put(" = load { ptr }, ptr %0\n");
+    let fnp = s.temp_name();
+    s.put("  ");
+    s.put(fnp.as_str());
+    s.put(" = extractvalue { ptr } ");
+    s.put(obj.as_str());
+    s.put(", 0\n");
+    let slot = s.temp_name();
+    s.put("  ");
+    s.put(slot.as_str());
+    s.put(" = call ptr @zyl_alloc(i64 ");
+    s.push_int(rsize);
+    s.put(", i64 ");
+    s.push_int(ralign);
+    s.put(")\n");
+    let mut call_args: string = "ptr %0".to_string();
+    let mut pi = 0;
+    while pi < params.len() {
+        call_args.push_str(", undef ");
+        call_args.push_str(em_llvm_ty(params[pi].as_str()).as_str());
+        pi = pi + 1;
+    }
+    if em_str_eq(ret_llvm.as_str(), "{}") {
+        s.put("  call {} ");
+        s.put(fnp.as_str());
+        s.put("(");
+        s.put(call_args.as_str());
+        s.put(")\n");
+    } else if em_str_eq(ret_llvm.as_str(), "void") {
+        s.put("  call void ");
+        s.put(fnp.as_str());
+        s.put("(");
+        s.put(call_args.as_str());
+        s.put(")\n");
+    } else {
+        let res = s.temp_name();
+        s.put("  ");
+        s.put(res.as_str());
+        s.put(" = call ");
+        s.put(ret_llvm.as_str());
+        s.put(" ");
+        s.put(fnp.as_str());
+        s.put("(");
+        s.put(call_args.as_str());
+        s.put(")\n  store ");
+        s.put(ret_llvm.as_str());
+        s.put(" ");
+        s.put(res.as_str());
+        s.put(", ptr ");
+        s.put(slot.as_str());
+        s.put(", align 1\n");
+    }
+    if env_drop {
+        let mut fields: Vec<string> = Vec::new();
+        let mut tys: Vec<string> = Vec::new();
+        fields.push("ptr".to_string());
+        tys.push("ptr".to_string());
+        let mut ci = 0;
+        while ci < caps.len() {
+            fields.push(em_dup(caps[ci].as_str()));
+            tys.push(em_llvm_ty(caps[ci].as_str()));
+            ci = ci + 1;
+        }
+        let env_ty = em_llvm_struct_type(&tys);
+        let mut cj = 0;
+        while cj < caps.len() {
+            let cap_ty = em_dup(caps[cj].as_str());
+            if !em_starts(cap_ty.as_str(), "&") {
+                let addr = em_field_addr(s, env_ty.as_str(), "%0", cj + 1);
+                let mut visiting: Vec<int> = Vec::new();
+                em_drop_at(s, cap_ty.as_str(), addr.as_str(), &mut visiting);
+            }
+            cj = cj + 1;
+        }
+        let esa = em_fields_size_align(&s.types, &fields);
+        s.put("  call void @zyl_free(ptr %0, i64 ");
+        s.push_int(esa.size);
+        s.put(", i64 ");
+        s.push_int(esa.align);
+        s.put(")\n");
+    }
+    s.put("  ret ptr ");
+    s.put(slot.as_str());
+    s.put("\n}\n\n");
+}
+
+fn em_poll_drop(
+    s: &mut EmSink,
+    state_ty: &str,
+    caps: &Vec<string>,
+    drop_caps: bool,
+) -> string {
+    let mut key: string = "polldrop|".to_string();
+    key.push_str(state_ty);
+    if drop_caps {
+        key.push_str("|1");
+    } else {
+        key.push_str("|0");
+    }
+    let mut i = 0;
+    while i < s.polldrops.len() {
+        if em_str_eq(s.polldrops[i].key.as_str(), key.as_str()) {
+            return em_dup(s.polldrops[i].name.as_str());
+        }
+        i = i + 1;
+    }
+    let mut name: string = "zyl_em_polldrop".to_string();
+    name.push_str(em_int_str(s.polldrops.len()).as_str());
+    let mut caps2: Vec<string> = Vec::new();
+    let mut ci = 0;
+    while ci < caps.len() {
+        caps2.push(em_dup(caps[ci].as_str()));
+        ci = ci + 1;
+    }
+    s.polldrops.push(EmPollDrop {
+        key: key,
+        name: em_dup(name.as_str()),
+        state_ty: em_dup(state_ty),
+        cap_tys: caps2,
+        drop_caps: drop_caps,
+    });
+    name
+}
+
+fn em_poll_drop_emit(s: &mut EmSink, pi: int) -> () {
+    let name = em_dup(s.polldrops[pi].name.as_str());
+    let state_ty = em_dup(s.polldrops[pi].state_ty.as_str());
+    let drop_caps = s.polldrops[pi].drop_caps;
+    let mut caps: Vec<string> = Vec::new();
+    let mut ci = 0;
+    while ci < s.polldrops[pi].cap_tys.len() {
+        caps.push(em_dup(s.polldrops[pi].cap_tys[ci].as_str()));
+        ci = ci + 1;
+    }
+    let state_llvm = em_llvm_ty(state_ty.as_str());
+    s.put("define void @");
+    s.put(name.as_str());
+    s.put("(ptr %0) {\nentry:\n");
+    if drop_caps {
+        let mut ci = 0;
+        while ci < caps.len() {
+            let cap_ty = em_dup(caps[ci].as_str());
+            if !em_starts(cap_ty.as_str(), "&") {
+                let addr = em_field_addr(s, state_llvm.as_str(), "%0", ci);
+                let mut visiting: Vec<int> = Vec::new();
+                em_drop_at(s, cap_ty.as_str(), addr.as_str(), &mut visiting);
+            }
+            ci = ci + 1;
+        }
+    }
+    let fields = em_struct_concrete_fields(&s.types, state_ty.as_str());
+    let sa = em_fields_size_align(&s.types, &fields);
+    s.put("  call void @zyl_free(ptr %0, i64 ");
+    s.push_int(sa.size);
+    s.put(", i64 ");
+    s.push_int(sa.align);
+    s.put(")\n  ret void\n}\n\n");
+}
+
+fn em_poll_spawn(
+    s: &mut EmSink,
+    fns: &Vec<EmFn>,
+    f: &EmFn,
+    site: &EmClosureSite,
+    closure_ty: &str,
+    obj: &str,
+    env_drop: bool,
+) -> string {
+    let mut state_ty: string = "$pollstate0".to_string();
+    let mut i = 0;
+    while i < fns.len() {
+        if fns[i].index == site.fidx && fns[i].params.len() > 0 {
+            state_ty = em_strip_refs(fns[i].params[0].as_str());
+        }
+        i = i + 1;
+    }
+    let mut caps: Vec<string> = Vec::new();
+    let mut ci = 0;
+    while ci < site.caps.len() {
+        let cid = site.caps[ci];
+        if cid >= 0 && cid < f.locals.len() {
+            caps.push(em_dup(f.locals[cid].as_str()));
+        } else {
+            caps.push("int".to_string());
+        }
+        ci = ci + 1;
+    }
+    let state_fields = em_struct_concrete_fields(&s.types, state_ty.as_str());
+    let state_llvm = em_llvm_ty(state_ty.as_str());
+    let ssa = em_fields_size_align(&s.types, &state_fields);
+    let state_ptr = s.temp_name();
+    s.put("  ");
+    s.put(state_ptr.as_str());
+    s.put(" = call ptr @zyl_alloc(i64 ");
+    s.push_int(ssa.size);
+    s.put(", i64 ");
+    s.push_int(ssa.align);
+    s.put(")\n");
+    let loaded = s.temp_name();
+    s.put("  ");
+    s.put(loaded.as_str());
+    s.put(" = load { ptr }, ptr ");
+    s.put(obj);
+    s.put("\n");
+    let fnp = s.temp_name();
+    s.put("  ");
+    s.put(fnp.as_str());
+    s.put(" = extractvalue { ptr } ");
+    s.put(loaded.as_str());
+    s.put(", 0\n");
+    let mut env_fields: Vec<string> = Vec::new();
+    let mut env_tys: Vec<string> = Vec::new();
+    env_fields.push("ptr".to_string());
+    env_tys.push("ptr".to_string());
+    let mut cj = 0;
+    while cj < caps.len() {
+        env_fields.push(em_dup(caps[cj].as_str()));
+        env_tys.push(em_llvm_ty(caps[cj].as_str()));
+        cj = cj + 1;
+    }
+    let env_ty = em_llvm_struct_type(&env_tys);
+    cj = 0;
+    while cj < caps.len() {
+        let src = em_field_addr(s, env_ty.as_str(), obj, cj + 1);
+        let cap_llvm = em_llvm_ty(caps[cj].as_str());
+        let val = s.temp_name();
+        s.put("  ");
+        s.put(val.as_str());
+        s.put(" = load ");
+        s.put(cap_llvm.as_str());
+        s.put(", ptr ");
+        s.put(src.as_str());
+        s.put(", align 1\n");
+        let dst = em_field_addr(s, state_llvm.as_str(), state_ptr.as_str(), cj);
+        s.put("  store ");
+        s.put(cap_llvm.as_str());
+        s.put(" ");
+        s.put(val.as_str());
+        s.put(", ptr ");
+        s.put(dst.as_str());
+        s.put(", align 1\n");
+        cj = cj + 1;
+    }
+    let disc_idx = caps.len();
+    let result_idx = caps.len() + 1;
+    let deadline_idx = caps.len() + 2;
+    let disc_addr = em_field_addr(s, state_llvm.as_str(), state_ptr.as_str(), disc_idx);
+    s.put("  store i64 0, ptr ");
+    s.put(disc_addr.as_str());
+    s.put(", align 1\n");
+    let deadline_addr = em_field_addr(s, state_llvm.as_str(), state_ptr.as_str(), deadline_idx);
+    s.put("  store i64 0, ptr ");
+    s.put(deadline_addr.as_str());
+    s.put(", align 1\n");
+    let result_ptr = em_field_addr(s, state_llvm.as_str(), state_ptr.as_str(), result_idx);
+    let ret = em_fn_sig_ret(closure_ty);
+    let ret_llvm = em_llvm_ty(ret.as_str());
+    let rsa = em_size_align(&s.types, ret.as_str());
+    let mut rsize = rsa.size;
+    if rsize < 1 {
+        rsize = 1;
+    }
+    let mut ralign = rsa.align;
+    if ralign < 1 {
+        ralign = 1;
+    }
+    let result_slot = s.temp_name();
+    s.put("  ");
+    s.put(result_slot.as_str());
+    s.put(" = call ptr @zyl_alloc(i64 ");
+    s.push_int(rsize);
+    s.put(", i64 ");
+    s.push_int(ralign);
+    s.put(")\n");
+    let glue = em_poll_drop(s, state_ty.as_str(), &caps, env_drop);
+    let raw = s.temp_name();
+    s.put("  ");
+    s.put(raw.as_str());
+    s.put(" = call ptr @zyl_poll_spawn(ptr ");
+    s.put(fnp.as_str());
+    s.put(", ptr ");
+    s.put(state_ptr.as_str());
+    s.put(", ptr ");
+    s.put(result_ptr.as_str());
+    s.put(", ptr ");
+    s.put(result_slot.as_str());
+    s.put(", i64 ");
+    s.push_int(rsize);
+    s.put(", ptr @");
+    s.put(glue.as_str());
+    s.put(", ptr ");
+    s.put(deadline_addr.as_str());
+    s.put(")\n");
+    raw
+}
+
+fn em_spawn_handle(
+    s: &mut EmSink,
+    fns: &Vec<EmFn>,
+    f: &EmFn,
+    closure_id: int,
+    env_drop: bool,
+) -> string {
+    let obj = em_operand(s, &f.locals, closure_id);
+    let closure_ty = em_dup(f.locals[closure_id].as_str());
+    let site = em_closure_site(f, closure_id);
+    if site.found && em_is_poll_fn(fns, site.fidx) {
+        return em_poll_spawn(s, fns, f, &site, closure_ty.as_str(), obj.as_str(), env_drop);
+    }
+    let use_drop = env_drop && site.found;
+    let mut caps: Vec<string> = Vec::new();
+    if use_drop {
+        let mut ci = 0;
+        while ci < site.caps.len() {
+            let cid = site.caps[ci];
+            if cid >= 0 && cid < f.locals.len() {
+                caps.push(em_dup(f.locals[cid].as_str()));
+            }
+            ci = ci + 1;
+        }
+    }
+    let adapter = em_spawn_adapter(s, closure_ty.as_str(), &caps, use_drop);
+    let raw = s.temp_name();
+    s.put("  ");
+    s.put(raw.as_str());
+    s.put(" = call ptr @zyl_thread_spawn(ptr @");
+    s.put(adapter.as_str());
+    s.put(", ptr ");
+    s.put(obj.as_str());
+    s.put(")\n");
+    raw
+}
+
+fn em_thread_spawn(s: &mut EmSink, fns: &Vec<EmFn>, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 1 {
+        return;
+    }
+    let cid = em_local_id(em_trim(parts[0].as_str()).as_str());
+    let mut env_drop = false;
+    if parts.len() > 1 && em_str_contains(parts[1].as_str(), "env_drop") {
+        env_drop = true;
+    }
+    let raw = em_spawn_handle(s, fns, f, cid, env_drop);
+    let dl = em_llvm_ty(dest_mir);
+    let dp = em_slot(dest);
+    em_store_field(s, dl.as_str(), dp.as_str(), 0, "ptr", raw.as_str());
+    em_store_field(s, dl.as_str(), dp.as_str(), 1, "ptr", "null");
+}
+
+fn em_thread_join(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let pty = em_dup(ap.ty.as_str());
+    let pl = em_llvm_ty(pty.as_str());
+    let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
+    let slot = s.temp_name();
+    s.put("  ");
+    s.put(slot.as_str());
+    s.put(" = call ptr @zyl_thread_join(ptr ");
+    s.put(raw.as_str());
+    s.put(")\n");
+    let args = em_generic_args(em_strip_refs(pty.as_str()).as_str());
+    let mut elem: string = "int".to_string();
+    if args.len() > 0 {
+        elem = em_dup(args[0].as_str());
+    }
+    let elem_llvm = em_llvm_ty(elem.as_str());
+    let dl = em_llvm_ty(dest_mir);
+    if !em_str_eq(elem_llvm.as_str(), "{}") && !em_str_eq(dl.as_str(), "{}") {
+        let v = s.temp_name();
+        s.put("  ");
+        s.put(v.as_str());
+        s.put(" = load ");
+        s.put(elem_llvm.as_str());
+        s.put(", ptr ");
+        s.put(slot.as_str());
+        s.put(", align 1\n");
+        em_store(s, dest, dl.as_str(), v.as_str());
+    }
+}
+
+fn em_nursery_new(s: &mut EmSink, dest: int, dest_mir: &str) -> () {
+    let dl = em_llvm_ty(dest_mir);
+    let dp = em_slot(dest);
+    let vec_addr = em_field_addr(s, dl.as_str(), dp.as_str(), 0);
+    s.put("  store { ptr, i64, i64 } { ptr null, i64 0, i64 0 }, ptr ");
+    s.put(vec_addr.as_str());
+    s.put(", align 1\n");
+    let cancelled = s.temp_name();
+    s.put("  ");
+    s.put(cancelled.as_str());
+    s.put(" = call ptr @zyl_alloc(i64 8, i64 8)\n  store i64 0, ptr ");
+    s.put(cancelled.as_str());
+    s.put(", align 1\n");
+    em_store_field(s, dl.as_str(), dp.as_str(), 1, "ptr", cancelled.as_str());
+}
+
+fn em_nursery_spawn(s: &mut EmSink, fns: &Vec<EmFn>, f: &EmFn, rhs: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 2 {
+        return;
+    }
+    let cid = em_local_id(em_trim(parts[1].as_str()).as_str());
+    let mut env_drop = false;
+    if parts.len() > 2 && em_str_contains(parts[2].as_str(), "env_drop") {
+        env_drop = true;
+    }
+    let raw = em_spawn_handle(s, fns, f, cid, env_drop);
+    let p = em_place_of(s, f, parts[0].as_str());
+    let ap = em_deref_place(s, p);
+    let nursery_ty = em_dup(ap.ty.as_str());
+    let nursery_llvm = em_llvm_ty(nursery_ty.as_str());
+    let args = em_generic_args(em_strip_refs(nursery_ty.as_str()).as_str());
+    let mut elem: string = "int".to_string();
+    if args.len() > 0 {
+        elem = em_dup(args[0].as_str());
+    }
+    let mut handle_ty: string = "JoinHandle<".to_string();
+    handle_ty.push_str(elem.as_str());
+    handle_ty.push_str(">");
+    let handle_llvm = em_llvm_ty(handle_ty.as_str());
+    let hsa = em_size_align(&s.types, handle_ty.as_str());
+    let mut hsize = hsa.size;
+    if hsize < 1 {
+        hsize = 1;
+    }
+    let vec_addr = em_field_addr(s, nursery_llvm.as_str(), ap.addr.as_str(), 0);
+    let agg = s.temp_name();
+    s.put("  ");
+    s.put(agg.as_str());
+    s.put(" = load { ptr, i64, i64 }, ptr ");
+    s.put(vec_addr.as_str());
+    s.put(", align 1\n");
+    let cur_ptr = s.temp_name();
+    s.put("  ");
+    s.put(cur_ptr.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(agg.as_str());
+    s.put(", 0\n");
+    let len = s.temp_name();
+    s.put("  ");
+    s.put(len.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(agg.as_str());
+    s.put(", 1\n");
+    let cap = s.temp_name();
+    s.put("  ");
+    s.put(cap.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(agg.as_str());
+    s.put(", 2\n");
+    let needed = s.temp_name();
+    s.put("  ");
+    s.put(needed.as_str());
+    s.put(" = add i64 ");
+    s.put(len.as_str());
+    s.put(", 1\n");
+    let newp = s.temp_name();
+    s.put("  ");
+    s.put(newp.as_str());
+    s.put(" = call ptr @zyl_vec_ensure(ptr ");
+    s.put(cur_ptr.as_str());
+    s.put(", i64 ");
+    s.put(len.as_str());
+    s.put(", i64 ");
+    s.put(cap.as_str());
+    s.put(", i64 ");
+    s.push_int(hsize);
+    s.put(", i64 ");
+    s.push_int(hsa.align);
+    s.put(", i64 ");
+    s.put(needed.as_str());
+    s.put(", ptr %sc0)\n");
+    let newcap = s.temp_name();
+    s.put("  ");
+    s.put(newcap.as_str());
+    s.put(" = load i64, ptr %sc0\n");
+    let slot = s.temp_name();
+    s.put("  ");
+    s.put(slot.as_str());
+    s.put(" = getelementptr ");
+    s.put(handle_llvm.as_str());
+    s.put(", ptr ");
+    s.put(newp.as_str());
+    s.put(", i64 ");
+    s.put(len.as_str());
+    s.put("\n");
+    em_store_field(s, handle_llvm.as_str(), slot.as_str(), 0, "ptr", raw.as_str());
+    em_store_field(s, handle_llvm.as_str(), slot.as_str(), 1, "ptr", "null");
+    let triple = em_make_str3(s, newp.as_str(), needed.as_str(), newcap.as_str());
+    s.put("  store { ptr, i64, i64 } ");
+    s.put(triple.as_str());
+    s.put(", ptr ");
+    s.put(vec_addr.as_str());
+    s.put(", align 1\n");
+}
+
+fn em_nursery_join_loop(
+    s: &mut EmSink,
+    f: &EmFn,
+    ptxt: &str,
+    dest: int,
+    dest_mir: &str,
+    collect: bool,
+) -> () {
+    let p = em_place_of(s, f, ptxt);
+    let ap = em_deref_place(s, p);
+    let nursery_ty = em_dup(ap.ty.as_str());
+    let nursery_llvm = em_llvm_ty(nursery_ty.as_str());
+    let args = em_generic_args(em_strip_refs(nursery_ty.as_str()).as_str());
+    let mut elem: string = "int".to_string();
+    if args.len() > 0 {
+        elem = em_dup(args[0].as_str());
+    }
+    let mut handle_ty: string = "JoinHandle<".to_string();
+    handle_ty.push_str(elem.as_str());
+    handle_ty.push_str(">");
+    let handle_llvm = em_llvm_ty(handle_ty.as_str());
+    let elem_llvm = em_llvm_ty(elem.as_str());
+    let esa = em_size_align(&s.types, elem.as_str());
+    let mut elem_size = esa.size;
+    if elem_size < 1 {
+        elem_size = 1;
+    }
+    let vec_addr = em_field_addr(s, nursery_llvm.as_str(), ap.addr.as_str(), 0);
+    let agg = s.temp_name();
+    s.put("  ");
+    s.put(agg.as_str());
+    s.put(" = load { ptr, i64, i64 }, ptr ");
+    s.put(vec_addr.as_str());
+    s.put(", align 1\n");
+    let handles_ptr = s.temp_name();
+    s.put("  ");
+    s.put(handles_ptr.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(agg.as_str());
+    s.put(", 0\n");
+    let handles_len = s.temp_name();
+    s.put("  ");
+    s.put(handles_len.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(agg.as_str());
+    s.put(", 1\n");
+    let nj_blk = s.temp_name();
+    s.put("  ");
+    s.put(nj_blk.as_str());
+    s.put(" = call ptr @zyl_alloc(i64 32, i64 8)\n");
+    let rp_slot = s.temp_name();
+    s.put("  ");
+    s.put(rp_slot.as_str());
+    s.put(" = getelementptr i8, ptr ");
+    s.put(nj_blk.as_str());
+    s.put(", i64 0\n  store ptr null, ptr ");
+    s.put(rp_slot.as_str());
+    s.put("\n");
+    let rl_slot = s.temp_name();
+    s.put("  ");
+    s.put(rl_slot.as_str());
+    s.put(" = getelementptr i8, ptr ");
+    s.put(nj_blk.as_str());
+    s.put(", i64 8\n  store i64 0, ptr ");
+    s.put(rl_slot.as_str());
+    s.put("\n");
+    let rc_slot = s.temp_name();
+    s.put("  ");
+    s.put(rc_slot.as_str());
+    s.put(" = getelementptr i8, ptr ");
+    s.put(nj_blk.as_str());
+    s.put(", i64 16\n  store i64 0, ptr ");
+    s.put(rc_slot.as_str());
+    s.put("\n");
+    let i_slot = s.temp_name();
+    s.put("  ");
+    s.put(i_slot.as_str());
+    s.put(" = getelementptr i8, ptr ");
+    s.put(nj_blk.as_str());
+    s.put(", i64 24\n  store i64 0, ptr ");
+    s.put(i_slot.as_str());
+    s.put("\n");
+    let k = s.next_label();
+    let mut head_lbl: string = "njhead".to_string();
+    head_lbl.push_str(em_int_str(k).as_str());
+    let mut body_lbl: string = "njbody".to_string();
+    body_lbl.push_str(em_int_str(k).as_str());
+    let mut ex_lbl: string = "njexit".to_string();
+    ex_lbl.push_str(em_int_str(k).as_str());
+    s.put("  br label %");
+    s.put(head_lbl.as_str());
+    s.put("\n");
+    s.put(head_lbl.as_str());
+    s.put(":\n");
+    let iv = s.temp_name();
+    s.put("  ");
+    s.put(iv.as_str());
+    s.put(" = load i64, ptr ");
+    s.put(i_slot.as_str());
+    s.put("\n");
+    let more = s.temp_name();
+    s.put("  ");
+    s.put(more.as_str());
+    s.put(" = icmp ult i64 ");
+    s.put(iv.as_str());
+    s.put(", ");
+    s.put(handles_len.as_str());
+    s.put("\n  br i1 ");
+    s.put(more.as_str());
+    s.put(", label %");
+    s.put(body_lbl.as_str());
+    s.put(", label %");
+    s.put(ex_lbl.as_str());
+    s.put("\n");
+    s.put(body_lbl.as_str());
+    s.put(":\n");
+    let hp = s.temp_name();
+    s.put("  ");
+    s.put(hp.as_str());
+    s.put(" = getelementptr ");
+    s.put(handle_llvm.as_str());
+    s.put(", ptr ");
+    s.put(handles_ptr.as_str());
+    s.put(", i64 ");
+    s.put(iv.as_str());
+    s.put("\n");
+    let ha = s.temp_name();
+    s.put("  ");
+    s.put(ha.as_str());
+    s.put(" = load ");
+    s.put(handle_llvm.as_str());
+    s.put(", ptr ");
+    s.put(hp.as_str());
+    s.put(", align 1\n");
+    let hraw = s.temp_name();
+    s.put("  ");
+    s.put(hraw.as_str());
+    s.put(" = extractvalue ");
+    s.put(handle_llvm.as_str());
+    s.put(" ");
+    s.put(ha.as_str());
+    s.put(", 0\n");
+    let slot = s.temp_name();
+    s.put("  ");
+    s.put(slot.as_str());
+    s.put(" = call ptr @zyl_thread_join(ptr ");
+    s.put(hraw.as_str());
+    s.put(")\n");
+    let result = s.temp_name();
+    s.put("  ");
+    s.put(result.as_str());
+    s.put(" = load ");
+    s.put(elem_llvm.as_str());
+    s.put(", ptr ");
+    s.put(slot.as_str());
+    s.put(", align 1\n");
+    if collect {
+        let rp = s.temp_name();
+        s.put("  ");
+        s.put(rp.as_str());
+        s.put(" = load ptr, ptr ");
+        s.put(rp_slot.as_str());
+        s.put("\n");
+        let rl = s.temp_name();
+        s.put("  ");
+        s.put(rl.as_str());
+        s.put(" = load i64, ptr ");
+        s.put(rl_slot.as_str());
+        s.put("\n");
+        let rc = s.temp_name();
+        s.put("  ");
+        s.put(rc.as_str());
+        s.put(" = load i64, ptr ");
+        s.put(rc_slot.as_str());
+        s.put("\n");
+        let needed = s.temp_name();
+        s.put("  ");
+        s.put(needed.as_str());
+        s.put(" = add i64 ");
+        s.put(rl.as_str());
+        s.put(", 1\n");
+        let newp = s.temp_name();
+        s.put("  ");
+        s.put(newp.as_str());
+        s.put(" = call ptr @zyl_vec_ensure(ptr ");
+        s.put(rp.as_str());
+        s.put(", i64 ");
+        s.put(rl.as_str());
+        s.put(", i64 ");
+        s.put(rc.as_str());
+        s.put(", i64 ");
+        s.push_int(elem_size);
+        s.put(", i64 ");
+        s.push_int(esa.align);
+        s.put(", i64 ");
+        s.put(needed.as_str());
+        s.put(", ptr ");
+        s.put(rc_slot.as_str());
+        s.put(")\n");
+        let dst = s.temp_name();
+        s.put("  ");
+        s.put(dst.as_str());
+        s.put(" = getelementptr ");
+        s.put(elem_llvm.as_str());
+        s.put(", ptr ");
+        s.put(newp.as_str());
+        s.put(", i64 ");
+        s.put(rl.as_str());
+        s.put("\n  store ");
+        s.put(elem_llvm.as_str());
+        s.put(" ");
+        s.put(result.as_str());
+        s.put(", ptr ");
+        s.put(dst.as_str());
+        s.put(", align 1\n  store ptr ");
+        s.put(newp.as_str());
+        s.put(", ptr ");
+        s.put(rp_slot.as_str());
+        s.put("\n");
+        let rl2 = s.temp_name();
+        s.put("  ");
+        s.put(rl2.as_str());
+        s.put(" = add i64 ");
+        s.put(rl.as_str());
+        s.put(", 1\n  store i64 ");
+        s.put(rl2.as_str());
+        s.put(", ptr ");
+        s.put(rl_slot.as_str());
+        s.put("\n");
+    }
+    s.put("  call void @zyl_free(ptr ");
+    s.put(slot.as_str());
+    s.put(", i64 ");
+    s.push_int(elem_size);
+    s.put(", i64 ");
+    s.push_int(esa.align);
+    s.put(")\n");
+    let inext = s.temp_name();
+    s.put("  ");
+    s.put(inext.as_str());
+    s.put(" = add i64 ");
+    s.put(iv.as_str());
+    s.put(", 1\n  store i64 ");
+    s.put(inext.as_str());
+    s.put(", ptr ");
+    s.put(i_slot.as_str());
+    s.put("\n  br label %");
+    s.put(head_lbl.as_str());
+    s.put("\n");
+    s.put(ex_lbl.as_str());
+    s.put(":\n");
+    let len_addr = em_field_addr(s, "{ ptr, i64, i64 }", vec_addr.as_str(), 1);
+    s.put("  store i64 0, ptr ");
+    s.put(len_addr.as_str());
+    s.put(", align 1\n");
+    let rpf = s.temp_name();
+    s.put("  ");
+    s.put(rpf.as_str());
+    s.put(" = load ptr, ptr ");
+    s.put(rp_slot.as_str());
+    s.put("\n");
+    let rlf = s.temp_name();
+    s.put("  ");
+    s.put(rlf.as_str());
+    s.put(" = load i64, ptr ");
+    s.put(rl_slot.as_str());
+    s.put("\n");
+    let rcf = s.temp_name();
+    s.put("  ");
+    s.put(rcf.as_str());
+    s.put(" = load i64, ptr ");
+    s.put(rc_slot.as_str());
+    s.put("\n");
+    s.put("  call void @zyl_free(ptr ");
+    s.put(nj_blk.as_str());
+    s.put(", i64 32, i64 8)\n");
+    if collect {
+        let triple = em_make_str3(s, rpf.as_str(), rlf.as_str(), rcf.as_str());
+        let dl = em_llvm_ty(dest_mir);
+        em_store(s, dest, dl.as_str(), triple.as_str());
+    }
+}
+
+fn em_nursery_join_all(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let collect = em_starts(em_strip_refs(dest_mir).as_str(), "Vec<");
+    em_nursery_join_loop(s, f, ptxt.as_str(), dest, dest_mir, collect);
+}
+
+fn em_nursery_cancel(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let nursery_ty = em_dup(ap.ty.as_str());
+    let nursery_llvm = em_llvm_ty(nursery_ty.as_str());
+    let cancelled = em_load_field(s, nursery_llvm.as_str(), ap.addr.as_str(), 1, "ptr");
+    s.put("  store i64 1, ptr ");
+    s.put(cancelled.as_str());
+    s.put(", align 1\n");
+    em_nursery_join_loop(s, f, ptxt.as_str(), dest, "()", false);
+}
+
+fn em_nursery_is_cancelled(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let ptxt = em_paren_inner(rhs);
+    let p = em_place_of(s, f, ptxt.as_str());
+    let ap = em_deref_place(s, p);
+    let nursery_ty = em_dup(ap.ty.as_str());
+    let nursery_llvm = em_llvm_ty(nursery_ty.as_str());
+    let cancelled = em_load_field(s, nursery_llvm.as_str(), ap.addr.as_str(), 1, "ptr");
+    let flag = s.temp_name();
+    s.put("  ");
+    s.put(flag.as_str());
+    s.put(" = load i64, ptr ");
+    s.put(cancelled.as_str());
+    s.put(", align 1\n");
+    let b = s.temp_name();
+    s.put("  ");
+    s.put(b.as_str());
+    s.put(" = icmp ne i64 ");
+    s.put(flag.as_str());
+    s.put(", 0\n");
+    let dl = em_llvm_ty(dest_mir);
+    em_store(s, dest, dl.as_str(), b.as_str());
+}
+
+fn em_sleep_ms(s: &mut EmSink, f: &EmFn, rhs: &str) -> () {
+    let vid = em_local_id(em_trim(em_paren_inner(rhs).as_str()).as_str());
+    let v = em_operand(s, &f.locals, vid);
+    s.put("  call void @zyl_sleep_ms(i64 ");
+    s.put(v.as_str());
+    s.put(")\n");
+}
+
+fn em_now_ms(s: &mut EmSink, dest: int, dest_mir: &str) -> () {
+    let t = s.temp_name();
+    s.put("  ");
+    s.put(t.as_str());
+    s.put(" = call i64 @zyl_now_ms()\n");
+    let dl = em_llvm_ty(dest_mir);
+    em_store(s, dest, dl.as_str(), t.as_str());
+}
+
 fn em_stmt_inner(
     s: &mut EmSink,
     fns: &Vec<EmFn>,
@@ -5250,6 +7181,126 @@ fn em_stmt_inner(
     }
     if em_starts(rhs.as_str(), "closure_cap(") {
         em_closure_cap(s, f, rhs.as_str(), dest, dest_ty.as_str());
+        return;
+    }
+    if em_starts(rhs.as_str(), "sync_new(") {
+        em_sync_new(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "sync_lock_read(") {
+        em_sync_lock(s, f, rhs.as_str(), dest, dest_mir, false);
+        return;
+    }
+    if em_starts(rhs.as_str(), "sync_lock_write(") {
+        em_sync_lock(s, f, rhs.as_str(), dest, dest_mir, true);
+        return;
+    }
+    if em_starts(rhs.as_str(), "guard_data(") {
+        em_guard_data(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "guard_unlock_read(") {
+        em_guard_unlock(s, f, rhs.as_str(), false);
+        return;
+    }
+    if em_starts(rhs.as_str(), "guard_unlock_write(") {
+        em_guard_unlock(s, f, rhs.as_str(), true);
+        return;
+    }
+    if em_starts(rhs.as_str(), "atomic_new(") {
+        em_atomic_new(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "atomic_load(") {
+        em_atomic_load(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "atomic_store(") {
+        em_atomic_store(s, f, rhs.as_str());
+        return;
+    }
+    if em_starts(rhs.as_str(), "atomic_fetch_add(") {
+        em_atomic_fetch_add(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "atomic_cas(") {
+        em_atomic_cas(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "chan_new(") {
+        em_chan_new(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "chan_send(") {
+        em_chan_send(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "chan_recv(") {
+        em_chan_recv(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "chan_close(") {
+        em_chan_close(s, f, rhs.as_str());
+        return;
+    }
+    if em_starts(rhs.as_str(), "try_recv(") {
+        em_try_ready(s, f, rhs.as_str(), dest, dest_mir, "zyl_chan_ready");
+        return;
+    }
+    if em_starts(rhs.as_str(), "try_join(") {
+        em_try_ready(s, f, rhs.as_str(), dest, dest_mir, "zyl_try_join");
+        return;
+    }
+    if em_starts(rhs.as_str(), "thread_spawn(") {
+        em_thread_spawn(s, fns, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "thread_join(") {
+        em_thread_join(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "nursery_new(") {
+        em_nursery_new(s, dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "nursery_spawn(") {
+        em_nursery_spawn(s, fns, f, rhs.as_str());
+        return;
+    }
+    if em_starts(rhs.as_str(), "nursery_join_all(") {
+        em_nursery_join_all(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "nursery_cancel(") {
+        em_nursery_cancel(s, f, rhs.as_str(), dest);
+        return;
+    }
+    if em_starts(rhs.as_str(), "nursery_is_cancelled(") {
+        em_nursery_is_cancelled(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "now_ms(") {
+        em_now_ms(s, dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "sleep_ms(") {
+        em_sleep_ms(s, f, rhs.as_str());
+        return;
+    }
+    if em_starts(rhs.as_str(), "rc_new(") {
+        em_rc_new(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "rc_clone(") {
+        em_rc_clone(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "rc_data(") {
+        em_rc_data(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "rc_release(") {
+        em_rc_release(s, f, rhs.as_str());
         return;
     }
     if em_str_eq(dest_ty.as_str(), "{}") {
@@ -5721,6 +7772,8 @@ pub fn emit(mir: &str, path: &str) -> string {
         vtables: vtables,
         path_len: path_len,
         glues: Vec::new(),
+        adapters: Vec::new(),
+        polldrops: Vec::new(),
     };
     let mut fi = 0;
     while fi < fns.len() {
@@ -5737,6 +7790,16 @@ pub fn emit(mir: &str, path: &str) -> string {
         em_drop_at(&mut sink, gt.as_str(), "%dropdata", &mut visiting);
         sink.put("  ret void\n}\n\n");
         glgi = glgi + 1;
+    }
+    let mut adi = 0;
+    while adi < sink.adapters.len() {
+        em_adapter_emit(&mut sink, adi);
+        adi = adi + 1;
+    }
+    let mut pdi = 0;
+    while pdi < sink.polldrops.len() {
+        em_poll_drop_emit(&mut sink, pdi);
+        pdi = pdi + 1;
     }
     let mut main_idx = -1;
     let mut mi = 0;
@@ -5801,6 +7864,29 @@ pub fn emit(mir: &str, path: &str) -> string {
     out.push_str("declare void @zyl_cleanup_push(ptr, ptr, ptr)\n");
     out.push_str("declare void @zyl_cleanup_remove(ptr)\n");
     out.push_str("declare void @zyl_cleanup_pop_frame(ptr)\n");
+    out.push_str("declare ptr @zyl_thread_spawn(ptr, ptr)\n");
+    out.push_str("declare ptr @zyl_thread_join(ptr)\n");
+    out.push_str("declare ptr @zyl_poll_spawn(ptr, ptr, ptr, ptr, i64, ptr, ptr)\n");
+    out.push_str("declare i32 @zyl_try_join(ptr)\n");
+    out.push_str("declare i32 @zyl_chan_ready(ptr)\n");
+    out.push_str("declare i64 @zyl_now_ms()\n");
+    out.push_str("declare void @zyl_sleep_ms(i64)\n");
+    out.push_str("declare ptr @zyl_mutex_new()\n");
+    out.push_str("declare void @zyl_mutex_lock(ptr)\n");
+    out.push_str("declare void @zyl_mutex_unlock(ptr)\n");
+    out.push_str("declare ptr @zyl_rwlock_new()\n");
+    out.push_str("declare void @zyl_rwlock_read_lock(ptr)\n");
+    out.push_str("declare void @zyl_rwlock_read_unlock(ptr)\n");
+    out.push_str("declare void @zyl_rwlock_write_lock(ptr)\n");
+    out.push_str("declare void @zyl_rwlock_write_unlock(ptr)\n");
+    out.push_str("declare ptr @zyl_channel_new(i64)\n");
+    out.push_str("declare i32 @zyl_channel_send(ptr, ptr, i64)\n");
+    out.push_str("declare i32 @zyl_channel_recv(ptr, ptr, i64)\n");
+    out.push_str("declare void @zyl_channel_close(ptr)\n");
+    out.push_str("declare i64 @zyl_atomic_load_i64(ptr, i8)\n");
+    out.push_str("declare void @zyl_atomic_store_i64(ptr, i64, i8)\n");
+    out.push_str("declare i64 @zyl_atomic_fetch_add_i64(ptr, i64, i8)\n");
+    out.push_str("declare i64 @zyl_atomic_cas_i64(ptr, i64, i64, i8)\n");
     em_decl_overflow_all(&mut out);
     out.push_str("\n");
     out.push_str(sink.out.as_str());

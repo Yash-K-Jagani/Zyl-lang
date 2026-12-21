@@ -14875,6 +14875,31 @@ impl Checker {
                     let w = ty_clone(&whole);
                     return self.mir_assign_new(&w, text.as_str());
                 }
+                if str_eq(last_name.as_str(), "new") && str_eq(prev_name.as_str(), "Rc") {
+                    // `Rc::new(v)`: `rc_new` typed `Rc<T>`.
+                    let mut elem_exp = ty_error();
+                    if expected.kind == TY_ADT && str_eq(expected.name.as_str(), "Rc") && expected.args.len() > 0 {
+                        elem_exp = ty_clone(&expected.args[0]);
+                    }
+                    let value = self.mir_lower_arg0(m, &args, &elem_exp);
+                    let elem = if elem_exp.kind == TY_ERROR {
+                        self.mir_local_ty(value)
+                    } else {
+                        elem_exp
+                    };
+                    let whole = if expected.kind == TY_ADT && str_eq(expected.name.as_str(), "Rc") && expected.args.len() > 0 {
+                        ty_clone(expected)
+                    } else {
+                        let mut a: Vec<Ty> = Vec::new();
+                        a.push(elem);
+                        self.mir_prelude_ty("Rc", a)
+                    };
+                    let mut text: string = "rc_new(_".to_string();
+                    text.push_str(int_str(value).as_str());
+                    text.push_str(")");
+                    let w = ty_clone(&whole);
+                    return self.mir_assign_new(&w, text.as_str());
+                }
                 if str_eq(last_name.as_str(), "new") && (str_eq(prev_name.as_str(), "AtomicInt") || str_eq(prev_name.as_str(), "AtomicBool")) {
                     // `AtomicInt::new(v)` / `AtomicBool::new(v)`.
                     let et = ty_error();
@@ -16270,6 +16295,10 @@ impl Checker {
         if is_sync_lock || is_guard || is_atomic {
             return self.mir_lower_sync_method(m, recv_node, &fname, &deref_recv, args);
         }
+        let is_rc = str_eq(adt_name.as_str(), "Rc") && (str_eq(fname.as_str(), "clone") || str_eq(fname.as_str(), "get") || str_eq(fname.as_str(), "release") || str_eq(fname.as_str(), "release_ref"));
+        if is_rc {
+            return self.mir_lower_rc_method(m, recv_node, &fname, &deref_recv);
+        }
         let mut dyn_ty = ty_error();
         if deref_recv.kind == TY_DYN {
             dyn_ty = ty_clone(&deref_recv);
@@ -16997,6 +17026,38 @@ impl Checker {
         text.push_str(int_str(ordering).as_str());
         text.push_str(")");
         self.mir_assign_new(&ty, text.as_str())
+    }
+
+    /// `Rc<T>` surface: `clone` -> `rc_clone`, `get` -> `rc_data`,
+    /// `release`/`release_ref` -> `rc_release`.
+    fn mir_lower_rc_method(&mut self, m: int, recv_node: int, fname: &str, deref_recv: &Ty) -> int {
+        let place = self.mir_recv_place(m, recv_node);
+        let pt = self.mir_place_text(place);
+        let elem_ty = if deref_recv.args.len() > 0 {
+            ty_clone(&deref_recv.args[0])
+        } else {
+            ty_error()
+        };
+        if str_eq(fname, "clone") {
+            let ty = ty_clone(deref_recv);
+            let mut text: string = "rc_clone(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ty, text.as_str());
+        }
+        if str_eq(fname, "get") {
+            let ty = self.mir_ref_ty(&elem_ty, false);
+            let mut text: string = "rc_data(".to_string();
+            text.push_str(pt.as_str());
+            text.push_str(")");
+            return self.mir_assign_new(&ty, text.as_str());
+        }
+        let ut = ty_unit();
+        let mut text: string = "rc_release(".to_string();
+        text.push_str(pt.as_str());
+        text.push_str(")");
+        self.mir_assign_new(&ut, text.as_str());
+        self.mir_unit_local()
     }
 
     /// `Vec::windows(n)` / `Vec::chunks(n)` desugared into index

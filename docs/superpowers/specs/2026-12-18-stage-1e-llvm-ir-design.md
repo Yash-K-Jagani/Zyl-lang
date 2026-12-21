@@ -3,8 +3,8 @@
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
 start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g, 1e-h,
-1e-i, 1e-j, 1e-k and 1e-l have landed, and later sub-slices extend this
-shape as recorded in the plan.
+1e-i, 1e-j, 1e-k, 1e-l, 1e-m and 1e-n have landed, and later sub-slices
+extend this shape as recorded in the plan.
 
 ## Intent and why
 
@@ -52,8 +52,9 @@ binary behaves like a stage-0 binary.
   landed in 1e-g; user `Drop` impls landed in 1e-h; dyn trait objects
   landed in 1e-i; runtime contracts and refinements landed in 1e-j;
   bounds checks and panic cleanup unwinding landed in 1e-k; function
-  values and closures landed in 1e-l; remaining: async, threads, debug
-  info, optimization levels. Panic
+  values and closures landed in 1e-l; threads/sync/atomics/channels/
+  nurseries/timing/`Rc` landed in 1e-m; async poll lowering landed in
+  1e-n; remaining: debug info, optimization levels. Panic
   spans are emitted as `(0, 0)` for now because the MIR text does not
   carry source spans per statement.
 
@@ -365,6 +366,66 @@ binary behaves like a stage-0 binary.
   the function pointer from the closure object header and calls it with
   `(ptr obj, args...)` using the `fn` signature's return type.
 - Corpus adds `bootstrap/llvm-corpus/closures.zyl`.
+
+## Implementation shape (1e-m)
+
+- The emitter adds declarations for the sync/atomic/channel/thread/
+  nursery/timing/`Rc` runtime ABI (`zyl_mutex_*`, `zyl_rwlock_*`,
+  `zyl_atomic_*`, `zyl_channel_*`, `zyl_thread_spawn`/`join`,
+  `zyl_now_ms`, `zyl_sleep_ms`) and dispatches the matching MIR rvalues in
+  `em_stmt_inner` before the unit-destination early return:
+  `sync_new`, `sync_lock_read`/`write`, `guard_data`,
+  `guard_unlock_read`/`write`, `atomic_new`/`load`/`store`/`fetch_add`/
+  `compare_exchange`, `chan_new`/`send`/`recv`/`close`,
+  `thread_spawn`/`join`, `nursery_new`/`spawn`/`join_all`/`cancel`/
+  `is_cancelled`, `now_ms`, `sleep_ms`, and `rc_new`/`clone`/`data`/
+  `release`.
+- Sync guards match stage 0: raw pointer + data pointer + active flag,
+  idempotent unlock by branching on `active` and clearing it. Atomics
+  extract the ordering byte from the `Ordering` enum; `AtomicBool` loads
+  convert the i64 word to i1 and `compare_exchange` stores `(old,
+  swapped)` into the tuple destination. Channel send/recv use a heap
+  temporary payload slot and write `Result`/`Option` tags and payload
+  bytes.
+- Spawn adapters (`zyl_em_spawnN`) and poll-drop glues (`zyl_em_polldropN`)
+  are generated during Zyl function emission and deferred in
+  `EmSink.adapters`/`EmSink.polldrops`; `emit()` appends their bodies after
+  the Zyl functions. Adapters load the target fn pointer from the env
+  object, allocate the result slot, call the closure with the hidden env
+  pointer, optionally drop non-reference captures and free the env.
+- `nursery_join_loop` joins handles in order, frees each result slot,
+  clears the handle vector length, and collects results via
+  `zyl_vec_ensure` when the destination is a `Vec`. Its loop state lives
+  in a heap 32-byte block because mid-function `alloca`s become dynamic
+  stack allocations and emit `__chkstk` on Windows (missing from the
+  MinGW link).
+- `Rc` follows stage 0's `{raw, data, active}` layout with a
+  `16 + elem_size` block allocation; `release` decrements only when
+  `active`, clearing the flag and freeing at zero. Stage-1 sema adds
+  `Rc::new`/`clone`/`get`/`release`/`release_ref` lowering to `rc_*` so
+  stage-1 MIR matches stage 0 for `Rc` programs.
+- Corpus adds `bootstrap/llvm-corpus/sync_threads.zyl`.
+
+## Implementation shape (1e-n)
+
+- Poll metadata is inferred from the existing MIR text (no MIR change):
+  closure targets whose symbol contains `#poll`, or functions whose
+  first parameter mentions `$pollstate`, are poll functions.
+  `em_llvm_ty` maps `$pollstateN` to `%zyt__pollstateN`, and
+  `em_collect_type` collects those non-generic named structs so field
+  layouts (`cap0...`, `disc`, `result`, `deadline`, `lK...`) match stage 0.
+- `thread_spawn`/`nursery_spawn` dispatch to `em_poll_spawn` when the
+  closure target is a poll function: allocate the poll state, copy the
+  captures from the closure env into the state's capture fields, zero
+  `disc` and `deadline`, compute the result field pointer and allocate the
+  result slot, emit a `zyl_em_polldropN` glue that drops non-reference
+  captures and frees the state, and call
+  `zyl_poll_spawn(fnptr, state, result_ptr, result_slot, result_size,
+  glue, deadline_ptr)`.
+- `try_recv`/`try_join` readiness probes lower to `zyl_chan_ready`/
+  `zyl_try_join`, `now_ms` to `zyl_now_ms`; async `#poll` functions use
+  the ordinary function emitter.
+- Corpus adds `bootstrap/llvm-corpus/async.zyl`.
 
 ## Open points for later sub-slices
 

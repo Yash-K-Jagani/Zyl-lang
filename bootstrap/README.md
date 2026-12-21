@@ -45,7 +45,7 @@ The self-hosted Zyl compiler, written in Zyl.
   against stage 0's `--emit=mir` over `mir-corpus/`.
 - `src/mir_dump.zyl` — stage 1d: prints MIR text for each input,
   byte-identical to stage 0's `zyl build --emit=mir` on the corpus.
-- `src/llvm_emit.zyl` — stage 1e-a/1e-b/1e-c/1e-d/1e-e/1e-f/1e-g/1e-h/1e-i/1e-j/1e-k/1e-l:
+- `src/llvm_emit.zyl` — stage 1e-a/1e-b/1e-c/1e-d/1e-e/1e-f/1e-g/1e-h/1e-i/1e-j/1e-k/1e-l/1e-m/1e-n:
   emits textual LLVM IR from the stage-1 MIR text (all scalar types:
   integer widths and signedness, `char`, `float`/`f32`, `bool`; `const`
   locals including char/float/string literals, checked and unchecked
@@ -71,7 +71,12 @@ The self-hosted Zyl compiler, written in Zyl.
   (`inttoptr`/`ptrtoint`), function values and closures (`fn` types as
   opaque pointers, named-parameter mapping, `make_closure` heap objects,
   `closure_cap` capture loads and indirect closure calls),
-  array/slice/Vec `len`, `print` for all
+  sync guards (`Mutex`/`RwLock` lock/data/unlock), atomics, channels,
+  thread/nursery spawn-join adapters and cancellation, timing
+  (`now_ms`/`sleep_ms`), `Rc` new/clone/data/release, async poll
+  lowering (`#poll` closures through `zyl_poll_spawn` with poll state,
+  result slots, poll-drop glues and `try_recv`/`try_join` readiness
+  probes), array/slice/Vec `len`, `print` for all
   scalars and strings, calls
   between Zyl functions, panics via `zyl_panic`, the `zyl_main`
   wrapper). The IR is plain,
@@ -89,10 +94,10 @@ The self-hosted Zyl compiler, written in Zyl.
   1d-ii[b15], 1d-ii[b16], 1d-ii[b17], 1d-ii[b18], 1d-ii[b19],
   1d-ii[b20], 1d-ii[b21], 1d-ii[b22], 1d-ii[b23], 1d-ii[b24],
   1d-ii[b25], 1d-ii[b26], 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g,
-  1e-h, 1e-i, 1e-j, 1e-k and 1e-l are differentially gated by
-  `cargo test -p zyl-driver --test bootstrap` (eight gates; the
+  1e-h, 1e-i, 1e-j, 1e-k, 1e-l, 1e-m and 1e-n are differentially
+  gated by `cargo test -p zyl-driver --test bootstrap` (eight gates; the
   MIR gate's corpus is now twenty-seven files and the LLVM gate has
-  sixteen behavioral corpus files).
+  eighteen behavioral corpus files).
 
 Run one front end directly on one file (native; stage 0 compiles and
 executes it):

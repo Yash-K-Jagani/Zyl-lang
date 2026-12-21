@@ -25,9 +25,11 @@ declarations) and 1d-ii[b23] (dyn trait objects) and 1d-ii[b24]
 dispatch) and 1d-ii[b26] (elision precision) and 1e-a (LLVM IR
 text emission, integer arithmetic core) and 1e-b (control flow,
 comparisons and booleans) and 1e-c (scalar types, casts and print)
-also landed.
-Stages 1e (remaining LLVM IR), 1f (lexer/parser diagnostics) and the
-stage-2 fixpoint are open.
+and 1e-d through 1e-n (LLVM IR strings, aggregates, slices/Vec, ADTs,
+drops, dyn traits, contracts, bounds/unwinding, closures, threads/sync,
+and async poll lowering) also landed.
+Stages 1e (remaining LLVM IR: debug info, optimization levels), 1f
+(lexer/parser diagnostics) and the stage-2 fixpoint are open.
 
 ## Terms
 
@@ -99,6 +101,8 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-j | LLVM IR runtime contracts and refinements (`bootstrap/llvm-corpus/contracts.zyl`) | Same gate; `contract_check` entry/return/invariant/refinement/strict-caller checks panic on false, `assume` elides, raw-pointer casts lower through `inttoptr`/`ptrtoint` |
 | 1e-k | LLVM IR runtime bounds checks and panic cleanup unwinding (`bootstrap/llvm-corpus/{bounds,bounds_unwind}.zyl`) | Same gate; array/slice/`Vec`/string indexing checks panic through `zyl_panic_bounds`, live drop-type locals register cleanup glue, scoped drops remove entries, and panic unwinds innermost first |
 | 1e-l | LLVM IR function values and closures (`bootstrap/llvm-corpus/closures.zyl`) | Same gate; `fn` types as opaque pointers, named-parameter local mapping, `make_closure` heap objects, `closure_cap` loads, indirect closure calls, `&mut`/nested captures |
+| 1e-m | LLVM IR threads, sync, atomics, channels, nurseries, timing and `Rc` (`bootstrap/llvm-corpus/sync_threads.zyl`) | Same gate; mutex/RwLock guards, atomics, channels, thread spawn/join adapters, nursery spawn/join/cancel, `now_ms`/`sleep_ms`, `Rc` new/clone/data/release and `env_drop` capture cleanup |
+| 1e-n | LLVM IR async poll lowering (`bootstrap/llvm-corpus/async.zyl`) | Same gate; `#poll` closures spawn through `zyl_poll_spawn` with state/result fields, poll-drop glues, `try_recv`/`try_join` readiness probes and `now_ms` |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1828,11 +1832,81 @@ closures, the prerequisite for spawn/async closure bodies:
 Gate on Windows after 1e-l: 8/8 green (177.39 s test time), with the
 LLVM gate covering sixteen corpus files.
 
-## Remaining work after 1e-l
+## Stage 1e-m — threads, sync, atomics, channels, nurseries and `Rc` (landed)
 
-Stage 1e continues with later sub-slices (async, threads, debug info and
-optimization levels); 1f (lexer/parser diagnostics) and the stage-2
-fixpoint remain.
+The thirteenth 1e sub-slice lowers the concurrency and reference-counted
+rvalues:
+
+- Sync guards: `sync_new` allocates `max(1, elem_size)` storage with
+  `zyl_alloc`, creates a mutex/rwlock, stores the `{raw, data}` pair;
+  `sync_lock_read`/`sync_lock_write` lock and build the guard aggregate
+  (`MutexGuard`/`RwReadGuard`/`RwWriteGuard` with `active = true`);
+  `guard_data` loads the data pointer and `guard_unlock_*` branches on
+  `active`, unlocks only when still active and clears the flag, matching
+  stage 0's idempotent drop glue.
+- Atomics: `atomic_new`/`load`/`store`/`fetch_add`/`compare_exchange`
+  call the `zyl_atomic_*` runtime with the ordering byte extracted from
+  the `Ordering` enum; `AtomicBool` loads convert the i64 word to i1 and
+  `compare_exchange` packs `(old, swapped)` into the destination tuple.
+- Channels: `chan_new` builds `{Sender, Receiver}` endpoints; `chan_send`
+  stores the payload into a heap temporary slot (a mid-function `alloca`
+  would become a dynamic stack allocation and emit `__chkstk`, which the
+  MinGW linker does not provide), calls `zyl_channel_send`, and writes
+  `Result<(), T>` tags/payload; `chan_recv` does the same for
+  `Option<T>` and `chan_close` closes the raw channel.
+- Threads/nurseries: spawns go through generated `zyl_em_spawnN` adapters
+  (deferred in `EmSink.adapters` and emitted after the Zyl functions):
+  call the closure object with the hidden env pointer, allocate the
+  result slot, optionally drop non-reference captures and free the env.
+  `thread_join` extracts the result from the returned slot;
+  `nursery_new` stores an empty handle `Vec` and a zeroed cancelled flag;
+  `nursery_spawn` appends the handle; `nursery_join_all` joins each
+  handle in order, frees its result slot, clears the handle list length
+  and optionally collects results into a `Vec`; `nursery_cancel` sets
+  the cancelled flag and joins; `nursery_is_cancelled` reads it. The join
+  loop keeps its state in a 32-byte heap block instead of mid-function
+  allocas.
+- Timing/refcounting: `now_ms`/`sleep_ms` call `zyl_now_ms`/
+  `zyl_sleep_ms`; `Rc::new`/`clone`/`data`/`release` implement the
+  `{raw, data, active}` layout, `16 + elem_size` allocation, count
+  increment, and branch-on-active decrement/free. Stage-1 sema also
+  gained `Rc::new`/`clone`/`get`/`release`/`release_ref` lowering to the
+  `rc_*` rvalues so stage-1 MIR matches stage 0 for `Rc` programs.
+- Corpus: `bootstrap/llvm-corpus/sync_threads.zyl`.
+
+Gate on Windows after 1e-m: 8/8 green (224.18 s test time), with the
+LLVM gate covering seventeen corpus files.
+
+## Stage 1e-n — async poll lowering (landed)
+
+The fourteenth 1e sub-slice lowers poll-transformed async tasks:
+
+- Poll metadata is inferred from the MIR text without changing it:
+  closure targets whose symbol contains `#poll` (or functions whose
+  first parameter mentions `$pollstate`) are recognized as poll
+  functions; `$pollstateN` maps to `%zyt__pollstateN` in `em_llvm_ty`
+  and is collected as a non-generic named struct so `em_llvm_struct_type`
+  matches stage 0's `{cap0..., disc, result, deadline, lK...}` layout.
+- `thread_spawn`/`nursery_spawn` targeting a poll function route through
+  `em_poll_spawn`: allocate the poll state, copy the closure captures
+  from the env object into the state's capture fields, zero `disc` and
+  `deadline`, take the result pointer at the result field, allocate the
+  result slot, generate a `zyl_em_polldropN` glue (deferred in
+  `EmSink.polldrops`; drops non-reference captures and frees the state),
+  and call `zyl_poll_spawn(fnptr, state, result_ptr, result_slot,
+  result_size, glue, deadline_ptr)`.
+- Async `#poll` functions are emitted like ordinary functions;
+  `try_recv`/`try_join` probes lower to `zyl_chan_ready`/`zyl_try_join`
+  and `now_ms` to `zyl_now_ms`.
+- Corpus: `bootstrap/llvm-corpus/async.zyl`.
+
+Gate on Windows after 1e-n: 8/8 green (224.18 s test time), with the
+LLVM gate covering eighteen corpus files.
+
+## Remaining work after 1e-n
+
+Stage 1e continues with later sub-slices (debug info and optimization
+levels); 1f (lexer/parser diagnostics) and the stage-2 fixpoint remain.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
 text slicing and per-block state copies, worth revisiting only if a
