@@ -322,6 +322,7 @@ struct Checker {
     mods: Vec<ModInfo>,
     root: int,
     diags: Vec<Diag>,
+    load_diags: Vec<Diag>,
     reported: Vec<Reported>,
     fns: Vec<FnEntry>,
     consts: Vec<ConstEntry>,
@@ -329,6 +330,7 @@ struct Checker {
     fn_ret: Ty,
     loops: Vec<LoopFrame>,
     all_params: Vec<string>,
+    sem_depth: int,
     // -- MIR lowering (stage 1d-i) builder state --
     mir_locals: Vec<MLocal>,
     mir_blocks: Vec<MBlock>,
@@ -4152,6 +4154,15 @@ impl Checker {
     }
 
     fn walk_expr(&mut self, m: int, node: int, env: &mut Env) -> () {
+        if self.sem_depth >= 200 {
+            return;
+        }
+        self.sem_depth = self.sem_depth + 1;
+        self.walk_expr_inner(m, node, env);
+        self.sem_depth = self.sem_depth - 1;
+    }
+
+    fn walk_expr_inner(&mut self, m: int, node: int, env: &mut Env) -> () {
         let kind = self.parser.node_kind(node);
         if kind == crate::nodes::N_PATH_EXPR {
             self.resolve_value(m, node, env);
@@ -7229,6 +7240,16 @@ impl Checker {
     }
 
     fn ty_expr(&mut self, m: int, node: int, env: &mut Env, expected: &Ty) -> Ty {
+        if self.sem_depth >= 200 {
+            return ty_error();
+        }
+        self.sem_depth = self.sem_depth + 1;
+        let r = self.ty_expr_inner(m, node, env, expected);
+        self.sem_depth = self.sem_depth - 1;
+        r
+    }
+
+    fn ty_expr_inner(&mut self, m: int, node: int, env: &mut Env, expected: &Ty) -> Ty {
         let kind = self.parser.node_kind(node);
         let et = ty_error();
         if kind == crate::nodes::N_LITERAL {
@@ -9692,8 +9713,7 @@ impl Checker {
 
     // -- output -----------------------------------------------------------
 
-    fn print_diag(&self, at: int) -> () {
-        let d = &self.diags[at];
+    fn print_diag(&self, d: &Diag) -> () {
         if self.filter.len() > 0 {
             let mut show = false;
             let mut i = 0;
@@ -9756,6 +9776,11 @@ impl Checker {
         print("@@ ");
         print(path);
         print("\n");
+        let mut li = 0;
+        while li < self.load_diags.len() {
+            self.print_diag(&self.load_diags[li]);
+            li = li + 1;
+        }
         let mut done: Vec<bool> = Vec::new();
         let mut i = 0;
         while i < self.diags.len() {
@@ -9776,7 +9801,7 @@ impl Checker {
             }
             done[best] = true;
             remaining = remaining - 1;
-            self.print_diag(best);
+            self.print_diag(&self.diags[best]);
         }
     }
 
@@ -23455,6 +23480,7 @@ pub fn mir_text_std(std_mods: &Vec<ModInfo>, text: &str) -> string {
         mods: mods,
         root: root,
         diags: Vec::new(),
+        load_diags: Vec::new(),
         reported: Vec::new(),
         fns: Vec::new(),
         consts: Vec::new(),
@@ -23462,6 +23488,7 @@ pub fn mir_text_std(std_mods: &Vec<ModInfo>, text: &str) -> string {
         fn_ret: ty_error(),
         loops: Vec::new(),
         all_params: Vec::new(),
+        sem_depth: 0,
         mir_locals: Vec::new(),
         mir_blocks: Vec::new(),
         mir_places: Vec::new(),
@@ -23559,11 +23586,21 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
     let mut parsed = crate::parser::Parser::from_bytes(bytes);
     parsed.parse_file();
     let root = build_input(&mut mods, &parsed);
+    let mut load_diags: Vec<Diag> = Vec::new();
+    let mut li = 0;
+    while li < parsed.load_diag_count() {
+        let sd = parsed.load_diag(li);
+        let mut d = make_diag(sd.code.as_str(), sd.start, sd.end, sd.label.as_str(), sd.message.as_str());
+        d.help = copy_str(sd.help.as_str());
+        load_diags.push(d);
+        li = li + 1;
+    }
     let mut checker = Checker {
         parser: parsed,
         mods: mods,
         root: root,
         diags: Vec::new(),
+        load_diags: load_diags,
         reported: Vec::new(),
         fns: Vec::new(),
         consts: Vec::new(),
@@ -23571,6 +23608,7 @@ pub fn check_file(std_mods: &Vec<ModInfo>, path: &str, text: &str, filter: &Vec<
         fn_ret: ty_error(),
         loops: Vec::new(),
         all_params: Vec::new(),
+        sem_depth: 0,
         mir_locals: Vec::new(),
         mir_blocks: Vec::new(),
         mir_places: Vec::new(),

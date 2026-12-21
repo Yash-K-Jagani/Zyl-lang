@@ -1,0 +1,863 @@
+// Unicode `char::is_alphanumeric` ranges generated from the
+// Rust toolchain (rustc 1.100.1) by scanning U+0080..=U+10FFFF.
+// Used by the stage-1 lexer to classify non-ASCII characters in
+// identifiers exactly like stage 0's `char::is_alphanumeric`.
+
+pub fn is_alnum(cp: int) -> bool {
+    if cp == 0xAA { return true; }
+    if cp >= 0xB2 && cp <= 0xB3 { return true; }
+    if cp == 0xB5 { return true; }
+    if cp >= 0xB9 && cp <= 0xBA { return true; }
+    if cp >= 0xBC && cp <= 0xBE { return true; }
+    if cp >= 0xC0 && cp <= 0xD6 { return true; }
+    if cp >= 0xD8 && cp <= 0xF6 { return true; }
+    if cp >= 0xF8 && cp <= 0x2C1 { return true; }
+    if cp >= 0x2C6 && cp <= 0x2D1 { return true; }
+    if cp >= 0x2E0 && cp <= 0x2E4 { return true; }
+    if cp == 0x2EC { return true; }
+    if cp == 0x2EE { return true; }
+    if cp == 0x345 { return true; }
+    if cp >= 0x363 && cp <= 0x374 { return true; }
+    if cp >= 0x376 && cp <= 0x377 { return true; }
+    if cp >= 0x37A && cp <= 0x37D { return true; }
+    if cp == 0x37F { return true; }
+    if cp == 0x386 { return true; }
+    if cp >= 0x388 && cp <= 0x38A { return true; }
+    if cp == 0x38C { return true; }
+    if cp >= 0x38E && cp <= 0x3A1 { return true; }
+    if cp >= 0x3A3 && cp <= 0x3F5 { return true; }
+    if cp >= 0x3F7 && cp <= 0x481 { return true; }
+    if cp >= 0x48A && cp <= 0x52F { return true; }
+    if cp >= 0x531 && cp <= 0x556 { return true; }
+    if cp >= 0x558 && cp <= 0x559 { return true; }
+    if cp >= 0x560 && cp <= 0x588 { return true; }
+    if cp >= 0x58B && cp <= 0x58C { return true; }
+    if cp >= 0x5B0 && cp <= 0x5BD { return true; }
+    if cp == 0x5BF { return true; }
+    if cp >= 0x5C1 && cp <= 0x5C2 { return true; }
+    if cp >= 0x5C4 && cp <= 0x5C5 { return true; }
+    if cp >= 0x5C7 && cp <= 0x5C9 { return true; }
+    if cp >= 0x5D0 && cp <= 0x5EA { return true; }
+    if cp >= 0x5EF && cp <= 0x5F2 { return true; }
+    if cp >= 0x610 && cp <= 0x61A { return true; }
+    if cp >= 0x620 && cp <= 0x657 { return true; }
+    if cp >= 0x659 && cp <= 0x669 { return true; }
+    if cp >= 0x66E && cp <= 0x6D3 { return true; }
+    if cp >= 0x6D5 && cp <= 0x6DC { return true; }
+    if cp >= 0x6E1 && cp <= 0x6E8 { return true; }
+    if cp >= 0x6ED && cp <= 0x6FC { return true; }
+    if cp == 0x6FF { return true; }
+    if cp >= 0x710 && cp <= 0x73F { return true; }
+    if cp >= 0x74D && cp <= 0x7B1 { return true; }
+    if cp >= 0x7C0 && cp <= 0x7EA { return true; }
+    if cp >= 0x7F4 && cp <= 0x7F5 { return true; }
+    if cp == 0x7FA { return true; }
+    if cp >= 0x800 && cp <= 0x817 { return true; }
+    if cp >= 0x81A && cp <= 0x82C { return true; }
+    if cp >= 0x840 && cp <= 0x858 { return true; }
+    if cp >= 0x860 && cp <= 0x86A { return true; }
+    if cp >= 0x870 && cp <= 0x887 { return true; }
+    if cp >= 0x889 && cp <= 0x88F { return true; }
+    if cp == 0x897 { return true; }
+    if cp >= 0x8A0 && cp <= 0x8C9 { return true; }
+    if cp >= 0x8D4 && cp <= 0x8DF { return true; }
+    if cp >= 0x8E3 && cp <= 0x8E9 { return true; }
+    if cp >= 0x8F0 && cp <= 0x93B { return true; }
+    if cp >= 0x93D && cp <= 0x94C { return true; }
+    if cp >= 0x94E && cp <= 0x950 { return true; }
+    if cp >= 0x955 && cp <= 0x963 { return true; }
+    if cp >= 0x966 && cp <= 0x96F { return true; }
+    if cp >= 0x971 && cp <= 0x983 { return true; }
+    if cp >= 0x985 && cp <= 0x98C { return true; }
+    if cp >= 0x98F && cp <= 0x990 { return true; }
+    if cp >= 0x993 && cp <= 0x9A8 { return true; }
+    if cp >= 0x9AA && cp <= 0x9B0 { return true; }
+    if cp == 0x9B2 { return true; }
+    if cp >= 0x9B6 && cp <= 0x9B9 { return true; }
+    if cp >= 0x9BD && cp <= 0x9C4 { return true; }
+    if cp >= 0x9C7 && cp <= 0x9C8 { return true; }
+    if cp >= 0x9CB && cp <= 0x9CC { return true; }
+    if cp == 0x9CE { return true; }
+    if cp == 0x9D7 { return true; }
+    if cp >= 0x9DC && cp <= 0x9DD { return true; }
+    if cp >= 0x9DF && cp <= 0x9E3 { return true; }
+    if cp >= 0x9E6 && cp <= 0x9F1 { return true; }
+    if cp >= 0x9F4 && cp <= 0x9F9 { return true; }
+    if cp == 0x9FC { return true; }
+    if cp >= 0xA01 && cp <= 0xA03 { return true; }
+    if cp >= 0xA05 && cp <= 0xA0A { return true; }
+    if cp >= 0xA0F && cp <= 0xA10 { return true; }
+    if cp >= 0xA13 && cp <= 0xA28 { return true; }
+    if cp >= 0xA2A && cp <= 0xA30 { return true; }
+    if cp >= 0xA32 && cp <= 0xA33 { return true; }
+    if cp >= 0xA35 && cp <= 0xA36 { return true; }
+    if cp >= 0xA38 && cp <= 0xA39 { return true; }
+    if cp >= 0xA3E && cp <= 0xA42 { return true; }
+    if cp >= 0xA47 && cp <= 0xA48 { return true; }
+    if cp >= 0xA4B && cp <= 0xA4C { return true; }
+    if cp == 0xA51 { return true; }
+    if cp >= 0xA59 && cp <= 0xA5C { return true; }
+    if cp == 0xA5E { return true; }
+    if cp >= 0xA66 && cp <= 0xA75 { return true; }
+    if cp >= 0xA81 && cp <= 0xA83 { return true; }
+    if cp >= 0xA85 && cp <= 0xA8D { return true; }
+    if cp >= 0xA8F && cp <= 0xA91 { return true; }
+    if cp >= 0xA93 && cp <= 0xAA8 { return true; }
+    if cp >= 0xAAA && cp <= 0xAB0 { return true; }
+    if cp >= 0xAB2 && cp <= 0xAB3 { return true; }
+    if cp >= 0xAB5 && cp <= 0xAB9 { return true; }
+    if cp >= 0xABD && cp <= 0xAC5 { return true; }
+    if cp >= 0xAC7 && cp <= 0xAC9 { return true; }
+    if cp >= 0xACB && cp <= 0xACC { return true; }
+    if cp == 0xAD0 { return true; }
+    if cp >= 0xAE0 && cp <= 0xAE3 { return true; }
+    if cp >= 0xAE6 && cp <= 0xAEF { return true; }
+    if cp >= 0xAF9 && cp <= 0xAFC { return true; }
+    if cp >= 0xB01 && cp <= 0xB03 { return true; }
+    if cp >= 0xB05 && cp <= 0xB0C { return true; }
+    if cp >= 0xB0F && cp <= 0xB10 { return true; }
+    if cp >= 0xB13 && cp <= 0xB28 { return true; }
+    if cp >= 0xB2A && cp <= 0xB30 { return true; }
+    if cp >= 0xB32 && cp <= 0xB33 { return true; }
+    if cp >= 0xB35 && cp <= 0xB39 { return true; }
+    if cp >= 0xB3D && cp <= 0xB44 { return true; }
+    if cp >= 0xB47 && cp <= 0xB48 { return true; }
+    if cp >= 0xB4B && cp <= 0xB4C { return true; }
+    if cp >= 0xB56 && cp <= 0xB57 { return true; }
+    if cp >= 0xB5C && cp <= 0xB5D { return true; }
+    if cp >= 0xB5F && cp <= 0xB63 { return true; }
+    if cp >= 0xB66 && cp <= 0xB6F { return true; }
+    if cp >= 0xB71 && cp <= 0xB77 { return true; }
+    if cp >= 0xB82 && cp <= 0xB83 { return true; }
+    if cp >= 0xB85 && cp <= 0xB8A { return true; }
+    if cp >= 0xB8E && cp <= 0xB90 { return true; }
+    if cp >= 0xB92 && cp <= 0xB95 { return true; }
+    if cp >= 0xB99 && cp <= 0xB9A { return true; }
+    if cp == 0xB9C { return true; }
+    if cp >= 0xB9E && cp <= 0xB9F { return true; }
+    if cp >= 0xBA3 && cp <= 0xBA4 { return true; }
+    if cp >= 0xBA8 && cp <= 0xBAA { return true; }
+    if cp >= 0xBAE && cp <= 0xBB9 { return true; }
+    if cp >= 0xBBE && cp <= 0xBC2 { return true; }
+    if cp >= 0xBC6 && cp <= 0xBC8 { return true; }
+    if cp >= 0xBCA && cp <= 0xBCC { return true; }
+    if cp == 0xBD0 { return true; }
+    if cp == 0xBD7 { return true; }
+    if cp >= 0xBE6 && cp <= 0xBF2 { return true; }
+    if cp >= 0xC00 && cp <= 0xC0C { return true; }
+    if cp >= 0xC0E && cp <= 0xC10 { return true; }
+    if cp >= 0xC12 && cp <= 0xC28 { return true; }
+    if cp >= 0xC2A && cp <= 0xC39 { return true; }
+    if cp >= 0xC3D && cp <= 0xC44 { return true; }
+    if cp >= 0xC46 && cp <= 0xC48 { return true; }
+    if cp >= 0xC4A && cp <= 0xC4C { return true; }
+    if cp >= 0xC55 && cp <= 0xC56 { return true; }
+    if cp >= 0xC58 && cp <= 0xC5A { return true; }
+    if cp >= 0xC5C && cp <= 0xC5D { return true; }
+    if cp >= 0xC60 && cp <= 0xC63 { return true; }
+    if cp >= 0xC66 && cp <= 0xC6F { return true; }
+    if cp >= 0xC78 && cp <= 0xC7E { return true; }
+    if cp >= 0xC80 && cp <= 0xC83 { return true; }
+    if cp >= 0xC85 && cp <= 0xC8C { return true; }
+    if cp >= 0xC8E && cp <= 0xC90 { return true; }
+    if cp >= 0xC92 && cp <= 0xCA8 { return true; }
+    if cp >= 0xCAA && cp <= 0xCB3 { return true; }
+    if cp >= 0xCB5 && cp <= 0xCB9 { return true; }
+    if cp >= 0xCBD && cp <= 0xCC4 { return true; }
+    if cp >= 0xCC6 && cp <= 0xCC8 { return true; }
+    if cp >= 0xCCA && cp <= 0xCCC { return true; }
+    if cp >= 0xCD5 && cp <= 0xCD6 { return true; }
+    if cp >= 0xCDC && cp <= 0xCDE { return true; }
+    if cp >= 0xCE0 && cp <= 0xCE3 { return true; }
+    if cp >= 0xCE6 && cp <= 0xCEF { return true; }
+    if cp >= 0xCF1 && cp <= 0xCF3 { return true; }
+    if cp >= 0xD00 && cp <= 0xD0C { return true; }
+    if cp >= 0xD0E && cp <= 0xD10 { return true; }
+    if cp >= 0xD12 && cp <= 0xD3A { return true; }
+    if cp >= 0xD3D && cp <= 0xD44 { return true; }
+    if cp >= 0xD46 && cp <= 0xD48 { return true; }
+    if cp >= 0xD4A && cp <= 0xD4C { return true; }
+    if cp == 0xD4E { return true; }
+    if cp >= 0xD54 && cp <= 0xD63 { return true; }
+    if cp >= 0xD66 && cp <= 0xD78 { return true; }
+    if cp >= 0xD7A && cp <= 0xD7F { return true; }
+    if cp >= 0xD81 && cp <= 0xD83 { return true; }
+    if cp >= 0xD85 && cp <= 0xD96 { return true; }
+    if cp >= 0xD9A && cp <= 0xDB1 { return true; }
+    if cp >= 0xDB3 && cp <= 0xDBB { return true; }
+    if cp == 0xDBD { return true; }
+    if cp >= 0xDC0 && cp <= 0xDC6 { return true; }
+    if cp >= 0xDCF && cp <= 0xDD4 { return true; }
+    if cp == 0xDD6 { return true; }
+    if cp >= 0xDD8 && cp <= 0xDDF { return true; }
+    if cp >= 0xDE6 && cp <= 0xDEF { return true; }
+    if cp >= 0xDF2 && cp <= 0xDF3 { return true; }
+    if cp >= 0xE01 && cp <= 0xE3A { return true; }
+    if cp >= 0xE40 && cp <= 0xE46 { return true; }
+    if cp == 0xE4D { return true; }
+    if cp >= 0xE50 && cp <= 0xE59 { return true; }
+    if cp >= 0xE81 && cp <= 0xE82 { return true; }
+    if cp == 0xE84 { return true; }
+    if cp >= 0xE86 && cp <= 0xE8A { return true; }
+    if cp >= 0xE8C && cp <= 0xEA3 { return true; }
+    if cp == 0xEA5 { return true; }
+    if cp >= 0xEA7 && cp <= 0xEB9 { return true; }
+    if cp >= 0xEBB && cp <= 0xEBD { return true; }
+    if cp >= 0xEC0 && cp <= 0xEC4 { return true; }
+    if cp == 0xEC6 { return true; }
+    if cp == 0xECD { return true; }
+    if cp >= 0xED0 && cp <= 0xED9 { return true; }
+    if cp >= 0xEDC && cp <= 0xEDF { return true; }
+    if cp == 0xF00 { return true; }
+    if cp >= 0xF20 && cp <= 0xF33 { return true; }
+    if cp >= 0xF40 && cp <= 0xF47 { return true; }
+    if cp >= 0xF49 && cp <= 0xF6C { return true; }
+    if cp >= 0xF71 && cp <= 0xF83 { return true; }
+    if cp >= 0xF88 && cp <= 0xF97 { return true; }
+    if cp >= 0xF99 && cp <= 0xFBC { return true; }
+    if cp >= 0x1000 && cp <= 0x1036 { return true; }
+    if cp == 0x1038 { return true; }
+    if cp >= 0x103B && cp <= 0x1049 { return true; }
+    if cp >= 0x1050 && cp <= 0x109D { return true; }
+    if cp >= 0x10A0 && cp <= 0x10C5 { return true; }
+    if cp == 0x10C7 { return true; }
+    if cp == 0x10CD { return true; }
+    if cp >= 0x10D0 && cp <= 0x10FA { return true; }
+    if cp >= 0x10FC && cp <= 0x1248 { return true; }
+    if cp >= 0x124A && cp <= 0x124D { return true; }
+    if cp >= 0x1250 && cp <= 0x1256 { return true; }
+    if cp == 0x1258 { return true; }
+    if cp >= 0x125A && cp <= 0x125D { return true; }
+    if cp >= 0x1260 && cp <= 0x1288 { return true; }
+    if cp >= 0x128A && cp <= 0x128D { return true; }
+    if cp >= 0x1290 && cp <= 0x12B0 { return true; }
+    if cp >= 0x12B2 && cp <= 0x12B5 { return true; }
+    if cp >= 0x12B8 && cp <= 0x12BE { return true; }
+    if cp == 0x12C0 { return true; }
+    if cp >= 0x12C2 && cp <= 0x12C5 { return true; }
+    if cp >= 0x12C8 && cp <= 0x12D6 { return true; }
+    if cp >= 0x12D8 && cp <= 0x1310 { return true; }
+    if cp >= 0x1312 && cp <= 0x1315 { return true; }
+    if cp >= 0x1318 && cp <= 0x135A { return true; }
+    if cp >= 0x1369 && cp <= 0x137C { return true; }
+    if cp >= 0x1380 && cp <= 0x138F { return true; }
+    if cp >= 0x13A0 && cp <= 0x13F5 { return true; }
+    if cp >= 0x13F8 && cp <= 0x13FD { return true; }
+    if cp >= 0x1401 && cp <= 0x166C { return true; }
+    if cp >= 0x166F && cp <= 0x167F { return true; }
+    if cp >= 0x1681 && cp <= 0x169A { return true; }
+    if cp >= 0x16A0 && cp <= 0x16EA { return true; }
+    if cp >= 0x16EE && cp <= 0x16F8 { return true; }
+    if cp >= 0x1700 && cp <= 0x1713 { return true; }
+    if cp >= 0x171F && cp <= 0x1733 { return true; }
+    if cp >= 0x1740 && cp <= 0x1753 { return true; }
+    if cp >= 0x1760 && cp <= 0x176C { return true; }
+    if cp >= 0x176E && cp <= 0x1770 { return true; }
+    if cp >= 0x1772 && cp <= 0x1773 { return true; }
+    if cp >= 0x1780 && cp <= 0x17B3 { return true; }
+    if cp >= 0x17B6 && cp <= 0x17C8 { return true; }
+    if cp == 0x17D7 { return true; }
+    if cp == 0x17DC { return true; }
+    if cp >= 0x17E0 && cp <= 0x17E9 { return true; }
+    if cp >= 0x17F0 && cp <= 0x17F9 { return true; }
+    if cp >= 0x1810 && cp <= 0x1819 { return true; }
+    if cp >= 0x1820 && cp <= 0x1878 { return true; }
+    if cp >= 0x1880 && cp <= 0x18AA { return true; }
+    if cp >= 0x18B0 && cp <= 0x18F5 { return true; }
+    if cp >= 0x1900 && cp <= 0x191E { return true; }
+    if cp >= 0x1920 && cp <= 0x192B { return true; }
+    if cp >= 0x1930 && cp <= 0x1938 { return true; }
+    if cp >= 0x1946 && cp <= 0x196D { return true; }
+    if cp >= 0x1970 && cp <= 0x1974 { return true; }
+    if cp >= 0x1980 && cp <= 0x19AB { return true; }
+    if cp >= 0x19B0 && cp <= 0x19C9 { return true; }
+    if cp >= 0x19D0 && cp <= 0x19DA { return true; }
+    if cp >= 0x1A00 && cp <= 0x1A1B { return true; }
+    if cp >= 0x1A20 && cp <= 0x1A5E { return true; }
+    if cp >= 0x1A61 && cp <= 0x1A74 { return true; }
+    if cp >= 0x1A80 && cp <= 0x1A89 { return true; }
+    if cp >= 0x1A90 && cp <= 0x1A99 { return true; }
+    if cp == 0x1AA7 { return true; }
+    if cp >= 0x1ABF && cp <= 0x1AC0 { return true; }
+    if cp >= 0x1ACC && cp <= 0x1ACE { return true; }
+    if cp >= 0x1B00 && cp <= 0x1B33 { return true; }
+    if cp >= 0x1B35 && cp <= 0x1B43 { return true; }
+    if cp >= 0x1B45 && cp <= 0x1B4C { return true; }
+    if cp >= 0x1B50 && cp <= 0x1B59 { return true; }
+    if cp >= 0x1B80 && cp <= 0x1BA9 { return true; }
+    if cp >= 0x1BAC && cp <= 0x1BE5 { return true; }
+    if cp >= 0x1BE7 && cp <= 0x1BF1 { return true; }
+    if cp >= 0x1C00 && cp <= 0x1C36 { return true; }
+    if cp >= 0x1C40 && cp <= 0x1C49 { return true; }
+    if cp >= 0x1C4D && cp <= 0x1C7D { return true; }
+    if cp >= 0x1C80 && cp <= 0x1C8A { return true; }
+    if cp >= 0x1C90 && cp <= 0x1CBA { return true; }
+    if cp >= 0x1CBD && cp <= 0x1CBF { return true; }
+    if cp >= 0x1CE9 && cp <= 0x1CEC { return true; }
+    if cp >= 0x1CEE && cp <= 0x1CF3 { return true; }
+    if cp >= 0x1CF5 && cp <= 0x1CF6 { return true; }
+    if cp == 0x1CFA { return true; }
+    if cp >= 0x1D00 && cp <= 0x1DBF { return true; }
+    if cp >= 0x1DD3 && cp <= 0x1DF4 { return true; }
+    if cp >= 0x1E00 && cp <= 0x1F15 { return true; }
+    if cp >= 0x1F18 && cp <= 0x1F1D { return true; }
+    if cp >= 0x1F20 && cp <= 0x1F45 { return true; }
+    if cp >= 0x1F48 && cp <= 0x1F4D { return true; }
+    if cp >= 0x1F50 && cp <= 0x1F57 { return true; }
+    if cp == 0x1F59 { return true; }
+    if cp == 0x1F5B { return true; }
+    if cp == 0x1F5D { return true; }
+    if cp >= 0x1F5F && cp <= 0x1F7D { return true; }
+    if cp >= 0x1F80 && cp <= 0x1FB4 { return true; }
+    if cp >= 0x1FB6 && cp <= 0x1FBC { return true; }
+    if cp == 0x1FBE { return true; }
+    if cp >= 0x1FC2 && cp <= 0x1FC4 { return true; }
+    if cp >= 0x1FC6 && cp <= 0x1FCC { return true; }
+    if cp >= 0x1FD0 && cp <= 0x1FD3 { return true; }
+    if cp >= 0x1FD6 && cp <= 0x1FDB { return true; }
+    if cp >= 0x1FE0 && cp <= 0x1FEC { return true; }
+    if cp >= 0x1FF2 && cp <= 0x1FF4 { return true; }
+    if cp >= 0x1FF6 && cp <= 0x1FFC { return true; }
+    if cp >= 0x2070 && cp <= 0x2071 { return true; }
+    if cp >= 0x2074 && cp <= 0x2079 { return true; }
+    if cp >= 0x207F && cp <= 0x2089 { return true; }
+    if cp >= 0x208F && cp <= 0x209F { return true; }
+    if cp == 0x2102 { return true; }
+    if cp == 0x2107 { return true; }
+    if cp >= 0x210A && cp <= 0x2113 { return true; }
+    if cp == 0x2115 { return true; }
+    if cp >= 0x2119 && cp <= 0x211D { return true; }
+    if cp == 0x2124 { return true; }
+    if cp == 0x2126 { return true; }
+    if cp == 0x2128 { return true; }
+    if cp >= 0x212A && cp <= 0x212D { return true; }
+    if cp >= 0x212F && cp <= 0x2139 { return true; }
+    if cp >= 0x213C && cp <= 0x213F { return true; }
+    if cp >= 0x2145 && cp <= 0x2149 { return true; }
+    if cp == 0x214E { return true; }
+    if cp >= 0x2150 && cp <= 0x2189 { return true; }
+    if cp >= 0x2460 && cp <= 0x249B { return true; }
+    if cp >= 0x24B6 && cp <= 0x24FF { return true; }
+    if cp >= 0x2776 && cp <= 0x2793 { return true; }
+    if cp >= 0x2C00 && cp <= 0x2CE4 { return true; }
+    if cp >= 0x2CEB && cp <= 0x2CEE { return true; }
+    if cp >= 0x2CF2 && cp <= 0x2CF3 { return true; }
+    if cp == 0x2CFD { return true; }
+    if cp >= 0x2D00 && cp <= 0x2D25 { return true; }
+    if cp == 0x2D27 { return true; }
+    if cp == 0x2D2D { return true; }
+    if cp >= 0x2D30 && cp <= 0x2D67 { return true; }
+    if cp == 0x2D6F { return true; }
+    if cp >= 0x2D80 && cp <= 0x2D96 { return true; }
+    if cp >= 0x2DA0 && cp <= 0x2DA6 { return true; }
+    if cp >= 0x2DA8 && cp <= 0x2DAE { return true; }
+    if cp >= 0x2DB0 && cp <= 0x2DB6 { return true; }
+    if cp >= 0x2DB8 && cp <= 0x2DBE { return true; }
+    if cp >= 0x2DC0 && cp <= 0x2DC6 { return true; }
+    if cp >= 0x2DC8 && cp <= 0x2DCE { return true; }
+    if cp >= 0x2DD0 && cp <= 0x2DD6 { return true; }
+    if cp >= 0x2DD8 && cp <= 0x2DDE { return true; }
+    if cp >= 0x2DE0 && cp <= 0x2DFF { return true; }
+    if cp == 0x2E2F { return true; }
+    if cp >= 0x3005 && cp <= 0x3007 { return true; }
+    if cp >= 0x3021 && cp <= 0x3029 { return true; }
+    if cp >= 0x3031 && cp <= 0x3035 { return true; }
+    if cp >= 0x3038 && cp <= 0x303C { return true; }
+    if cp >= 0x3041 && cp <= 0x3096 { return true; }
+    if cp >= 0x309D && cp <= 0x309F { return true; }
+    if cp >= 0x30A1 && cp <= 0x30FA { return true; }
+    if cp >= 0x30FC && cp <= 0x30FF { return true; }
+    if cp >= 0x3105 && cp <= 0x312F { return true; }
+    if cp >= 0x3131 && cp <= 0x318E { return true; }
+    if cp >= 0x3192 && cp <= 0x3195 { return true; }
+    if cp >= 0x31A0 && cp <= 0x31BF { return true; }
+    if cp >= 0x31F0 && cp <= 0x31FF { return true; }
+    if cp >= 0x3220 && cp <= 0x3229 { return true; }
+    if cp >= 0x3248 && cp <= 0x324F { return true; }
+    if cp >= 0x3251 && cp <= 0x325F { return true; }
+    if cp >= 0x3280 && cp <= 0x3289 { return true; }
+    if cp >= 0x32B1 && cp <= 0x32BF { return true; }
+    if cp >= 0x3400 && cp <= 0x4DBF { return true; }
+    if cp >= 0x4E00 && cp <= 0xA48C { return true; }
+    if cp >= 0xA4D0 && cp <= 0xA4FD { return true; }
+    if cp >= 0xA500 && cp <= 0xA60C { return true; }
+    if cp >= 0xA610 && cp <= 0xA62B { return true; }
+    if cp >= 0xA640 && cp <= 0xA66E { return true; }
+    if cp >= 0xA674 && cp <= 0xA67B { return true; }
+    if cp >= 0xA67F && cp <= 0xA6EF { return true; }
+    if cp >= 0xA717 && cp <= 0xA71F { return true; }
+    if cp >= 0xA722 && cp <= 0xA788 { return true; }
+    if cp >= 0xA78B && cp <= 0xA7DD { return true; }
+    if cp == 0xA7E2 { return true; }
+    if cp >= 0xA7F1 && cp <= 0xA805 { return true; }
+    if cp >= 0xA807 && cp <= 0xA827 { return true; }
+    if cp >= 0xA830 && cp <= 0xA835 { return true; }
+    if cp >= 0xA840 && cp <= 0xA873 { return true; }
+    if cp >= 0xA880 && cp <= 0xA8C3 { return true; }
+    if cp == 0xA8C5 { return true; }
+    if cp >= 0xA8D0 && cp <= 0xA8D9 { return true; }
+    if cp >= 0xA8F2 && cp <= 0xA8F7 { return true; }
+    if cp == 0xA8FB { return true; }
+    if cp >= 0xA8FD && cp <= 0xA92A { return true; }
+    if cp >= 0xA930 && cp <= 0xA952 { return true; }
+    if cp >= 0xA960 && cp <= 0xA97C { return true; }
+    if cp >= 0xA980 && cp <= 0xA9B2 { return true; }
+    if cp >= 0xA9B4 && cp <= 0xA9BF { return true; }
+    if cp >= 0xA9CF && cp <= 0xA9D9 { return true; }
+    if cp >= 0xA9E0 && cp <= 0xA9FE { return true; }
+    if cp >= 0xAA00 && cp <= 0xAA36 { return true; }
+    if cp >= 0xAA40 && cp <= 0xAA4D { return true; }
+    if cp >= 0xAA50 && cp <= 0xAA59 { return true; }
+    if cp >= 0xAA60 && cp <= 0xAA76 { return true; }
+    if cp >= 0xAA7A && cp <= 0xAABE { return true; }
+    if cp == 0xAAC0 { return true; }
+    if cp == 0xAAC2 { return true; }
+    if cp >= 0xAADB && cp <= 0xAADD { return true; }
+    if cp >= 0xAAE0 && cp <= 0xAAEF { return true; }
+    if cp >= 0xAAF2 && cp <= 0xAAF5 { return true; }
+    if cp >= 0xAB01 && cp <= 0xAB06 { return true; }
+    if cp >= 0xAB09 && cp <= 0xAB0E { return true; }
+    if cp >= 0xAB11 && cp <= 0xAB16 { return true; }
+    if cp >= 0xAB20 && cp <= 0xAB26 { return true; }
+    if cp >= 0xAB28 && cp <= 0xAB2E { return true; }
+    if cp >= 0xAB30 && cp <= 0xAB5A { return true; }
+    if cp >= 0xAB5C && cp <= 0xAB69 { return true; }
+    if cp >= 0xAB6C && cp <= 0xAB6D { return true; }
+    if cp >= 0xAB70 && cp <= 0xABEA { return true; }
+    if cp >= 0xABF0 && cp <= 0xABF9 { return true; }
+    if cp >= 0xAC00 && cp <= 0xD7A3 { return true; }
+    if cp >= 0xD7B0 && cp <= 0xD7C6 { return true; }
+    if cp >= 0xD7CB && cp <= 0xD7FB { return true; }
+    if cp >= 0xF900 && cp <= 0xFA6D { return true; }
+    if cp >= 0xFA70 && cp <= 0xFAD9 { return true; }
+    if cp >= 0xFB00 && cp <= 0xFB06 { return true; }
+    if cp >= 0xFB13 && cp <= 0xFB17 { return true; }
+    if cp >= 0xFB1D && cp <= 0xFB28 { return true; }
+    if cp >= 0xFB2A && cp <= 0xFB36 { return true; }
+    if cp >= 0xFB38 && cp <= 0xFB3C { return true; }
+    if cp == 0xFB3E { return true; }
+    if cp >= 0xFB40 && cp <= 0xFB41 { return true; }
+    if cp >= 0xFB43 && cp <= 0xFB44 { return true; }
+    if cp >= 0xFB46 && cp <= 0xFBB1 { return true; }
+    if cp >= 0xFBD3 && cp <= 0xFD3D { return true; }
+    if cp >= 0xFD50 && cp <= 0xFD8F { return true; }
+    if cp >= 0xFD92 && cp <= 0xFDC7 { return true; }
+    if cp >= 0xFDF0 && cp <= 0xFDFB { return true; }
+    if cp >= 0xFE70 && cp <= 0xFE74 { return true; }
+    if cp >= 0xFE76 && cp <= 0xFEFC { return true; }
+    if cp >= 0xFF10 && cp <= 0xFF19 { return true; }
+    if cp >= 0xFF21 && cp <= 0xFF3A { return true; }
+    if cp >= 0xFF41 && cp <= 0xFF5A { return true; }
+    if cp >= 0xFF66 && cp <= 0xFFBE { return true; }
+    if cp >= 0xFFC2 && cp <= 0xFFC7 { return true; }
+    if cp >= 0xFFCA && cp <= 0xFFCF { return true; }
+    if cp >= 0xFFD2 && cp <= 0xFFD7 { return true; }
+    if cp >= 0xFFDA && cp <= 0xFFDC { return true; }
+    if cp >= 0x10000 && cp <= 0x1000B { return true; }
+    if cp >= 0x1000D && cp <= 0x10026 { return true; }
+    if cp >= 0x10028 && cp <= 0x1003A { return true; }
+    if cp >= 0x1003C && cp <= 0x1003D { return true; }
+    if cp >= 0x1003F && cp <= 0x1004D { return true; }
+    if cp >= 0x10050 && cp <= 0x1005D { return true; }
+    if cp >= 0x10080 && cp <= 0x100FA { return true; }
+    if cp >= 0x10107 && cp <= 0x10133 { return true; }
+    if cp >= 0x10140 && cp <= 0x10178 { return true; }
+    if cp >= 0x1018A && cp <= 0x1018B { return true; }
+    if cp >= 0x10280 && cp <= 0x1029C { return true; }
+    if cp >= 0x102A0 && cp <= 0x102D0 { return true; }
+    if cp >= 0x102E1 && cp <= 0x102FB { return true; }
+    if cp >= 0x10300 && cp <= 0x10323 { return true; }
+    if cp >= 0x1032D && cp <= 0x1034A { return true; }
+    if cp >= 0x10350 && cp <= 0x1037A { return true; }
+    if cp >= 0x10380 && cp <= 0x1039D { return true; }
+    if cp >= 0x103A0 && cp <= 0x103C3 { return true; }
+    if cp >= 0x103C8 && cp <= 0x103CF { return true; }
+    if cp >= 0x103D1 && cp <= 0x103D5 { return true; }
+    if cp >= 0x10400 && cp <= 0x1049D { return true; }
+    if cp >= 0x104A0 && cp <= 0x104A9 { return true; }
+    if cp >= 0x104B0 && cp <= 0x104D3 { return true; }
+    if cp >= 0x104D8 && cp <= 0x104FB { return true; }
+    if cp >= 0x10500 && cp <= 0x10527 { return true; }
+    if cp >= 0x10530 && cp <= 0x10563 { return true; }
+    if cp >= 0x10570 && cp <= 0x1057A { return true; }
+    if cp >= 0x1057C && cp <= 0x1058A { return true; }
+    if cp >= 0x1058C && cp <= 0x10592 { return true; }
+    if cp >= 0x10594 && cp <= 0x10595 { return true; }
+    if cp >= 0x10597 && cp <= 0x105A1 { return true; }
+    if cp >= 0x105A3 && cp <= 0x105B1 { return true; }
+    if cp >= 0x105B3 && cp <= 0x105B9 { return true; }
+    if cp >= 0x105BB && cp <= 0x105BC { return true; }
+    if cp >= 0x105C0 && cp <= 0x105F3 { return true; }
+    if cp >= 0x10600 && cp <= 0x10736 { return true; }
+    if cp >= 0x10740 && cp <= 0x10755 { return true; }
+    if cp >= 0x10760 && cp <= 0x10767 { return true; }
+    if cp >= 0x10780 && cp <= 0x10785 { return true; }
+    if cp >= 0x10787 && cp <= 0x107B0 { return true; }
+    if cp >= 0x107B2 && cp <= 0x107BF { return true; }
+    if cp >= 0x10800 && cp <= 0x10805 { return true; }
+    if cp == 0x10808 { return true; }
+    if cp >= 0x1080A && cp <= 0x10835 { return true; }
+    if cp >= 0x10837 && cp <= 0x10838 { return true; }
+    if cp == 0x1083C { return true; }
+    if cp >= 0x1083F && cp <= 0x10855 { return true; }
+    if cp >= 0x10858 && cp <= 0x10876 { return true; }
+    if cp >= 0x10879 && cp <= 0x1089E { return true; }
+    if cp >= 0x108A7 && cp <= 0x108AF { return true; }
+    if cp >= 0x108E0 && cp <= 0x108F2 { return true; }
+    if cp >= 0x108F4 && cp <= 0x108F5 { return true; }
+    if cp >= 0x108FB && cp <= 0x1091B { return true; }
+    if cp >= 0x10920 && cp <= 0x10939 { return true; }
+    if cp >= 0x10940 && cp <= 0x10959 { return true; }
+    if cp >= 0x10980 && cp <= 0x109B7 { return true; }
+    if cp >= 0x109BC && cp <= 0x109CF { return true; }
+    if cp >= 0x109D2 && cp <= 0x10A03 { return true; }
+    if cp >= 0x10A05 && cp <= 0x10A06 { return true; }
+    if cp >= 0x10A0C && cp <= 0x10A13 { return true; }
+    if cp >= 0x10A15 && cp <= 0x10A17 { return true; }
+    if cp >= 0x10A19 && cp <= 0x10A35 { return true; }
+    if cp >= 0x10A40 && cp <= 0x10A48 { return true; }
+    if cp >= 0x10A60 && cp <= 0x10A7E { return true; }
+    if cp >= 0x10A80 && cp <= 0x10A9F { return true; }
+    if cp >= 0x10AC0 && cp <= 0x10AC7 { return true; }
+    if cp >= 0x10AC9 && cp <= 0x10AE4 { return true; }
+    if cp >= 0x10AEB && cp <= 0x10AEF { return true; }
+    if cp >= 0x10B00 && cp <= 0x10B35 { return true; }
+    if cp >= 0x10B40 && cp <= 0x10B55 { return true; }
+    if cp >= 0x10B58 && cp <= 0x10B72 { return true; }
+    if cp >= 0x10B78 && cp <= 0x10B91 { return true; }
+    if cp >= 0x10BA9 && cp <= 0x10BAF { return true; }
+    if cp >= 0x10C00 && cp <= 0x10C48 { return true; }
+    if cp >= 0x10C80 && cp <= 0x10CB2 { return true; }
+    if cp >= 0x10CC0 && cp <= 0x10CF2 { return true; }
+    if cp >= 0x10CFA && cp <= 0x10D27 { return true; }
+    if cp >= 0x10D30 && cp <= 0x10D39 { return true; }
+    if cp >= 0x10D40 && cp <= 0x10D65 { return true; }
+    if cp == 0x10D69 { return true; }
+    if cp >= 0x10D6F && cp <= 0x10D85 { return true; }
+    if cp >= 0x10E60 && cp <= 0x10E7E { return true; }
+    if cp >= 0x10E80 && cp <= 0x10EA9 { return true; }
+    if cp >= 0x10EAB && cp <= 0x10EAC { return true; }
+    if cp >= 0x10EB0 && cp <= 0x10EB1 { return true; }
+    if cp >= 0x10EC2 && cp <= 0x10EC7 { return true; }
+    if cp >= 0x10ECB && cp <= 0x10ECD { return true; }
+    if cp >= 0x10ED9 && cp <= 0x10EEE { return true; }
+    if cp == 0x10EF3 { return true; }
+    if cp == 0x10EF5 { return true; }
+    if cp >= 0x10EF7 && cp <= 0x10EF8 { return true; }
+    if cp >= 0x10EFA && cp <= 0x10EFC { return true; }
+    if cp >= 0x10F00 && cp <= 0x10F27 { return true; }
+    if cp >= 0x10F30 && cp <= 0x10F45 { return true; }
+    if cp >= 0x10F51 && cp <= 0x10F54 { return true; }
+    if cp >= 0x10F70 && cp <= 0x10F81 { return true; }
+    if cp >= 0x10FB0 && cp <= 0x10FCB { return true; }
+    if cp >= 0x10FE0 && cp <= 0x10FF6 { return true; }
+    if cp >= 0x11000 && cp <= 0x11045 { return true; }
+    if cp >= 0x11052 && cp <= 0x1106F { return true; }
+    if cp >= 0x11071 && cp <= 0x11075 { return true; }
+    if cp >= 0x11080 && cp <= 0x110B8 { return true; }
+    if cp == 0x110C2 { return true; }
+    if cp >= 0x110D0 && cp <= 0x110E8 { return true; }
+    if cp >= 0x110F0 && cp <= 0x110F9 { return true; }
+    if cp >= 0x11100 && cp <= 0x11132 { return true; }
+    if cp >= 0x11136 && cp <= 0x1113F { return true; }
+    if cp >= 0x11144 && cp <= 0x11147 { return true; }
+    if cp >= 0x11150 && cp <= 0x11172 { return true; }
+    if cp == 0x11176 { return true; }
+    if cp >= 0x11180 && cp <= 0x111BF { return true; }
+    if cp >= 0x111C1 && cp <= 0x111C4 { return true; }
+    if cp >= 0x111CE && cp <= 0x111DA { return true; }
+    if cp == 0x111DC { return true; }
+    if cp >= 0x111E1 && cp <= 0x111F4 { return true; }
+    if cp >= 0x11200 && cp <= 0x11211 { return true; }
+    if cp >= 0x11213 && cp <= 0x11234 { return true; }
+    if cp == 0x11237 { return true; }
+    if cp >= 0x1123E && cp <= 0x11241 { return true; }
+    if cp >= 0x11280 && cp <= 0x11286 { return true; }
+    if cp == 0x11288 { return true; }
+    if cp >= 0x1128A && cp <= 0x1128D { return true; }
+    if cp >= 0x1128F && cp <= 0x1129D { return true; }
+    if cp >= 0x1129F && cp <= 0x112A8 { return true; }
+    if cp >= 0x112B0 && cp <= 0x112E8 { return true; }
+    if cp >= 0x112F0 && cp <= 0x112F9 { return true; }
+    if cp >= 0x11300 && cp <= 0x11303 { return true; }
+    if cp >= 0x11305 && cp <= 0x1130C { return true; }
+    if cp >= 0x1130F && cp <= 0x11310 { return true; }
+    if cp >= 0x11313 && cp <= 0x11328 { return true; }
+    if cp >= 0x1132A && cp <= 0x11330 { return true; }
+    if cp >= 0x11332 && cp <= 0x11333 { return true; }
+    if cp >= 0x11335 && cp <= 0x11339 { return true; }
+    if cp >= 0x1133D && cp <= 0x11344 { return true; }
+    if cp >= 0x11347 && cp <= 0x11348 { return true; }
+    if cp >= 0x1134B && cp <= 0x1134C { return true; }
+    if cp == 0x11350 { return true; }
+    if cp == 0x11357 { return true; }
+    if cp >= 0x1135D && cp <= 0x11363 { return true; }
+    if cp >= 0x11380 && cp <= 0x11389 { return true; }
+    if cp == 0x1138B { return true; }
+    if cp == 0x1138E { return true; }
+    if cp >= 0x11390 && cp <= 0x113B5 { return true; }
+    if cp >= 0x113B7 && cp <= 0x113C0 { return true; }
+    if cp == 0x113C2 { return true; }
+    if cp == 0x113C5 { return true; }
+    if cp >= 0x113C7 && cp <= 0x113CA { return true; }
+    if cp >= 0x113CC && cp <= 0x113CD { return true; }
+    if cp == 0x113D1 { return true; }
+    if cp == 0x113D3 { return true; }
+    if cp >= 0x11400 && cp <= 0x11441 { return true; }
+    if cp >= 0x11443 && cp <= 0x11445 { return true; }
+    if cp >= 0x11447 && cp <= 0x1144A { return true; }
+    if cp >= 0x11450 && cp <= 0x11459 { return true; }
+    if cp >= 0x1145F && cp <= 0x11461 { return true; }
+    if cp >= 0x11480 && cp <= 0x114C1 { return true; }
+    if cp >= 0x114C4 && cp <= 0x114C5 { return true; }
+    if cp == 0x114C7 { return true; }
+    if cp >= 0x114D0 && cp <= 0x114D9 { return true; }
+    if cp >= 0x11580 && cp <= 0x115B5 { return true; }
+    if cp >= 0x115B8 && cp <= 0x115BE { return true; }
+    if cp >= 0x115D8 && cp <= 0x115DD { return true; }
+    if cp >= 0x11600 && cp <= 0x1163E { return true; }
+    if cp == 0x11640 { return true; }
+    if cp == 0x11644 { return true; }
+    if cp >= 0x11650 && cp <= 0x11659 { return true; }
+    if cp >= 0x11680 && cp <= 0x116B5 { return true; }
+    if cp == 0x116B8 { return true; }
+    if cp >= 0x116C0 && cp <= 0x116C9 { return true; }
+    if cp >= 0x116D0 && cp <= 0x116E3 { return true; }
+    if cp >= 0x11700 && cp <= 0x1171A { return true; }
+    if cp >= 0x1171D && cp <= 0x1172A { return true; }
+    if cp >= 0x11730 && cp <= 0x1173B { return true; }
+    if cp >= 0x11740 && cp <= 0x11746 { return true; }
+    if cp >= 0x11800 && cp <= 0x11838 { return true; }
+    if cp >= 0x118A0 && cp <= 0x118F2 { return true; }
+    if cp >= 0x118FF && cp <= 0x11906 { return true; }
+    if cp == 0x11909 { return true; }
+    if cp >= 0x1190C && cp <= 0x11913 { return true; }
+    if cp >= 0x11915 && cp <= 0x11916 { return true; }
+    if cp >= 0x11918 && cp <= 0x11935 { return true; }
+    if cp >= 0x11937 && cp <= 0x11938 { return true; }
+    if cp >= 0x1193B && cp <= 0x1193C { return true; }
+    if cp >= 0x1193F && cp <= 0x11942 { return true; }
+    if cp >= 0x11950 && cp <= 0x11959 { return true; }
+    if cp >= 0x119A0 && cp <= 0x119A7 { return true; }
+    if cp >= 0x119AA && cp <= 0x119D7 { return true; }
+    if cp >= 0x119DA && cp <= 0x119DF { return true; }
+    if cp == 0x119E1 { return true; }
+    if cp >= 0x119E3 && cp <= 0x119E4 { return true; }
+    if cp >= 0x11A00 && cp <= 0x11A32 { return true; }
+    if cp >= 0x11A35 && cp <= 0x11A3E { return true; }
+    if cp >= 0x11A50 && cp <= 0x11A97 { return true; }
+    if cp == 0x11A9D { return true; }
+    if cp >= 0x11AB0 && cp <= 0x11AF8 { return true; }
+    if cp == 0x11B0A { return true; }
+    if cp >= 0x11B60 && cp <= 0x11B67 { return true; }
+    if cp >= 0x11BC0 && cp <= 0x11BE0 { return true; }
+    if cp >= 0x11BF0 && cp <= 0x11BF9 { return true; }
+    if cp >= 0x11C00 && cp <= 0x11C08 { return true; }
+    if cp >= 0x11C0A && cp <= 0x11C36 { return true; }
+    if cp >= 0x11C38 && cp <= 0x11C3E { return true; }
+    if cp == 0x11C40 { return true; }
+    if cp >= 0x11C50 && cp <= 0x11C6C { return true; }
+    if cp >= 0x11C72 && cp <= 0x11C8F { return true; }
+    if cp >= 0x11C92 && cp <= 0x11CA7 { return true; }
+    if cp >= 0x11CA9 && cp <= 0x11CB6 { return true; }
+    if cp >= 0x11D00 && cp <= 0x11D06 { return true; }
+    if cp >= 0x11D08 && cp <= 0x11D09 { return true; }
+    if cp >= 0x11D0B && cp <= 0x11D36 { return true; }
+    if cp == 0x11D3A { return true; }
+    if cp >= 0x11D3C && cp <= 0x11D3D { return true; }
+    if cp >= 0x11D3F && cp <= 0x11D41 { return true; }
+    if cp == 0x11D43 { return true; }
+    if cp >= 0x11D46 && cp <= 0x11D47 { return true; }
+    if cp >= 0x11D50 && cp <= 0x11D59 { return true; }
+    if cp >= 0x11D60 && cp <= 0x11D65 { return true; }
+    if cp >= 0x11D67 && cp <= 0x11D68 { return true; }
+    if cp >= 0x11D6A && cp <= 0x11D8E { return true; }
+    if cp >= 0x11D90 && cp <= 0x11D91 { return true; }
+    if cp >= 0x11D93 && cp <= 0x11D96 { return true; }
+    if cp == 0x11D98 { return true; }
+    if cp >= 0x11DA0 && cp <= 0x11DA9 { return true; }
+    if cp >= 0x11DB0 && cp <= 0x11DDB { return true; }
+    if cp >= 0x11DE0 && cp <= 0x11DE9 { return true; }
+    if cp >= 0x11DF0 && cp <= 0x11DF1 { return true; }
+    if cp >= 0x11EE0 && cp <= 0x11EF6 { return true; }
+    if cp >= 0x11F00 && cp <= 0x11F10 { return true; }
+    if cp >= 0x11F12 && cp <= 0x11F3A { return true; }
+    if cp >= 0x11F3E && cp <= 0x11F40 { return true; }
+    if cp >= 0x11F50 && cp <= 0x11F59 { return true; }
+    if cp == 0x11FB0 { return true; }
+    if cp >= 0x11FC0 && cp <= 0x11FD4 { return true; }
+    if cp >= 0x12000 && cp <= 0x12399 { return true; }
+    if cp >= 0x12400 && cp <= 0x1246F { return true; }
+    if cp >= 0x12475 && cp <= 0x12543 { return true; }
+    if cp >= 0x12550 && cp <= 0x12686 { return true; }
+    if cp >= 0x12F90 && cp <= 0x12FF0 { return true; }
+    if cp >= 0x13000 && cp <= 0x1342F { return true; }
+    if cp >= 0x13441 && cp <= 0x13446 { return true; }
+    if cp >= 0x13460 && cp <= 0x143FA { return true; }
+    if cp >= 0x14400 && cp <= 0x14646 { return true; }
+    if cp >= 0x16100 && cp <= 0x1612E { return true; }
+    if cp >= 0x16130 && cp <= 0x16139 { return true; }
+    if cp >= 0x16800 && cp <= 0x16A38 { return true; }
+    if cp >= 0x16A40 && cp <= 0x16A5E { return true; }
+    if cp >= 0x16A60 && cp <= 0x16A69 { return true; }
+    if cp >= 0x16A70 && cp <= 0x16ABE { return true; }
+    if cp >= 0x16AC0 && cp <= 0x16AC9 { return true; }
+    if cp >= 0x16AD0 && cp <= 0x16AED { return true; }
+    if cp >= 0x16B00 && cp <= 0x16B2F { return true; }
+    if cp >= 0x16B40 && cp <= 0x16B43 { return true; }
+    if cp >= 0x16B50 && cp <= 0x16B59 { return true; }
+    if cp >= 0x16B5B && cp <= 0x16B61 { return true; }
+    if cp >= 0x16B63 && cp <= 0x16B77 { return true; }
+    if cp >= 0x16B7D && cp <= 0x16B8F { return true; }
+    if cp >= 0x16D40 && cp <= 0x16D6C { return true; }
+    if cp >= 0x16D70 && cp <= 0x16D79 { return true; }
+    if cp >= 0x16E40 && cp <= 0x16E96 { return true; }
+    if cp >= 0x16EA0 && cp <= 0x16EB8 { return true; }
+    if cp >= 0x16EBB && cp <= 0x16ED3 { return true; }
+    if cp >= 0x16F00 && cp <= 0x16F4A { return true; }
+    if cp >= 0x16F4F && cp <= 0x16F87 { return true; }
+    if cp >= 0x16F8F && cp <= 0x16F9F { return true; }
+    if cp >= 0x16FE0 && cp <= 0x16FE1 { return true; }
+    if cp == 0x16FE3 { return true; }
+    if cp >= 0x16FF0 && cp <= 0x16FF6 { return true; }
+    if cp >= 0x17000 && cp <= 0x18CDA { return true; }
+    if cp >= 0x18CFF && cp <= 0x18D20 { return true; }
+    if cp >= 0x18D80 && cp <= 0x18DF2 { return true; }
+    if cp >= 0x18E00 && cp <= 0x19191 { return true; }
+    if cp >= 0x191A0 && cp <= 0x191D2 { return true; }
+    if cp >= 0x1AFF0 && cp <= 0x1AFF3 { return true; }
+    if cp >= 0x1AFF5 && cp <= 0x1AFFB { return true; }
+    if cp >= 0x1AFFD && cp <= 0x1AFFE { return true; }
+    if cp >= 0x1B000 && cp <= 0x1B128 { return true; }
+    if cp == 0x1B132 { return true; }
+    if cp >= 0x1B150 && cp <= 0x1B152 { return true; }
+    if cp == 0x1B155 { return true; }
+    if cp >= 0x1B164 && cp <= 0x1B168 { return true; }
+    if cp >= 0x1B170 && cp <= 0x1B2FB { return true; }
+    if cp >= 0x1BC00 && cp <= 0x1BC6A { return true; }
+    if cp >= 0x1BC70 && cp <= 0x1BC7C { return true; }
+    if cp >= 0x1BC80 && cp <= 0x1BC88 { return true; }
+    if cp >= 0x1BC90 && cp <= 0x1BC99 { return true; }
+    if cp == 0x1BC9E { return true; }
+    if cp >= 0x1CCF0 && cp <= 0x1CCF9 { return true; }
+    if cp >= 0x1D2C0 && cp <= 0x1D2D3 { return true; }
+    if cp >= 0x1D2E0 && cp <= 0x1D2F3 { return true; }
+    if cp >= 0x1D360 && cp <= 0x1D378 { return true; }
+    if cp >= 0x1D400 && cp <= 0x1D454 { return true; }
+    if cp >= 0x1D456 && cp <= 0x1D49C { return true; }
+    if cp >= 0x1D49E && cp <= 0x1D49F { return true; }
+    if cp == 0x1D4A2 { return true; }
+    if cp >= 0x1D4A5 && cp <= 0x1D4A6 { return true; }
+    if cp >= 0x1D4A9 && cp <= 0x1D4AC { return true; }
+    if cp >= 0x1D4AE && cp <= 0x1D4B9 { return true; }
+    if cp == 0x1D4BB { return true; }
+    if cp >= 0x1D4BD && cp <= 0x1D4C3 { return true; }
+    if cp >= 0x1D4C5 && cp <= 0x1D505 { return true; }
+    if cp >= 0x1D507 && cp <= 0x1D50A { return true; }
+    if cp >= 0x1D50D && cp <= 0x1D514 { return true; }
+    if cp >= 0x1D516 && cp <= 0x1D51C { return true; }
+    if cp >= 0x1D51E && cp <= 0x1D539 { return true; }
+    if cp >= 0x1D53B && cp <= 0x1D53E { return true; }
+    if cp >= 0x1D540 && cp <= 0x1D544 { return true; }
+    if cp == 0x1D546 { return true; }
+    if cp >= 0x1D54A && cp <= 0x1D550 { return true; }
+    if cp >= 0x1D552 && cp <= 0x1D6A6 { return true; }
+    if cp >= 0x1D6A8 && cp <= 0x1D6C0 { return true; }
+    if cp >= 0x1D6C2 && cp <= 0x1D6DA { return true; }
+    if cp >= 0x1D6DC && cp <= 0x1D6FA { return true; }
+    if cp >= 0x1D6FC && cp <= 0x1D714 { return true; }
+    if cp >= 0x1D716 && cp <= 0x1D734 { return true; }
+    if cp >= 0x1D736 && cp <= 0x1D74E { return true; }
+    if cp >= 0x1D750 && cp <= 0x1D76E { return true; }
+    if cp >= 0x1D770 && cp <= 0x1D788 { return true; }
+    if cp >= 0x1D78A && cp <= 0x1D7A8 { return true; }
+    if cp >= 0x1D7AA && cp <= 0x1D7C2 { return true; }
+    if cp >= 0x1D7C4 && cp <= 0x1D7CB { return true; }
+    if cp >= 0x1D7CE && cp <= 0x1D7FF { return true; }
+    if cp >= 0x1DF00 && cp <= 0x1DF81 { return true; }
+    if cp >= 0x1DF90 && cp <= 0x1DF96 { return true; }
+    if cp >= 0x1DFCD && cp <= 0x1E006 { return true; }
+    if cp >= 0x1E008 && cp <= 0x1E018 { return true; }
+    if cp >= 0x1E01B && cp <= 0x1E021 { return true; }
+    if cp >= 0x1E023 && cp <= 0x1E024 { return true; }
+    if cp >= 0x1E026 && cp <= 0x1E02A { return true; }
+    if cp >= 0x1E030 && cp <= 0x1E06D { return true; }
+    if cp == 0x1E08F { return true; }
+    if cp >= 0x1E100 && cp <= 0x1E12C { return true; }
+    if cp >= 0x1E137 && cp <= 0x1E13D { return true; }
+    if cp >= 0x1E140 && cp <= 0x1E149 { return true; }
+    if cp == 0x1E14E { return true; }
+    if cp >= 0x1E290 && cp <= 0x1E2AD { return true; }
+    if cp >= 0x1E2C0 && cp <= 0x1E2EB { return true; }
+    if cp >= 0x1E2F0 && cp <= 0x1E2F9 { return true; }
+    if cp >= 0x1E4D0 && cp <= 0x1E4EB { return true; }
+    if cp >= 0x1E4F0 && cp <= 0x1E4F9 { return true; }
+    if cp >= 0x1E5D0 && cp <= 0x1E5ED { return true; }
+    if cp >= 0x1E5F0 && cp <= 0x1E5FA { return true; }
+    if cp >= 0x1E6C0 && cp <= 0x1E6DE { return true; }
+    if cp >= 0x1E6E0 && cp <= 0x1E6F5 { return true; }
+    if cp >= 0x1E6FE && cp <= 0x1E6FF { return true; }
+    if cp >= 0x1E7E0 && cp <= 0x1E7E6 { return true; }
+    if cp >= 0x1E7E8 && cp <= 0x1E7EB { return true; }
+    if cp >= 0x1E7ED && cp <= 0x1E7EE { return true; }
+    if cp >= 0x1E7F0 && cp <= 0x1E7FE { return true; }
+    if cp >= 0x1E800 && cp <= 0x1E8C4 { return true; }
+    if cp >= 0x1E8C7 && cp <= 0x1E8CF { return true; }
+    if cp >= 0x1E900 && cp <= 0x1E943 { return true; }
+    if cp == 0x1E947 { return true; }
+    if cp == 0x1E94B { return true; }
+    if cp >= 0x1E950 && cp <= 0x1E959 { return true; }
+    if cp >= 0x1EC71 && cp <= 0x1ECAB { return true; }
+    if cp >= 0x1ECAD && cp <= 0x1ECAF { return true; }
+    if cp >= 0x1ECB1 && cp <= 0x1ECB4 { return true; }
+    if cp >= 0x1ED01 && cp <= 0x1ED2D { return true; }
+    if cp >= 0x1ED2F && cp <= 0x1ED3D { return true; }
+    if cp >= 0x1EE00 && cp <= 0x1EE03 { return true; }
+    if cp >= 0x1EE05 && cp <= 0x1EE1F { return true; }
+    if cp >= 0x1EE21 && cp <= 0x1EE22 { return true; }
+    if cp == 0x1EE24 { return true; }
+    if cp == 0x1EE27 { return true; }
+    if cp >= 0x1EE29 && cp <= 0x1EE32 { return true; }
+    if cp >= 0x1EE34 && cp <= 0x1EE37 { return true; }
+    if cp == 0x1EE39 { return true; }
+    if cp == 0x1EE3B { return true; }
+    if cp == 0x1EE42 { return true; }
+    if cp == 0x1EE47 { return true; }
+    if cp == 0x1EE49 { return true; }
+    if cp == 0x1EE4B { return true; }
+    if cp >= 0x1EE4D && cp <= 0x1EE4F { return true; }
+    if cp >= 0x1EE51 && cp <= 0x1EE52 { return true; }
+    if cp == 0x1EE54 { return true; }
+    if cp == 0x1EE57 { return true; }
+    if cp == 0x1EE59 { return true; }
+    if cp == 0x1EE5B { return true; }
+    if cp == 0x1EE5D { return true; }
+    if cp == 0x1EE5F { return true; }
+    if cp >= 0x1EE61 && cp <= 0x1EE62 { return true; }
+    if cp == 0x1EE64 { return true; }
+    if cp >= 0x1EE67 && cp <= 0x1EE6A { return true; }
+    if cp >= 0x1EE6C && cp <= 0x1EE72 { return true; }
+    if cp >= 0x1EE74 && cp <= 0x1EE77 { return true; }
+    if cp >= 0x1EE79 && cp <= 0x1EE7C { return true; }
+    if cp == 0x1EE7E { return true; }
+    if cp >= 0x1EE80 && cp <= 0x1EE89 { return true; }
+    if cp >= 0x1EE8B && cp <= 0x1EE9B { return true; }
+    if cp >= 0x1EEA1 && cp <= 0x1EEA3 { return true; }
+    if cp >= 0x1EEA5 && cp <= 0x1EEA9 { return true; }
+    if cp >= 0x1EEAB && cp <= 0x1EEBB { return true; }
+    if cp >= 0x1F100 && cp <= 0x1F10C { return true; }
+    if cp >= 0x1F130 && cp <= 0x1F149 { return true; }
+    if cp >= 0x1F150 && cp <= 0x1F169 { return true; }
+    if cp >= 0x1F170 && cp <= 0x1F189 { return true; }
+    if cp >= 0x1FBF0 && cp <= 0x1FBF9 { return true; }
+    if cp >= 0x20000 && cp <= 0x2A6DF { return true; }
+    if cp >= 0x2A700 && cp <= 0x2B81E { return true; }
+    if cp >= 0x2B820 && cp <= 0x2CEAD { return true; }
+    if cp >= 0x2CEB0 && cp <= 0x2EBE0 { return true; }
+    if cp >= 0x2EBF0 && cp <= 0x2EE5D { return true; }
+    if cp >= 0x2F800 && cp <= 0x2FA1D { return true; }
+    if cp >= 0x30000 && cp <= 0x3134A { return true; }
+    if cp >= 0x31350 && cp <= 0x33479 { return true; }
+    if cp >= 0x3D000 && cp <= 0x3FC3F { return true; }
+    false
+}

@@ -13,6 +13,7 @@
 //
 // Native-only by construction: `std::io::read_file` uses extern calls.
 mod tokens;
+mod unicode;
 mod nodes;
 mod parser;
 

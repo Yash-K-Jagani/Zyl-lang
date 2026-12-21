@@ -15,6 +15,7 @@
 //
 // Native-only by construction: reading files uses `std::io`.
 mod tokens;
+mod unicode;
 mod nodes;
 mod parser;
 mod sema;

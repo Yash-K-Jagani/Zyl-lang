@@ -1,0 +1,2 @@
+frobnicate x;
+fn ok() -> () {}

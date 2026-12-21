@@ -26,6 +26,7 @@
 // Native-only by construction: reading files and directories uses the
 // `std::io` / `std::fs` extern calls.
 mod tokens;
+mod unicode;
 mod nodes;
 mod parser;
 mod sema;

@@ -1,0 +1,1 @@
+fn f(x: Vec<int int>) -> () {}

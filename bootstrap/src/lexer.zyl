@@ -17,6 +17,7 @@
 //
 // Native-only by construction: `std::io::read_file` uses extern calls.
 mod tokens;
+mod unicode;
 
 fn print_stream(path: &str, lexed: &tokens::Tokens) -> () {
     print("@@ ");

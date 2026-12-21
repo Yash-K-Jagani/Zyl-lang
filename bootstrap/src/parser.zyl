@@ -157,6 +157,28 @@ impl Builder {
 
 struct Seg { start: int, end: int, is_expr: bool }
 
+fn p_copy_str(s: &str) -> string {
+    let mut out: string = "".to_string();
+    out.push_str(s);
+    out
+}
+
+fn p_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
 pub struct Parser {
     src: Vec<u8>,
     toks: crate::tokens::Tokens,
@@ -164,6 +186,7 @@ pub struct Parser {
     builder: Builder,
     depth: int,
     eof_emitted: bool,
+    diags: Vec<crate::tokens::SourceDiag>,
 }
 
 /// Packed binding powers: `left * 256 + right`, or `-1` for a non-operator.
@@ -231,6 +254,19 @@ impl Parser {
             builder: Builder::new(),
             depth: 0,
             eof_emitted: false,
+            diags: Vec::new(),
+        }
+    }
+    /// Number of load diagnostics: lexer diagnostics first, then parser
+    /// diagnostics, each in emission order (stage-0 diagnostic order).
+    pub fn load_diag_count(&self) -> int {
+        self.toks.diags.len() + self.diags.len()
+    }
+    pub fn load_diag(&self, at: int) -> crate::tokens::SourceDiag {
+        if at < self.toks.diags.len() {
+            self.toks.diags[at].copy_diag()
+        } else {
+            self.diags[at - self.toks.diags.len()].copy_diag()
         }
     }
     /// Read access to the finished tree for the later stage-1 slices. The
@@ -397,15 +433,24 @@ impl Parser {
             false
         }
     }
-    fn expect(&mut self, kind: int) -> bool {
+    fn expect(&mut self, kind: int, what: &str) -> bool {
         if self.eat(kind) {
             return true;
         }
-        self.err();
+        let mut msg: string = "expected ".to_string();
+        msg.push_str(what);
+        self.error_here(msg.as_str());
         false
     }
-    fn expect_kw(&mut self, kind: int) -> bool {
-        self.expect(kind)
+    fn expect_kw(&mut self, kind: int, keyword: &str) -> bool {
+        if self.eat(kind) {
+            return true;
+        }
+        let mut msg: string = "expected `".to_string();
+        msg.push_str(keyword);
+        msg.push_str("`");
+        self.error_here(msg.as_str());
+        false
     }
     fn split_shr(&mut self) -> bool {
         self.bump_trivia();
@@ -440,13 +485,54 @@ impl Parser {
     fn checkpoint(&self) -> int {
         self.builder.checkpoint()
     }
-    fn err(&mut self) -> bool {
+    fn describe_peek(&self) -> string {
+        let index = self.peek_index();
+        if self.toks.kind(index) == crate::tokens::T_EOF {
+            return "end of file".to_string();
+        }
+        let text = self.token_text(index);
+        let mut out: string = "`".to_string();
+        out.push_str(text.as_str());
+        out.push_str("`");
+        out
+    }
+    fn push_error_at(&mut self, start: int, end: int, message: &str) -> bool {
+        if self.diags.len() > 0 {
+            let last = self.diags.len() - 1;
+            if self.diags[last].start == start && self.diags[last].end == end && p_str_eq(self.diags[last].message.as_str(), message) {
+                return false;
+            }
+        }
+        self.diags.push(crate::tokens::SourceDiag {
+            code: "E0001".to_string(),
+            start: start,
+            end: end,
+            label: "here".to_string(),
+            message: p_copy_str(message),
+            help: "".to_string(),
+        });
         true
+    }
+    fn error_here(&mut self, message: &str) -> bool {
+        let index = self.peek_index();
+        let start = self.toks.start(index);
+        let end = self.toks.end(index);
+        self.push_error_at(start, end, message)
+    }
+    fn error_at(&mut self, start: int, end: int, message: &str) -> bool {
+        self.push_error_at(start, end, message)
+    }
+    fn error_with_peek(&mut self, before: &str) -> () {
+        let found = self.describe_peek();
+        let mut msg: string = p_copy_str(before);
+        msg.push_str("found ");
+        msg.push_str(found.as_str());
+        self.error_here(msg.as_str());
     }
     fn enter(&mut self) -> bool {
         self.depth = self.depth + 1;
         if self.depth > 200 {
-            self.err();
+            self.error_here("expression is nested too deeply");
             false
         } else {
             true
@@ -537,7 +623,7 @@ impl Parser {
         } else if ahead == ITEM_EXTERN_BLOCK {
             self.parse_extern_block();
         } else {
-            self.err();
+            self.error_with_peek("expected an item, ");
             self.sync_standard();
         }
     }
@@ -614,7 +700,7 @@ impl Parser {
                 self.bump();
             }
         } else {
-            self.err();
+            self.error_with_peek("expected an attribute name after `@`, ");
         }
         if self.eat(crate::tokens::T_LPAREN) {
             loop {
@@ -630,7 +716,7 @@ impl Parser {
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RPAREN);
+            self.expect(crate::tokens::T_RPAREN, "`)`");
         }
         self.builder.finish_node();
     }
@@ -640,11 +726,11 @@ impl Parser {
     fn parse_fn_like(&mut self, body: int) -> () {
         self.builder.start_node(crate::nodes::N_FN);
         let is_extern = self.eat_item_prefixes();
-        self.expect_kw(crate::tokens::T_KW_FN);
+        self.expect_kw(crate::tokens::T_KW_FN, "fn");
         if self.at_ident() {
             self.bump();
         } else {
-            self.err();
+            self.error_with_peek("expected a function name, ");
         }
         self.parse_optional_generic_params();
         self.parse_param_list();
@@ -661,21 +747,21 @@ impl Parser {
             } else if is_extern && self.eat(crate::tokens::T_SEMI) {
                 // An `extern` declaration.
             } else {
-                self.err();
+                self.error_with_peek("expected a block, ");
                 self.sync_standard();
             }
         } else if body == BODY_OPTIONAL {
             if self.at(crate::tokens::T_LBRACE) {
                 self.parse_block();
             } else {
-                self.expect(crate::tokens::T_SEMI);
+                self.expect(crate::tokens::T_SEMI, "`;` or a block");
             }
         } else {
             if self.eat(crate::tokens::T_LBRACE) {
-                self.err();
+                self.error_here("an `extern` declaration has no body");
                 self.parse_block();
             } else {
-                self.expect(crate::tokens::T_SEMI);
+                self.expect(crate::tokens::T_SEMI, "`;` after an `extern` declaration");
             }
         }
         self.builder.finish_node();
@@ -686,16 +772,16 @@ impl Parser {
         while !self.at(crate::tokens::T_LBRACE) && !self.at_eof() {
             self.bump();
         }
-        self.expect(crate::tokens::T_LBRACE);
+        self.expect(crate::tokens::T_LBRACE, "`{`");
         while !self.at(crate::tokens::T_RBRACE) && !self.at_eof() {
             if self.item_ahead() == ITEM_FN {
                 self.parse_fn_like(BODY_EXTERNAL);
             } else {
-                self.err();
+                self.error_with_peek("only function declarations belong in an `extern` block, ");
                 self.sync_standard();
             }
         }
-        self.expect(crate::tokens::T_RBRACE);
+        self.expect(crate::tokens::T_RBRACE, "`}`");
         self.builder.finish_node();
     }
     fn parse_optional_generic_params(&mut self) -> () {
@@ -706,7 +792,7 @@ impl Parser {
     pub fn parse_param_list(&mut self) -> () {
         self.builder.start_node(crate::nodes::N_PARAM_LIST);
         if !self.eat(crate::tokens::T_LPAREN) {
-            self.err();
+            self.error_with_peek("expected `(`, ");
             self.builder.finish_node();
             return;
         }
@@ -722,7 +808,7 @@ impl Parser {
                 break;
             }
         }
-        self.expect(crate::tokens::T_RPAREN);
+        self.expect(crate::tokens::T_RPAREN, "`)`");
         self.builder.finish_node();
     }
     fn parse_param(&mut self) -> () {
@@ -737,7 +823,7 @@ impl Parser {
             }
             is_self = self.at(crate::tokens::T_KW_SELF_VALUE);
             if !is_self {
-                self.err();
+                self.error_here("expected `self` after `&` in a parameter");
             }
         }
         if is_self {
@@ -754,7 +840,7 @@ impl Parser {
         if self.at_ident() {
             self.bump();
         } else {
-            self.err();
+            self.error_with_peek("expected a parameter name, ");
             self.builder.finish_node();
             return;
         }
@@ -764,7 +850,7 @@ impl Parser {
             }
             self.parse_ty();
         } else {
-            self.err();
+            self.error_here("expected `:` and a type after the parameter name");
         }
         self.builder.finish_node();
     }
@@ -779,8 +865,8 @@ impl Parser {
     fn parse_struct_item(&mut self) -> () {
         self.builder.start_node(crate::nodes::N_STRUCT);
         self.eat_item_prefixes();
-        self.expect_kw(crate::tokens::T_KW_STRUCT);
-        self.expect_name();
+        self.expect_kw(crate::tokens::T_KW_STRUCT, "struct");
+        self.expect_name("a struct name");
         self.parse_optional_generic_params();
         if self.at(crate::tokens::T_KW_WHERE) {
             self.parse_where_clause();
@@ -791,8 +877,8 @@ impl Parser {
     fn parse_enum_item(&mut self) -> () {
         self.builder.start_node(crate::nodes::N_ENUM);
         self.eat_item_prefixes();
-        self.expect_kw(crate::tokens::T_KW_ENUM);
-        self.expect_name();
+        self.expect_kw(crate::tokens::T_KW_ENUM, "enum");
+        self.expect_name("an enum name");
         self.parse_optional_generic_params();
         if self.at(crate::tokens::T_KW_WHERE) {
             self.parse_where_clause();
@@ -810,14 +896,14 @@ impl Parser {
                 }
                 if !self.eat(crate::tokens::T_COMMA) {
                     if !self.at(crate::tokens::T_RBRACE) && !self.at_eof() {
-                        self.err();
+                        self.error_here("expected `,` or `}`");
                     }
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RBRACE);
+            self.expect(crate::tokens::T_RBRACE, "`}`");
         } else {
-            self.err();
+            self.error_with_peek("expected `{`, ");
         }
         self.builder.finish_node();
     }
@@ -827,7 +913,7 @@ impl Parser {
         if self.at_ident() {
             self.bump();
         } else {
-            self.err();
+            self.error_with_peek("expected a variant name, ");
             self.builder.finish_node();
             return;
         }
@@ -843,7 +929,7 @@ impl Parser {
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RPAREN);
+            self.expect(crate::tokens::T_RPAREN, "`)`");
             self.builder.finish_node();
         } else if self.at(crate::tokens::T_LBRACE) {
             self.parse_field_list_braces_body();
@@ -856,7 +942,7 @@ impl Parser {
     fn parse_field_list_braces_body(&mut self) -> () {
         self.builder.start_node(crate::nodes::N_FIELD_LIST);
         if !self.eat(crate::tokens::T_LBRACE) {
-            self.err();
+            self.error_with_peek("expected `{`, ");
             self.builder.finish_node();
             return;
         }
@@ -867,7 +953,7 @@ impl Parser {
             self.parse_field();
             if !self.eat(crate::tokens::T_COMMA) {
                 if !self.at(crate::tokens::T_RBRACE) && !self.at_eof() {
-                    self.err();
+                    self.error_here("expected `,` or `}` in the field list");
                 }
                 break;
             }
@@ -875,7 +961,7 @@ impl Parser {
                 break;
             }
         }
-        self.expect(crate::tokens::T_RBRACE);
+        self.expect(crate::tokens::T_RBRACE, "`}`");
         self.builder.finish_node();
     }
     fn parse_field(&mut self) -> () {
@@ -896,8 +982,8 @@ impl Parser {
     fn parse_trait_item(&mut self) -> () {
         self.builder.start_node(crate::nodes::N_TRAIT);
         self.eat_item_prefixes();
-        self.expect_kw(crate::tokens::T_KW_TRAIT);
-        self.expect_name();
+        self.expect_kw(crate::tokens::T_KW_TRAIT, "trait");
+        self.expect_name("a trait name");
         self.parse_optional_generic_params();
         if self.eat(crate::tokens::T_COLON) {
             self.parse_bound();
@@ -924,7 +1010,7 @@ impl Parser {
                 } else if ahead == ITEM_CONST {
                     self.parse_const_item();
                 } else {
-                    self.err();
+                    self.error_with_peek("expected a method, ");
                     self.bump();
                 }
                 self.builder.finish_node();
@@ -932,16 +1018,16 @@ impl Parser {
                     self.skip_one_into_error();
                 }
             }
-            self.expect(crate::tokens::T_RBRACE);
+            self.expect(crate::tokens::T_RBRACE, "`}`");
         } else {
-            self.err();
+            self.error_with_peek("expected `{`, ");
         }
         self.builder.finish_node();
     }
     fn parse_impl_item(&mut self) -> () {
         self.builder.start_node(crate::nodes::N_IMPL);
         self.eat_item_prefixes();
-        self.expect_kw(crate::tokens::T_KW_IMPL);
+        self.expect_kw(crate::tokens::T_KW_IMPL, "impl");
         self.parse_optional_generic_params();
         self.parse_ty();
         if self.eat(crate::tokens::T_KW_FOR) {
@@ -965,31 +1051,31 @@ impl Parser {
                 } else if ahead == ITEM_CONST {
                     self.parse_const_item();
                 } else {
-                    self.err();
+                    self.error_with_peek("expected a method, ");
                     self.bump();
                 }
                 if self.pos == before && !self.at_eof() && !self.at(crate::tokens::T_RBRACE) {
                     self.skip_one_into_error();
                 }
             }
-            self.expect(crate::tokens::T_RBRACE);
+            self.expect(crate::tokens::T_RBRACE, "`}`");
         } else {
-            self.err();
+            self.error_with_peek("expected `{`, ");
         }
         self.builder.finish_node();
     }
     fn parse_type_alias_item(&mut self, allow_bare: bool) -> () {
         self.builder.start_node(crate::nodes::N_TYPE_ALIAS);
         self.eat_item_prefixes();
-        self.expect_kw(crate::tokens::T_KW_TYPE);
-        self.expect_name();
+        self.expect_kw(crate::tokens::T_KW_TYPE, "type");
+        self.expect_name("a type name");
         self.parse_optional_generic_params();
         if allow_bare && self.at(crate::tokens::T_SEMI) {
             self.bump();
             self.builder.finish_node();
             return;
         }
-        self.expect(crate::tokens::T_EQ);
+        self.expect(crate::tokens::T_EQ, "`=`");
         self.parse_ty();
         if self.at(crate::tokens::T_KW_WHERE) {
             self.builder.start_node(crate::nodes::N_WHERE_CLAUSE);
@@ -997,14 +1083,14 @@ impl Parser {
             self.parse_expr_bp(0, true);
             self.builder.finish_node();
         }
-        self.expect(crate::tokens::T_SEMI);
+        self.expect(crate::tokens::T_SEMI, "`;`");
         self.builder.finish_node();
     }
     fn parse_mod_item(&mut self) -> () {
         self.builder.start_node(crate::nodes::N_MOD);
         self.eat_item_prefixes();
-        self.expect_kw(crate::tokens::T_KW_MOD);
-        self.expect_name();
+        self.expect_kw(crate::tokens::T_KW_MOD, "mod");
+        self.expect_name("a module name");
         if self.eat(crate::tokens::T_SEMI) {
             // `mod name;`
         } else if self.eat(crate::tokens::T_LBRACE) {
@@ -1019,16 +1105,16 @@ impl Parser {
                     self.skip_one_into_error();
                 }
             }
-            self.expect(crate::tokens::T_RBRACE);
+            self.expect(crate::tokens::T_RBRACE, "`}`");
         } else {
-            self.err();
+            self.error_with_peek("expected `;` or `{`, ");
         }
         self.builder.finish_node();
     }
     fn parse_import_item(&mut self) -> () {
         self.builder.start_node(crate::nodes::N_IMPORT);
         self.eat_item_prefixes();
-        self.expect_kw(crate::tokens::T_KW_IMPORT);
+        self.expect_kw(crate::tokens::T_KW_IMPORT, "import");
         self.parse_path_inner(false);
         if self.at(crate::tokens::T_COLON_COLON) && self.peek_nth_kind(1) == crate::tokens::T_LBRACE {
             self.bump();
@@ -1048,17 +1134,17 @@ impl Parser {
                                 break;
                             }
                             if !self.at_ident() {
-                                self.err();
+                                self.error_with_peek("expected a name in the import list, ");
                             }
                             self.bump();
                             if !self.eat(crate::tokens::T_COMMA) {
                                 break;
                             }
                         }
-                        self.expect(crate::tokens::T_RBRACE);
+                        self.expect(crate::tokens::T_RBRACE, "`}`");
                     }
                 } else {
-                    self.err();
+                    self.error_with_peek("expected a name in the import list, ");
                     self.bump();
                 }
                 if self.eat(crate::tokens::T_KW_AS) && self.at_ident() {
@@ -1068,34 +1154,39 @@ impl Parser {
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RBRACE);
+            self.expect(crate::tokens::T_RBRACE, "`}`");
             self.builder.finish_node();
         }
-        self.expect(crate::tokens::T_SEMI);
+        self.expect(crate::tokens::T_SEMI, "`;`");
         self.builder.finish_node();
     }
     fn parse_const_item(&mut self) -> () {
         self.builder.start_node(crate::nodes::N_CONST_ITEM);
         self.eat_item_prefixes();
-        self.expect_kw(crate::tokens::T_KW_CONST);
-        self.expect_name();
+        self.expect_kw(crate::tokens::T_KW_CONST, "const");
+        self.expect_name("a constant name");
         if self.eat(crate::tokens::T_COLON) {
             self.parse_ty();
         }
         if self.eat(crate::tokens::T_EQ) {
             self.parse_expr_bp(0, true);
         } else {
-            self.err();
+            self.error_with_peek("expected `=` and a value, ");
         }
-        self.expect(crate::tokens::T_SEMI);
+        self.expect(crate::tokens::T_SEMI, "`;`");
         self.builder.finish_node();
     }
-    fn expect_name(&mut self) -> () {
+    fn expect_name(&mut self, what: &str) -> () {
         let kind = self.peek_kind();
         if self.at_ident() || kind == crate::tokens::T_KW_SELF_TYPE || is_primitive(kind) {
             self.bump();
         } else {
-            self.err();
+            let found = self.describe_peek();
+            let mut msg: string = "expected ".to_string();
+            msg.push_str(what);
+            msg.push_str(", found ");
+            msg.push_str(found.as_str());
+            self.error_here(msg.as_str());
         }
     }
     pub fn parse_ty(&mut self) -> () {
@@ -1148,14 +1239,14 @@ impl Parser {
                 self.bump();
                 self.parse_expr_bp(0, true);
             }
-            self.expect(crate::tokens::T_RBRACKET);
+            self.expect(crate::tokens::T_RBRACKET, "`]`");
             self.builder.finish_node();
         } else if kind == crate::tokens::T_LPAREN {
             let shape = self.paren_type_shape();
             if shape == SHAPE_UNIT {
                 self.builder.start_node(crate::nodes::N_UNIT_TYPE);
                 self.bump();
-                self.expect(crate::tokens::T_RPAREN);
+                self.expect(crate::tokens::T_RPAREN, "`)`");
                 self.builder.finish_node();
             } else if shape == SHAPE_TUPLE {
                 self.builder.start_node(crate::nodes::N_TUPLE_TYPE);
@@ -1172,18 +1263,21 @@ impl Parser {
                         break;
                     }
                 }
-                self.expect(crate::tokens::T_RPAREN);
+                self.expect(crate::tokens::T_RPAREN, "`)`");
                 self.builder.finish_node();
             } else {
+                let open_idx = self.peek_index();
+                let open_start = self.toks.start(open_idx);
+                let open_end = self.toks.end(open_idx);
                 self.bump();
                 self.parse_ty();
-                self.expect(crate::tokens::T_RPAREN);
-                self.err();
+                self.expect(crate::tokens::T_RPAREN, "`)`");
+                self.error_at(open_start, open_end, "expected `,` after the type: tuples have arity at least 2");
             }
         } else if kind == crate::tokens::T_KW_FN {
             self.builder.start_node(crate::nodes::N_FN_TYPE);
             self.bump();
-            self.expect(crate::tokens::T_LPAREN);
+            self.expect(crate::tokens::T_LPAREN, "`(`");
             loop {
                 if self.at(crate::tokens::T_RPAREN) || self.at_eof() {
                     break;
@@ -1196,8 +1290,8 @@ impl Parser {
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RPAREN);
-            self.expect(crate::tokens::T_ARROW);
+            self.expect(crate::tokens::T_RPAREN, "`)`");
+            self.expect(crate::tokens::T_ARROW, "`->`");
             self.parse_ty();
             self.builder.finish_node();
         } else if kind == crate::tokens::T_IDENT || kind == crate::tokens::T_KW_CRATE || kind == crate::tokens::T_KW_SELF_VALUE || kind == crate::tokens::T_KW_SELF_TYPE {
@@ -1205,7 +1299,7 @@ impl Parser {
             self.parse_path_inner(true);
             self.builder.finish_node();
         } else {
-            self.err();
+            self.error_with_peek("expected a type, ");
             self.builder.start_node(crate::nodes::N_PATH_TYPE);
             self.builder.finish_node();
         }
@@ -1263,7 +1357,7 @@ impl Parser {
         if kind == crate::tokens::T_IDENT || kind == crate::tokens::T_KW_CRATE || kind == crate::tokens::T_KW_SELF_VALUE || kind == crate::tokens::T_KW_SELF_TYPE {
             self.bump();
         } else {
-            self.err();
+            self.error_with_peek("expected a name, ");
             return;
         }
         loop {
@@ -1285,7 +1379,7 @@ impl Parser {
             } else if next == crate::tokens::T_STAR {
                 self.bump();
             } else {
-                self.err();
+                self.error_with_peek("expected a name after `::`, ");
                 break;
             }
         }
@@ -1302,7 +1396,7 @@ impl Parser {
             }
             self.parse_ty();
             if self.at(crate::tokens::T_LT) {
-                self.err();
+                self.error_here("expected `,` or `>` in generic arguments");
                 break;
             }
             if !self.eat(crate::tokens::T_COMMA) {
@@ -1315,7 +1409,7 @@ impl Parser {
         if self.at(crate::tokens::T_SHR) || self.at(crate::tokens::T_SHR_EQ) {
             self.split_shr();
         }
-        self.expect(crate::tokens::T_GT);
+        self.expect(crate::tokens::T_GT, "`>`");
         self.builder.finish_node();
     }
     pub fn parse_generic_params(&mut self) -> () {
@@ -1336,7 +1430,7 @@ impl Parser {
         if self.at(crate::tokens::T_SHR) || self.at(crate::tokens::T_SHR_EQ) {
             self.split_shr();
         }
-        self.expect(crate::tokens::T_GT);
+        self.expect(crate::tokens::T_GT, "`>`");
         self.builder.finish_node();
     }
     pub fn parse_generic_param(&mut self) -> () {
@@ -1344,7 +1438,7 @@ impl Parser {
         if self.at_ident() {
             self.bump();
         } else {
-            self.err();
+            self.error_with_peek("expected a generic parameter name, ");
         }
         if self.eat(crate::tokens::T_COLON) {
             self.parse_bound();
@@ -1373,7 +1467,7 @@ impl Parser {
                     self.parse_bound();
                 }
             } else {
-                self.err();
+                self.error_here("expected `:` and a bound in a `where` clause");
             }
             self.builder.finish_node();
             if !self.eat(crate::tokens::T_COMMA) {
@@ -1396,7 +1490,7 @@ impl Parser {
     }
     pub fn parse_block_body(&mut self) -> () {
         if !self.eat(crate::tokens::T_LBRACE) {
-            self.err();
+            self.error_with_peek("expected `{`, ");
             return;
         }
         loop {
@@ -1410,7 +1504,7 @@ impl Parser {
                 self.skip_one_into_error();
             }
         }
-        self.expect(crate::tokens::T_RBRACE);
+        self.expect(crate::tokens::T_RBRACE, "`}`");
     }
     fn parse_stmt(&mut self) -> () {
         if self.at(crate::tokens::T_KW_LET) || self.at(crate::tokens::T_KW_CONST) {
@@ -1444,13 +1538,13 @@ impl Parser {
         if self.eat(crate::tokens::T_EQ) {
             self.parse_expr_bp(0, true);
         } else {
-            self.err();
+            self.error_with_peek("expected `=` and an initialiser, ");
             if self.can_start_expr() {
                 self.parse_expr_bp(0, true);
             }
         }
         if !self.eat(crate::tokens::T_SEMI) {
-            self.err();
+            self.error_here("expected `;`");
         }
         self.builder.finish_node();
     }
@@ -1462,7 +1556,7 @@ impl Parser {
         self.builder.start_node_at(crate::nodes::N_EXPR_STMT, cp);
         self.builder.finish_node();
         if !semi && !block_like && !self.at(crate::tokens::T_RBRACE) && !self.at_eof() {
-            self.err();
+            self.error_here("expected `;`");
         }
     }
     fn last_expr_was_block_like(&self) -> bool {
@@ -1552,7 +1646,7 @@ impl Parser {
             if self.at(crate::tokens::T_INT) || self.at(crate::tokens::T_FLOAT) {
                 self.bump();
             } else {
-                self.err();
+                self.error_here("expected a numeric literal after `-`");
             }
             self.builder.finish_node();
         } else if kind == crate::tokens::T_LPAREN {
@@ -1567,7 +1661,7 @@ impl Parser {
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RPAREN);
+            self.expect(crate::tokens::T_RPAREN, "`)`");
             self.builder.finish_node();
         } else if kind == crate::tokens::T_LBRACKET {
             self.builder.start_node(crate::nodes::N_TUPLE_PATTERN);
@@ -1581,7 +1675,7 @@ impl Parser {
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RBRACKET);
+            self.expect(crate::tokens::T_RBRACKET, "`]`");
             self.builder.finish_node();
         } else if kind == crate::tokens::T_AMP {
             self.builder.start_node(crate::nodes::N_PATTERN);
@@ -1590,7 +1684,7 @@ impl Parser {
             self.parse_single_pattern();
             self.builder.finish_node();
         } else {
-            self.err();
+            self.error_with_peek("expected a pattern, ");
             self.builder.start_node(crate::nodes::N_PATTERN);
             let k = self.peek_kind();
             if !(k == crate::tokens::T_RBRACE || k == crate::tokens::T_RPAREN || k == crate::tokens::T_RBRACKET || k == crate::tokens::T_COMMA || k == crate::tokens::T_FAT_ARROW || k == crate::tokens::T_EOF) {
@@ -1635,7 +1729,7 @@ impl Parser {
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RPAREN);
+            self.expect(crate::tokens::T_RPAREN, "`)`");
             self.builder.finish_node();
         } else if self.at(crate::tokens::T_LBRACE) {
             self.builder.start_node_at(crate::nodes::N_PATTERN, cp);
@@ -1656,14 +1750,14 @@ impl Parser {
                     }
                     self.builder.finish_node();
                 } else {
-                    self.err();
+                    self.error_with_peek("expected a field name, ");
                     self.bump();
                 }
                 if !self.eat(crate::tokens::T_COMMA) {
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RBRACE);
+            self.expect(crate::tokens::T_RBRACE, "`}`");
             self.builder.finish_node();
         }
     }
@@ -1732,14 +1826,14 @@ impl Parser {
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RPAREN);
+            self.expect(crate::tokens::T_RPAREN, "`)`");
             self.builder.finish_node();
             true
         } else if kind == crate::tokens::T_LBRACKET {
             self.builder.start_node_at(crate::nodes::N_INDEX, cp);
             self.bump();
             self.parse_expr_bp(0, true);
-            self.expect(crate::tokens::T_RBRACKET);
+            self.expect(crate::tokens::T_RBRACKET, "`]`");
             self.builder.finish_node();
             true
         } else if kind == crate::tokens::T_DOT {
@@ -1748,7 +1842,7 @@ impl Parser {
             if self.at_ident() || self.at(crate::tokens::T_INT) || self.at(crate::tokens::T_KW_SELF_VALUE) {
                 self.bump();
             } else {
-                self.err();
+                self.error_with_peek("expected a field name after `.`, ");
             }
             if self.at(crate::tokens::T_COLON_COLON) && self.peek_nth_kind(1) == crate::tokens::T_LT {
                 self.bump();
@@ -1793,7 +1887,7 @@ impl Parser {
                 self.bump();
                 self.bump();
                 self.parse_pattern();
-                self.expect_kw(crate::tokens::T_KW_IN);
+                self.expect_kw(crate::tokens::T_KW_IN, "in");
                 self.parse_expr_bp(0, false);
                 self.parse_block();
                 self.builder.finish_node();
@@ -1861,7 +1955,7 @@ impl Parser {
             self.builder.start_node(crate::nodes::N_FOR);
             self.bump();
             self.parse_pattern();
-            self.expect_kw(crate::tokens::T_KW_IN);
+            self.expect_kw(crate::tokens::T_KW_IN, "in");
             self.parse_expr_bp(0, false);
             self.parse_block();
             self.builder.finish_node();
@@ -1900,7 +1994,7 @@ impl Parser {
             if self.at_ident() {
                 self.bump();
             } else {
-                self.err();
+                self.error_here("expected an arena name");
             }
             self.parse_block();
             self.builder.finish_node();
@@ -1912,7 +2006,7 @@ impl Parser {
         } else if kind == crate::tokens::T_IDENT || kind == crate::tokens::T_KW_CRATE || kind == crate::tokens::T_KW_SELF_VALUE || kind == crate::tokens::T_KW_SELF_TYPE {
             self.parse_path_expr(allow_struct_literal);
         } else {
-            self.err();
+            self.error_with_peek("expected an expression, ");
             self.builder.start_node(crate::nodes::N_ERROR);
             let k = self.peek_kind();
             if !(k == crate::tokens::T_RBRACE || k == crate::tokens::T_RPAREN || k == crate::tokens::T_RBRACKET || k == crate::tokens::T_COMMA || k == crate::tokens::T_SEMI || k == crate::tokens::T_FAT_ARROW || k == crate::tokens::T_EOF) {
@@ -1924,7 +2018,7 @@ impl Parser {
     fn parse_let_pattern_head(&mut self) -> () {
         self.bump();
         self.parse_pattern();
-        self.expect(crate::tokens::T_EQ);
+        self.expect(crate::tokens::T_EQ, "`=`");
     }
     fn parse_paren_expr(&mut self) -> () {
         if self.peek2_kind() == crate::tokens::T_RPAREN {
@@ -1948,11 +2042,11 @@ impl Parser {
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RPAREN);
+            self.expect(crate::tokens::T_RPAREN, "`)`");
             self.builder.finish_node();
         } else {
             self.builder.start_node_at(crate::nodes::N_PAREN, cp);
-            self.expect(crate::tokens::T_RPAREN);
+            self.expect(crate::tokens::T_RPAREN, "`)`");
             self.builder.finish_node();
         }
     }
@@ -1972,7 +2066,7 @@ impl Parser {
                 break;
             }
         }
-        self.expect(crate::tokens::T_RBRACKET);
+        self.expect(crate::tokens::T_RBRACKET, "`]`");
         self.builder.finish_node();
     }
     fn parse_closure(&mut self) -> () {
@@ -1998,7 +2092,7 @@ impl Parser {
             }
             self.builder.finish_node();
             if !self.eat(crate::tokens::T_PIPE) && !self.eat(crate::tokens::T_PIPE_PIPE) {
-                self.err();
+                self.error_here("expected `|` to close the closure parameters");
             }
         }
         if self.at(crate::tokens::T_LBRACE) {
@@ -2042,7 +2136,7 @@ impl Parser {
                     self.parse_expr_bp(0, false);
                 }
                 if !self.eat(crate::tokens::T_FAT_ARROW) {
-                    self.err();
+                    self.error_with_peek("expected `=>`, ");
                 } else {
                     self.parse_expr_bp(0, true);
                 }
@@ -2052,9 +2146,9 @@ impl Parser {
                     self.skip_one_into_error();
                 }
             }
-            self.expect(crate::tokens::T_RBRACE);
+            self.expect(crate::tokens::T_RBRACE, "`}`");
         } else {
-            self.err();
+            self.error_with_peek("expected `{` after the match scrutinee, ");
         }
         self.builder.finish_node();
     }
@@ -2078,14 +2172,14 @@ impl Parser {
                     }
                     self.builder.finish_node();
                 } else {
-                    self.err();
+                    self.error_with_peek("expected a field name or `..`, ");
                     self.bump();
                 }
                 if !self.eat(crate::tokens::T_COMMA) {
                     break;
                 }
             }
-            self.expect(crate::tokens::T_RBRACE);
+            self.expect(crate::tokens::T_RBRACE, "`}`");
             self.builder.finish_node();
         }
     }

@@ -1,0 +1,7 @@
+let a = 0x;
+let b = 0b;
+let c = 0o;
+let d = 1_;
+let e = 1__0;
+let f = 1_000_;
+let g = 0x_FF;

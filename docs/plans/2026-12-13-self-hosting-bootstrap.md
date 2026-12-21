@@ -27,9 +27,10 @@ text emission, integer arithmetic core) and 1e-b (control flow,
 comparisons and booleans) and 1e-c (scalar types, casts and print)
 and 1e-d through 1e-n (LLVM IR strings, aggregates, slices/Vec, ADTs,
 drops, dyn traits, contracts, bounds/unwinding, closures, threads/sync,
-and async poll lowering) also landed.
-Stages 1e (remaining LLVM IR: debug info, optimization levels), 1f
-(lexer/parser diagnostics) and the stage-2 fixpoint are open.
+and async poll lowering), 1f (lexer/parser diagnostics, `E0001`–`E0013`,
+error-corpus parity) also landed.
+Stage 1e (remaining LLVM IR: debug info, optimization levels) and the
+stage-2 fixpoint are open.
 
 ## Terms
 
@@ -104,7 +105,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-m | LLVM IR threads, sync, atomics, channels, nurseries, timing and `Rc` (`bootstrap/llvm-corpus/sync_threads.zyl`) | Same gate; mutex/RwLock guards, atomics, channels, thread spawn/join adapters, nursery spawn/join/cancel, `now_ms`/`sleep_ms`, `Rc` new/clone/data/release and `env_drop` capture cleanup |
 | 1e-n | LLVM IR async poll lowering (`bootstrap/llvm-corpus/async.zyl`) | Same gate; `#poll` closures spawn through `zyl_poll_spawn` with state/result fields, poll-drop glues, `try_recv`/`try_join` readiness probes and `now_ms` |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
-| 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
+| 1f | Lexer/parser diagnostics (`E0001`–`E0013`) | Error-corpus parity: codes, spans, messages, help and ordering match stage 0 on `bootstrap/error-corpus`, the sema corpus and `tests/std` (`bootstrap_diagnostics_match_stage0`) |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
 
 Each slice is committed only when its gate is green on Windows and
@@ -1903,10 +1904,47 @@ The fourteenth 1e sub-slice lowers poll-transformed async tasks:
 Gate on Windows after 1e-n: 8/8 green (224.18 s test time), with the
 LLVM gate covering eighteen corpus files.
 
-## Remaining work after 1e-n
+## Stage 1f — lexer/parser diagnostics (landed)
+
+Stage 1f ports the malformed-input diagnostics `E0001`–`E0013`:
+
+- `bootstrap/src/tokens.zyl` now emits every lexer diagnostic at the
+  same span, with the same message and help text: unterminated block
+  comments and nesting (`E0005`), identifier Unicode rules (`E0009`),
+  invalid characters (`E0002`), malformed/base/no-digit numbers
+  (`E0006`/`E0010`), unterminated line/string literals (`E0003`), raw
+  strings (`E0013`), unclosed interpolations (`E0011`), character
+  literal length and termination (`E0004`/`E0012`), escapes (`E0007`)
+  and Unicode escapes (`E0008`). `bootstrap/src/unicode.zyl` carries the
+  generated `is_alnum` range table so identifier classification matches
+  stage 0.
+- Lexer diagnostics live in `Tokens.diags` and survive `splice`;
+  diagnostics produced while re-lexing an interpolated string are
+  discarded, matching stage 0's separate lexer-diagnostic stream.
+- `bootstrap/src/parser.zyl` records `E0001` parser diagnostics in
+  `Parser.diags`, with stage-0 messages (`expected ...`, `describe_peek`
+  wording), the `MAX_DEPTH = 200` nesting cap, and consecutive-duplicate
+  collapse on identical span and message.
+- Load diagnostics (lexer first, then parser) are emitted in order
+  before semantic diagnostics; semantic diagnostics are sorted by
+  `(start, code, message)`. `check_dump` filters the whole stream by
+  `--only` prefix/code entries and prints canonical `code/span/label/
+  message/help` lines.
+- `bootstrap/src/sema.zyl` guards recursive semantic expression walks
+  at depth 200 so deeply nested malformed input terminates instead of
+  overflowing the stack.
+- Corpus: `bootstrap/error-corpus/` (126 malformed files covering
+  `E0001`–`E0013`, including deep nesting and interpolated-string edge
+  cases).
+
+Gate on Windows after 1f: 9/9 green (467.56 s test time), with the new
+diagnostics gate comparing stage 1 against stage 0 across
+`bootstrap/error-corpus`, the sema corpus and `tests/std`.
+
+## Remaining work after 1f
 
 Stage 1e continues with later sub-slices (debug info and optimization
-levels); 1f (lexer/parser diagnostics) and the stage-2 fixpoint remain.
+levels); the stage-2 fixpoint remains.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
 text slicing and per-block state copies, worth revisiting only if a
@@ -1920,5 +1958,4 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: remaining 1e sub-slices and 1f (lexer/parser diagnostics), then
-the stage-2 fixpoint.
+Next: remaining 1e sub-slices, then the stage-2 fixpoint.

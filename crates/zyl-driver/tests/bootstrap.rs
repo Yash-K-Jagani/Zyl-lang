@@ -404,6 +404,145 @@ fn run_dump_gate(label: &str, only: &str, include: &dyn Fn(&str) -> bool) {
     }
 }
 
+/// Stage 1f: the stage-1 lexer and parser must report the same E0001–E0013
+/// diagnostics as stage 0 over the malformed-input error corpus, and none
+/// over programs stage 0 accepts (the semantic corpus and `tests/std`).
+#[test]
+fn bootstrap_diagnostics_match_stage0() {
+    if !bootstrap_gate_available() {
+        return;
+    }
+    let codes = [
+        "E0001", "E0002", "E0003", "E0004", "E0005", "E0006", "E0007", "E0008", "E0009", "E0010",
+        "E0011", "E0012", "E0013",
+    ];
+    let include = |code: &str| {
+        matches!(
+            code,
+            "E0001"
+                | "E0002"
+                | "E0003"
+                | "E0004"
+                | "E0005"
+                | "E0006"
+                | "E0007"
+                | "E0008"
+                | "E0009"
+                | "E0010"
+                | "E0011"
+                | "E0012"
+                | "E0013"
+        )
+    };
+    let exe = build_bootstrap(
+        "bootstrap/src/check_dump.zyl",
+        "check-dump-diagnostics",
+    );
+    let std_dir = repo_root().join("crates/zyl-stdlib/src");
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut expected = String::new();
+    let mut seen_codes = std::collections::BTreeSet::new();
+
+    let error_root = repo_root().join("bootstrap/error-corpus");
+    let mut error_files: Vec<PathBuf> = std::fs::read_dir(&error_root)
+        .unwrap_or_else(|error| panic!("read_dir {}: {error}", error_root.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "zyl"))
+        .collect();
+    error_files.sort();
+    assert!(
+        error_files.len() >= 13,
+        "bootstrap/error-corpus unexpectedly small: {} files",
+        error_files.len()
+    );
+    for path in &error_files {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        let (_, diagnostics) = zyl_sema::check_text(&path.display().to_string(), &text);
+        for diagnostic in &diagnostics {
+            if include(diagnostic.code.0) {
+                seen_codes.insert(diagnostic.code.0.to_string());
+            }
+        }
+        expected.push_str(&expected_check_dump(
+            &path.display().to_string(),
+            &diagnostics,
+            &include,
+        ));
+        files.push(path.clone());
+    }
+    for code in codes {
+        assert!(
+            seen_codes.contains(code),
+            "bootstrap/error-corpus never exercises {code}"
+        );
+    }
+
+    // Every semantic corpus case (including its valid programs) must agree,
+    // and the stage-1 front end must not invent E0 diagnostics on valid code.
+    let corpus_root = repo_root().join("crates/zyl-sema/tests/corpus");
+    let mut cases: Vec<PathBuf> = std::fs::read_dir(&corpus_root)
+        .unwrap_or_else(|error| panic!("read_dir {}: {error}", corpus_root.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    cases.sort();
+    for case in &cases {
+        let input = case.join("input.zyl");
+        let text = std::fs::read_to_string(&input)
+            .unwrap_or_else(|error| panic!("read {}: {error}", input.display()));
+        let (_, diagnostics) = zyl_sema::check_text("input.zyl", &text);
+        expected.push_str(&expected_check_dump(
+            &input.display().to_string(),
+            &diagnostics,
+            &include,
+        ));
+        files.push(input);
+    }
+
+    let std_root = repo_root().join("tests/std");
+    let mut std_files: Vec<PathBuf> = std::fs::read_dir(&std_root)
+        .unwrap_or_else(|error| panic!("read_dir {}: {error}", std_root.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "zyl"))
+        .collect();
+    std_files.sort();
+    assert!(
+        std_files.len() >= 30,
+        "tests/std unexpectedly small: {} files",
+        std_files.len()
+    );
+    for path in &std_files {
+        let (graph, _) = zyl_sema::load_with_std(path, &zyl_stdlib::sources());
+        let diagnostics = zyl_sema::check_graph(&graph);
+        let file_id = graph.file_of(graph.root).file_id;
+        let own: Vec<zyl_common::Diagnostic> = diagnostics
+            .into_iter()
+            .filter(|diagnostic| diagnostic.primary.span.file == file_id)
+            .collect();
+        expected.push_str(&expected_check_dump(
+            &path.display().to_string(),
+            &own,
+            &include,
+        ));
+        files.push(path.clone());
+    }
+
+    let mut args: Vec<String> = vec![
+        "--only=E0001,E0002,E0003,E0004,E0005,E0006,E0007,E0008,E0009,E0010,E0011,E0012,E0013"
+            .to_string(),
+        "--std".to_string(),
+        std_dir.display().to_string(),
+    ];
+    args.extend(files.iter().map(|path| path.display().to_string()));
+    let actual = run_bootstrap_args(&exe, &args);
+
+    if actual != expected {
+        report_mismatch("diagnostics", &expected, &actual, "zyl-bootstrap-check-debug");
+    }
+}
+
 /// Stage 1c-i: the name resolver written in Zyl must report the same E1xxx
 /// diagnostics as stage 0 over the E1xxx corpus and report *no* E1xxx
 /// diagnostics over programs stage 0 accepts (the rest of the corpus and

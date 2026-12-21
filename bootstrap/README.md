@@ -3,7 +3,10 @@
 The self-hosted Zyl compiler, written in Zyl.
 
 - `src/tokens.zyl` — the shared lossless tokenizer (stage 1a), used by
-  both front ends.
+  both front ends, with the stage 1f lexer diagnostics (`E0002`–`E0013`)
+  in `Tokens.diags`.
+- `src/unicode.zyl` — generated Unicode `is_alnum` range table used by
+  the stage-1f identifier lexer.
 - `src/lexer.zyl` — stage 1a: prints the token stream.
 - `src/parser.zyl` — stage 1b: the parser and green tree builder, a port
   of `crates/zyl-parser`.
@@ -18,7 +21,9 @@ The self-hosted Zyl compiler, written in Zyl.
   `E2019`, `E7003`, `E8001`–`E8005`).
 - `src/check_dump.zyl` — prints a canonical diagnostic dump
   (`--std <dir>` mounts `<dir>/*.zyl` as `std::<stem>`; `--only=<codes>`
-  filters to the given codes, a two-letter entry being a prefix).
+  filters to the given codes, a two-letter entry being a prefix). Stage
+  1f prints lexer/parser load diagnostics (`E0001`–`E0013`) in emission
+  order before the sorted semantic diagnostics.
 - `src/sema.zyl` also carries the MIR lowering (stage 1d-i: a port of
   stage 0's `FnBuilder` core walks plus the range-elision pass;
   stage 1d-ii[a]: `match`, pattern tests and variant-argument
@@ -94,10 +99,11 @@ The self-hosted Zyl compiler, written in Zyl.
   1d-ii[b15], 1d-ii[b16], 1d-ii[b17], 1d-ii[b18], 1d-ii[b19],
   1d-ii[b20], 1d-ii[b21], 1d-ii[b22], 1d-ii[b23], 1d-ii[b24],
   1d-ii[b25], 1d-ii[b26], 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g,
-  1e-h, 1e-i, 1e-j, 1e-k, 1e-l, 1e-m and 1e-n are differentially
-  gated by `cargo test -p zyl-driver --test bootstrap` (eight gates; the
-  MIR gate's corpus is now twenty-seven files and the LLVM gate has
-  eighteen behavioral corpus files).
+  1e-h, 1e-i, 1e-j, 1e-k, 1e-l, 1e-m, 1e-n and 1f are differentially
+  gated by `cargo test -p zyl-driver --test bootstrap` (nine gates; the
+  MIR gate's corpus is now twenty-seven files, the LLVM gate has
+  eighteen behavioral corpus files, and the diagnostics gate runs over
+  the 126-file `error-corpus/`, the sema corpus and `tests/std`).
 
 Run one front end directly on one file (native; stage 0 compiles and
 executes it):
@@ -108,6 +114,7 @@ zyl run --engine=native bootstrap/src/parse_dump.zyl -- tests/std/sync.zyl
 zyl run --engine=native bootstrap/src/check_dump.zyl -- --std crates/zyl-stdlib/src tests/std/sync.zyl
 zyl run --engine=native bootstrap/src/mir_dump.zyl -- bootstrap/mir-corpus/calls.zyl
 zyl run --engine=native bootstrap/src/llvm_dump.zyl -- bootstrap/llvm-corpus/int_arith.zyl
+zyl run --engine=native bootstrap/src/check_dump.zyl -- --only=E0001 bootstrap/error-corpus/e0001-const-missing-name.zyl
 ```
 
 The lexer prints `@@ <path>` followed by `Kind<TAB>start<TAB>end` per

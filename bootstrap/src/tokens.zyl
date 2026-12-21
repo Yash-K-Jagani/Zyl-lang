@@ -604,11 +604,55 @@ pub fn token_name(id: int) -> &str {
     }
 }
 
-pub struct Tokens { pub kinds: Vec<int>, pub starts: Vec<int>, pub ends: Vec<int> }
+pub struct SourceDiag {
+    pub code: string,
+    pub start: int,
+    pub end: int,
+    pub label: string,
+    pub message: string,
+    pub help: string,
+}
+
+impl SourceDiag {
+    pub fn copy_diag(&self) -> SourceDiag {
+        let mut label: string = "".to_string();
+        label.push_str(self.label.as_str());
+        let mut message: string = "".to_string();
+        message.push_str(self.message.as_str());
+        let mut help: string = "".to_string();
+        help.push_str(self.help.as_str());
+        SourceDiag {
+            code: copy_source_str(self.code.as_str()),
+            start: self.start,
+            end: self.end,
+            label: label,
+            message: message,
+            help: help,
+        }
+    }
+}
+
+fn copy_source_str(s: &str) -> string {
+    let mut out: string = "".to_string();
+    out.push_str(s);
+    out
+}
+
+pub struct Tokens {
+    pub kinds: Vec<int>,
+    pub starts: Vec<int>,
+    pub ends: Vec<int>,
+    pub diags: Vec<SourceDiag>,
+}
 
 impl Tokens {
     pub fn new() -> Tokens {
-        Tokens { kinds: Vec::new(), starts: Vec::new(), ends: Vec::new() }
+        Tokens {
+            kinds: Vec::new(),
+            starts: Vec::new(),
+            ends: Vec::new(),
+            diags: Vec::new(),
+        }
     }
     pub fn len(&self) -> int {
         self.kinds.len()
@@ -626,6 +670,16 @@ impl Tokens {
         self.kinds.push(kind);
         self.starts.push(start);
         self.ends.push(end);
+    }
+    pub fn push_diag(&mut self, code: &str, start: int, end: int, message: &str, help: &str) -> () {
+        self.diags.push(SourceDiag {
+            code: copy_source_str(code),
+            start: start,
+            end: end,
+            label: "".to_string(),
+            message: copy_source_str(message),
+            help: copy_source_str(help),
+        });
     }
     pub fn splice(&mut self, at: int, count: int, kinds: &Vec<int>, starts: &Vec<int>, ends: &Vec<int>) -> () {
         let mut out = Tokens::new();
@@ -707,7 +761,79 @@ fn digit_value(b: int) -> int {
     }
 }
 
+struct ScanRes { any: bool, well_formed: bool }
+
+fn lex_slice_str(bytes: &Vec<u8>, start: int, end: int) -> string {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < end && i < bytes.len() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    match from_bytes(out.iter()) {
+        Option::Some(text) => text,
+        Option::None => "".to_string(),
+    }
+}
+
+fn lex_int_str(v: int) -> string {
+    v.to_string()
+}
+
+/// Join `prefix`, `inner`, and `suffix` into one message string.
+fn wrap_msg(prefix: &str, inner: &str, suffix: &str) -> string {
+    let mut out: string = "".to_string();
+    out.push_str(prefix);
+    out.push_str(inner);
+    out.push_str(suffix);
+    out
+}
+
+fn valid_escape_help() -> &str {
+    "valid escapes are `\\n \\r \\t \\0 \\\\ \\' \\\" \\$ \\u{...}`"
+}
+
+fn utf8_width(b0: int) -> int {
+    if b0 < 0x80 {
+        1
+    } else if b0 < 0xE0 {
+        2
+    } else if b0 < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+fn decode_cp(bytes: &Vec<u8>, at: int) -> int {
+    let b0 = bytes[at] as int;
+    if b0 < 0x80 {
+        b0
+    } else if b0 < 0xE0 {
+        ((b0 & 0x1F) << 6) | ((bytes[at + 1] as int) & 0x3F)
+    } else if b0 < 0xF0 {
+        ((b0 & 0x0F) << 12) | (((bytes[at + 1] as int) & 0x3F) << 6) | ((bytes[at + 2] as int) & 0x3F)
+    } else {
+        ((b0 & 0x07) << 18) | (((bytes[at + 1] as int) & 0x3F) << 12) | (((bytes[at + 2] as int) & 0x3F) << 6) | ((bytes[at + 3] as int) & 0x3F)
+    }
+}
+
+fn is_alnum_cp(cp: int) -> bool {
+    if cp < 128 {
+        (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+    } else {
+        crate::unicode::is_alnum(cp)
+    }
+}
+
 impl Lexer {
+    fn add_diag(&mut self, code: &str, start: int, end: int, message: &str, help: &str) -> () {
+        self.out.push_diag(code, start, end, message, help);
+    }
+    fn char_text(&self, at: int) -> string {
+        let width = utf8_width(self.b(at));
+        lex_slice_str(&self.bytes, at, at + width)
+    }
     fn b(&self, at: int) -> int {
         if at < 0 || at >= self.bytes.len() {
             -1
@@ -772,6 +898,8 @@ impl Lexer {
             self.number();
         } else if is_alpha(b) || b == 95 {
             self.ident();
+        } else if b == 0xEF && self.pos == 0 && self.bom_here() {
+            self.whitespace();
         } else if b >= 0x80 {
             self.non_ascii();
         } else {
@@ -818,7 +946,10 @@ impl Lexer {
     }
     fn block_comment(&mut self) -> () {
         let start = self.pos;
-        self.skip_block_comment_body();
+        let closed = self.skip_block_comment_body();
+        if !closed {
+            self.add_diag("E0005", start, self.pos, "unterminated block comment", "add `*/` to close the comment; block comments nest");
+        }
         self.emit(T_BLOCK_COMMENT, start);
     }
     fn skip_block_comment_body(&mut self) -> bool {
@@ -846,8 +977,22 @@ impl Lexer {
         let start = self.pos;
         loop {
             let b = self.peek();
+            if b < 0 {
+                break;
+            }
             if is_alnum(b) || b == 95 {
                 self.pos = self.pos + 1;
+            } else if b >= 0x80 {
+                let cp = decode_cp(&self.bytes, self.pos);
+                if is_alnum_cp(cp) {
+                    let ch = self.char_text(self.pos);
+                    let msg = wrap_msg("non-ASCII character `", ch.as_str(), "` in an identifier");
+                    let width = utf8_width(b);
+                    self.add_diag("E0009", self.pos, self.pos + width, msg.as_str(), "identifiers are ASCII: `A-Z`, `a-z`, `0-9`, `_`");
+                    self.pos = self.pos + width;
+                } else {
+                    break;
+                }
             } else {
                 break;
             }
@@ -857,8 +1002,39 @@ impl Lexer {
     }
     fn non_ascii(&mut self) -> () {
         let start = self.pos;
-        self.advance_char();
-        self.emit(T_UNKNOWN, start);
+        let b = self.b(start);
+        let width0 = utf8_width(b);
+        let cp = decode_cp(&self.bytes, start);
+        let ch = self.char_text(start);
+        if is_alnum_cp(cp) {
+            let msg = wrap_msg("identifier cannot start with `", ch.as_str(), "`");
+            self.add_diag("E0009", start, start + width0, msg.as_str(), "identifiers are ASCII: `A-Z`, `a-z`, `0-9`, `_`");
+            self.pos = start + width0;
+            loop {
+                let nb = self.peek();
+                if nb < 0 {
+                    break;
+                }
+                if is_alnum(nb) || nb == 95 {
+                    self.pos = self.pos + 1;
+                } else if nb >= 0x80 {
+                    let next_cp = decode_cp(&self.bytes, self.pos);
+                    if is_alnum_cp(next_cp) {
+                        self.pos = self.pos + utf8_width(nb);
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            self.emit(T_IDENT, start);
+        } else {
+            self.pos = start + width0;
+            let msg = wrap_msg("invalid character `", ch.as_str(), "`");
+            self.add_diag("E0002", start, self.pos, msg.as_str(), "");
+            self.emit(T_UNKNOWN, start);
+        }
     }
     fn word_is(&self, start: int, end: int, word: &str) -> bool {
         let want = word.bytes();
@@ -1006,19 +1182,44 @@ impl Lexer {
                 self.pos = self.pos + 2;
             }
         }
-        let any = self.scan_digits(base);
-        if !any {
+        let res = self.scan_digits(base);
+        if !res.well_formed {
+            let mut end = self.pos;
+            if end < start + 1 {
+                end = start + 1;
+            }
+            self.add_diag("E0006", start, end, "malformed numeric literal", "`_` may only appear between digits");
+        }
+        if !res.any {
+            let bad_start = self.pos;
+            let first = self.peek();
+            let has_digit_like = first >= 0 && is_alnum(first);
             while is_alnum(self.peek()) || self.peek() == 95 {
                 self.pos = self.pos + 1;
+            }
+            if has_digit_like {
+                let base_text = lex_int_str(base);
+                let msg = wrap_msg("invalid digit in a base-", base_text.as_str(), " literal");
+                self.add_diag("E0010", bad_start, self.pos, msg.as_str(), "");
+            } else {
+                let mut end = self.pos;
+                if end < start + 1 {
+                    end = start + 1;
+                }
+                self.add_diag("E0006", start, end, "numeric literal has no digits", "");
             }
             self.emit(T_INT, start);
             return();
         }
         if prefixed {
             if is_alnum(self.peek()) || self.peek() == 95 {
+                let bad_start = self.pos;
                 while is_alnum(self.peek()) || self.peek() == 95 {
                     self.pos = self.pos + 1;
                 }
+                let base_text = lex_int_str(base);
+                let msg = wrap_msg("invalid digit in a base-", base_text.as_str(), " literal");
+                self.add_diag("E0010", bad_start, self.pos, msg.as_str(), "");
             }
             self.emit(T_INT, start);
             return();
@@ -1027,7 +1228,10 @@ impl Lexer {
         if self.peek() == 46 && is_digit(self.peek_at(1)) {
             is_float = true;
             self.pos = self.pos + 1;
-            self.scan_digits(10);
+            let frac = self.scan_digits(10);
+            if !frac.well_formed {
+                self.add_diag("E0006", start, self.pos, "malformed numeric literal", "`_` may only appear between digits");
+            }
         }
         if self.peek() == 101 || self.peek() == 69 {
             let mut sign = 0;
@@ -1037,7 +1241,10 @@ impl Lexer {
             if is_digit(self.peek_at(1 + sign)) {
                 is_float = true;
                 self.pos = self.pos + 1 + sign;
-                self.scan_digits(10);
+                let exp = self.scan_digits(10);
+                if !exp.well_formed {
+                    self.add_diag("E0006", start, self.pos, "malformed numeric literal", "`_` may only appear between digits");
+                }
             }
         }
         if is_float {
@@ -1046,43 +1253,54 @@ impl Lexer {
             self.emit(T_INT, start);
         }
     }
-    fn scan_digits(&mut self, base: int) -> bool {
+    fn scan_digits(&mut self, base: int) -> ScanRes {
         let mut any = false;
+        let mut well_formed = true;
+        let mut previous_underscore = false;
         loop {
             let b = self.peek();
             if b < 0 {
                 break;
             }
             if b == 95 {
+                if !any || previous_underscore {
+                    well_formed = false;
+                }
+                previous_underscore = true;
                 self.pos = self.pos + 1;
             } else {
                 let value = digit_value(b);
                 if value >= 0 && value < base {
                     any = true;
+                    previous_underscore = false;
                     self.pos = self.pos + 1;
                 } else {
                     break;
                 }
             }
         }
-        any
+        if previous_underscore {
+            well_formed = false;
+        }
+        ScanRes { any: any, well_formed: well_formed }
     }
     fn string_tok(&mut self) -> () {
         let start = self.pos;
         self.pos = self.pos + 1;
-        self.string_body(true);
+        self.string_body(start, true);
         self.emit(T_STR, start);
     }
     fn byte_string(&mut self) -> () {
         let start = self.pos;
         self.pos = self.pos + 2;
-        self.string_body(false);
+        self.string_body(start, false);
         self.emit(T_BYTE_STR, start);
     }
-    fn string_body(&mut self, interpolate: bool) -> bool {
+    fn string_body(&mut self, open: int, interpolate: bool) -> bool {
         loop {
             let b = self.peek();
             if b < 0 {
+                self.add_diag("E0003", open, self.pos, "unterminated string literal", "add a closing `\"`");
                 return false;
             }
             if b == 34 {
@@ -1090,6 +1308,7 @@ impl Lexer {
                 return true;
             }
             if b == 10 || b == 13 {
+                self.add_diag("E0003", open, self.pos, "string literal is not closed on its line", "escape the newline as `\\n`, or close the string");
                 return false;
             }
             if b == 92 {
@@ -1148,6 +1367,7 @@ impl Lexer {
         let start = self.pos;
         let prefix = self.raw_prefix();
         self.pos = self.pos + prefix.prefix;
+        let mut closed = false;
         loop {
             let b = self.peek();
             if b < 0 {
@@ -1155,6 +1375,7 @@ impl Lexer {
             }
             if b == 34 && self.hashes_follow(self.pos + 1, prefix.hashes) {
                 self.pos = self.pos + 1 + prefix.hashes;
+                closed = true;
                 break;
             }
             if b >= 0x80 {
@@ -1163,6 +1384,9 @@ impl Lexer {
                 self.pos = self.pos + 1;
             }
         }
+        if !closed {
+            self.add_diag("E0013", start, self.pos, "unterminated raw string literal", "add the closing quote followed by the same number of `#`");
+        }
         if prefix.byte_string {
             self.emit(T_BYTE_STR, start);
         } else {
@@ -1170,11 +1394,13 @@ impl Lexer {
         }
     }
     fn interpolation(&mut self) -> bool {
+        let start = self.pos;
         self.pos = self.pos + 2;
         let mut depth = 1;
         loop {
             let b = self.peek();
             if b < 0 {
+                self.add_diag("E0011", start, self.pos, "unclosed string interpolation", "add `}` to close `\${`");
                 return false;
             }
             if b == 123 {
@@ -1187,8 +1413,9 @@ impl Lexer {
                     return true;
                 }
             } else if b == 34 {
+                let open = self.pos;
                 self.pos = self.pos + 1;
-                if !self.string_body(true) {
+                if !self.string_body(open, true) {
                     return false;
                 }
             } else if b == 39 {
@@ -1206,8 +1433,11 @@ impl Lexer {
                     }
                 }
             } else if b == 47 && self.peek_at(1) == 42 {
-                self.skip_block_comment_body();
+                if !self.skip_block_comment_body() {
+                    self.add_diag("E0005", start, self.pos, "unterminated block comment", "");
+                }
             } else if(b == 114 || b == 98) && self.raw_prefix().ok {
+                let raw_start = self.pos;
                 let prefix = self.raw_prefix();
                 self.pos = self.pos + prefix.prefix;
                 let mut closed = false;
@@ -1224,6 +1454,7 @@ impl Lexer {
                     }
                 }
                 if !closed {
+                    self.add_diag("E0013", raw_start, self.pos, "unterminated raw string literal", "");
                     return false;
                 }
             } else if b >= 0x80 {
@@ -1279,15 +1510,18 @@ impl Lexer {
         self.pos = self.pos + 1;
         let first = self.peek();
         if first < 0 {
+            self.add_diag("E0004", start, self.pos, "unterminated character literal", "");
             self.emit(T_CHAR, start);
             return();
         }
         if first == 39 {
             self.pos = self.pos + 1;
+            self.add_diag("E0012", start, self.pos, "empty character literal", "a character literal contains exactly one character");
             self.emit(T_CHAR, start);
             return();
         }
         if first == 10 || first == 13 {
+            self.add_diag("E0004", start, self.pos, "character literal is not closed on its line", "");
             self.emit(T_CHAR, start);
             return();
         }
@@ -1300,8 +1534,9 @@ impl Lexer {
         if after == 39 {
             self.pos = self.pos + 1;
         } else if after < 0 || after == 10 || after == 13 {
-            // unterminated: stop here
+            self.add_diag("E0004", start, self.pos, "unterminated character literal", "add a closing `'`");
         } else {
+            self.add_diag("E0012", start, self.pos, "character literal contains more than one character", "a character literal contains exactly one character");
             while self.peek() >= 0 {
                 let b = self.peek();
                 if b == 39 {
@@ -1323,26 +1558,33 @@ impl Lexer {
         self.emit(T_CHAR, start);
     }
     fn escape(&mut self) -> () {
+        let start = self.pos;
         self.pos = self.pos + 1;
         let b = self.peek();
         if b < 0 {
-            return();
-        }
-        if b == 110 || b == 114 || b == 116 || b == 48 || b == 92 || b == 39 || b == 34 || b == 36 {
+            self.add_diag("E0007", start, self.pos, "incomplete escape sequence", "");
+        } else if b == 110 || b == 114 || b == 116 || b == 48 || b == 92 || b == 39 || b == 34 || b == 36 {
             self.pos = self.pos + 1;
         } else if b == 117 {
             self.pos = self.pos + 1;
-            self.unicode_escape();
+            self.unicode_escape(start);
         } else if b == 10 || b == 13 {
-            // a line break cannot follow `\`
+            self.add_diag("E0007", start, self.pos, "a line break cannot follow `\\`", "");
         } else if b >= 0x80 {
+            let ch = self.char_text(self.pos);
             self.advance_char();
+            let msg = wrap_msg("unknown escape `\\", ch.as_str(), "`");
+            self.add_diag("E0007", start, self.pos, msg.as_str(), valid_escape_help());
         } else {
+            let ch = self.char_text(self.pos);
             self.pos = self.pos + 1;
+            let msg = wrap_msg("unknown escape `\\", ch.as_str(), "`");
+            self.add_diag("E0007", start, self.pos, msg.as_str(), valid_escape_help());
         }
     }
-    fn unicode_escape(&mut self) -> () {
+    fn unicode_escape(&mut self, escape_start: int) -> () {
         if self.peek() != 123 {
+            self.add_diag("E0008", escape_start, self.pos, "a Unicode escape is written `\\u{...}`", "");
             return();
         }
         self.pos = self.pos + 1;
@@ -1370,12 +1612,15 @@ impl Lexer {
         }
         let mut value = 0;
         let mut i = 0;
-        while i < digits_len {
+        while i < digits_len && value <= 0x10FFFF {
             value = value * 16 + hex_value(self.b(digits_start + i));
             i = i + 1;
         }
-        let bad = digits_len == 0 || digits_len > 6 || !closed || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF);
-        if !bad {
+        let too_large = value > 0x10FFFF || i < digits_len;
+        let bad = digits_len == 0 || digits_len > 6 || !closed || too_large || (value >= 0xD800 && value <= 0xDFFF);
+        if bad {
+            self.add_diag("E0008", escape_start, self.pos, "invalid Unicode escape", "write one to six hex digits inside `\\u{...}`, for a valid scalar value");
+        } else {
             self.pos = self.pos + 1;
         }
     }
@@ -1572,6 +1817,9 @@ impl Lexer {
             }
         } else {
             self.advance_char();
+            let ch = self.char_text(start);
+            let msg = wrap_msg("invalid character `", ch.as_str(), "`");
+            self.add_diag("E0002", start, self.pos, msg.as_str(), "");
         }
         self.emit(kind, start);
     }
@@ -1585,6 +1833,11 @@ pub fn lex_bytes(bytes: Vec<u8>) -> Tokens {
     while i < lexer.out.len() {
         result.push(lexer.out.kinds[i], lexer.out.starts[i], lexer.out.ends[i]);
         i = i + 1;
+    }
+    let mut d = 0;
+    while d < lexer.out.diags.len() {
+        result.diags.push(lexer.out.diags[d].copy_diag());
+        d = d + 1;
     }
     result
 }
