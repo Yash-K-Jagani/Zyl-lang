@@ -3,8 +3,8 @@
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
 start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g, 1e-h,
-1e-i, 1e-j and 1e-k have landed, and later sub-slices extend this shape
-as recorded in the plan.
+1e-i, 1e-j, 1e-k and 1e-l have landed, and later sub-slices extend this
+shape as recorded in the plan.
 
 ## Intent and why
 
@@ -51,9 +51,9 @@ binary behaves like a stage-0 binary.
   and `Vec` landed in 1e-f; ADT variants, generic ADTs and drop glue
   landed in 1e-g; user `Drop` impls landed in 1e-h; dyn trait objects
   landed in 1e-i; runtime contracts and refinements landed in 1e-j;
-  bounds checks and panic cleanup unwinding landed in 1e-k; remaining:
-  async, threads, debug info, optimization
-  levels. Panic
+  bounds checks and panic cleanup unwinding landed in 1e-k; function
+  values and closures landed in 1e-l; remaining: async, threads, debug
+  info, optimization levels. Panic
   spans are emitted as `(0, 0)` for now because the MIR text does not
   carry source spans per statement.
 
@@ -344,6 +344,27 @@ binary behaves like a stage-0 binary.
   `bootstrap/llvm-corpus/bounds_unwind.zyl` (out-of-bounds slice index
   panics after unwinding live `Drop` guards innermost first, without
   repeating a guard already dropped by a normal scope exit).
+
+## Implementation shape (1e-l)
+
+- `fn(...) -> ...` maps to opaque `ptr` in `em_llvm_ty`/`em_size_align`.
+  `EmFn` records header parameter names and MIR local names; `em_emit_fn`
+  maps each parameter to the local with the matching name (receivers map
+  `&self`/`&mut self`/`self` to the local named `self`), falling back to
+  the positional slot. This is required because synthetic closure
+  functions place compiler temporaries before named parameters.
+- `em_make_closure` parses `make_closure(FN_INDEX, caps...)`, resolves
+  the function symbol, allocates `{ ptr, cap_tys... }` with `zyl_alloc`
+  using `em_fields_size_align`, stores the symbol at field 0 and each
+  loaded capture at its field slot, then stores the object pointer into
+  the destination local.
+- `em_closure_cap` parses `closure_cap(_obj, INDEX, [fields...])`,
+  rebuilds the literal struct type from the bracketed MIR field list,
+  GEPs the indexed slot and loads its field type.
+- `em_call` handles local function-typed callees (`call _N(...)`): loads
+  the function pointer from the closure object header and calls it with
+  `(ptr obj, args...)` using the `fn` signature's return type.
+- Corpus adds `bootstrap/llvm-corpus/closures.zyl`.
 
 ## Open points for later sub-slices
 

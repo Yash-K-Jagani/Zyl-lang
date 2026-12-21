@@ -45,7 +45,7 @@ The self-hosted Zyl compiler, written in Zyl.
   against stage 0's `--emit=mir` over `mir-corpus/`.
 - `src/mir_dump.zyl` — stage 1d: prints MIR text for each input,
   byte-identical to stage 0's `zyl build --emit=mir` on the corpus.
-- `src/llvm_emit.zyl` — stage 1e-a/1e-b/1e-c/1e-d/1e-e/1e-f/1e-g/1e-h/1e-i/1e-j/1e-k:
+- `src/llvm_emit.zyl` — stage 1e-a/1e-b/1e-c/1e-d/1e-e/1e-f/1e-g/1e-h/1e-i/1e-j/1e-k/1e-l:
   emits textual LLVM IR from the stage-1 MIR text (all scalar types:
   integer widths and signedness, `char`, `float`/`f32`, `bool`; `const`
   locals including char/float/string literals, checked and unchecked
@@ -68,7 +68,10 @@ The self-hosted Zyl compiler, written in Zyl.
   `assume` elision), runtime bounds checks (`zyl_panic_bounds`) and
   panic cleanup unwinding (`zyl_cleanup_push`/`remove`/`pop_frame`
   with per-type drop glue functions), raw-pointer casts
-  (`inttoptr`/`ptrtoint`), array/slice/Vec `len`, `print` for all
+  (`inttoptr`/`ptrtoint`), function values and closures (`fn` types as
+  opaque pointers, named-parameter mapping, `make_closure` heap objects,
+  `closure_cap` capture loads and indirect closure calls),
+  array/slice/Vec `len`, `print` for all
   scalars and strings, calls
   between Zyl functions, panics via `zyl_panic`, the `zyl_main`
   wrapper). The IR is plain,
@@ -86,10 +89,10 @@ The self-hosted Zyl compiler, written in Zyl.
   1d-ii[b15], 1d-ii[b16], 1d-ii[b17], 1d-ii[b18], 1d-ii[b19],
   1d-ii[b20], 1d-ii[b21], 1d-ii[b22], 1d-ii[b23], 1d-ii[b24],
   1d-ii[b25], 1d-ii[b26], 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g,
-  1e-h, 1e-i, 1e-j and 1e-k are differentially gated by
+  1e-h, 1e-i, 1e-j, 1e-k and 1e-l are differentially gated by
   `cargo test -p zyl-driver --test bootstrap` (eight gates; the
   MIR gate's corpus is now twenty-seven files and the LLVM gate has
-  fifteen behavioral corpus files).
+  sixteen behavioral corpus files).
 
 Run one front end directly on one file (native; stage 0 compiles and
 executes it):

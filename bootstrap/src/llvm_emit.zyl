@@ -12,9 +12,11 @@
 // push/as_str), named structs, tuples and fixed arrays, slices and
 // `Vec` (len/index/push), ADT enums and generics, drop glue and user
 // `Drop` impls, dyn trait objects and `Box`, runtime contracts and
-// raw-pointer casts, print for scalars and strings, calls between Zyl
-// functions, panics and `return`.  Remaining 1e sub-slices cover async,
-// threads, bounds checks, debug info and optimization levels.
+// raw-pointer casts, bounds checks and panic cleanup unwinding,
+// function values and closures (`make_closure`/`closure_cap`, indirect
+// calls), print for scalars and strings, calls between Zyl functions,
+// panics and `return`.  Remaining 1e sub-slices cover async, threads,
+// debug info and optimization levels.
 
 struct EmBlock {
     id: int,
@@ -26,8 +28,10 @@ struct EmFn {
     index: int,
     symbol: string,
     params: Vec<string>,
+    param_names: Vec<string>,
     ret: string,
     locals: Vec<string>,
+    local_names: Vec<string>,
     blocks: Vec<EmBlock>,
     is_extern: bool,
     /// Receiver kind of a method: 0 none, 1 `self`, 2 `&self`,
@@ -342,7 +346,7 @@ fn em_box_inner(t: &str) -> string {
 }
 
 fn em_llvm_ty(t: &str) -> string {
-    if em_starts(t, "&") || em_starts(t, "*") {
+    if em_starts(t, "&") || em_starts(t, "*") || em_starts(t, "fn(") {
         return "ptr".to_string();
     }
     if em_is_dyn_ty(t) {
@@ -832,7 +836,7 @@ fn em_align_up(v: int, a: int) -> int {
 /// struct fields so runtime allocation calls (Vec) get stage-0's layout.
 fn em_size_align(types: &Vec<EmTy>, t: &str) -> EmSize {
     let base = em_trim(t);
-    if em_starts(base, "&") || em_starts(base, "*") {
+    if em_starts(base, "&") || em_starts(base, "*") || em_starts(base, "fn(") {
         return EmSize { size: 8, align: 8 };
     }
     if em_starts(base, "(") && em_ends(base, ")") {
@@ -1753,6 +1757,16 @@ fn em_match_rparen(s: &str, open: int) -> int {
     return -1
 }
 
+/// Header parameter name to the MIR local name it is stored into: receivers
+/// (`self`, `&self`, `&mut self`) use the local name `self`; every other
+/// parameter's header name is the local name verbatim.
+fn em_param_base_name(name: &str) -> string {
+    if em_str_eq(name, "&mut self") || em_str_eq(name, "&self") || em_str_eq(name, "self") || em_str_eq(name, "mut self") {
+        return "self".to_string();
+    }
+    em_dup(name)
+}
+
 fn em_parse_fn(lines: &Vec<string>, start: int, fns: &mut Vec<EmFn>) -> int {
     let header = lines[start].as_str();
     let sp = em_find(header, 3, 32);
@@ -1772,6 +1786,7 @@ fn em_parse_fn(lines: &Vec<string>, start: int, fns: &mut Vec<EmFn>) -> int {
         }
     }
     let mut params: Vec<string> = Vec::new();
+    let mut param_names: Vec<string> = Vec::new();
     let mut self_kind = 0;
     let param_parts = em_split_commas(params_text.as_str());
     let mut pi = 0;
@@ -1779,21 +1794,23 @@ fn em_parse_fn(lines: &Vec<string>, start: int, fns: &mut Vec<EmFn>) -> int {
         let part = param_parts[pi].as_str();
         let colon = em_find(part, 0, 58);
         if colon >= 0 {
+            let pname0 = em_trim(em_slice(part, 0, colon).as_str());
             if pi == 0 {
-                let pname = em_trim(em_slice(part, 0, colon).as_str());
-                if em_str_eq(pname.as_str(), "&mut self") {
+                if em_str_eq(pname0.as_str(), "&mut self") {
                     self_kind = 3;
-                } else if em_str_eq(pname.as_str(), "&self") {
+                } else if em_str_eq(pname0.as_str(), "&self") {
                     self_kind = 2;
-                } else if em_str_eq(pname.as_str(), "self") {
+                } else if em_str_eq(pname0.as_str(), "self") {
                     self_kind = 1;
                 }
             }
+            param_names.push(em_param_base_name(pname0.as_str()));
             params.push(em_trim(em_slice(part, colon + 1, em_blen(part)).as_str()));
         }
         pi = pi + 1;
     }
     let mut locals: Vec<string> = Vec::new();
+    let mut local_names: Vec<string> = Vec::new();
     let mut blocks: Vec<EmBlock> = Vec::new();
     let mut is_extern = false;
     let mut j = start + 1;
@@ -1814,8 +1831,13 @@ fn em_parse_fn(lines: &Vec<string>, start: int, fns: &mut Vec<EmFn>) -> int {
             if colon >= 0 {
                 let q = em_find(t.as_str(), colon + 1, 34);
                 let mut ty = t;
+                let mut lname: string = "".to_string();
                 if q >= 0 {
                     ty = em_trim(em_slice(t.as_str(), colon + 1, q).as_str());
+                    let q2 = em_find(t.as_str(), q + 1, 34);
+                    if q2 > q {
+                        lname = em_slice(t.as_str(), q + 1, q2);
+                    }
                 } else {
                     ty = em_trim(em_slice(t.as_str(), colon + 1, em_blen(t.as_str())).as_str());
                 }
@@ -1823,6 +1845,7 @@ fn em_parse_fn(lines: &Vec<string>, start: int, fns: &mut Vec<EmFn>) -> int {
                     ty = em_trim(em_slice(ty.as_str(), 0, em_blen(ty.as_str()) - 4).as_str());
                 }
                 locals.push(ty);
+                local_names.push(lname);
             }
             j = j + 1;
             continue;
@@ -1857,8 +1880,10 @@ fn em_parse_fn(lines: &Vec<string>, start: int, fns: &mut Vec<EmFn>) -> int {
         index: index,
         symbol: symbol,
         params: params,
+        param_names: param_names,
         ret: ret,
         locals: locals,
+        local_names: local_names,
         blocks: blocks,
         is_extern: is_extern,
         self_kind: self_kind,
@@ -3064,6 +3089,206 @@ fn em_cast(s: &mut EmSink, f: &EmFn, body: &str, dest: int) -> () {
     em_store(s, dest, to_llvm.as_str(), t.as_str());
 }
 
+fn em_fn_sig_ret(t: &str) -> string {
+    let lp = em_find(t, 0, 40);
+    if lp < 0 {
+        return "()".to_string();
+    }
+    let rp = em_match_rparen(t, lp);
+    if rp < 0 {
+        return "()".to_string();
+    }
+    let ar = em_find_text(t, rp, "->");
+    if ar < 0 {
+        return "()".to_string();
+    }
+    em_trim(em_slice(t, ar + 2, em_blen(t)).as_str())
+}
+
+/// The bracketed field-type list carried by a `closure_cap` instruction:
+/// `[fn(*const (), int) -> int, int]` -> the two MIR field types.
+fn em_closure_field_types(text: &str) -> Vec<string> {
+    let t = em_trim(text);
+    let mut inner = em_dup(t.as_str());
+    if em_starts(t.as_str(), "[") && em_ends(t.as_str(), "]") {
+        inner = em_slice(t.as_str(), 1, em_blen(t.as_str()) - 1);
+    }
+    let trimmed = em_trim(inner.as_str());
+    if em_blen(trimmed.as_str()) == 0 {
+        return Vec::new();
+    }
+    em_split_commas(trimmed.as_str())
+}
+
+/// LLVM literal struct type from already-mapped LLVM field types.
+fn em_llvm_struct_type(tys: &Vec<string>) -> string {
+    let mut out: string = "{ ".to_string();
+    let mut i = 0;
+    while i < tys.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(tys[i].as_str());
+        i = i + 1;
+    }
+    out.push_str(" }");
+    out
+}
+
+/// `_d = make_closure(FN_INDEX, caps...)`: heap-allocate the closure object
+/// `{ fnptr, captures... }`, store the target symbol and captured values,
+/// and keep the opaque object pointer in the destination local.
+fn em_make_closure(
+    s: &mut EmSink,
+    fns: &Vec<EmFn>,
+    f: &EmFn,
+    rhs: &str,
+    dest: int,
+) -> () {
+    let lp = em_find(rhs, 0, 40);
+    if lp < 0 {
+        return;
+    }
+    let rp = em_match_rparen(rhs, lp);
+    if rp < 0 {
+        return;
+    }
+    let inner = em_slice(rhs, lp + 1, rp);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() == 0 {
+        return;
+    }
+    let fidx = em_parse_int(em_trim(parts[0].as_str()).as_str());
+    let fsym = em_fn_symbol_at(fns, fidx);
+    let mut fields: Vec<string> = Vec::new();
+    fields.push("ptr".to_string());
+    let mut cap_ids: Vec<int> = Vec::new();
+    let mut cap_llvm: Vec<string> = Vec::new();
+    let mut i = 1;
+    while i < parts.len() {
+        let cid = em_local_id(em_trim(parts[i].as_str()).as_str());
+        if cid >= 0 && cid < f.locals.len() {
+            let ct = em_dup(f.locals[cid].as_str());
+            fields.push(ct);
+            cap_llvm.push(em_llvm_ty(f.locals[cid].as_str()));
+            cap_ids.push(cid);
+        }
+        i = i + 1;
+    }
+    let sa = em_fields_size_align(&s.types, &fields);
+    let mut st_tys: Vec<string> = Vec::new();
+    st_tys.push("ptr".to_string());
+    let mut ci = 0;
+    while ci < cap_llvm.len() {
+        st_tys.push(em_dup(cap_llvm[ci].as_str()));
+        ci = ci + 1;
+    }
+    let st_ty = em_llvm_struct_type(&st_tys);
+    let obj = s.temp_name();
+    s.put("  ");
+    s.put(obj.as_str());
+    s.put(" = call ptr @zyl_alloc(i64 ");
+    s.push_int(sa.size);
+    s.put(", i64 ");
+    s.push_int(sa.align);
+    s.put(")\n");
+    let fslot = s.temp_name();
+    s.put("  ");
+    s.put(fslot.as_str());
+    s.put(" = getelementptr ");
+    s.put(st_ty.as_str());
+    s.put(", ptr ");
+    s.put(obj.as_str());
+    s.put(", i32 0, i32 0\n  store ptr @");
+    s.put(em_sym(fsym.as_str()).as_str());
+    s.put(", ptr ");
+    s.put(fslot.as_str());
+    s.put("\n");
+    ci = 0;
+    while ci < cap_ids.len() {
+        let val = em_operand(s, &f.locals, cap_ids[ci]);
+        let slot = s.temp_name();
+        s.put("  ");
+        s.put(slot.as_str());
+        s.put(" = getelementptr ");
+        s.put(st_ty.as_str());
+        s.put(", ptr ");
+        s.put(obj.as_str());
+        s.put(", i32 0, i32 ");
+        s.push_int(ci + 1);
+        s.put("\n  store ");
+        s.put(cap_llvm[ci].as_str());
+        s.put(" ");
+        s.put(val.as_str());
+        s.put(", ptr ");
+        s.put(slot.as_str());
+        s.put("\n");
+        ci = ci + 1;
+    }
+    em_store(s, dest, "ptr", obj.as_str());
+}
+
+/// `_d = closure_cap(_obj, INDEX, [fields...])`: load capture field INDEX
+/// from the heap closure object with the declared field types.
+fn em_closure_cap(
+    s: &mut EmSink,
+    f: &EmFn,
+    rhs: &str,
+    dest: int,
+    dest_ty: &str,
+) -> () {
+    let lp = em_find(rhs, 0, 40);
+    if lp < 0 {
+        return;
+    }
+    let rp = em_match_rparen(rhs, lp);
+    if rp < 0 {
+        return;
+    }
+    let inner = em_slice(rhs, lp + 1, rp);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 3 {
+        return;
+    }
+    let oid = em_local_id(em_trim(parts[0].as_str()).as_str());
+    if oid < 0 || oid >= f.locals.len() {
+        return;
+    }
+    let index = em_parse_int(em_trim(parts[1].as_str()).as_str());
+    let fields = em_closure_field_types(parts[2].as_str());
+    if index < 0 || index >= fields.len() {
+        return;
+    }
+    let mut st_tys: Vec<string> = Vec::new();
+    let mut i = 0;
+    while i < fields.len() {
+        st_tys.push(em_llvm_ty(fields[i].as_str()));
+        i = i + 1;
+    }
+    let st_ty = em_llvm_struct_type(&st_tys);
+    let obj = em_operand(s, &f.locals, oid);
+    let slot = s.temp_name();
+    s.put("  ");
+    s.put(slot.as_str());
+    s.put(" = getelementptr ");
+    s.put(st_ty.as_str());
+    s.put(", ptr ");
+    s.put(obj.as_str());
+    s.put(", i32 0, i32 ");
+    s.push_int(index);
+    s.put("\n");
+    let fty = em_llvm_ty(fields[index].as_str());
+    let val = s.temp_name();
+    s.put("  ");
+    s.put(val.as_str());
+    s.put(" = load ");
+    s.put(fty.as_str());
+    s.put(", ptr ");
+    s.put(slot.as_str());
+    s.put("\n");
+    em_store(s, dest, dest_ty, val.as_str());
+}
+
 fn em_build_args(s: &mut EmSink, f: &EmFn, args: &Vec<string>, out: &mut string) -> () {
     let mut i = 0;
     while i < args.len() {
@@ -3149,6 +3374,53 @@ fn em_call(
             s.put(args_out.as_str());
             s.put(")\n");
             em_store(s, dest, rty.as_str(), t.as_str());
+        }
+        return;
+    }
+    if em_starts(name.as_str(), "_") {
+        let cid = em_local_id(name.as_str());
+        if cid < 0 || cid >= f.locals.len() {
+            return;
+        }
+        let cty = em_dup(f.locals[cid].as_str());
+        if !em_starts(cty.as_str(), "fn(") {
+            return;
+        }
+        let ret_mir = em_fn_sig_ret(cty.as_str());
+        let ret_llvm = em_llvm_ty(ret_mir.as_str());
+        let obj = em_operand(s, &f.locals, cid);
+        let fnp = s.temp_name();
+        s.put("  ");
+        s.put(fnp.as_str());
+        s.put(" = load ptr, ptr ");
+        s.put(obj.as_str());
+        s.put("\n");
+        let mut args_out: string = "".to_string();
+        em_build_args(s, f, &args, &mut args_out);
+        let mut call_args: string = "ptr ".to_string();
+        call_args.push_str(obj.as_str());
+        if em_blen(args_out.as_str()) > 0 {
+            call_args.push_str(", ");
+            call_args.push_str(args_out.as_str());
+        }
+        if em_str_eq(ret_llvm.as_str(), "{}") {
+            s.put("  call {} ");
+            s.put(fnp.as_str());
+            s.put("(");
+            s.put(call_args.as_str());
+            s.put(")\n");
+        } else {
+            let t = s.temp_name();
+            s.put("  ");
+            s.put(t.as_str());
+            s.put(" = call ");
+            s.put(ret_llvm.as_str());
+            s.put(" ");
+            s.put(fnp.as_str());
+            s.put("(");
+            s.put(call_args.as_str());
+            s.put(")\n");
+            em_store(s, dest, ret_llvm.as_str(), t.as_str());
         }
     }
 }
@@ -4972,6 +5244,14 @@ fn em_stmt_inner(
         em_call_dyn(s, f, rhs.as_str(), dest, dest_mir);
         return;
     }
+    if em_starts(rhs.as_str(), "make_closure(") {
+        em_make_closure(s, fns, f, rhs.as_str(), dest);
+        return;
+    }
+    if em_starts(rhs.as_str(), "closure_cap(") {
+        em_closure_cap(s, f, rhs.as_str(), dest, dest_ty.as_str());
+        return;
+    }
     if em_str_eq(dest_ty.as_str(), "{}") {
         return;
     }
@@ -5294,6 +5574,29 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
         }
         lci = lci + 1;
     }
+    let mut param_locals: Vec<int> = Vec::new();
+    let mut pmi = 0;
+    while pmi < f.params.len() {
+        let mut found = -1;
+        if pmi < f.param_names.len() {
+            let wanted = f.param_names[pmi].as_str();
+            let mut mi = 0;
+            while mi < f.local_names.len() {
+                if found < 0 && em_str_eq(f.local_names[mi].as_str(), wanted) {
+                    found = mi;
+                }
+                mi = mi + 1;
+            }
+        }
+        if found < 0 {
+            found = pmi;
+        }
+        if found >= f.locals.len() {
+            found = -1;
+        }
+        param_locals.push(found);
+        pmi = pmi + 1;
+    }
     let mut pushed: Vec<int> = Vec::new();
     let mut bi = 0;
     while bi < f.blocks.len() {
@@ -5331,38 +5634,38 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
                     s.put(", i64 ");
                     s.push_int(lalign);
                     s.put(")\n");
-                    if li < f.params.len() {
-                        s.put("  store ");
-                        s.put(lt.as_str());
-                        s.put(" %");
-                        s.push_int(li);
-                        s.put(", ptr %s");
-                        s.push_int(li);
-                        s.put("\n");
-                    }
                 } else if !em_str_eq(lt.as_str(), "{}") {
                     s.put("  %s");
                     s.push_int(li);
                     s.put(" = alloca ");
                     s.put(lt.as_str());
                     s.put("\n");
-                    if li < f.params.len() {
-                        s.put("  store ");
-                        s.put(lt.as_str());
-                        s.put(" %");
-                        s.push_int(li);
-                        s.put(", ptr %s");
-                        s.push_int(li);
-                        s.put("\n");
-                    }
-                }
-                if li < f.params.len() && em_is_cleanup_ty(&s.types, &s.drops, lmir) {
-                    let mut data: string = "%s".to_string();
-                    data.push_str(em_int_str(li).as_str());
-                    em_cleanup_push(s, lmir, data.as_str());
-                    pushed.push(li);
                 }
                 li = li + 1;
+            }
+            let mut pj = 0;
+            while pj < f.params.len() {
+                let pli = param_locals[pj];
+                if pli >= 0 && pli < f.locals.len() {
+                    let pty = em_llvm_ty(f.params[pj].as_str());
+                    if !em_str_eq(pty.as_str(), "{}") {
+                        s.put("  store ");
+                        s.put(pty.as_str());
+                        s.put(" %");
+                        s.push_int(pj);
+                        s.put(", ptr %s");
+                        s.push_int(pli);
+                        s.put("\n");
+                    }
+                    let lmir = f.locals[pli].as_str();
+                    if em_is_cleanup_ty(&s.types, &s.drops, lmir) && !em_has_int(&mut pushed, pli) {
+                        let mut data: string = "%s".to_string();
+                        data.push_str(em_int_str(pli).as_str());
+                        em_cleanup_push(s, lmir, data.as_str());
+                        pushed.push(pli);
+                    }
+                }
+                pj = pj + 1;
             }
             s.put("  %sc0 = alloca i64\n  %sc1 = alloca i64\n");
         }

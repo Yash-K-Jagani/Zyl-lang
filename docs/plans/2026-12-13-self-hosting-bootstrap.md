@@ -98,6 +98,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-i | LLVM IR dyn trait objects (`bootstrap/llvm-corpus/dyn_traits.zyl`) | Same gate; `dyn`/`Box<dyn>` fat pointers, vtable globals with header slots, `dyn_cast`/`box_dyn`/`box`, `call_dyn` dispatch, default trait methods and vtable-driven `Box<dyn>` drop |
 | 1e-j | LLVM IR runtime contracts and refinements (`bootstrap/llvm-corpus/contracts.zyl`) | Same gate; `contract_check` entry/return/invariant/refinement/strict-caller checks panic on false, `assume` elides, raw-pointer casts lower through `inttoptr`/`ptrtoint` |
 | 1e-k | LLVM IR runtime bounds checks and panic cleanup unwinding (`bootstrap/llvm-corpus/{bounds,bounds_unwind}.zyl`) | Same gate; array/slice/`Vec`/string indexing checks panic through `zyl_panic_bounds`, live drop-type locals register cleanup glue, scoped drops remove entries, and panic unwinds innermost first |
+| 1e-l | LLVM IR function values and closures (`bootstrap/llvm-corpus/closures.zyl`) | Same gate; `fn` types as opaque pointers, named-parameter local mapping, `make_closure` heap objects, `closure_cap` loads, indirect closure calls, `&mut`/nested captures |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1792,7 +1793,42 @@ panic cleanup stack:
 Gate on Windows after 1e-k: 8/8 green (200.44 s test time), with the
 LLVM gate covering fifteen corpus files.
 
-## Remaining work after 1e-k
+## Stage 1e-l — function values and closures (landed)
+
+The twelfth 1e sub-slice adds first-class functions and lambda-lifted
+closures, the prerequisite for spawn/async closure bodies:
+
+- `fn(...) -> ...` types map to opaque `ptr`s in `em_llvm_ty` and
+  `em_size_align`. `em_parse_fn` records parameter and local names so
+  each header parameter is stored into its named MIR local instead of
+  positionally: closure synthetic functions interleave compiler
+  temporaries before named parameters (e.g. `$closure` is local `_0`
+  while `step` is local `_2`).
+- `make_closure(FN_INDEX, caps...)` heap-allocates `{ fnptr, captures... }`
+  with `zyl_alloc` from the captured locals' MIR layout, stores the
+  target function symbol and each loaded capture at its field slot, and
+  writes the object pointer to the destination local.
+- `closure_cap(_obj, INDEX, [fields...])` rebuilds the closure object's
+  literal struct type from the instruction's field list, GEPs the capture
+  slot and loads it. Reference captures (such as `&mut int`) stay
+  pointers, so mutation flows back to the captured local.
+- Closure calls (`call _N(args...)` where `_N` has a `fn(...)` type) load
+  the function pointer from the object header and call it with the hidden
+  object pointer followed by the lowered arguments, using the signature's
+  return type (including immediate calls of returned closures whose
+  destination local is `_`). Function-item references arrive as
+  `make_closure` over a forwarding thunk.
+- Closure objects are not freed on `drop` and fn-typed locals are not
+  cleanup-registered, matching stage 0.
+- Corpus: `bootstrap/llvm-corpus/closures.zyl` (function-item values, `fn`
+  parameters and returns, shadowed/multiple captures, nested and `&mut`
+  captures, unit-returning closures, repeated calls and immediate call of
+  a returned closure).
+
+Gate on Windows after 1e-l: 8/8 green (177.39 s test time), with the
+LLVM gate covering sixteen corpus files.
+
+## Remaining work after 1e-l
 
 Stage 1e continues with later sub-slices (async, threads, debug info and
 optimization levels); 1f (lexer/parser diagnostics) and the stage-2
