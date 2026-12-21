@@ -2,8 +2,9 @@
 
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
-start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f and 1e-g have
-landed, and later sub-slices extend this shape as recorded in the plan.
+start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g and 1e-h
+have landed, and later sub-slices extend this shape as recorded in the
+plan.
 
 ## Intent and why
 
@@ -48,9 +49,9 @@ binary behaves like a stage-0 binary.
   casts and scalar `print` landed in 1e-c; strings and references
   landed in 1e-d; structs, tuples and arrays landed in 1e-e; slices
   and `Vec` landed in 1e-f; ADT variants, generic ADTs and drop glue
-  landed in 1e-g; remaining: user `Drop` impl dispatch, dyn traits,
-  async, threads, contracts, bounds checks, debug info, optimization
-  levels. Panic
+  landed in 1e-g; user `Drop` impls landed in 1e-h; remaining: dyn
+  traits, async, threads, contracts, bounds checks, debug info,
+  optimization levels. Panic
   spans are emitted as `(0, 0)` for now because the MIR text does not
   carry source spans per statement.
 
@@ -253,6 +254,26 @@ binary behaves like a stage-0 binary.
   strings, scalars and plain structs are no-ops. Runtime declarations
   add `zyl_free` and `zyl_vec_free`.
 - Corpus adds `bootstrap/llvm-corpus/enums_drop.zyl`.
+
+## Implementation shape (1e-h)
+
+- Stage-1 MIR (`bootstrap/src/sema.zyl`): `mir_force_drop_instances`
+  force-instantiates `Drop::drop` for each ADT reachable from lowered
+  local and return types (`mir_collect_adts`), including std generic
+  impls; `mir_prelude_ty` resolves prelude/std ADT names to canonical
+  module keys and `mir_lower_call` normalizes `crate::std::...` paths so
+  retained std drop bodies call seeded std slots. Reachability pruning
+  retains the concrete `drop`
+  instances for kept bodies' ADTs, and
+  `crates/zyl-mir/src/print.rs::Program::to_text_reachable_from`
+  mirrors the same fixed-point loop (plus vtable `drop_fn` roots).
+- LLVM IR (`bootstrap/src/llvm_emit.zyl`): `EmFn` records receiver kind;
+  `EmDrop` and `em_collect_drops` collect user `drop` implementations;
+  `em_needs_drop` treats them as drop-needing; `em_drop_at` calls the
+  user `drop` (reference receiver gets the address, by-value receiver
+  a load) before falling back to structural field/enum/container drops.
+- Corpus adds `bootstrap/llvm-corpus/user_drop.zyl` (own drop
+  suppresses field/payload drops).
 
 ## Open points for later sub-slices
 

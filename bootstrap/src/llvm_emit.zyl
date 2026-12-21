@@ -29,6 +29,18 @@ struct EmFn {
     locals: Vec<string>,
     blocks: Vec<EmBlock>,
     is_extern: bool,
+    /// Receiver kind of a method: 0 none, 1 `self`, 2 `&self`,
+    /// 3 `&mut self`.
+    self_kind: int,
+}
+
+/// A user `Drop::drop` implementation: the concrete receiver type it
+/// applies to, its MIR symbol, and whether it takes the receiver by
+/// reference (pass the address) or by value (load and pass).
+struct EmDrop {
+    base: string,
+    symbol: string,
+    is_ref: bool,
 }
 
 struct EmPlace {
@@ -1702,12 +1714,23 @@ fn em_parse_fn(lines: &Vec<string>, start: int, fns: &mut Vec<EmFn>) -> int {
         }
     }
     let mut params: Vec<string> = Vec::new();
+    let mut self_kind = 0;
     let param_parts = em_split_commas(params_text.as_str());
     let mut pi = 0;
     while pi < param_parts.len() {
         let part = param_parts[pi].as_str();
         let colon = em_find(part, 0, 58);
         if colon >= 0 {
+            if pi == 0 {
+                let pname = em_trim(em_slice(part, 0, colon).as_str());
+                if em_str_eq(pname.as_str(), "&mut self") {
+                    self_kind = 3;
+                } else if em_str_eq(pname.as_str(), "&self") {
+                    self_kind = 2;
+                } else if em_str_eq(pname.as_str(), "self") {
+                    self_kind = 1;
+                }
+            }
             params.push(em_trim(em_slice(part, colon + 1, em_blen(part)).as_str()));
         }
         pi = pi + 1;
@@ -1780,6 +1803,7 @@ fn em_parse_fn(lines: &Vec<string>, start: int, fns: &mut Vec<EmFn>) -> int {
         locals: locals,
         blocks: blocks,
         is_extern: is_extern,
+        self_kind: self_kind,
     });
     j
 }
@@ -1793,6 +1817,7 @@ struct EmSink {
     msgs: Vec<string>,
     ustrs: Vec<string>,
     types: Vec<EmTy>,
+    drops: Vec<EmDrop>,
 }
 
 impl EmSink {
@@ -3586,10 +3611,54 @@ fn em_has_int(list: &mut Vec<int>, id: int) -> bool {
     false
 }
 
+fn em_drop_index(drops: &Vec<EmDrop>, base: &str) -> int {
+    let mut i = 0;
+    while i < drops.len() {
+        if em_str_eq(drops[i].base.as_str(), base) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1
+}
+
+/// Collect the user `Drop::drop` implementations from the parsed MIR:
+/// a method whose symbol's final segment is `drop` (optionally
+/// `drop__<mangled>` for a generic impl) and whose receiver type names
+/// the concrete ADT. The first declaration wins, matching stage-0
+/// codegen's slot-order search.
+fn em_collect_drops(fns: &Vec<EmFn>) -> Vec<EmDrop> {
+    let mut out: Vec<EmDrop> = Vec::new();
+    let mut i = 0;
+    while i < fns.len() {
+        if fns[i].self_kind != 0 && fns[i].params.len() > 0 {
+            let dot = em_last_byte(fns[i].symbol.as_str(), 46);
+            let mut seg: string = fns[i].symbol.to_string();
+            if dot >= 0 {
+                seg = em_slice(fns[i].symbol.as_str(), dot + 1, em_blen(fns[i].symbol.as_str()));
+            }
+            if em_str_eq(seg.as_str(), "drop") || em_starts(seg.as_str(), "drop__") {
+                let recv = fns[i].params[0].as_str();
+                let base = em_strip_refs(recv);
+                if em_blen(base.as_str()) > 0 && em_drop_index(&out, base.as_str()) < 0 {
+                    out.push(EmDrop {
+                        base: base,
+                        symbol: fns[i].symbol.to_string(),
+                        is_ref: em_is_ref_ty(recv),
+                    });
+                }
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
 /// Stage-0's `ty_needs_drop_action`: containers and `Box` always act,
-/// large arrays are heap-allocated, tuples/enums are transparent, and a
-/// plain struct is a no-op (its fields are not dropped automatically).
-fn em_needs_drop_inner(types: &Vec<EmTy>, t: &str, visiting: &mut Vec<int>) -> bool {
+/// a type with its own `Drop` impl acts, large arrays are heap-allocated,
+/// tuples/enums are transparent, and a plain struct is a no-op (its
+/// fields are not dropped automatically).
+fn em_needs_drop_inner(types: &Vec<EmTy>, drops: &Vec<EmDrop>, t: &str, visiting: &mut Vec<int>) -> bool {
     let base = em_strip_refs(t);
     if em_starts(base.as_str(), "(") && em_ends(base.as_str(), ")") {
         let inner = em_slice(base.as_str(), 1, em_blen(base.as_str()) - 1);
@@ -3599,7 +3668,7 @@ fn em_needs_drop_inner(types: &Vec<EmTy>, t: &str, visiting: &mut Vec<int>) -> b
         let parts = em_split_commas(inner.as_str());
         let mut i = 0;
         while i < parts.len() {
-            if em_needs_drop_inner(types, parts[i].as_str(), visiting) {
+            if em_needs_drop_inner(types, drops, parts[i].as_str(), visiting) {
                 return true;
             }
             i = i + 1;
@@ -3622,6 +3691,9 @@ fn em_needs_drop_inner(types: &Vec<EmTy>, t: &str, visiting: &mut Vec<int>) -> b
     {
         return true;
     }
+    if em_drop_index(drops, base.as_str()) >= 0 {
+        return true;
+    }
     let decl = em_decl_index(types, gbase.as_str());
     if decl >= 0 && types[decl].kind == 1 {
         let id = types[decl].id;
@@ -3635,7 +3707,7 @@ fn em_needs_drop_inner(types: &Vec<EmTy>, t: &str, visiting: &mut Vec<int>) -> b
             let fields = em_concrete_variant_fields(types, base.as_str(), vi);
             let mut fi = 0;
             while fi < fields.len() {
-                if em_needs_drop_inner(types, fields[fi].as_str(), visiting) {
+                if em_needs_drop_inner(types, drops, fields[fi].as_str(), visiting) {
                     needs = true;
                 }
                 fi = fi + 1;
@@ -3648,14 +3720,14 @@ fn em_needs_drop_inner(types: &Vec<EmTy>, t: &str, visiting: &mut Vec<int>) -> b
     false
 }
 
-fn em_needs_drop(types: &Vec<EmTy>, t: &str) -> bool {
+fn em_needs_drop(types: &Vec<EmTy>, drops: &Vec<EmDrop>, t: &str) -> bool {
     let mut visiting: Vec<int> = Vec::new();
-    em_needs_drop_inner(types, t, &mut visiting)
+    em_needs_drop_inner(types, drops, t, &mut visiting)
 }
 
 fn em_drop_place(s: &mut EmSink, f: &EmFn, ptxt: &str) -> () {
     let p = em_place_of(s, f, ptxt);
-    if !em_needs_drop(&s.types, p.ty.as_str()) {
+    if !em_needs_drop(&s.types, &s.drops, p.ty.as_str()) {
         return;
     }
     let mut visiting: Vec<int> = Vec::new();
@@ -3665,7 +3737,7 @@ fn em_drop_place(s: &mut EmSink, f: &EmFn, ptxt: &str) -> () {
 /// Emit a front-to-back element drop loop over `ptr[0..len]` for element
 /// type `elem_ty`; execution continues in the loop exit block.
 fn em_drop_range(s: &mut EmSink, elem_ty: &str, ptr: &str, len: &str, visiting: &mut Vec<int>) -> () {
-    if !em_needs_drop(&s.types, elem_ty) {
+    if !em_needs_drop(&s.types, &s.drops, elem_ty) {
         return;
     }
     let k = s.next_label();
@@ -3745,10 +3817,42 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
     if em_is_ref_ty(ty) {
         return;
     }
-    if !em_needs_drop(&s.types, ty) {
+    if !em_needs_drop(&s.types, &s.drops, ty) {
         return;
     }
     let base = em_strip_refs(ty);
+    // User `Drop::drop` takes precedence over the structural drop: a
+    // reference receiver gets the address, a by-value receiver a load.
+    let di = em_drop_index(&s.drops, base.as_str());
+    if di >= 0 {
+        let dsym = s.drops[di].symbol.to_string();
+        let is_ref = s.drops[di].is_ref;
+        let sym = em_sym(dsym.as_str());
+        if is_ref {
+            s.put("  call void @");
+            s.put(sym.as_str());
+            s.put("(ptr ");
+            s.put(addr);
+            s.put(")\n");
+        } else {
+            let lt = em_llvm_ty(base.as_str());
+            let v = s.temp_name();
+            s.put("  ");
+            s.put(v.as_str());
+            s.put(" = load ");
+            s.put(lt.as_str());
+            s.put(", ptr ");
+            s.put(addr);
+            s.put(", align 1\n  call void @");
+            s.put(sym.as_str());
+            s.put("(");
+            s.put(lt.as_str());
+            s.put(" ");
+            s.put(v.as_str());
+            s.put(")\n");
+        }
+        return;
+    }
     if em_starts(base.as_str(), "(") && em_ends(base.as_str(), ")") {
         let inner = em_slice(base.as_str(), 1, em_blen(base.as_str()) - 1);
         if em_blen(em_trim(inner.as_str()).as_str()) == 0 {
@@ -3758,7 +3862,7 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
         let tuple_llvm = em_llvm_ty(base.as_str());
         let mut i = 0;
         while i < parts.len() {
-            if em_needs_drop(&s.types, parts[i].as_str()) {
+            if em_needs_drop(&s.types, &s.drops, parts[i].as_str()) {
                 let fa = s.temp_name();
                 s.put("  ");
                 s.put(fa.as_str());
@@ -3879,7 +3983,7 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
         entry_fields.push(em_dup(val_ty.as_str()));
         let esa = em_fields_size_align(&s.types, &entry_fields);
         let val_off = em_field_offset(&s.types, &entry_fields, 1);
-        if em_needs_drop(&s.types, key_ty.as_str()) || em_needs_drop(&s.types, val_ty.as_str()) {
+        if em_needs_drop(&s.types, &s.drops, key_ty.as_str()) || em_needs_drop(&s.types, &s.drops, val_ty.as_str()) {
             let k = s.next_label();
             let mut head: string = "emmap.head".to_string();
             head.push_str(em_int_str(k).as_str());
@@ -3940,10 +4044,10 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
             s.put(", i64 ");
             s.put(off.as_str());
             s.put("\n");
-            if em_needs_drop(&s.types, key_ty.as_str()) {
+            if em_needs_drop(&s.types, &s.drops, key_ty.as_str()) {
                 em_drop_at(s, key_ty.as_str(), entry.as_str(), visiting);
             }
-            if em_needs_drop(&s.types, val_ty.as_str()) {
+            if em_needs_drop(&s.types, &s.drops, val_ty.as_str()) {
                 let va = s.temp_name();
                 s.put("  ");
                 s.put(va.as_str());
@@ -4016,7 +4120,7 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
         s.put(" = load ptr, ptr ");
         s.put(addr);
         s.put(", align 1\n");
-        if em_needs_drop(&s.types, inner_ty.as_str()) {
+        if em_needs_drop(&s.types, &s.drops, inner_ty.as_str()) {
             em_drop_at(s, inner_ty.as_str(), data.as_str(), visiting);
         }
         let sa = em_size_align(&s.types, inner_ty.as_str());
@@ -4038,7 +4142,7 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
             let fields = em_concrete_variant_fields(&s.types, base.as_str(), vi);
             let mut fi = 0;
             while fi < fields.len() {
-                if em_needs_drop(&s.types, fields[fi].as_str()) {
+                if em_needs_drop(&s.types, &s.drops, fields[fi].as_str()) {
                     any = true;
                 }
                 fi = fi + 1;
@@ -4068,7 +4172,7 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
             let mut needs = false;
             let mut fi = 0;
             while fi < fields.len() {
-                if em_needs_drop(&s.types, fields[fi].as_str()) {
+                if em_needs_drop(&s.types, &s.drops, fields[fi].as_str()) {
                     needs = true;
                 }
                 fi = fi + 1;
@@ -4091,7 +4195,7 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
             let mut needs = false;
             let mut fi = 0;
             while fi < fields.len() {
-                if em_needs_drop(&s.types, fields[fi].as_str()) {
+                if em_needs_drop(&s.types, &s.drops, fields[fi].as_str()) {
                     needs = true;
                 }
                 fi = fi + 1;
@@ -4104,7 +4208,7 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
                 s.put(":\n");
                 fi = 0;
                 while fi < fields.len() {
-                    if em_needs_drop(&s.types, fields[fi].as_str()) {
+                    if em_needs_drop(&s.types, &s.drops, fields[fi].as_str()) {
                         let off = em_field_offset(&s.types, &fields, fi);
                         let fa = s.temp_name();
                         s.put("  ");
@@ -4549,6 +4653,7 @@ fn em_ustr_global(idx: int, text: &str) -> string {
 pub fn emit(mir: &str, path: &str) -> string {
     let fns = em_parse(mir);
     let types = em_parse_types(mir);
+    let drops = em_collect_drops(&fns);
     let path_len = em_blen(path) + 1;
     let mut sink = EmSink {
         out: "".to_string(),
@@ -4557,6 +4662,7 @@ pub fn emit(mir: &str, path: &str) -> string {
         msgs: Vec::new(),
         ustrs: Vec::new(),
         types: types,
+        drops: drops,
     };
     let mut fi = 0;
     while fi < fns.len() {

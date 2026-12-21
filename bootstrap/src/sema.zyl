@@ -292,6 +292,7 @@ struct MirFnOut {
     symbol: string,
     param_texts: Vec<string>,
     ret_text: string,
+    ret_ty: Ty,
     locals: Vec<MLocal>,
     blocks: Vec<MBlock>,
     is_extern: bool,
@@ -1178,6 +1179,46 @@ fn ty_equal(a: &Ty, b: &Ty) -> bool {
         i = i + 1;
     }
     true
+}
+
+/// Collect every ADT type reachable inside `ty` (stage-0's
+/// `force_drop_instances::collect_adts`): ADT arguments, reference /
+/// pointer pointees, tuple elements, array / slice elements and fn
+/// parameter/return types, in first-seen order with structural dedup.
+fn mir_collect_adts(ty: &Ty, seen: &mut Vec<Ty>, out: &mut Vec<Ty>) -> () {
+    if ty.kind == TY_ADT {
+        let mut dup = false;
+        let mut si = 0;
+        while si < seen.len() {
+            if ty_equal(&seen[si], ty) {
+                dup = true;
+            }
+            si = si + 1;
+        }
+        if !dup {
+            seen.push(ty_clone(ty));
+            out.push(ty_clone(ty));
+            let mut ai = 0;
+            while ai < ty.args.len() {
+                mir_collect_adts(&ty.args[ai], seen, out);
+                ai = ai + 1;
+            }
+        }
+        return;
+    }
+    if ty.kind == TY_REF || ty.kind == TY_RAWPTR || ty.kind == TY_ARRAY || ty.kind == TY_SLICE {
+        if ty.args.len() > 0 {
+            mir_collect_adts(&ty.args[0], seen, out);
+        }
+        return;
+    }
+    if ty.kind == TY_TUPLE || ty.kind == TY_FN {
+        let mut i = 0;
+        while i < ty.args.len() {
+            mir_collect_adts(&ty.args[i], seen, out);
+            i = i + 1;
+        }
+    }
 }
 
 fn ty_compat(a: &Ty, b: &Ty) -> bool {
@@ -9792,10 +9833,29 @@ impl Checker {
     }
 
     fn mir_prelude_ty(&self, name: &str, args: Vec<Ty>) -> Ty {
+        // Std-library ADTs (`Mutex`, `Sender`, ...) are declared in
+        // mounted modules and carry their canonical `module::name` key;
+        // resolve it so inferred intrinsic result types match annotated
+        // ones (and `adt_of_ty` finds them).
+        let mut key = copy_str(name);
+        let mut found = false;
+        let mut m = 0;
+        while m < self.mods.len() && !found {
+            let mut i = 0;
+            while i < self.mods[m].items.len() {
+                if self.mods[m].items[i].kind == K_ADT && str_eq(self.mods[m].items[i].name.as_str(), name) {
+                    key = self.adt_key_of(m, i);
+                    found = true;
+                    break;
+                }
+                i = i + 1;
+            }
+            m = m + 1;
+        }
         Ty {
             kind: TY_ADT,
             name: copy_str(name),
-            key: copy_str(name),
+            key: key,
             args: args,
             mutable: false,
             len: 0,
@@ -14947,13 +15007,15 @@ impl Checker {
                     return self.mir_assign_new(&ut, text.as_str());
                 }
             }
-            if segs.len() >= 3 && str_eq(segs[0].name.as_str(), "std") {
+            let nsegs = self.mir_norm_segs(&segs);
+            if nsegs.len() >= 3 && str_eq(nsegs[0].name.as_str(), "std") {
                 // Seeded std fn (body lowered from its own module):
-                // direct call to its slot.
-                let stem = segs[1].name.to_string();
-                let ename = segs[segs.len() - 1].name.to_string();
-                let eowner = if segs.len() >= 4 {
-                    segs[2].name.to_string()
+                // direct call to its slot. `crate::std::...` and
+                // `std::...` both normalize to the `std` prefix.
+                let stem = nsegs[1].name.to_string();
+                let ename = nsegs[nsegs.len() - 1].name.to_string();
+                let eowner = if nsegs.len() >= 4 {
+                    nsegs[2].name.to_string()
                 } else {
                     "".to_string()
                 };
@@ -18163,6 +18225,7 @@ impl Checker {
             symbol: "".to_string(),
             param_texts: ep,
             ret_text: "".to_string(),
+            ret_ty: ty_error(),
             locals: el,
             blocks: eb,
             is_extern: false,
@@ -18498,6 +18561,7 @@ impl Checker {
             symbol: symbol,
             param_texts: param_texts,
             ret_text: ret_text,
+            ret_ty: ty_clone(&ret_ty),
             locals: locals,
             blocks: blocks,
             is_extern: false,
@@ -19005,6 +19069,7 @@ impl Checker {
                 symbol: copy_str(symbol),
                 param_texts: param_texts,
                 ret_text: ret_text,
+                ret_ty: ty_clone(&rt),
                 locals: locals,
                 blocks: blocks,
                 is_extern: false,
@@ -20001,6 +20066,7 @@ impl Checker {
             symbol: symbol2,
             param_texts: param_texts,
             ret_text: "int".to_string(),
+            ret_ty: ty_error(),
             locals: new_locals,
             blocks: new_blocks,
             is_extern: false,
@@ -20297,6 +20363,7 @@ impl Checker {
             symbol: symbol,
             param_texts: param_texts,
             ret_text: ret_text,
+            ret_ty: ty_clone(&ret_ty),
             locals: locals,
             blocks: blocks,
             is_extern: false,
@@ -20470,6 +20537,7 @@ impl Checker {
             symbol: ns2.name.to_string(),
             param_texts: param_texts,
             ret_text: ret_text,
+            ret_ty: ty_clone(&ret_ty),
             locals: empty_locals,
             blocks: empty_blocks,
             is_extern: true,
@@ -20656,6 +20724,7 @@ impl Checker {
         // bodies — is the last function instance lowered, as stage
         // 0's `current_fn` is. May append more while lowering.
         let mut cur_slot = slot_entries.len();
+        loop {
         while cur_slot < self.mir_fns.len() {
             let mut handled = false;
             // Seeded std instance: lower its body with its module's
@@ -20739,9 +20808,90 @@ impl Checker {
             }
             cur_slot = cur_slot + 1;
         }
+        // Drop methods instantiate lazily like other trait methods, but
+        // nothing calls them — force-instantiate for every ADT type used
+        // by a lowered local/return (stage 0's `force_drop_instances`).
+        if !self.mir_force_drop_instances() {
+            break;
+        }
+        }
         self.mir_ensure_parser(self.root);
         self.mir_elide();
         self.mir_poll_transform();
+    }
+
+    /// Force-instantiate `Drop::drop` for every ADT type appearing in a
+    /// lowered local/parameter or return type (stage 0's
+    /// `force_drop_instances`). Returns true when new instances were
+    /// queued.
+    fn mir_force_drop_instances(&mut self) -> bool {
+        let mut tys: Vec<Ty> = Vec::new();
+        let mut seen: Vec<Ty> = Vec::new();
+        let mut si = 0;
+        while si < self.mir_fns.len() {
+            let mut li = 0;
+            while li < self.mir_fns[si].locals.len() {
+                let lt = ty_clone(&self.mir_fns[si].locals[li].ty);
+                mir_collect_adts(&lt, &mut seen, &mut tys);
+                li = li + 1;
+            }
+            let rt = ty_clone(&self.mir_fns[si].ret_ty);
+            mir_collect_adts(&rt, &mut seen, &mut tys);
+            si = si + 1;
+        }
+        let mut added = false;
+        let mut ti = 0;
+        while ti < tys.len() {
+            let ty = ty_clone(&tys[ti]);
+            ti = ti + 1;
+            let loc = self.adt_of_ty(&ty);
+            if loc[0] < 0 || loc[1] < 0 {
+                continue;
+            }
+            let rmod = loc[0];
+            let adt_name = self.mods[rmod].items[loc[1]].name.to_string();
+            let entry = self.mir_concrete_method_entry(rmod, adt_name.as_str(), "drop");
+            if entry < 0 || entry >= self.fns.len() {
+                continue;
+            }
+            if self.fns[entry].is_trait_decl {
+                continue;
+            }
+            // Stage 0 requires the prelude `Drop` trait's impl; std
+            // module trait impls are collected without a trait name.
+            let tname = self.fns[entry].trait_name.to_string();
+            let emod = self.fns[entry].module;
+            let is_std_entry = emod >= 0 && emod < self.mods.len() && self.mods[emod].is_std;
+            if !str_eq(tname.as_str(), "Drop") && !(is_std_entry && tname.len() == 0) {
+                continue;
+            }
+            if entry < self.mir_fn_map.len() && self.mir_fn_map[entry] >= 0 {
+                continue;
+            }
+            if !self.mir_entry_is_generic(entry) {
+                continue;
+            }
+            if is_std_entry {
+                self.mir_ensure_parser(emod);
+            } else {
+                self.mir_ensure_parser(self.root);
+            }
+            let formals = self.mir_fn_normal_param_tys(entry);
+            let self_tmpl = self.mir_entry_self_ty(entry);
+            if formals.len() != 0 {
+                continue;
+            }
+            let mut empty_args: Vec<Ty> = Vec::new();
+            let ret_tmpl = self.fn_ret_ty(emod, self.fns[entry].node);
+            let expected = ty_error();
+            let subs = self.mir_infer_method_subst(entry, &self_tmpl, &ty, &formals, &empty_args, &ret_tmpl, &expected);
+            let before = self.mir_fns.len();
+            let slot = self.mir_instance_slot(entry, &subs);
+            if slot >= 0 && self.mir_fns.len() > before {
+                added = true;
+            }
+        }
+        added
     }
 
     // -- range elision (stage 1d-i step 2) --------------------------------
@@ -22885,8 +23035,8 @@ impl Checker {
         if entry_slot >= 0 {
             let mut stack: Vec<int> = Vec::new();
             stack.push(entry_slot);
-            // Stage 0's reachability roots also include every vtable's
-            // slot targets (its `drop_fn` is not a root).
+            // Vtable slot targets and drop hooks are printed for every
+            // vtable, so their targets survive pruning too.
             let mut vroot = 0;
             while vroot < self.mir_vt_slots.len() {
                 let mut vsj = 0;
@@ -22894,18 +23044,70 @@ impl Checker {
                     stack.push(self.mir_vt_slots[vroot][vsj]);
                     vsj = vsj + 1;
                 }
+                if self.mir_vt_drops[vroot] >= 0 {
+                    stack.push(self.mir_vt_drops[vroot]);
+                }
                 vroot = vroot + 1;
             }
-            while stack.len() > 0 {
-                let cur = stack[stack.len() - 1];
-                stack.pop();
-                if cur >= 0 && cur < self.mir_fns.len() && !keep[cur] {
-                    keep[cur] = true;
-                    let mut ci = 0;
-                    while ci < self.mir_fns[cur].calls.len() {
-                        stack.push(self.mir_fns[cur].calls[ci]);
-                        ci = ci + 1;
+            loop {
+                while stack.len() > 0 {
+                    let cur = stack[stack.len() - 1];
+                    stack.pop();
+                    if cur >= 0 && cur < self.mir_fns.len() && !keep[cur] {
+                        keep[cur] = true;
+                        let mut ci = 0;
+                        while ci < self.mir_fns[cur].calls.len() {
+                            stack.push(self.mir_fns[cur].calls[ci]);
+                            ci = ci + 1;
+                        }
                     }
+                }
+                // A kept body's `drop` locals need their concrete
+                // type's user `drop` instance (stage-0 codegen resolves
+                // it by `self_adt` + name, no call edge).
+                let mut tys: Vec<Ty> = Vec::new();
+                let mut seen: Vec<Ty> = Vec::new();
+                let mut ki2 = 0;
+                while ki2 < self.mir_fns.len() {
+                    if keep[ki2] {
+                        let mut li = 0;
+                        while li < self.mir_fns[ki2].locals.len() {
+                            let lt = ty_clone(&self.mir_fns[ki2].locals[li].ty);
+                            mir_collect_adts(&lt, &mut seen, &mut tys);
+                            li = li + 1;
+                        }
+                        let rt = ty_clone(&self.mir_fns[ki2].ret_ty);
+                        mir_collect_adts(&rt, &mut seen, &mut tys);
+                    }
+                    ki2 = ki2 + 1;
+                }
+                let mut added = false;
+                let mut ti = 0;
+                while ti < tys.len() {
+                    let ty = ty_clone(&tys[ti]);
+                    ti = ti + 1;
+                    let loc = self.adt_of_ty(&ty);
+                    if loc[0] < 0 || loc[1] < 0 {
+                        continue;
+                    }
+                    let rmod = loc[0];
+                    let aname = self.mods[rmod].items[loc[1]].name.to_string();
+                    let mut slot2 = 0;
+                    let mut found = 0 - 1;
+                    while slot2 < self.mir_fns.len() {
+                        let ent = self.mir_fns[slot2].entry;
+                        if found < 0 && ent >= 0 && ent < self.fns.len() && self.fns[ent].is_method && !self.fns[ent].is_trait_decl && self.fns[ent].owner_mod == rmod && str_eq(self.fns[ent].owner_name.as_str(), aname.as_str()) && str_eq(self.mir_entry_name(ent).as_str(), "drop") {
+                            found = slot2;
+                        }
+                        slot2 = slot2 + 1;
+                    }
+                    if found >= 0 && !keep[found] {
+                        stack.push(found);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
                 }
             }
         }

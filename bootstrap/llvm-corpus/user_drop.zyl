@@ -1,0 +1,128 @@
+// Stage 1e-h corpus: user-defined `Drop` impls. Forcing the `Drop::drop`
+// instance for ADT locals/returns keeps the function reachable in stage-1
+// MIR pruning, and drop glue dispatches to it before structural fields.
+
+struct S {
+    v: int,
+}
+
+impl Drop for S {
+    fn drop(&mut self) -> () {
+        print("drop ");
+        print(self.v);
+        print("\n");
+    }
+}
+
+struct Pair<A, B> {
+    a: A,
+    b: B,
+}
+
+struct Wrap<T> {
+    v: T,
+}
+
+impl<T> Drop for Wrap<T> {
+    fn drop(&mut self) -> () {
+        print("wrap\n");
+    }
+}
+
+enum E {
+    A(int),
+    B,
+}
+
+impl Drop for E {
+    fn drop(&mut self) -> () {
+        match self {
+            E::A(x) => {
+                print("EA ");
+                print(*x);
+                print("\n");
+            }
+            E::B => print("EB\n"),
+        }
+    }
+}
+
+enum Maybe {
+    Some(S),
+    None,
+}
+
+struct Hide {
+    inner: S,
+}
+
+impl Drop for Hide {
+    fn drop(&mut self) -> () {
+        print("hide\n");
+    }
+}
+
+enum Owner {
+    One(S),
+    Empty,
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) -> () {
+        print("owner\n");
+    }
+}
+
+fn run() -> () {
+    let a = S { v: 1 };
+    let b = S { v: 2 };
+    print(a.v + b.v);
+    print("\n");
+}
+
+fn make() -> S {
+    let inner = S { v: 3 };
+    print("make\n");
+    inner
+}
+
+fn main() -> () {
+    run();
+    let mut c = S { v: 4 };
+    c.drop();
+    print("after drop call\n");
+    let d = make();
+    print(d.v);
+    print("\n");
+    let w = Wrap { v: 5 };
+    print(w.v);
+    print("\n");
+    let e = E::A(6);
+    match e {
+        E::A(x) => {
+            print("match ");
+            print(x);
+            print("\n");
+        }
+        E::B => print("B\n"),
+    }
+
+    let mut v: Vec<S> = Vec::new();
+    v.push(S { v: 7 });
+    v.push(S { v: 8 });
+    print("vec built\n");
+    let gw = Wrap { v: 11 };
+    gw.drop();
+    print("after generic call\n");
+    let p = Pair { a: S { v: 12 }, b: 3 };
+    print(p.b);
+    print("\n");
+    let m = Maybe::Some(S { v: 13 });
+    print("maybe built\n");
+    let h = Hide { inner: S { v: 14 } };
+    print("hide built\n");
+    let o = Owner::One(S { v: 15 });
+    print("owner built\n");
+    let e2 = E::B;
+    print("e2 built\n");
+}

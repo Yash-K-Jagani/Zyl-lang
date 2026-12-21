@@ -94,6 +94,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-e | LLVM IR aggregates (`bootstrap/llvm-corpus/aggregates.zyl`) | Same gate; named struct types, tuples and fixed arrays, aggregate literals, field/index reads and writes, aggregate parameters/returns and copies, array `len` |
 | 1e-f | LLVM IR slices and `Vec` (`bootstrap/llvm-corpus/slices_vec.zyl`) | Same gate; slice unsizing (`&[T]`/`&mut [T]`), slice/`Vec` `len` and indexing, `Vec::new`/`push` via `zyl_vec_ensure`, aggregate/string elements |
 | 1e-g | LLVM IR ADT variants and drop glue (`bootstrap/llvm-corpus/enums_drop.zyl`) | Same gate; enum tag/payload layout and constructors, `tag`/`payload` reads and `&payload` places, generic ADT instantiation, `Vec`/`Map`/`ArenaVec`/`Box`/enum/tuple/large-array drop glue |
+| 1e-h | LLVM IR user `Drop` impls (`bootstrap/llvm-corpus/user_drop.zyl`) | Same gate; `Drop::drop` forcing in stage-1 MIR reachability/pruning and drop glue dispatch before structural fields (structs, generics, enums, std sync types) |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1670,12 +1671,40 @@ The seventh 1e sub-slice adds user enums, generic ADTs and drop glue:
 Gate on Windows after 1e-g: 8/8 green (183.02 s test time), with the
 LLVM gate covering ten corpus files.
 
-## Remaining work after 1e-g
+## Stage 1e-h — user `Drop` impls (landed)
 
-Stage 1e continues with later sub-slices (user `Drop` impl dispatch,
-dyn traits, async, threads, contracts, bounds checks, debug info and
-optimization levels); 1f (lexer/parser diagnostics) and the stage-2
-fixpoint remain.
+The eighth 1e sub-slice adds user-defined `Drop` impl dispatch, which
+needs the stage-1 MIR reachability/pruning to agree with stage 0:
+
+- Stage 1 MIR (`bootstrap/src/sema.zyl`): `mir_force_drop_instances`
+  scans lowered locals and return types, collects ADTs
+  (`mir_collect_adts`) and force-instantiates the concrete `Drop::drop`
+  entry for each (including std generic `Drop` impls such as
+  `Mutex<T>`/`Sender<T>`). Reachability pruning keeps user `drop`
+  instances for retained bodies' ADT locals/returns, and
+  `crates/zyl-mir/src/print.rs`'s `to_text_reachable_from` mirrors this
+  (plus vtable `drop_fn` roots). `mir_prelude_ty` resolves std ADT
+  names to their canonical `module::name` keys so `adt_of_ty` finds
+  them, and `mir_lower_call` normalizes `crate::std::...` paths before
+  direct std-fn dispatch, so retained std drop bodies resolve their
+  `std::mem` calls to the seeded slots.
+- LLVM IR (`bootstrap/src/llvm_emit.zyl`): `em_collect_drops` records
+  user `drop` impls (`EmDrop`: receiver base type, MIR symbol,
+  reference-vs-value receiver); `em_needs_drop` treats types with a
+  user drop as needing a drop; `em_drop_at` dispatches to the user
+  `drop` fn before any structural field/enum/container drop.
+- Corpus: `bootstrap/llvm-corpus/user_drop.zyl` (struct/generic/enum
+  `Drop` impls, own drop suppressing field/payload drops, scope order,
+  explicit drop call and `Vec` destructor paths).
+
+Gate on Windows after 1e-h: 8/8 green (160.43 s test time), with the
+LLVM gate covering eleven corpus files.
+
+## Remaining work after 1e-h
+
+Stage 1e continues with later sub-slices (dyn traits, async, threads,
+contracts, bounds checks, debug info and optimization levels); 1f
+(lexer/parser diagnostics) and the stage-2 fixpoint remain.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
 text slicing and per-block state copies, worth revisiting only if a

@@ -161,6 +161,34 @@ impl Program {
     /// out of range are ignored; with no valid root this is the full
     /// text, so library-shaped programs (no entry) keep every body.
     pub fn to_text_reachable_from(&self, roots: &[usize]) -> String {
+        fn collect_adts(ty: &MirTy, seen: &mut HashSet<MirTy>, out: &mut Vec<MirTy>) {
+            match ty {
+                MirTy::Adt { args, .. } => {
+                    if seen.insert(ty.clone()) {
+                        out.push(ty.clone());
+                        for arg in args {
+                            collect_adts(arg, seen, out);
+                        }
+                    }
+                }
+                MirTy::Ref { inner, .. } | MirTy::RawPtr { inner, .. } => {
+                    collect_adts(inner, seen, out);
+                }
+                MirTy::Tuple(elems) => {
+                    for elem in elems {
+                        collect_adts(elem, seen, out);
+                    }
+                }
+                MirTy::Array(elem, _) | MirTy::Slice(elem) => collect_adts(elem, seen, out),
+                MirTy::Fn(params, ret) => {
+                    for param in params {
+                        collect_adts(param, seen, out);
+                    }
+                    collect_adts(ret, seen, out);
+                }
+                _ => {}
+            }
+        }
         let mut keep: HashSet<usize> = HashSet::new();
         let mut stack: Vec<usize> = roots
             .iter()
@@ -170,36 +198,73 @@ impl Program {
         if stack.is_empty() {
             return self.to_text();
         }
-        // Vtable slots are printed for every vtable, so their targets
-        // must survive pruning too.
+        // Vtable slots and drop hooks are printed for every vtable, so
+        // their targets must survive pruning too.
         for vtable in &self.vtables {
             stack.extend(vtable.slots.iter().copied());
-        }
-        while let Some(index) = stack.pop() {
-            if !keep.insert(index) {
-                continue;
+            if let Some(drop_fn) = vtable.drop_fn {
+                stack.push(drop_fn);
             }
-            let Some(func) = self.functions.get(index) else {
-                continue;
-            };
-            for block in &func.blocks {
-                for stmt in &block.stmts {
-                    let Stmt::Assign { value, .. } = stmt else {
-                        continue;
-                    };
-                    match value {
-                        Rvalue::Call {
-                            callee: Callee::Fn(target),
-                            ..
-                        } => stack.push(*target),
-                        Rvalue::MakeClosure { func: target, .. } => stack.push(*target),
-                        Rvalue::VecSort {
-                            cmp_fn: Some(target),
-                            ..
-                        } => stack.push(*target),
-                        _ => {}
+        }
+        loop {
+            while let Some(index) = stack.pop() {
+                if !keep.insert(index) {
+                    continue;
+                }
+                let Some(func) = self.functions.get(index) else {
+                    continue;
+                };
+                for block in &func.blocks {
+                    for stmt in &block.stmts {
+                        let Stmt::Assign { value, .. } = stmt else {
+                            continue;
+                        };
+                        match value {
+                            Rvalue::Call {
+                                callee: Callee::Fn(target),
+                                ..
+                            } => stack.push(*target),
+                            Rvalue::MakeClosure { func: target, .. } => stack.push(*target),
+                            Rvalue::VecSort {
+                                cmp_fn: Some(target),
+                                ..
+                            } => stack.push(*target),
+                            _ => {}
+                        }
                     }
                 }
+            }
+            // A kept body's `Stmt::Drop` locals need their concrete
+            // type's user `drop` instance (stage-0 codegen resolves it
+            // by `self_adt` + name, no trait-method reachability edge).
+            let mut tys: Vec<MirTy> = Vec::new();
+            let mut seen: HashSet<MirTy> = HashSet::new();
+            for index in &keep {
+                let Some(func) = self.functions.get(*index) else {
+                    continue;
+                };
+                for local in &func.locals {
+                    collect_adts(&local.ty, &mut seen, &mut tys);
+                }
+                collect_adts(&func.ret, &mut seen, &mut tys);
+            }
+            let mut added = false;
+            for ty in &tys {
+                let MirTy::Adt { id, .. } = ty else {
+                    continue;
+                };
+                if let Some(index) = self
+                    .functions
+                    .iter()
+                    .position(|func| func.self_adt == Some(*id) && func.name == "drop")
+                    && !keep.contains(&index)
+                {
+                    stack.push(index);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
             }
         }
         // `format!` drives `Display`, which always prints everything;
