@@ -2,9 +2,9 @@
 
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
-start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g, 1e-h and
-1e-i have landed, and later sub-slices extend this shape as recorded in
-the plan.
+start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g, 1e-h,
+1e-i and 1e-j have landed, and later sub-slices extend this shape as
+recorded in the plan.
 
 ## Intent and why
 
@@ -50,8 +50,9 @@ binary behaves like a stage-0 binary.
   landed in 1e-d; structs, tuples and arrays landed in 1e-e; slices
   and `Vec` landed in 1e-f; ADT variants, generic ADTs and drop glue
   landed in 1e-g; user `Drop` impls landed in 1e-h; dyn trait objects
-  landed in 1e-i; remaining: async, threads, contracts, bounds checks,
-  debug info, optimization levels. Panic
+  landed in 1e-i; runtime contracts and refinements landed in 1e-j;
+  remaining: async, threads, bounds checks, debug info, optimization
+  levels. Panic
   spans are emitted as `(0, 0)` for now because the MIR text does not
   carry source spans per statement.
 
@@ -296,6 +297,22 @@ binary behaves like a stage-0 binary.
   slots 0/1/2, call the drop hook when non-null, then
   `zyl_free(data, size, align)`; plain `dyn` drops remain no-ops.
 - Corpus adds `bootstrap/llvm-corpus/dyn_traits.zyl`.
+
+## Implementation shape (1e-j)
+
+- `em_stmt` decodes `contract_check _cond "message"` (the MIR message
+  is a quoted/debug string, decoded by `em_decode_mir_str`), loads the
+  bool condition, inverts it with `icmp eq i1 …, 0`, and branches
+  through `em_panic_labels` (`zyl_cleanup_unwind` + `zyl_panic` with
+  the interned `@strN` message and an unreachable panic block). MIR
+  `assume` statements are prover-discharged checks and emit nothing.
+- `em_cast` covers pointer casts: `ptr`-to-`ptr` references/raw
+  pointers copy, integer-to-raw-pointer casts widen/truncate to `i64`
+  and use `inttoptr`, and raw-pointer-to-integer casts use `ptrtoint`
+  plus `trunc`/`zext` to the target width.
+- Corpus adds `bootstrap/llvm-corpus/contracts.zyl` (entry/return
+  contracts, loop invariants, refinement bounds, strict caller checks,
+  raw-pointer requires and a failing requires panic path).
 
 ## Open points for later sub-slices
 

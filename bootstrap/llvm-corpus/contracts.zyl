@@ -1,0 +1,77 @@
+// Stage 1e-j corpus: runtime contracts and refinements. Entry `requires`,
+// tail and explicit-return `ensures` with `result`, loop `invariant`,
+// refinement newtypes (inclusive, exclusive and signed ranges),
+// `@level(strict)` caller-side `requires` and raw-pointer `requires`,
+// followed by a failing `requires` to exercise the check's panic path.
+
+type Percent = int where 0..=100;
+type Digit = int where 0..10;
+type Signed = int where -5..=5;
+
+fn div(a: int, b: int) -> int requires b != 0 ensures result == a / b {
+    a / b
+}
+
+fn nonneg(x: int) -> int requires x >= 0 ensures result >= 0 {
+    x
+}
+
+fn clamp_zero(x: int) -> int ensures result >= 0 {
+    if x < 0 {
+        return 0
+    }
+    return x
+}
+
+fn positive(x: int) -> int requires x > 0 {
+    x
+}
+
+fn sum_while(n: int) -> int {
+    let mut i = 0;
+    let mut total = 0;
+    while i < n {
+        invariant i <= n;
+        total = total + i;
+        i = i + 1;
+    }
+    return total
+}
+
+unsafe fn peek(p: *const int) -> int requires p != 0 {
+    *p
+}
+
+@level(strict)
+fn strict_call() -> int {
+    div(10, 2) + nonneg(3)
+}
+
+fn main() -> () {
+    print(div(10, 2));
+    print("\n");
+    print(nonneg(3));
+    print("\n");
+    print(clamp_zero(0 - 4));
+    print("\n");
+    print(sum_while(4));
+    print("\n");
+    let p = Percent(55);
+    print(p.value);
+    print("\n");
+    let d = Digit(7);
+    print(d.value);
+    print("\n");
+    let s = Signed(0 - 3);
+    print(s.value);
+    print("\n");
+    let x = 7;
+    let q = unsafe { &x as *const int };
+    print(unsafe { peek(q) });
+    print("\n");
+    print(strict_call());
+    print("\n");
+    print("before violation\n");
+    print(positive(0 - 5));
+    print("after violation\n");
+}

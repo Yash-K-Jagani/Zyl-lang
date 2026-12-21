@@ -11,10 +11,10 @@
 // control flow, casts, strings and references (print/len/equality/
 // push/as_str), named structs, tuples and fixed arrays, slices and
 // `Vec` (len/index/push), ADT enums and generics, drop glue and user
-// `Drop` impls, dyn trait objects and `Box`, print for scalars and
-// strings, calls between Zyl functions, panics and `return`.  Remaining
-// 1e sub-slices cover async, threads, contracts, bounds checks, debug
-// info and optimization levels.
+// `Drop` impls, dyn trait objects and `Box`, runtime contracts and
+// raw-pointer casts, print for scalars and strings, calls between Zyl
+// functions, panics and `return`.  Remaining 1e sub-slices cover async,
+// threads, bounds checks, debug info and optimization levels.
 
 struct EmBlock {
     id: int,
@@ -2885,6 +2885,76 @@ fn em_cast(s: &mut EmSink, f: &EmFn, body: &str, dest: int) -> () {
         em_store(s, dest, to_llvm.as_str(), v.as_str());
         return;
     }
+    if em_is_ref_ty(from_ty) && em_is_ref_ty(to_ty.as_str()) {
+        em_store(s, dest, to_llvm.as_str(), v.as_str());
+        return;
+    }
+    if em_is_ref_ty(from_ty) && !em_is_float_ty(to_ty.as_str()) && !em_is_ref_ty(to_ty.as_str()) {
+        let bits = em_bits_of_ty(to_ty.as_str());
+        let as_int = s.temp_name();
+        s.put("  ");
+        s.put(as_int.as_str());
+        s.put(" = ptrtoint ptr ");
+        s.put(v.as_str());
+        s.put(" to i64\n");
+        if bits < 64 {
+            let t = s.temp_name();
+            s.put("  ");
+            s.put(t.as_str());
+            s.put(" = trunc i64 ");
+            s.put(as_int.as_str());
+            s.put(" to ");
+            s.put(to_llvm.as_str());
+            s.put("\n");
+            em_store(s, dest, to_llvm.as_str(), t.as_str());
+        } else if bits > 64 {
+            let t = s.temp_name();
+            s.put("  ");
+            s.put(t.as_str());
+            s.put(" = zext i64 ");
+            s.put(as_int.as_str());
+            s.put(" to ");
+            s.put(to_llvm.as_str());
+            s.put("\n");
+            em_store(s, dest, to_llvm.as_str(), t.as_str());
+        } else {
+            em_store(s, dest, to_llvm.as_str(), as_int.as_str());
+        }
+        return;
+    }
+    if em_is_ref_ty(to_ty.as_str()) && !em_is_float_ty(from_ty) && !em_is_ref_ty(from_ty) {
+        let bits = em_bits_of_ty(from_ty);
+        let mut iv = em_dup(v.as_str());
+        if bits < 64 {
+            let t = s.temp_name();
+            s.put("  ");
+            s.put(t.as_str());
+            s.put(" = zext ");
+            s.put(from_llvm.as_str());
+            s.put(" ");
+            s.put(v.as_str());
+            s.put(" to i64\n");
+            iv = t;
+        } else if bits > 64 {
+            let t = s.temp_name();
+            s.put("  ");
+            s.put(t.as_str());
+            s.put(" = trunc ");
+            s.put(from_llvm.as_str());
+            s.put(" ");
+            s.put(v.as_str());
+            s.put(" to i64\n");
+            iv = t;
+        }
+        let p = s.temp_name();
+        s.put("  ");
+        s.put(p.as_str());
+        s.put(" = inttoptr i64 ");
+        s.put(iv.as_str());
+        s.put(" to ptr\n");
+        em_store(s, dest, to_llvm.as_str(), p.as_str());
+        return;
+    }
     if em_is_float_ty(from_ty) && em_is_float_ty(to_ty.as_str()) {
         let op = if em_str_eq(from_ty, "float") {
             "fptrunc"
@@ -4715,6 +4785,29 @@ fn em_stmt(
     stmt: &str,
     path_len: int,
 ) -> () {
+    if em_starts(stmt, "contract_check ") {
+        let rest = em_trim(em_slice(stmt, 15, em_blen(stmt)).as_str());
+        let sp = em_find(rest.as_str(), 0, 32);
+        if sp > 0 {
+            let cid = em_local_id(em_trim(em_slice(rest.as_str(), 0, sp).as_str()).as_str());
+            if cid >= 0 && cid < f.locals.len() {
+                let raw = em_trim(em_slice(rest.as_str(), sp + 1, em_blen(rest.as_str())).as_str());
+                let msg = em_decode_mir_str(raw.as_str());
+                let v = em_operand(s, &f.locals, cid);
+                let inv = s.temp_name();
+                s.put("  ");
+                s.put(inv.as_str());
+                s.put(" = icmp eq i1 ");
+                s.put(v.as_str());
+                s.put(", 0\n");
+                em_panic_labels(s, msg.as_str(), path_len, inv.as_str());
+            }
+        }
+        return;
+    }
+    if em_starts(stmt, "assume ") {
+        return;
+    }
     let eq = em_find(stmt, 0, 61);
     if eq < 0 {
         if em_starts(stmt, "drop ") {

@@ -96,6 +96,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-g | LLVM IR ADT variants and drop glue (`bootstrap/llvm-corpus/enums_drop.zyl`) | Same gate; enum tag/payload layout and constructors, `tag`/`payload` reads and `&payload` places, generic ADT instantiation, `Vec`/`Map`/`ArenaVec`/`Box`/enum/tuple/large-array drop glue |
 | 1e-h | LLVM IR user `Drop` impls (`bootstrap/llvm-corpus/user_drop.zyl`) | Same gate; `Drop::drop` forcing in stage-1 MIR reachability/pruning and drop glue dispatch before structural fields (structs, generics, enums, std sync types) |
 | 1e-i | LLVM IR dyn trait objects (`bootstrap/llvm-corpus/dyn_traits.zyl`) | Same gate; `dyn`/`Box<dyn>` fat pointers, vtable globals with header slots, `dyn_cast`/`box_dyn`/`box`, `call_dyn` dispatch, default trait methods and vtable-driven `Box<dyn>` drop |
+| 1e-j | LLVM IR runtime contracts and refinements (`bootstrap/llvm-corpus/contracts.zyl`) | Same gate; `contract_check` entry/return/invariant/refinement/strict-caller checks panic on false, `assume` elides, raw-pointer casts lower through `inttoptr`/`ptrtoint` |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics | Error corpus parity: codes, spans, and messages for malformed inputs |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1735,10 +1736,35 @@ vtable lines (stage-1 MIR already emits `dyn Trait@id`, `dyn_cast`,
 Gate on Windows after 1e-i: 8/8 green (255.35 s test time), with the
 LLVM gate covering twelve corpus files.
 
-## Remaining work after 1e-i
+## Stage 1e-j — runtime contracts and refinements (landed)
 
-Stage 1e continues with later sub-slices (async, threads, contracts,
-bounds checks, debug info and optimization levels); 1f
+The tenth 1e sub-slice emits the contract checks already lowered into
+stage-1 MIR:
+
+- `em_stmt` handles `contract_check _cond "message"` by decoding the
+  MIR message string, loading the bool condition, inverting it with
+  `icmp eq i1 …, 0`, and branching through `em_panic_labels` to
+  `zyl_cleanup_unwind` + `zyl_panic` (interned `@strN` message,
+  unreachable panic block, continuing `okN` block); `assume` statements
+  (prover-discharged clauses) emit nothing.
+- `em_cast` now lowers pointer casts to match stage 0: reference/raw
+  pointer to reference/raw pointer is a plain `ptr` copy, integer to
+  raw pointer widens/truncates to `i64` and uses `inttoptr`, and raw
+  pointer to integer uses `ptrtoint` with `trunc`/`zext` to the target
+  width.
+- Corpus: `bootstrap/llvm-corpus/contracts.zyl` (entry `requires`,
+  tail and explicit-return `ensures` with `result`, loop `invariant`,
+  refinement newtypes with inclusive/exclusive/signed bounds,
+  `@level(strict)` caller requires, raw-pointer requires, and a final
+  failing `requires` exercising the panic path).
+
+Gate on Windows after 1e-j: 8/8 green (189.98 s test time), with the
+LLVM gate covering thirteen corpus files.
+
+## Remaining work after 1e-j
+
+Stage 1e continues with later sub-slices (async, threads, bounds checks
+and cleanup unwinding, debug info and optimization levels); 1f
 (lexer/parser diagnostics) and the stage-2 fixpoint remain.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
