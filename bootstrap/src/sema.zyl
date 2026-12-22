@@ -22408,15 +22408,28 @@ impl Checker {
             loop_heads.push(false);
             hi = hi + 1;
         }
+        // Stamp each DFS instead of allocating/searched a linear `seen`
+        // list per edge: the old form was cubic in blocks (855 sequential
+        // `if`s in `unicode.zyl` took minutes and overflowed the stack).
+        let mut seen_stamp: Vec<int> = Vec::new();
+        let mut shi = 0;
+        while shi < nblocks {
+            seen_stamp.push(0);
+            shi = shi + 1;
+        }
+        let mut stamp = 0;
+        let mut stack: Vec<int> = Vec::new();
         let mut sb = 0;
         while sb < nblocks {
             let mut k = 0;
             while k < succs[sb].len() {
                 let succ = succs[sb][k];
-                // Does succ reach sb (or any block) — head is succ when
-                // sb is reachable from succ.
-                let mut seen: Vec<int> = Vec::new();
-                let mut stack: Vec<int> = Vec::new();
+                // Does succ reach sb? Head is succ when sb is reachable
+                // from succ.
+                stamp = stamp + 1;
+                while stack.len() > 0 {
+                    stack.pop();
+                }
                 stack.push(succ);
                 while stack.len() > 0 {
                     let cur = stack[stack.len() - 1];
@@ -22424,8 +22437,8 @@ impl Checker {
                     if cur == sb && succ < nblocks {
                         loop_heads[succ] = true;
                     }
-                    if cur >= 0 && cur < nblocks && !self.mir_int_contains(&seen, cur) {
-                        seen.push(cur);
+                    if cur >= 0 && cur < nblocks && seen_stamp[cur] != stamp {
+                        seen_stamp[cur] = stamp;
                         let mut m = 0;
                         while m < succs[cur].len() {
                             stack.push(succs[cur][m]);
