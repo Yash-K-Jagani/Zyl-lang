@@ -28,9 +28,9 @@ comparisons and booleans) and 1e-c (scalar types, casts and print)
 and 1e-d through 1e-n (LLVM IR strings, aggregates, slices/Vec, ADTs,
 drops, dyn traits, contracts, bounds/unwinding, closures, threads/sync,
 and async poll lowering), 1f (lexer/parser diagnostics, `E0001`–`E0013`,
-error-corpus parity) also landed.
-Stage 1e (remaining LLVM IR: debug info, optimization levels) and the
-stage-2 fixpoint are open.
+error-corpus parity) and 1e-o (LLVM IR debug info and optimization
+levels) also landed.
+Stage 1e is complete; the stage-2 fixpoint is open.
 
 ## Terms
 
@@ -104,6 +104,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1e-l | LLVM IR function values and closures (`bootstrap/llvm-corpus/closures.zyl`) | Same gate; `fn` types as opaque pointers, named-parameter local mapping, `make_closure` heap objects, `closure_cap` loads, indirect closure calls, `&mut`/nested captures |
 | 1e-m | LLVM IR threads, sync, atomics, channels, nurseries, timing and `Rc` (`bootstrap/llvm-corpus/sync_threads.zyl`) | Same gate; mutex/RwLock guards, atomics, channels, thread spawn/join adapters, nursery spawn/join/cancel, `now_ms`/`sleep_ms`, `Rc` new/clone/data/release and `env_drop` capture cleanup |
 | 1e-n | LLVM IR async poll lowering (`bootstrap/llvm-corpus/async.zyl`) | Same gate; `#poll` closures spawn through `zyl_poll_spawn` with state/result fields, poll-drop glues, `try_recv`/`try_join` readiness probes and `now_ms` |
+| 1e-o | LLVM IR debug info and optimization levels (`llvm_dump [--debug-info] [-O0|-O2|-O3|--release]`) | Same gate; `--debug-info` emits `DICompileUnit`/`DIFile`/`DISubprogram`/`DILocation` metadata and per-instruction `!dbg` attachments (absent without the flag), `-O0` marks every definition `optnone noinline`, and plain/debug IR compiled at clang `-O0`/`-O2`/`-O3` matches stage 0 |
 | 1e | LLVM IR text emission + driver | `--emit=llvm-ir` output compiles with `llc`; native binaries pass `tests/std` like stage-0 binaries |
 | 1f | Lexer/parser diagnostics (`E0001`–`E0013`) | Error-corpus parity: codes, spans, messages, help and ordering match stage 0 on `bootstrap/error-corpus`, the sema corpus and `tests/std` (`bootstrap_diagnostics_match_stage0`) |
 | 2 | Fixpoint | B1 → B2 → B3, B2 and B3 byte-identical; corpus outputs identical to stage 0 |
@@ -1941,10 +1942,43 @@ Gate on Windows after 1f: 9/9 green (467.56 s test time), with the new
 diagnostics gate comparing stage 1 against stage 0 across
 `bootstrap/error-corpus`, the sema corpus and `tests/std`.
 
-## Remaining work after 1f
+## Stage 1e-o — LLVM IR debug info and optimization levels (landed)
 
-Stage 1e continues with later sub-slices (debug info and optimization
-levels); the stage-2 fixpoint remains.
+The final 1e sub-slice completes the textual LLVM emitter's parity for
+debug metadata and optimization levels:
+
+- `llvm_dump.zyl` accepts `--debug-info`, `-O0`, `-O2`, `-O3` and
+  `--release` (an O3 alias); the default is O2 like `zyl build`.
+- `llvm_emit.zyl::emit` takes the debug flag and the optimization
+  level. With `--debug-info` it appends `!llvm.dbg.cu`, one
+  `DICompileUnit` (`DW_LANG_C99`, producer `"zyl"`, `isOptimized:
+  false`), a `DIFile` for the source path, one `DISubprogram` per Zyl
+  definition (display name from the symbol's last component,
+  `linkageName` the MIR symbol) plus its `DILocation`, and a `!dbg`
+  attachment on every definition and instruction line (including the
+  closing `]` of multi-line `switch` terminators). Without the flag no
+  debug metadata is emitted. Stage-1 MIR text carries no spans, so the
+  metadata uses line/column 1 rather than per-statement positions.
+- At `-O0` every generated definition (Zyl functions, drop glues,
+  spawn adapters, poll-drop glues and `zyl_main`) carries the
+  `optnone noinline` attribute pair, so LLVM tools keep the module
+  unoptimized even if invoked with `-O2`/`-O3`; O2/O3 emit the same
+  optimizable IR and the level is supplied to the external LLVM tool.
+- The LLVM gate checks plain and `--debug-info` IR (metadata markers
+  present only behind the flag), `-O0` (`optnone noinline`, no debug
+  metadata), and `--release` (same optimizable IR as default O2). It
+  compiles/links/runs plain IR at clang `-O0`, `-O2` and `-O3`, debug
+  IR at `-O0` and `-O2`, and the `-O0` IR at `-O2`, requiring the same
+  exit code and stdout as the stage-0 native binary for every variant.
+
+Gate on Windows after 1e-o: 9/9 green (900.11 s test time), with the
+LLVM gate covering plain/debug IR and clang `-O0`/`-O2`/`-O3` over all
+eighteen corpus files.
+
+## Remaining work after 1e-o
+
+Stage 2: build stage-2 `bootstrap/src/main.zyl` with stage 0 and verify
+the B1 → B2 → B3 fixpoint.
 
 The elision-cost note from b21 still stands: remaining sweep cost is
 text slicing and per-block state copies, worth revisiting only if a
@@ -1958,4 +1992,4 @@ front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
 
-Next: remaining 1e sub-slices, then the stage-2 fixpoint.
+Next: the stage-2 fixpoint.

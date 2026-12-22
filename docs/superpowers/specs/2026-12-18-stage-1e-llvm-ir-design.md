@@ -3,8 +3,8 @@
 Date: 2026-12-18. Slice: `1e` in the bootstrap ladder (umbrella row;
 numbered sub-slices follow the b1–b26 pattern). This design covers the
 start of the slice; 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g, 1e-h,
-1e-i, 1e-j, 1e-k, 1e-l, 1e-m and 1e-n have landed, and later sub-slices
-extend this shape as recorded in the plan.
+1e-i, 1e-j, 1e-k, 1e-l, 1e-m, 1e-n and 1e-o have landed, and later
+sub-slices extend this shape as recorded in the plan.
 
 ## Intent and why
 
@@ -54,7 +54,7 @@ binary behaves like a stage-0 binary.
   bounds checks and panic cleanup unwinding landed in 1e-k; function
   values and closures landed in 1e-l; threads/sync/atomics/channels/
   nurseries/timing/`Rc` landed in 1e-m; async poll lowering landed in
-  1e-n; remaining: debug info, optimization levels. Panic
+  1e-n; debug info and optimization levels landed in 1e-o. Panic
   spans are emitted as `(0, 0)` for now because the MIR text does not
   carry source spans per statement.
 
@@ -427,10 +427,31 @@ binary behaves like a stage-0 binary.
   the ordinary function emitter.
 - Corpus adds `bootstrap/llvm-corpus/async.zyl`.
 
+## Implementation shape (1e-o)
+
+- `llvm_dump.zyl` parses `--debug-info`, `-O0`, `-O2`, `-O3` and
+  `--release` (O3 alias), defaulting to O2, and passes the debug flag
+  and level to `llvm_emit::emit`.
+- Debug info: one `!llvm.dbg.cu`/`DICompileUnit` (language
+  `DW_LANG_C99`, file `!1`, producer `"zyl"`, `isOptimized: false`,
+  `FullDebug`), one `DIFile` for the input path, one `DISubprogram` per
+  Zyl definition with its final symbol component as `name` and the MIR
+  symbol as `linkageName`, one `DILocation` per subprogram, `!dbg`
+  attachments on definitions and instruction lines (including the
+  multi-line `switch` closing bracket), and no metadata without the
+  flag. Line/column are 1 because stage-1 MIR text has no spans.
+- Optimization levels: `-O0` appends `optnone noinline` to every
+  generated definition (Zyl functions, drop glues, spawn adapters,
+  poll-drop glues, `zyl_main`); O2/O3 emit identical optimizable IR.
+- Gate: plain and debug IR compile/link/run at clang `-O0`/`-O2`/`-O3`
+  as applicable, `-O0` IR runs at clang `-O2` while retaining its
+  `optnone`, and every variant matches the stage-0 native binary's exit
+  code and stdout.
+
 ## Open points for later sub-slices
 
-- Source spans for panic locations: the stage-1 MIR text has none; a
-  later slice can either extend the in-memory MIR model or accept the
-  span-less panic text.
+- Source spans for panic locations and debug line/column: the stage-1
+  MIR text has none; a later slice can either extend the in-memory MIR
+  model or accept the span-less text.
 - Quoting/sanitizing types and symbols beyond the primitive integer
   and `()` types (ADT layouts and std paths).

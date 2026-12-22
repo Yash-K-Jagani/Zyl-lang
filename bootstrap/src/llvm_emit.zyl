@@ -15,8 +15,11 @@
 // raw-pointer casts, bounds checks and panic cleanup unwinding,
 // function values and closures (`make_closure`/`closure_cap`, indirect
 // calls), print for scalars and strings, calls between Zyl functions,
-// panics and `return`.  Remaining 1e sub-slices cover async, threads,
-// debug info and optimization levels.
+// panics and `return`, optional DWARF-style debug metadata
+// (`DISubprogram`/`DILocation` on all Zyl functions), and the
+// optimization-level contract (O0 marks every generated definition
+// `optnone noinline`; O2/O3 leave the module optimizable for the LLVM
+// toolchain).
 
 struct EmBlock {
     id: int,
@@ -118,6 +121,15 @@ struct EmPollDrop {
     state_ty: string,
     cap_tys: Vec<string>,
     drop_caps: bool,
+}
+
+/// One Zyl function's debug metadata ids: the `DISubprogram` (`sp`) and
+/// the `DILocation` (`loc`) attached to its instructions.
+struct EmDbgFn {
+    name: string,
+    symbol: string,
+    sp: int,
+    loc: int,
 }
 
 // -- small string helpers (stage-1 code only uses the existing surface) --
@@ -1997,6 +2009,10 @@ struct EmSink {
     glues: Vec<string>,
     adapters: Vec<EmAdapter>,
     polldrops: Vec<EmPollDrop>,
+    debug: bool,
+    dbg_next: int,
+    dbg_fns: Vec<EmDbgFn>,
+    opt: int,
 }
 
 impl EmSink {
@@ -6243,7 +6259,11 @@ fn em_adapter_emit(s: &mut EmSink, ai: int) -> () {
     }
     s.put("define ptr @");
     s.put(name.as_str());
-    s.put("(ptr %0) {\nentry:\n");
+    s.put("(ptr %0)");
+    if s.opt == 0 {
+        s.put(" optnone noinline");
+    }
+    s.put(" {\nentry:\n");
     let obj = s.temp_name();
     s.put("  ");
     s.put(obj.as_str());
@@ -6384,7 +6404,11 @@ fn em_poll_drop_emit(s: &mut EmSink, pi: int) -> () {
     let state_llvm = em_llvm_ty(state_ty.as_str());
     s.put("define void @");
     s.put(name.as_str());
-    s.put("(ptr %0) {\nentry:\n");
+    s.put("(ptr %0)");
+    if s.opt == 0 {
+        s.put(" optnone noinline");
+    }
+    s.put(" {\nentry:\n");
     if drop_caps {
         let mut ci = 0;
         while ci < caps.len() {
@@ -7571,6 +7595,68 @@ fn em_term(s: &mut EmSink, f: &EmFn, term: &str, cleanup_pop: bool) -> () {
     s.put("  unreachable\n");
 }
 
+/// The `DISubprogram` display name for a MIR symbol: the final `.`/`:`
+/// component (`crate.P.get` -> `get`, `crate.id__int` -> `id__int`).
+fn em_dbg_name(symbol: &str) -> string {
+    let b = symbol.bytes();
+    let mut last = -1;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as int;
+        if c == 46 || c == 58 {
+            last = i;
+        }
+        i = i + 1;
+    }
+    if last >= 0 && last + 1 < b.len() {
+        return em_slice(symbol, last + 1, b.len());
+    }
+    em_dup(symbol)
+}
+
+/// Whether an emitted function-body line is an LLVM instruction that can
+/// carry a trailing `, !dbg !N` (not a label, brace, blank line, or the
+/// opening line of a multi-line `switch` whose metadata goes after `]`).
+fn em_debug_instr_line(line: &str) -> bool {
+    let b = line.bytes();
+    if b.len() < 2 {
+        return false;
+    }
+    if (b[0] as int) != 32 || (b[1] as int) != 32 {
+        return false;
+    }
+    if b.len() > 2 && (b[2] as int) == 32 {
+        return false;
+    }
+    if b.len() > 2 && (b[2] as int) == 59 {
+        return false;
+    }
+    if em_ends(line, " [") {
+        return false;
+    }
+    true
+}
+
+/// Append `, !dbg !<loc>` to every instruction line in `s.out` from
+/// byte offset `start` onward (one function body just emitted).
+fn em_debug_annotate_body(s: &mut EmSink, start: int, loc: int) -> () {
+    let tail = em_slice(s.out.as_str(), start, em_blen(s.out.as_str()));
+    let lines = em_lines(tail.as_str());
+    let mut rebuilt: string = em_slice(s.out.as_str(), 0, start);
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].as_str();
+        rebuilt.push_str(line);
+        if em_debug_instr_line(line) {
+            rebuilt.push_str(", !dbg !");
+            rebuilt.push_str(em_int_str(loc).as_str());
+        }
+        rebuilt.push('\n');
+        i = i + 1;
+    }
+    s.out = rebuilt;
+}
+
 fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
     let f = &fns[fi];
     let rty = em_llvm_ty(f.ret.as_str());
@@ -7593,6 +7679,21 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
         s.put(")\n");
         return;
     }
+    let mut dbg_sp = 0;
+    let mut dbg_loc = 0;
+    if s.debug {
+        dbg_sp = s.dbg_next;
+        s.dbg_next = s.dbg_next + 1;
+        dbg_loc = s.dbg_next;
+        s.dbg_next = s.dbg_next + 1;
+        let nm = em_dbg_name(f.symbol.as_str());
+        s.dbg_fns.push(EmDbgFn {
+            name: nm,
+            symbol: em_dup(f.symbol.as_str()),
+            sp: dbg_sp,
+            loc: dbg_loc,
+        });
+    }
     s.put("define ");
     s.put(rty.as_str());
     s.put(" @");
@@ -7609,7 +7710,16 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
         s.push_int(pi);
         pi = pi + 1;
     }
-    s.put(") {\n");
+    s.put(")");
+    if s.opt == 0 {
+        s.put(" optnone noinline");
+    }
+    if s.debug {
+        s.put(" !dbg !");
+        s.push_int(dbg_sp);
+    }
+    s.put(" {\n");
+    let body_start = em_blen(s.out.as_str());
     let mut needs_pop = false;
     let mut pci = 0;
     while pci < f.params.len() {
@@ -7729,6 +7839,9 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
         bi = bi + 1;
     }
     s.put("}\n\n");
+    if s.debug {
+        em_debug_annotate_body(s, body_start, dbg_loc);
+    }
 }
 
 fn em_str_global(idx: int, text: &str) -> string {
@@ -7755,7 +7868,7 @@ fn em_ustr_global(idx: int, text: &str) -> string {
     line
 }
 
-pub fn emit(mir: &str, path: &str) -> string {
+pub fn emit(mir: &str, path: &str, debug_info: bool, opt: int) -> string {
     let fns = em_parse(mir);
     let types = em_parse_types(mir);
     let drops = em_collect_drops(&fns);
@@ -7774,6 +7887,10 @@ pub fn emit(mir: &str, path: &str) -> string {
         glues: Vec::new(),
         adapters: Vec::new(),
         polldrops: Vec::new(),
+        debug: debug_info,
+        dbg_next: 4,
+        dbg_fns: Vec::new(),
+        opt: opt,
     };
     let mut fi = 0;
     while fi < fns.len() {
@@ -7785,7 +7902,11 @@ pub fn emit(mir: &str, path: &str) -> string {
         let gt = sink.glues[glgi].to_string();
         sink.put("define void @zyl_drop_glue");
         sink.push_int(glgi);
-        sink.put("(ptr %dropdata) {\nentry:\n");
+        sink.put("(ptr %dropdata)");
+        if sink.opt == 0 {
+            sink.put(" optnone noinline");
+        }
+        sink.put(" {\nentry:\n");
         let mut visiting: Vec<int> = Vec::new();
         em_drop_at(&mut sink, gt.as_str(), "%dropdata", &mut visiting);
         sink.put("  ret void\n}\n\n");
@@ -7898,9 +8019,39 @@ pub fn emit(mir: &str, path: &str) -> string {
     out.push_str("\n");
     if main_idx >= 0 {
         let mret = em_llvm_ty(fns[main_idx].ret.as_str());
-        out.push_str("define i32 @zyl_main() {\nentry:\n  call ");
+        out.push_str("define i32 @zyl_main()");
+        if opt == 0 {
+            out.push_str(" optnone noinline");
+        }
+        out.push_str(" {\nentry:\n  call ");
         out.push_str(mret.as_str());
         out.push_str(" @crate.main()\n  ret i32 0\n}\n");
+    }
+    if debug_info {
+        out.push_str("\n!llvm.dbg.cu = !{!0}\n\n");
+        out.push_str("!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: \"zyl\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, splitDebugInlining: false)\n");
+        out.push_str("!1 = !DIFile(filename: \"");
+        out.push_str(em_escape(path).as_str());
+        out.push_str("\", directory: \"\")\n");
+        out.push_str("!2 = !DISubroutineType(types: !3)\n");
+        out.push_str("!3 = !{}\n");
+        let mut di = 0;
+        while di < sink.dbg_fns.len() {
+            let d = &sink.dbg_fns[di];
+            out.push_str("!");
+            out.push_str(em_int_str(d.sp).as_str());
+            out.push_str(" = distinct !DISubprogram(name: \"");
+            out.push_str(em_escape(d.name.as_str()).as_str());
+            out.push_str("\", linkageName: \"");
+            out.push_str(em_escape(d.symbol.as_str()).as_str());
+            out.push_str("\", scope: null, file: !1, line: 1, type: !2, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)\n");
+            out.push_str("!");
+            out.push_str(em_int_str(d.loc).as_str());
+            out.push_str(" = !DILocation(line: 1, column: 1, scope: !");
+            out.push_str(em_int_str(d.sp).as_str());
+            out.push_str(")\n");
+            di = di + 1;
+        }
     }
     out
 }

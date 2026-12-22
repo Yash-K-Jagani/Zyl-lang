@@ -1,13 +1,17 @@
 // The stage-1 LLVM IR front end (stage 1e of the self-hosting bootstrap).
 //
-// Usage: llvm-dump [--std <dir>] <file>...
+// Usage: llvm-dump [--std <dir>] [--debug-info] [-O0|-O2|-O3|--release] <file>...
 //
 // For every input this prints the LLVM IR text `llvm_emit.zyl` produces
 // from the stage-1 MIR text (the `sema::mir_text_std` output that
 // `mir_dump.zyl` prints).  The emitted module is plain textual LLVM IR
 // meant to be compiled by the LLVM tools (`clang`/`llc`) and linked
 // against `libzyl_runtime.a`, so a native binary built from it behaves
-// like a stage-0 binary.
+// like a stage-0 binary.  `--debug-info` adds `DICompileUnit`/
+// `DISubprogram`/`DILocation` metadata to every Zyl function.  The
+// optimization level defaults to O2 like `zyl build`, `--release`
+// selects O3, and O0 marks every generated definition `optnone
+// noinline` so LLVM tools keep the module unoptimized.
 //
 // Native-only by construction: reading files uses `std::io`.
 mod tokens;
@@ -37,6 +41,8 @@ fn main() -> () {
     let args = std::env::args();
     let mut std_dir: string = "".to_string();
     let mut files: Vec<string> = Vec::new();
+    let mut debug_info = false;
+    let mut opt = 2;
     let mut i = 1;
     while i < args.len() {
         if arg_eq(&args[i], "--std") {
@@ -44,6 +50,14 @@ fn main() -> () {
             if i < args.len() {
                 std_dir = args[i].to_string();
             }
+        } else if arg_eq(&args[i], "--debug-info") {
+            debug_info = true;
+        } else if arg_eq(&args[i], "-O0") {
+            opt = 0;
+        } else if arg_eq(&args[i], "-O2") {
+            opt = 2;
+        } else if arg_eq(&args[i], "-O3") || arg_eq(&args[i], "--release") {
+            opt = 3;
         } else {
             files.push(args[i].to_string());
         }
@@ -58,7 +72,7 @@ fn main() -> () {
         match std::io::read_file(files[f].as_str()) {
             Result::Ok(text) => {
                 let mir = sema::mir_text_std(&std_mods, text.as_str());
-                let out = llvm_emit::emit(mir.as_str(), files[f].as_str());
+                let out = llvm_emit::emit(mir.as_str(), files[f].as_str(), debug_info, opt);
                 print(out);
             },
             Result::Err(_code) => {},

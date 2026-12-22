@@ -716,11 +716,15 @@ fn run_native(exe: &Path) -> (Option<i32>, String, String) {
     )
 }
 
-/// Stage 1e-a/1e-b/1e-c/1e-d/1e-e/1e-f/1e-g/1e-h/1e-i/1e-j/1e-k/1e-l/1e-m/1e-n: the LLVM IR text emitted by
+/// Stage 1e-a through 1e-o: the LLVM IR text emitted by
 /// `bootstrap/src/llvm_dump.zyl` compiles with clang (the LLVM IR
 /// parser `llc` also uses) and links against the runtime, and the
 /// native binary behaves like the stage-0 native binary over
-/// `bootstrap/llvm-corpus`.
+/// `bootstrap/llvm-corpus`. With `--debug-info`, the IR also carries
+/// the compile-unit/subprogram/location metadata; the linked binary
+/// behaves identically. With `-O0`, every definition is marked
+/// `optnone noinline`; plain IR is compiled at clang `-O0`, `-O2`
+/// and `-O3` and still matches stage 0.
 #[test]
 fn bootstrap_llvm_ir_compiles_and_runs() {
     if !bootstrap_gate_available() {
@@ -754,44 +758,128 @@ fn bootstrap_llvm_ir_compiles_and_runs() {
     std::fs::create_dir_all(&scratch).expect("create llvm gate scratch dir");
 
     for (index, path) in files.iter().enumerate() {
-        let args = vec![
-            "--std".to_string(),
-            std_dir.display().to_string(),
-            path.display().to_string(),
-        ];
-        let ir = run_bootstrap_args(&exe, &args);
+        let dump = |extra: &[&str]| -> String {
+            let mut args = vec!["--std".to_string(), std_dir.display().to_string()];
+            args.extend(extra.iter().map(|arg| arg.to_string()));
+            args.push(path.display().to_string());
+            run_bootstrap_args(&exe, &args)
+        };
+        let ir = dump(&[]);
         assert!(
             ir.contains("define "),
             "stage-1 LLVM IR for {} has no function definition:\n{ir}",
             path.display()
         );
+        assert!(
+            !ir.contains("!DICompileUnit") && !ir.contains("!DILocation"),
+            "stage-1 LLVM IR for {} carries debug metadata without --debug-info:\n{ir}",
+            path.display()
+        );
+        assert!(
+            !ir.contains("optnone") && !ir.contains("noinline"),
+            "stage-1 LLVM IR for {} (default O2) carries O0 attributes:\n{ir}",
+            path.display()
+        );
+
+        let debug_ir = dump(&["--debug-info"]);
+        for marker in [
+            "!llvm.dbg.cu",
+            "!DICompileUnit",
+            "!DISubprogram",
+            "!DILocation",
+            "!DIFile",
+            "!dbg !",
+        ] {
+            assert!(
+                debug_ir.contains(marker),
+                "stage-1 LLVM IR for {} with --debug-info lacks `{marker}`:\n{debug_ir}",
+                path.display()
+            );
+        }
+        assert!(
+            !debug_ir.contains("optnone"),
+            "stage-1 debug IR for {} (default O2) carries optnone:\n{debug_ir}",
+            path.display()
+        );
+
+        let o0_ir = dump(&["-O0"]);
+        assert!(
+            o0_ir.contains("define ") && o0_ir.contains("optnone noinline"),
+            "stage-1 LLVM IR for {} with -O0 lacks `optnone noinline`:\n{o0_ir}",
+            path.display()
+        );
+        assert!(
+            !o0_ir.contains("!DICompileUnit") && !o0_ir.contains("!DILocation"),
+            "stage-1 -O0 LLVM IR for {} carries debug metadata without --debug-info:\n{o0_ir}",
+            path.display()
+        );
+        if index == 0 {
+            let release_ir = dump(&["--release"]);
+            assert!(
+                release_ir.contains("define ")
+                    && !release_ir.contains("optnone")
+                    && !release_ir.contains("noinline"),
+                "stage-1 LLVM IR for {} with --release is not O3-shaped:\n{release_ir}",
+                path.display()
+            );
+            assert_eq!(
+                release_ir,
+                ir,
+                "--release (O3) and default (O2) should emit the same optimizable IR for {}",
+                path.display()
+            );
+        }
 
         let dir = scratch.join(format!("case{index}"));
         std::fs::create_dir_all(&dir).expect("create llvm gate case dir");
-        let ll = dir.join("main.ll");
-        std::fs::write(&ll, &ir).expect("write stage-1 IR");
+        let run_ir = |label: &str, text: &str, opt: &str| -> (Option<i32>, String, String) {
+            let ll = dir.join(format!("{label}.ll"));
+            std::fs::write(&ll, text).expect("write stage-1 IR");
+            let obj = dir.join(if cfg!(windows) {
+                format!("{label}.obj")
+            } else {
+                format!("{label}.o")
+            });
+            let compile = Command::new(&clang)
+                .arg(opt)
+                .arg("-c")
+                .arg(&ll)
+                .arg("-o")
+                .arg(&obj)
+                .output()
+                .unwrap_or_else(|error| panic!("run {}: {error}", clang.display()));
+            assert!(
+                compile.status.success(),
+                "clang {opt} rejected stage-1 IR ({label}) for {}:\n{}\n--- IR ---\n{text}",
+                path.display(),
+                String::from_utf8_lossy(&compile.stderr)
+            );
 
-        let obj = dir.join(if cfg!(windows) { "main.obj" } else { "main.o" });
-        let compile = Command::new(&clang)
-            .arg("-c")
-            .arg(&ll)
-            .arg("-o")
-            .arg(&obj)
-            .output()
-            .unwrap_or_else(|error| panic!("run {}: {error}", clang.display()));
-        assert!(
-            compile.status.success(),
-            "clang rejected stage-1 IR for {}:\n{}\n--- IR ---\n{ir}",
-            path.display(),
-            String::from_utf8_lossy(&compile.stderr)
-        );
+            let bin = dir.join(if cfg!(windows) {
+                format!("stage1-{label}.exe")
+            } else {
+                format!("stage1-{label}")
+            });
+            zyl_driver::link::link(&obj, &bin, false).unwrap_or_else(|error| {
+                panic!(
+                    "link stage-1 binary ({label}) for {}: {error}",
+                    path.display()
+                )
+            });
+            run_native(&bin)
+        };
+        let stage1_plain_o0 = run_ir("plain-o0", &ir, "-O0");
+        let stage1_plain_o2 = run_ir("plain-o2", &ir, "-O2");
+        let stage1_plain_o3 = run_ir("plain-o3", &ir, "-O3");
+        let stage1_debug_o0 = run_ir("debug-o0", &debug_ir, "-O0");
+        let stage1_debug_o2 = run_ir("debug-o2", &debug_ir, "-O2");
+        let stage1_optnone_o2 = run_ir("o0-o2", &o0_ir, "-O2");
 
-        let stage1_bin = dir.join(if cfg!(windows) { "stage1.exe" } else { "stage1" });
-        zyl_driver::link::link(&obj, &stage1_bin, false)
-            .unwrap_or_else(|error| panic!("link stage-1 binary for {}: {error}", path.display()));
-        let stage1 = run_native(&stage1_bin);
-
-        let stage0_bin = dir.join(if cfg!(windows) { "stage0.exe" } else { "stage0" });
+        let stage0_bin = dir.join(if cfg!(windows) {
+            "stage0.exe"
+        } else {
+            "stage0"
+        });
         match zyl_driver::run::build_path(
             path,
             zyl_driver::run::EmitMode::Binary,
@@ -803,7 +891,8 @@ fn bootstrap_llvm_ir_compiles_and_runs() {
             None,
         ) {
             Ok(outcome) => assert_eq!(
-                outcome.exit_code, 0,
+                outcome.exit_code,
+                0,
                 "stage-0 build failed for {}:\n{}",
                 path.display(),
                 outcome.stderr
@@ -817,19 +906,28 @@ fn bootstrap_llvm_ir_compiles_and_runs() {
         }
         let stage0 = run_native(&stage0_bin);
 
-        assert_eq!(
-            stage1.0,
-            stage0.0,
-            "exit code differs from stage 0 for {}\nstage-1 stderr: {}\nstage-0 stderr: {}",
-            path.display(),
-            stage1.2,
-            stage0.2
-        );
-        assert_eq!(
-            stage1.1,
-            stage0.1,
-            "stdout differs from stage 0 for {}\n--- stage-1 IR ---\n{ir}",
-            path.display()
-        );
+        for (label, stage1, shown) in [
+            ("plain clang -O0", &stage1_plain_o0, &ir),
+            ("plain clang -O2", &stage1_plain_o2, &ir),
+            ("plain clang -O3", &stage1_plain_o3, &ir),
+            ("debug clang -O0", &stage1_debug_o0, &debug_ir),
+            ("debug clang -O2", &stage1_debug_o2, &debug_ir),
+            ("-O0 IR clang -O2", &stage1_optnone_o2, &o0_ir),
+        ] {
+            assert_eq!(
+                stage1.0,
+                stage0.0,
+                "exit code differs from stage 0 for {} ({label})\nstage-1 stderr: {}\nstage-0 stderr: {}",
+                path.display(),
+                stage1.2,
+                stage0.2
+            );
+            assert_eq!(
+                stage1.1,
+                stage0.1,
+                "stdout differs from stage 0 for {} ({label})\n--- stage-1 IR ---\n{shown}",
+                path.display()
+            );
+        }
     }
 }

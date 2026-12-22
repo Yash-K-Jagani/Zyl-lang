@@ -50,7 +50,7 @@ The self-hosted Zyl compiler, written in Zyl.
   against stage 0's `--emit=mir` over `mir-corpus/`.
 - `src/mir_dump.zyl` — stage 1d: prints MIR text for each input,
   byte-identical to stage 0's `zyl build --emit=mir` on the corpus.
-- `src/llvm_emit.zyl` — stage 1e-a/1e-b/1e-c/1e-d/1e-e/1e-f/1e-g/1e-h/1e-i/1e-j/1e-k/1e-l/1e-m/1e-n:
+- `src/llvm_emit.zyl` — stage 1e-a through 1e-o:
   emits textual LLVM IR from the stage-1 MIR text (all scalar types:
   integer widths and signedness, `char`, `float`/`f32`, `bool`; `const`
   locals including char/float/string literals, checked and unchecked
@@ -84,12 +84,17 @@ The self-hosted Zyl compiler, written in Zyl.
   probes), array/slice/Vec `len`, `print` for all
   scalars and strings, calls
   between Zyl functions, panics via `zyl_panic`, the `zyl_main`
-  wrapper). The IR is plain,
-  unoptimized and portable (no target triple/data layout), meant to be
-  compiled by the LLVM tools and linked against `libzyl_runtime.a`.
-- `src/llvm_dump.zyl` — stage 1e: prints that LLVM IR for each input;
+  wrapper, optional debug metadata, and optimization-level shaping).
+  The IR is plain and portable (no target triple/data layout), meant
+  to be compiled by the LLVM tools and linked against
+  `libzyl_runtime.a`. `--debug-info` emits `DICompileUnit`/`DIFile`/
+  `DISubprogram`/`DILocation` metadata with per-instruction `!dbg`
+  attachments; `-O0` marks every definition `optnone noinline`, while
+  default O2 and `-O3`/`--release` emit the same optimizable IR.
+- `src/llvm_dump.zyl` — stage 1e: prints that LLVM IR for each input
+  (`--std <dir>`, `--debug-info`, `-O0`/`-O2`/`-O3`/`--release`);
   behaviorally gated against stage-0 native binaries over
-  `llvm-corpus/`.
+  `llvm-corpus/`, including clang `-O0`/`-O2`/`-O3` and debug-info IR.
 - The plan, the slice ladder and the stage-1 limits live in
   `docs/plans/2026-12-13-self-hosting-bootstrap.md`.
 - Stages 1a, 1b, 1c-i, 1c-ii[a], 1c-ii[b1], 1c-ii[b2], 1d-i,
@@ -99,10 +104,11 @@ The self-hosted Zyl compiler, written in Zyl.
   1d-ii[b15], 1d-ii[b16], 1d-ii[b17], 1d-ii[b18], 1d-ii[b19],
   1d-ii[b20], 1d-ii[b21], 1d-ii[b22], 1d-ii[b23], 1d-ii[b24],
   1d-ii[b25], 1d-ii[b26], 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g,
-  1e-h, 1e-i, 1e-j, 1e-k, 1e-l, 1e-m, 1e-n and 1f are differentially
+  1e-h, 1e-i, 1e-j, 1e-k, 1e-l, 1e-m, 1e-n, 1e-o and 1f are differentially
   gated by `cargo test -p zyl-driver --test bootstrap` (nine gates; the
   MIR gate's corpus is now twenty-seven files, the LLVM gate has
-  eighteen behavioral corpus files, and the diagnostics gate runs over
+  eighteen behavioral corpus files compiled at clang `-O0`/`-O2`/`-O3`
+  with and without debug info, and the diagnostics gate runs over
   the 126-file `error-corpus/`, the sema corpus and `tests/std`).
 
 Run one front end directly on one file (native; stage 0 compiles and
