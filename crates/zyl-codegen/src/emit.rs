@@ -18,8 +18,9 @@ use zyl_sema::ty::AdtId;
 use crate::capi::{
     BasicBlock, Builder, Context, DiBuilder, Function, ICMP_EQ, ICMP_NE, ICMP_SGE, ICMP_SGT,
     ICMP_SLE, ICMP_SLT, ICMP_UGE, ICMP_UGT, ICMP_ULE, ICMP_ULT, Module, OEQ, OGE, OGT, OLE, OLT,
-    ONE, OptLevel, Raw, TargetMachine, Type, Value, align_of_type, basic_block_terminator,
-    builder_set_debug_location, const_bitcast, create_target_machine, data_layout_string,
+    ONE, OptLevel, Raw, TargetMachine, Type, Value, align_of_type,
+    basic_block_first_instruction, basic_block_terminator, builder_set_debug_location,
+    const_bitcast, create_target_machine, data_layout_string,
     default_triple, set_branch_weights, set_subprogram, size_of_type, struct_set_body,
 };
 
@@ -153,8 +154,9 @@ pub struct Codegen<'p> {
     panic_blocks: HashMap<String, BasicBlock>,
     map_cmps: HashMap<String, (Function, Type)>,
     intrinsics: HashMap<String, (Function, Type)>,
-    // Drop order (declaration order): builder, di, module, machine, ctx.
+    // Drop order (declaration order): builders, di, module, machine, ctx.
     builder: Builder,
+    alloc_builder: Builder,
     di: Option<DiBuilder>,
     di_compile_unit: Option<Raw>,
     di_files: HashMap<FileId, Raw>,
@@ -257,6 +259,8 @@ struct FnState<'a> {
     llvm_fn: Function,
     allocas: &'a HashMap<LocalId, Value>,
     current: BasicBlock,
+    entry: BasicBlock,
+    fat_stack_ok: bool,
 }
 
 impl<'p> Codegen<'p> {
@@ -403,6 +407,7 @@ impl<'p> Codegen<'p> {
             map_cmps: HashMap::new(),
             intrinsics: HashMap::new(),
             builder,
+            alloc_builder: ctx.builder(),
             di: None,
             di_compile_unit: None,
             di_files: HashMap::new(),
@@ -693,6 +698,8 @@ impl<'p> Codegen<'p> {
                     llvm_fn: glue_fn,
                     allocas: &allocas,
                     current: bb,
+                    entry: bb,
+                    fat_stack_ok: false,
                 };
                 self.builder.position_at_end(bb);
                 if func.local_ty(template_local) == ty {
@@ -862,6 +869,8 @@ impl<'p> Codegen<'p> {
                 llvm_fn: wrapper,
                 allocas: &empty_allocas,
                 current: err_block,
+                entry: bb,
+                fat_stack_ok: false,
             };
             // `E: Error` types print via `message()`; builtin scalar /
             // string errors print the payload itself (their message).
@@ -900,6 +909,94 @@ impl<'p> Codegen<'p> {
         let one = self.ctx.const_int(i32t, 1, false);
         self.builder.ret(one);
         Ok(())
+    }
+
+    /// Allocate a stack slot in the function's entry block. Dynamic
+    /// temporaries emitted from loop bodies must not build allocas in
+    /// the loop: every iteration would grow the stack.
+    fn entry_alloca(&mut self, state: &FnState, ty: Type, name: &str) -> Value {
+        let first = basic_block_first_instruction(state.entry);
+        if !first.0.is_null() {
+            self.alloc_builder.position_before(first);
+            self.alloc_builder.alloca(ty, name)
+        } else {
+            self.builder.alloca(ty, name)
+        }
+    }
+
+    /// Whether `ty` contains a reference anywhere (directly or through
+    /// aggregates/tuples/slices/ADTs). Used to decide whether fat-view
+    /// temporaries may live in entry-block stack slots.
+    fn ty_contains_ref(&self, ty: &MirTy, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        match ty {
+            MirTy::Ref { .. }
+            | MirTy::RawPtr { .. }
+            | MirTy::Fn(..)
+            | MirTy::Dyn { .. }
+            | MirTy::Param(_)
+            | MirTy::Projection { .. } => true,
+            MirTy::Tuple(elems) => elems.iter().any(|e| self.ty_contains_ref(e, depth + 1)),
+            MirTy::Array(elem, _) | MirTy::Slice(elem) => {
+                self.ty_contains_ref(elem, depth + 1)
+            }
+            MirTy::Adt { id, args, .. } => {
+                if args.iter().any(|a| self.ty_contains_ref(a, depth + 1)) {
+                    return true;
+                }
+                if let Some(def) = self.program.adt(*id) {
+                    let fields = Program::instantiate(&def.fields, args);
+                    fields.iter().any(|f| self.ty_contains_ref(f, depth + 1))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Fat `&str`/`&[T]` temporaries can use entry-block stack slots
+    /// unless a reference could outlive this frame: returning a
+    /// reference, storing through a reference-bearing pointee, raw
+    /// pointers/closures/dyn values, or owning aggregates that hold
+    /// references.
+    fn can_stack_fat_slot(&self, func: &zyl_mir::Function) -> bool {
+        if self.ty_contains_ref(&func.ret, 0) {
+            return false;
+        }
+        for param in &func.params {
+            match &param.ty {
+                MirTy::RawPtr { .. } | MirTy::Fn(..) | MirTy::Dyn { .. } => return false,
+                MirTy::Ref { inner, .. } => {
+                    if self.ty_contains_ref(inner, 0) {
+                        return false;
+                    }
+                }
+                other => {
+                    if self.ty_contains_ref(other, 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for local in &func.locals {
+            match &local.ty {
+                MirTy::RawPtr { .. } | MirTy::Fn(..) | MirTy::Dyn { .. } => return false,
+                MirTy::Ref { inner, .. } => {
+                    if self.ty_contains_ref(inner, 0) {
+                        return false;
+                    }
+                }
+                other => {
+                    if self.ty_contains_ref(other, 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn generate_function(&mut self, index: usize) -> Result<(), String> {
@@ -978,6 +1075,7 @@ impl<'p> Codegen<'p> {
         // runtime replaces the existing entry by data pointer.
         // Pushing per assignment makes Vec-heavy code pay a TLS
         // access plus a linear stack scan for every temporary.
+        let fat_stack_ok = self.can_stack_fat_slot(&func);
         let mut cleanup_pushed: std::collections::HashSet<LocalId> =
             std::collections::HashSet::new();
         for (param, value) in func.params.iter().zip(params.iter()) {
@@ -995,6 +1093,8 @@ impl<'p> Codegen<'p> {
                 llvm_fn: self.functions[index].0,
                 allocas: &allocas,
                 current: blocks[&block.id],
+                entry: blocks[&func.entry],
+                fat_stack_ok,
             };
             self.builder.position_at_end(blocks[&block.id]);
             if self.prof_generate.is_some() {
@@ -1246,7 +1346,7 @@ impl<'p> Codegen<'p> {
         }
         let elem_ty = elem_ty.clone();
         let i64t = self.ctx.int64();
-        let slot = self.builder.alloca(i64t, "droprange.i");
+        let slot = self.entry_alloca(state, i64t, "droprange.i");
         self.builder.store(start, slot);
         let header = self.ctx.append_block(state.llvm_fn, "droprange.head");
         let body = self.ctx.append_block(state.llvm_fn, "droprange.body");
@@ -1514,7 +1614,7 @@ impl<'p> Codegen<'p> {
                 let i32t = self.ctx.int32();
                 let zero32 = self.ctx.const_int(i32t, 0, false);
                 let one32 = self.ctx.const_int(i32t, 1, false);
-                let slot = self.builder.alloca(i64t, "mapdrop.i");
+                let slot = self.entry_alloca(state, i64t, "mapdrop.i");
                 self.builder.store(self.ctx.const_int(i64t, 0, false), slot);
                 let header = self.ctx.append_block(state.llvm_fn, "mapdrop.head");
                 let body = self.ctx.append_block(state.llvm_fn, "mapdrop.body");
@@ -1966,6 +2066,8 @@ impl<'p> Codegen<'p> {
                 llvm_fn: func,
                 allocas: state.allocas,
                 current: entry,
+                entry,
+                fat_stack_ok: false,
             };
             for (index, (cap_local, cap_ty)) in caps.iter().enumerate() {
                 // `&`/`&mut` captures: the env owns the reference,
@@ -2124,6 +2226,8 @@ impl<'p> Codegen<'p> {
                 llvm_fn: func,
                 allocas: state.allocas,
                 current: entry,
+                entry,
+                fat_stack_ok: false,
             };
             for (index, (cap_local, cap_ty)) in caps.iter().enumerate() {
                 if matches!(cap_ty, MirTy::Ref { .. }) {
@@ -2304,7 +2408,7 @@ impl<'p> Codegen<'p> {
     /// (in memory), updating the triple in place.
     fn vec_push_at(
         &mut self,
-        _state: &mut FnState,
+        state: &mut FnState,
         vec_addr: Value,
         elem_ty: &MirTy,
         value: Value,
@@ -2322,7 +2426,7 @@ impl<'p> Codegen<'p> {
         let size = size_of_type(self.tm.data, elem_llvm).max(1);
         let align = align_of_type(self.tm.data, elem_llvm) as u64;
         let i64t = self.ctx.int64();
-        let cap_slot = self.builder.alloca(i64t, "pushcap");
+        let cap_slot = self.entry_alloca(state, i64t, "pushcap");
         self.builder.store(cap, cap_slot);
         let needed = self
             .builder
@@ -2389,16 +2493,16 @@ impl<'p> Codegen<'p> {
         let elem_size = size_of_type(self.tm.data, elem_llvm).max(1);
         let elem_align = align_of_type(self.tm.data, elem_llvm) as u64;
         // Result vec slots.
-        let res_ptr_slot = self.builder.alloca(self.ctx.ptr_ty(), "joinresptr");
+        let res_ptr_slot = self.entry_alloca(state, self.ctx.ptr_ty(), "joinresptr");
         self.builder
             .store(self.ctx.null_ptr(self.ctx.ptr_ty()), res_ptr_slot);
-        let res_len_slot = self.builder.alloca(i64t, "joinreslen");
+        let res_len_slot = self.entry_alloca(state, i64t, "joinreslen");
         self.builder
             .store(self.ctx.const_int(i64t, 0, false), res_len_slot);
-        let res_cap_slot = self.builder.alloca(i64t, "joinrescap");
+        let res_cap_slot = self.entry_alloca(state, i64t, "joinrescap");
         self.builder
             .store(self.ctx.const_int(i64t, 0, false), res_cap_slot);
-        let i_slot = self.builder.alloca(i64t, "joini");
+        let i_slot = self.entry_alloca(state, i64t, "joini");
         self.builder
             .store(self.ctx.const_int(i64t, 0, false), i_slot);
         let header = self.ctx.append_block(state.llvm_fn, "nurseryjoin.header");
@@ -2565,7 +2669,7 @@ impl<'p> Codegen<'p> {
                     let addr = self.gen_place_addr(state, place, span)?;
                     let fat_ty = self.ty(&pointee);
                     let fat = self.builder.load(fat_ty, addr, "fatcopy");
-                    let slot = self.fat_slot(fat_ty);
+                    let slot = self.fat_slot(state, fat_ty);
                     self.builder.store(fat, slot);
                     slot
                 } else {
@@ -2926,7 +3030,7 @@ impl<'p> Codegen<'p> {
                 };
                 let raw = self.load_field(&sender_ty, addr, 0, &ptr_ty_mir);
                 let elem_llvm = self.ty(&elem_ty);
-                let slot = self.builder.alloca(elem_llvm, "chansend");
+                let slot = self.entry_alloca(state, elem_llvm, "chansend");
                 let v = self.gen_use(state, *value, span)?;
                 self.builder.store(v, slot);
                 let size = size_of_type(self.tm.data, elem_llvm).max(1);
@@ -2963,7 +3067,7 @@ impl<'p> Codegen<'p> {
                 };
                 let raw = self.load_field(&receiver_ty, addr, 0, &ptr_ty_mir);
                 let elem_llvm = self.ty(&elem_ty);
-                let slot = self.builder.alloca(elem_llvm, "chanrecv");
+                let slot = self.entry_alloca(state, elem_llvm, "chanrecv");
                 let size = size_of_type(self.tm.data, elem_llvm).max(1);
                 let i64t = self.ctx.int64();
                 let (recv_fn, recv_ty) = self.runtime.channel_recv;
@@ -3347,7 +3451,7 @@ impl<'p> Codegen<'p> {
                 let join_block = self.ctx.append_block(state.llvm_fn, "push.join");
                 self.builder.cond_br(full, grow_block, fast_block);
                 self.set_builder(state, grow_block);
-                let out_cap = self.builder.alloca(i64t, "veccap");
+                let out_cap = self.entry_alloca(state, i64t, "veccap");
                 let (callee, ty) = self.runtime.vec_ensure;
                 let new_ptr = self.builder.call(
                     ty,
@@ -3397,7 +3501,7 @@ impl<'p> Codegen<'p> {
                 };
                 let _ = vec_ty;
                 let whole_llvm = self.ty(&whole);
-                let slot = self.builder.alloca(whole_llvm, "popslot");
+                let slot = self.entry_alloca(state, whole_llvm, "popslot");
                 let i64t = self.ctx.int64();
                 let has = self.builder.icmp(
                     ICMP_SGT,
@@ -3460,7 +3564,7 @@ impl<'p> Codegen<'p> {
                     args: vec![ref_ty],
                 };
                 let whole_llvm = self.ty(&whole);
-                let slot = self.builder.alloca(whole_llvm, "getslot");
+                let slot = self.entry_alloca(state, whole_llvm, "getslot");
                 let idx = self.gen_use(state, *index, span)?;
                 let idx64 = self.as_i64(state, idx, &state.func.local_ty(*index));
                 let in_bounds = self.builder.icmp(ICMP_ULT, idx64, len, "in_bounds");
@@ -3527,7 +3631,7 @@ impl<'p> Codegen<'p> {
                 let join_block = self.ctx.append_block(state.llvm_fn, "apush.join");
                 self.builder.cond_br(full, grow_block, fast_block);
                 self.set_builder(state, grow_block);
-                let out_cap = self.builder.alloca(i64t, "aveccap");
+                let out_cap = self.entry_alloca(state, i64t, "aveccap");
                 let (callee, ty) = self.runtime.arena_vec_ensure;
                 let new_ptr = self.builder.call(
                     ty,
@@ -3578,7 +3682,7 @@ impl<'p> Codegen<'p> {
                     args: vec![elem_ty.clone()],
                 };
                 let whole_llvm = self.ty(&whole);
-                let slot = self.builder.alloca(whole_llvm, "apopslot");
+                let slot = self.entry_alloca(state, whole_llvm, "apopslot");
                 let i64t = self.ctx.int64();
                 let has = self.builder.icmp(
                     ICMP_SGT,
@@ -3644,7 +3748,7 @@ impl<'p> Codegen<'p> {
                     args: vec![ref_ty],
                 };
                 let whole_llvm = self.ty(&whole);
-                let slot = self.builder.alloca(whole_llvm, "agetSlot");
+                let slot = self.entry_alloca(state, whole_llvm, "agetSlot");
                 let idx = self.gen_use(state, *index, span)?;
                 let idx64 = self.as_i64(state, idx, &state.func.local_ty(*index));
                 let in_bounds = self.builder.icmp(ICMP_ULT, idx64, len, "in_bounds");
@@ -3681,7 +3785,7 @@ impl<'p> Codegen<'p> {
                     args: vec![MirTy::String],
                 };
                 let whole_llvm = self.ty(&whole);
-                let slot = self.builder.alloca(whole_llvm, "envargs.slot");
+                let slot = self.entry_alloca(state, whole_llvm, "envargs.slot");
                 let zero = self.ctx.const_int(i64t, 0, false);
                 let empty = self.build_aggregate(
                     state,
@@ -3692,7 +3796,7 @@ impl<'p> Codegen<'p> {
                 self.builder.store(empty, slot);
                 let (argc_fn, argc_ty) = self.runtime.env_argc;
                 let argc = self.builder.call(argc_ty, argc_fn, &[], "envargc");
-                let idx_slot = self.builder.alloca(i64t, "envargs.i");
+                let idx_slot = self.entry_alloca(state, i64t, "envargs.i");
                 self.builder.store(zero, idx_slot);
                 let header = self.ctx.append_block(state.llvm_fn, "envargs.head");
                 let body = self.ctx.append_block(state.llvm_fn, "envargs.body");
@@ -3720,7 +3824,7 @@ impl<'p> Codegen<'p> {
                 let needed =
                     self.builder
                         .add(c_len, self.ctx.const_int(i64t, 1, false), "envargs.needed");
-                let out_cap = self.builder.alloca(i64t, "envargs.capout");
+                let out_cap = self.entry_alloca(state, i64t, "envargs.capout");
                 let (ensure_fn, ensure_ty) = self.runtime.vec_ensure;
                 let new_ptr = self.builder.call(
                     ensure_ty,
@@ -3795,7 +3899,7 @@ impl<'p> Codegen<'p> {
                     args: vec![MirTy::String],
                 };
                 let whole_llvm = self.ty(&whole);
-                let slot = self.builder.alloca(whole_llvm, "envvarslot");
+                let slot = self.entry_alloca(state, whole_llvm, "envvarslot");
                 let is_none = self.builder.icmp(
                     ICMP_EQ,
                     res_ptr,
@@ -3863,7 +3967,7 @@ impl<'p> Codegen<'p> {
                 let elem_llvm = self.ty(&elem_ty);
                 let size = size_of_type(self.tm.data, elem_llvm).max(1);
                 let align = align_of_type(self.tm.data, elem_llvm) as u64;
-                let out_cap = self.builder.alloca(i64t, "veccap");
+                let out_cap = self.entry_alloca(state, i64t, "veccap");
                 let needed = self.builder.add(len, src_len, "needed");
                 let (callee, ty) = self.runtime.vec_ensure;
                 let new_ptr = self.builder.call(
@@ -3908,7 +4012,7 @@ impl<'p> Codegen<'p> {
                 let out_llvm = self.ty(&out_ty);
                 let out_size = size_of_type(self.tm.data, out_llvm).max(1);
                 let out_align = align_of_type(self.tm.data, out_llvm) as u64;
-                let out_cap_slot = self.builder.alloca(i64t, "mapoutcap");
+                let out_cap_slot = self.entry_alloca(state, i64t, "mapoutcap");
                 let (ensure_fn, ensure_ty) = self.runtime.vec_ensure;
 
                 let out_ptr = self.builder.call(
@@ -3925,10 +4029,10 @@ impl<'p> Codegen<'p> {
                     ],
                     "mapensure",
                 );
-                let i_slot = self.builder.alloca(i64t, "mapi");
+                let i_slot = self.entry_alloca(state, i64t, "mapi");
                 self.builder
                     .store(self.ctx.const_int(i64t, 0, false), i_slot);
-                let out_len_slot = self.builder.alloca(i64t, "mapoutlen");
+                let out_len_slot = self.entry_alloca(state, i64t, "mapoutlen");
                 self.builder
                     .store(self.ctx.const_int(i64t, 0, false), out_len_slot);
                 let header = self.ctx.append_block(state.llvm_fn, "map.header");
@@ -3982,7 +4086,7 @@ impl<'p> Codegen<'p> {
                 let elem_llvm = self.ty(&elem_ty);
                 let size = size_of_type(self.tm.data, elem_llvm).max(1);
                 let align = align_of_type(self.tm.data, elem_llvm) as u64;
-                let out_cap_slot = self.builder.alloca(i64t, "filtercap");
+                let out_cap_slot = self.entry_alloca(state, i64t, "filtercap");
                 let (ensure_fn, ensure_ty) = self.runtime.vec_ensure;
 
                 let out_ptr = self.builder.call(
@@ -3999,10 +4103,10 @@ impl<'p> Codegen<'p> {
                     ],
                     "filterensure",
                 );
-                let i_slot = self.builder.alloca(i64t, "filteri");
+                let i_slot = self.entry_alloca(state, i64t, "filteri");
                 self.builder
                     .store(self.ctx.const_int(i64t, 0, false), i_slot);
-                let out_len_slot = self.builder.alloca(i64t, "filteroutlen");
+                let out_len_slot = self.entry_alloca(state, i64t, "filteroutlen");
                 self.builder
                     .store(self.ctx.const_int(i64t, 0, false), out_len_slot);
                 let header = self.ctx.append_block(state.llvm_fn, "filter.header");
@@ -4059,10 +4163,10 @@ impl<'p> Codegen<'p> {
                 let i64t = self.ctx.int64();
 
                 let acc_llvm0 = self.ty(&acc_ty);
-                let acc_slot = self.builder.alloca(acc_llvm0, "foldacc");
+                let acc_slot = self.entry_alloca(state, acc_llvm0, "foldacc");
                 let init_val = self.gen_use(state, *init, span)?;
                 self.builder.store(init_val, acc_slot);
-                let i_slot = self.builder.alloca(i64t, "foldi");
+                let i_slot = self.entry_alloca(state, i64t, "foldi");
                 self.builder
                     .store(self.ctx.const_int(i64t, 0, false), i_slot);
                 let header = self.ctx.append_block(state.llvm_fn, "fold.header");
@@ -4149,7 +4253,7 @@ impl<'p> Codegen<'p> {
                 let (_e, _addr, ptr, len, _cap) = self.vec_parts(state, vec, span)?;
                 let slice_ty = MirTy::Slice(Box::new(elem_ty));
                 let slice_llvm = self.ty(&slice_ty);
-                let slot = self.fat_slot(slice_llvm);
+                let slot = self.fat_slot(state, slice_llvm);
                 let slice_val = self.build_aggregate(state, &slice_ty, &[ptr, len], span)?;
                 self.builder.store(slice_val, slot);
                 slot
@@ -4184,8 +4288,8 @@ impl<'p> Codegen<'p> {
                 let join_block = self.ctx.append_block(state.llvm_fn, "pushchar.join");
                 self.builder.cond_br(full, grow_block, fast_block);
                 self.set_builder(state, grow_block);
-                let out_cap = self.builder.alloca(i64t, "strcap");
-                let out_len = self.builder.alloca(i64t, "strlen");
+                let out_cap = self.entry_alloca(state, i64t, "strcap");
+                let out_len = self.entry_alloca(state, i64t, "strlen");
                 let (callee, ty) = self.runtime.str_push_char;
                 let new_ptr = self.builder.call(
                     ty,
@@ -4318,7 +4422,7 @@ impl<'p> Codegen<'p> {
                 let join_block = self.ctx.append_block(state.llvm_fn, "pushstr.join");
                 self.builder.cond_br(full, grow_block, fast_block);
                 self.set_builder(state, grow_block);
-                let out_cap = self.builder.alloca(i64t, "strcap");
+                let out_cap = self.entry_alloca(state, i64t, "strcap");
                 let (callee, ty) = self.runtime.str_push_str;
                 let new_ptr = self.builder.call(
                     ty,
@@ -4353,9 +4457,9 @@ impl<'p> Codegen<'p> {
             Rvalue::StrChars { string } => {
                 let (_addr, ptr, len, _cap) = self.str_parts(state, string, span)?;
                 let i64t = self.ctx.int64();
-                let out_ptr = self.builder.alloca(self.ctx.ptr_ty(), "charsptr");
-                let out_len = self.builder.alloca(i64t, "charslen");
-                let out_cap = self.builder.alloca(i64t, "charscap");
+                let out_ptr = self.entry_alloca(state, self.ctx.ptr_ty(), "charsptr");
+                let out_len = self.entry_alloca(state, i64t, "charslen");
+                let out_cap = self.entry_alloca(state, i64t, "charscap");
                 let (callee, ty) = self.runtime.str_chars;
                 self.builder.call(
                     ty,
@@ -4388,7 +4492,7 @@ impl<'p> Codegen<'p> {
                 let (_addr, ptr, len, _cap) = self.str_parts(state, string, span)?;
                 let slice_ty = MirTy::Slice(Box::new(MirTy::U8));
                 let slice_llvm = self.ty(&slice_ty);
-                let slot = self.fat_slot(slice_llvm);
+                let slot = self.fat_slot(state, slice_llvm);
                 let slice_val = self.build_aggregate(state, &slice_ty, &[ptr, len], span)?;
                 self.builder.store(slice_val, slot);
                 slot
@@ -4397,9 +4501,9 @@ impl<'p> Codegen<'p> {
                 let (_addr, ptr, len, _cap) = self.str_parts(state, string, span)?;
                 let (sep_ptr, sep_len) = self.str_arg_parts(state, *sep, span)?;
                 let i64t = self.ctx.int64();
-                let out_ptr = self.builder.alloca(self.ctx.ptr_ty(), "splitptr");
-                let out_len = self.builder.alloca(i64t, "splitlen");
-                let out_cap = self.builder.alloca(i64t, "splitcap");
+                let out_ptr = self.entry_alloca(state, self.ctx.ptr_ty(), "splitptr");
+                let out_len = self.entry_alloca(state, i64t, "splitlen");
+                let out_cap = self.entry_alloca(state, i64t, "splitcap");
                 let (callee, ty) = self.runtime.str_split;
                 self.builder.call(
                     ty,
@@ -4430,15 +4534,15 @@ impl<'p> Codegen<'p> {
             }
             Rvalue::StrTrim { string } => {
                 let (_addr, ptr, len, _cap) = self.str_parts(state, string, span)?;
-                let out_ptr = self.builder.alloca(self.ctx.ptr_ty(), "trimptr");
-                let out_len = self.builder.alloca(self.ctx.int64(), "trimlen");
+                let out_ptr = self.entry_alloca(state, self.ctx.ptr_ty(), "trimptr");
+                let out_len = self.entry_alloca(state, self.ctx.int64(), "trimlen");
                 let (callee, ty) = self.runtime.str_trim;
                 self.builder
                     .call(ty, callee, &[ptr, len, out_ptr, out_len], "");
                 let t_ptr = self.builder.load(self.ctx.ptr_ty(), out_ptr, "trimmedptr");
                 let t_len = self.builder.load(self.ctx.int64(), out_len, "trimmedlen");
                 let str_llvm = self.ty(&MirTy::Str);
-                let slot = self.fat_slot(str_llvm);
+                let slot = self.fat_slot(state, str_llvm);
                 let fat = self.build_aggregate(state, &MirTy::Str, &[t_ptr, t_len], span)?;
                 self.builder.store(fat, slot);
                 slot
@@ -4463,7 +4567,7 @@ impl<'p> Codegen<'p> {
                     args: vec![MirTy::Int],
                 };
                 let whole_llvm = self.ty(&whole);
-                let slot = self.builder.alloca(whole_llvm, "findslot");
+                let slot = self.entry_alloca(state, whole_llvm, "findslot");
                 let i64t = self.ctx.int64();
                 let found =
                     self.builder
@@ -4488,8 +4592,8 @@ impl<'p> Codegen<'p> {
                 let (from_ptr, from_len) = self.str_arg_parts(state, *from, span)?;
                 let (to_ptr, to_len) = self.str_arg_parts(state, *to, span)?;
                 let i64t = self.ctx.int64();
-                let out_len = self.builder.alloca(i64t, "replacelen");
-                let out_cap = self.builder.alloca(i64t, "replacecap");
+                let out_len = self.entry_alloca(state, i64t, "replacelen");
+                let out_cap = self.entry_alloca(state, i64t, "replacecap");
                 let (callee, ty) = self.runtime.str_replace;
                 let new_ptr = self.builder.call(
                     ty,
@@ -4567,8 +4671,8 @@ impl<'p> Codegen<'p> {
                     let i64t0 = self.ctx.int64();
                     let src_ptr = self.builder.extract_value(raw, 0, "tostrptr");
                     let src_len = self.builder.extract_value(raw, 1, "tostrlen");
-                    let out_len = self.builder.alloca(i64t0, "tostrlenout");
-                    let out_cap = self.builder.alloca(i64t0, "tostrcapout");
+                    let out_len = self.entry_alloca(state, i64t0, "tostrlenout");
+                    let out_cap = self.entry_alloca(state, i64t0, "tostrcapout");
                     let (callee, ty) = self.runtime.str_from_bytes;
                     let new_ptr = self.builder.call(
                         ty,
@@ -4590,7 +4694,7 @@ impl<'p> Codegen<'p> {
                     raw = self.builder.load(pointee_ty, raw, "tostringderef");
                 }
                 let slice_ret = self.ctx.struct_ty(&[self.ctx.ptr_ty(), self.ctx.int64()]);
-                let slot = self.builder.alloca(slice_ret, "fmtout");
+                let slot = self.entry_alloca(state, slice_ret, "fmtout");
                 let i64t = self.ctx.int64();
                 match &derefed {
                     MirTy::Bool => {
@@ -4653,7 +4757,7 @@ impl<'p> Codegen<'p> {
             Rvalue::StrAsStr { string } => {
                 let (_addr, ptr, len, _cap) = self.str_parts(state, string, span)?;
                 let str_llvm = self.ty(&MirTy::Str);
-                let slot = self.fat_slot(str_llvm);
+                let slot = self.fat_slot(state, str_llvm);
                 let fat = self.build_aggregate(state, &MirTy::Str, &[ptr, len], span)?;
                 self.builder.store(fat, slot);
                 slot
@@ -4661,8 +4765,8 @@ impl<'p> Codegen<'p> {
             Rvalue::StrFromBytes { src } => {
                 let (ptr, len) = self.slice_arg_parts(state, *src, span)?;
                 let i64t = self.ctx.int64();
-                let out_len = self.builder.alloca(i64t, "fb_len");
-                let out_cap = self.builder.alloca(i64t, "fb_cap");
+                let out_len = self.entry_alloca(state, i64t, "fb_len");
+                let out_cap = self.entry_alloca(state, i64t, "fb_cap");
                 let (callee, ty) = self.runtime.str_from_bytes;
                 let new_ptr =
                     self.builder
@@ -4680,7 +4784,7 @@ impl<'p> Codegen<'p> {
                     args: vec![MirTy::String],
                 };
                 let whole_llvm = self.ty(&whole);
-                let slot = self.builder.alloca(whole_llvm, "fbslot");
+                let slot = self.entry_alloca(state, whole_llvm, "fbslot");
                 let is_none = self.builder.icmp(
                     ICMP_EQ,
                     new_ptr,
@@ -4751,16 +4855,16 @@ impl<'p> Codegen<'p> {
                 let val_size = size_of_type(self.tm.data, val_llvm);
                 let val_align = align_of_type(self.tm.data, val_llvm) as u64;
                 let val_off = key_size.div_ceil(val_align.max(1)) * val_align.max(1);
-                let key_slot = self.builder.alloca(key_llvm, "mapkey");
+                let key_slot = self.entry_alloca(state, key_llvm, "mapkey");
                 let key_val = self.gen_use(state, *key, span)?;
                 self.builder.store(key_val, key_slot);
-                let val_slot = self.builder.alloca(val_llvm, "mapval");
+                let val_slot = self.entry_alloca(state, val_llvm, "mapval");
                 let value_val = self.gen_use(state, *value, span)?;
                 self.builder.store(value_val, val_slot);
                 let (cmp_fn, _cmp_ty) = self.map_cmp(state, &key_ty)?;
-                let out_cap = self.builder.alloca(i64t, "mapcap");
-                let out_replaced = self.builder.alloca(self.ctx.int8(), "mapreplaced");
-                let out_old = self.builder.alloca(val_llvm, "mapold");
+                let out_cap = self.entry_alloca(state, i64t, "mapcap");
+                let out_replaced = self.entry_alloca(state, self.ctx.int8(), "mapreplaced");
+                let out_old = self.entry_alloca(state, val_llvm, "mapold");
                 let const64 = |v: u64| self.ctx.const_int(i64t, v as u128, false);
                 let (callee, ty) = self.runtime.map_insert;
                 let new_ptr = self.builder.call(
@@ -4812,7 +4916,7 @@ impl<'p> Codegen<'p> {
                     args: vec![val_ty.clone()],
                 };
                 let whole_llvm = self.ty(&whole);
-                let slot = self.builder.alloca(whole_llvm, "insertslot");
+                let slot = self.entry_alloca(state, whole_llvm, "insertslot");
                 // Fix the length in the map alloca: +1 when not replaced.
                 let then_block = self.ctx.append_block(state.llvm_fn, "insert.old");
                 let else_block = self.ctx.append_block(state.llvm_fn, "insert.new");
@@ -4853,7 +4957,7 @@ impl<'p> Codegen<'p> {
                 let val_align = align_of_type(self.tm.data, val_llvm) as u64;
                 let key_size = size_of_type(self.tm.data, key_llvm);
                 let val_off = key_size.div_ceil(val_align.max(1)) * val_align.max(1);
-                let key_slot = self.builder.alloca(key_llvm, "mapkey");
+                let key_slot = self.entry_alloca(state, key_llvm, "mapkey");
                 let key_val = self.gen_use(state, *key, span)?;
                 self.builder.store(key_val, key_slot);
                 let (cmp_fn, _cmp_ty) = self.map_cmp(state, &key_ty)?;
@@ -4892,7 +4996,7 @@ impl<'p> Codegen<'p> {
                     args: vec![ref_ty],
                 };
                 let whole_llvm = self.ty(&whole);
-                let slot = self.builder.alloca(whole_llvm, "getslot");
+                let slot = self.entry_alloca(state, whole_llvm, "getslot");
                 let then_block = self.ctx.append_block(state.llvm_fn, "get.none");
                 let else_block = self.ctx.append_block(state.llvm_fn, "get.some");
                 let join_block = self.ctx.append_block(state.llvm_fn, "get.join");
@@ -4926,12 +5030,12 @@ impl<'p> Codegen<'p> {
                 let key_size = size_of_type(self.tm.data, key_llvm);
                 let val_size = size_of_type(self.tm.data, val_llvm);
                 let val_off = key_size.div_ceil(val_align.max(1)) * val_align.max(1);
-                let key_slot = self.builder.alloca(key_llvm, "mapkey");
+                let key_slot = self.entry_alloca(state, key_llvm, "mapkey");
                 let key_val = self.gen_use(state, *key, span)?;
                 self.builder.store(key_val, key_slot);
                 let (cmp_fn, _cmp_ty) = self.map_cmp(state, &key_ty)?;
-                let out_old = self.builder.alloca(val_llvm, "mapold");
-                let out_len = self.builder.alloca(i64t, "maplen");
+                let out_old = self.entry_alloca(state, val_llvm, "mapold");
+                let out_len = self.entry_alloca(state, i64t, "maplen");
                 self.builder.store(len, out_len);
                 let const64 = |v: u64| self.ctx.const_int(i64t, v as u128, false);
                 let (callee, ty) = self.runtime.map_remove;
@@ -4968,7 +5072,7 @@ impl<'p> Codegen<'p> {
                     args: vec![val_ty.clone()],
                 };
                 let whole_llvm = self.ty(&whole);
-                let slot = self.builder.alloca(whole_llvm, "removeslot");
+                let slot = self.entry_alloca(state, whole_llvm, "removeslot");
                 let was = self.builder.icmp(
                     ICMP_NE,
                     found,
@@ -5136,13 +5240,13 @@ impl<'p> Codegen<'p> {
 
     fn build_aggregate(
         &mut self,
-        _state: &mut FnState,
+        state: &mut FnState,
         ty: &MirTy,
         values: &[Value],
         _span: Span,
     ) -> Result<Value, String> {
         let agg_ty = self.ty(ty);
-        let slot = self.builder.alloca(agg_ty, "agg");
+        let slot = self.entry_alloca(state, agg_ty, "agg");
         let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
         for (index, value) in values.iter().enumerate() {
             let idx = self.ctx.const_int(self.ctx.int32(), index as u128, false);
@@ -5165,7 +5269,7 @@ impl<'p> Codegen<'p> {
         // chokes on per-element stores for large repeats).
         if matches!(elem_ty, MirTy::U8 | MirTy::I8 | MirTy::Bool) {
             let agg_ty = self.ty(ty);
-            let slot = self.builder.alloca(agg_ty, "aggmemset");
+            let slot = self.entry_alloca(state, agg_ty, "aggmemset");
             let byte = if matches!(elem_ty, MirTy::Bool) {
                 self.builder.zext(value, self.ctx.int8(), "msbyte")
             } else {
@@ -5193,11 +5297,11 @@ impl<'p> Codegen<'p> {
         }
         let agg_ty = self.ty(ty);
         let elem_llvm_ty = self.ty(elem_ty);
-        let slot = self.builder.alloca(agg_ty, "aggrepeat");
-        let elem_slot = self.builder.alloca(elem_llvm_ty, "aggrepeat.elem");
+        let slot = self.entry_alloca(state, agg_ty, "aggrepeat");
+        let elem_slot = self.entry_alloca(state, elem_llvm_ty, "aggrepeat.elem");
         self.builder.store(value, elem_slot);
         let i32t = self.ctx.int32();
-        let counter = self.builder.alloca(i32t, "aggrepeat.i");
+        let counter = self.entry_alloca(state, i32t, "aggrepeat.i");
         self.builder
             .store(self.ctx.const_int(i32t, 0, false), counter);
         let header = self.ctx.append_block(state.llvm_fn, "aggrepeat.head");
@@ -5235,7 +5339,7 @@ impl<'p> Codegen<'p> {
         let (adt, args) = whole.adt().expect("variant whole type");
         let def = self.program.adt(adt).ok_or("missing adt")?;
         let enum_ty = self.ty(whole);
-        let slot = self.builder.alloca(enum_ty, "enumslot");
+        let slot = self.entry_alloca(state, enum_ty, "enumslot");
         let zero = self.ctx.const_int(self.ctx.int32(), 0, false);
         let one = self.ctx.const_int(self.ctx.int32(), 1, false);
         let tag_ptr = self.builder.gep(enum_ty, slot, &[zero, zero], "tagptr");
@@ -5610,7 +5714,7 @@ impl<'p> Codegen<'p> {
             let r_ptr = self.builder.extract_value(rhs, 0, "strrptr");
             let r_len = self.builder.extract_value(rhs, 1, "strrlen");
             let len_eq = self.builder.icmp(ICMP_EQ, l_len, r_len, "strlen.eq");
-            let result_slot = self.builder.alloca(self.ctx.int1(), "streq");
+            let result_slot = self.entry_alloca(state, self.ctx.int1(), "streq");
             let call_block = self.ctx.append_block(state.llvm_fn, "streq.bytes");
             let false_block = self.ctx.append_block(state.llvm_fn, "streq.len");
             let join_block = self.ctx.append_block(state.llvm_fn, "streq.join");
@@ -6226,7 +6330,10 @@ impl<'p> Codegen<'p> {
     /// escape their frame (returned from `as_str()`/`trim()`), so they
     /// cannot be stack allocas; the allocation leaks (process-lifetime,
     /// like other documented interim leaks).
-    fn fat_slot(&mut self, ty: Type) -> Value {
+    fn fat_slot(&mut self, state: &FnState, ty: Type) -> Value {
+        if state.fat_stack_ok {
+            return self.entry_alloca(state, ty, "fatslot");
+        }
         let size = size_of_type(self.tm.data, ty);
         let align = align_of_type(self.tm.data, ty) as u64;
         let i64t = self.ctx.int64();
@@ -6501,7 +6608,7 @@ impl<'p> Codegen<'p> {
                     _ => self.runtime.read_bytes,
                 };
                 let slice_ret = self.ctx.struct_ty(&[self.ctx.ptr_ty(), self.ctx.int64()]);
-                let slot = self.builder.alloca(slice_ret, "readslot");
+                let slot = self.entry_alloca(state, slice_ret, "readslot");
                 self.builder.call(fn_ty, func, &[slot], "read");
                 let result = self.builder.load(slice_ret, slot, "readload");
                 let slice_ty = self.ty(ty);
@@ -6517,7 +6624,7 @@ impl<'p> Codegen<'p> {
             Callee::ReadText => {
                 let (func, fn_ty) = self.runtime.read_text;
                 let slice_ret = self.ctx.struct_ty(&[self.ctx.ptr_ty(), self.ctx.int64()]);
-                let slot = self.builder.alloca(slice_ret, "readslot");
+                let slot = self.entry_alloca(state, slice_ret, "readslot");
                 self.builder.call(fn_ty, func, &[slot], "readtext");
                 let result = self.builder.load(slice_ret, slot, "readload");
                 let string_ty = self.ty(ty);
@@ -6533,7 +6640,7 @@ impl<'p> Codegen<'p> {
             Callee::ReadLine => {
                 let (func, fn_ty) = self.runtime.read_line;
                 let slice_ret = self.ctx.struct_ty(&[self.ctx.ptr_ty(), self.ctx.int64()]);
-                let slot = self.builder.alloca(slice_ret, "readlineslot");
+                let slot = self.entry_alloca(state, slice_ret, "readlineslot");
                 self.builder.call(fn_ty, func, &[slot], "readline");
                 let result = self.builder.load(slice_ret, slot, "readload");
                 let ptr = self.builder.extract_value(result, 0, "lineptr");
@@ -6551,7 +6658,7 @@ impl<'p> Codegen<'p> {
                     args: vec![MirTy::String],
                 };
                 let whole_llvm = self.ty(&whole);
-                let opt_slot = self.builder.alloca(whole_llvm, "lineoptslot");
+                let opt_slot = self.entry_alloca(state, whole_llvm, "lineoptslot");
                 let is_none = self.builder.icmp(
                     ICMP_EQ,
                     ptr,

@@ -175,6 +175,11 @@ pub fn basic_block_terminator(block: BasicBlock) -> Value {
     Value(unsafe { ffi::LLVMGetBasicBlockTerminator(block.0) })
 }
 
+/// The first instruction of a basic block (null when empty).
+pub fn basic_block_first_instruction(block: BasicBlock) -> Value {
+    Value(unsafe { ffi::LLVMGetFirstInstruction(block.0) })
+}
+
 /// Attach `!prof` branch-weight metadata (`weights` in successor order)
 /// to a terminator instruction.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -751,6 +756,9 @@ impl Builder {
     pub fn position_at_end(&self, block: BasicBlock) {
         unsafe { ffi::LLVMPositionBuilderAtEnd(self.0, block.0) }
     }
+    pub fn position_before(&self, instr: Value) {
+        unsafe { ffi::LLVMPositionBuilderBefore(self.0, instr.0) }
+    }
     fn label_ptr(label: &str) -> CString {
         CString::new(label).unwrap_or_else(|_| CString::new("").unwrap())
     }
@@ -1082,6 +1090,7 @@ mod ffi {
         pub fn LLVMValueAsMetadata(val: *mut c_void) -> *mut c_void;
         pub fn LLVMSetMetadata(instr: *mut c_void, kind: c_uint, node: *mut c_void);
         pub fn LLVMGetBasicBlockTerminator(block: *mut c_void) -> *mut c_void;
+        pub fn LLVMGetFirstInstruction(block: *mut c_void) -> *mut c_void;
         // ORC LLJIT.
         pub fn LLVMOrcCreateLLJITBuilder() -> *mut c_void;
         pub fn LLVMOrcLLJITBuilderSetJITTargetMachineBuilder(b: *mut c_void, jtmb: *mut c_void);
@@ -1120,6 +1129,7 @@ mod ffi {
         pub fn LLVMGetErrorMessage(err: *mut c_void) -> *mut c_char;
         pub fn LLVMDisposeErrorMessage(msg: *mut c_char);
         pub fn LLVMPositionBuilderAtEnd(b: *mut c_void, block: *mut c_void);
+        pub fn LLVMPositionBuilderBefore(b: *mut c_void, instr: *mut c_void);
         pub fn LLVMAppendBasicBlockInContext(
             ctx: *mut c_void,
             func: *mut c_void,
