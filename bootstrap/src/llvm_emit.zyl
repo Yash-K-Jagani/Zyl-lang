@@ -436,6 +436,19 @@ fn em_llvm_ty(t: &str) -> string {
             }
             return "ptr".to_string();
         }
+        if em_str_eq(em_generic_base(t).as_str(), "Range") {
+            let rargs = em_generic_args(t);
+            let mut elem: string = "i64".to_string();
+            if rargs.len() > 0 {
+                elem = em_llvm_ty(rargs[0].as_str());
+            }
+            let mut rt: string = "{ ".to_string();
+            rt.push_str(elem.as_str());
+            rt.push_str(", ");
+            rt.push_str(elem.as_str());
+            rt.push_str(" }");
+            return rt;
+        }
         let lt = em_find(t, 0, 60);
         if lt > 0 {
             let mut out: string = "%zyt_".to_string();
@@ -618,6 +631,132 @@ fn em_decl_index_by_id(types: &Vec<EmTy>, id: int) -> int {
         i = i + 1;
     }
     return -1
+}
+
+/// Whether a MIR type text contains a reference anywhere (directly or
+/// through tuples, arrays/slices, generic arguments or struct fields).
+fn em_ty_has_ref_at(types: &Vec<EmTy>, t: &str, depth: int) -> bool {
+    if depth > 12 {
+        return true;
+    }
+    let ty = em_trim(t);
+    if em_blen(ty.as_str()) == 0 {
+        return false;
+    }
+    if em_starts(ty.as_str(), "&")
+        || em_starts(ty.as_str(), "*")
+        || em_starts(ty.as_str(), "fn(")
+        || em_is_dyn_ty(ty.as_str())
+    {
+        return true;
+    }
+    if em_str_eq(ty.as_str(), "()") {
+        return false;
+    }
+    if em_starts(ty.as_str(), "(") && em_ends(ty.as_str(), ")") {
+        let inner = em_slice(ty.as_str(), 1, em_blen(ty.as_str()) - 1);
+        let parts = em_split_commas(inner.as_str());
+        let mut i = 0;
+        while i < parts.len() {
+            if em_ty_has_ref_at(types, parts[i].as_str(), depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if em_starts(ty.as_str(), "[") && em_ends(ty.as_str(), "]") {
+        let inner = em_slice(ty.as_str(), 1, em_blen(ty.as_str()) - 1);
+        let semi = em_top_semi(inner.as_str());
+        if semi >= 0 {
+            let elem = em_trim(em_slice(inner.as_str(), 0, semi).as_str());
+            return em_ty_has_ref_at(types, elem.as_str(), depth + 1);
+        }
+        return em_ty_has_ref_at(types, inner.as_str(), depth + 1);
+    }
+    if em_ends(ty.as_str(), ">") {
+        let lt = em_find(ty.as_str(), 0, 60);
+        if lt > 0 {
+            let base = em_slice(ty.as_str(), 0, lt);
+            let args = em_generic_args(ty.as_str());
+            let mut i = 0;
+            while i < args.len() {
+                if em_ty_has_ref_at(types, args[i].as_str(), depth + 1) {
+                    return true;
+                }
+                i = i + 1;
+            }
+            let idx = em_decl_index(types, base.as_str());
+            if idx >= 0 && types[idx].kind == 0 {
+                let fields = em_struct_concrete_fields(types, ty.as_str());
+                let mut j = 0;
+                while j < fields.len() {
+                    if em_ty_has_ref_at(types, fields[j].as_str(), depth + 1) {
+                        return true;
+                    }
+                    j = j + 1;
+                }
+            }
+            return false;
+        }
+    }
+    let idx = em_decl_index(types, ty.as_str());
+    if idx >= 0 && types[idx].kind == 0 {
+        let fields = em_struct_concrete_fields(types, ty.as_str());
+        let mut j = 0;
+        while j < fields.len() {
+            if em_ty_has_ref_at(types, fields[j].as_str(), depth + 1) {
+                return true;
+            }
+            j = j + 1;
+        }
+    }
+    false
+}
+
+fn em_fn_fat_stack_ok(types: &Vec<EmTy>, f: &EmFn) -> bool {
+    if em_ty_has_ref_at(types, f.ret.as_str(), 0) {
+        return false;
+    }
+    let mut pi = 0;
+    while pi < f.params.len() {
+        let pty = em_trim(f.params[pi].as_str());
+        if em_starts(pty.as_str(), "*")
+            || em_starts(pty.as_str(), "fn(")
+            || em_is_dyn_ty(pty.as_str())
+        {
+            return false;
+        }
+        if em_starts(pty.as_str(), "&") {
+            let inner = em_ref_inner(pty.as_str());
+            if em_ty_has_ref_at(types, inner.as_str(), 0) {
+                return false;
+            }
+        } else if em_ty_has_ref_at(types, pty.as_str(), 0) {
+            return false;
+        }
+        pi = pi + 1;
+    }
+    let mut li = 0;
+    while li < f.locals.len() {
+        let lty = em_trim(f.locals[li].as_str());
+        if em_starts(lty.as_str(), "*")
+            || em_starts(lty.as_str(), "fn(")
+            || em_is_dyn_ty(lty.as_str())
+        {
+            return false;
+        }
+        if em_starts(lty.as_str(), "&") {
+            let inner = em_ref_inner(lty.as_str());
+            if em_ty_has_ref_at(types, inner.as_str(), 0) {
+                return false;
+            }
+        } else if em_ty_has_ref_at(types, lty.as_str(), 0) {
+            return false;
+        }
+        li = li + 1;
+    }
+    true
 }
 
 fn em_is_inline_adt(base: &str) -> bool {
@@ -874,6 +1013,17 @@ fn em_align_up(v: int, a: int) -> int {
 /// struct fields so runtime allocation calls (Vec) get stage-0's layout.
 fn em_size_align(types: &Vec<EmTy>, t: &str) -> EmSize {
     let base = em_trim(t);
+    if em_str_eq(em_generic_base(base.as_str()).as_str(), "Range") {
+        // Prelude `Range<T>`: two `T` fields.
+        let args = em_generic_args(base.as_str());
+        let mut elem: string = "int".to_string();
+        if args.len() > 0 {
+            elem = em_dup(args[0].as_str());
+        }
+        let sa = em_size_align(types, elem.as_str());
+        let stride = em_align_up(sa.size, sa.align);
+        return EmSize { size: stride * 2, align: sa.align };
+    }
     if em_starts(base, "&") || em_starts(base, "*") || em_starts(base, "fn(") {
         return EmSize { size: 8, align: 8 };
     }
@@ -1072,6 +1222,13 @@ fn em_field_ty(types: &Vec<EmTy>, ty_text: &str, idx: int) -> string {
     while em_starts(base.as_str(), "&") || em_starts(base.as_str(), "*") {
         base = em_ref_inner(base.as_str());
     }
+    if em_str_eq(em_generic_base(base.as_str()).as_str(), "Range") {
+        let args = em_generic_args(base.as_str());
+        if args.len() > 0 {
+            return em_dup(args[0].as_str());
+        }
+        return "int".to_string();
+    }
     if em_starts(base.as_str(), "(") && em_ends(base.as_str(), ")") {
         let inner = em_slice(base.as_str(), 1, em_blen(base.as_str()) - 1);
         let parts = em_split_commas(inner.as_str());
@@ -1171,8 +1328,24 @@ fn em_place_of(s: &mut EmSink, f: &EmFn, text: &str) -> EmPlace {
             let base_txt = em_trim(em_slice(t.as_str(), 0, lb).as_str());
             let idx_txt = em_trim(em_slice(t.as_str(), lb + 1, em_blen(t.as_str()) - 1).as_str());
             let bp = em_place_of(s, f, base_txt.as_str());
+            let raw_ptr = em_starts(bp.ty.as_str(), "*");
             let ap = em_deref_place(s, bp);
             let idx = em_index_value(s, f, idx_txt.as_str());
+            if raw_ptr {
+                let elem_ty = ap.ty;
+                let elem_llvm = em_llvm_ty(elem_ty.as_str());
+                let addr = s.temp_name();
+                s.put("  ");
+                s.put(addr.as_str());
+                s.put(" = getelementptr ");
+                s.put(elem_llvm.as_str());
+                s.put(", ptr ");
+                s.put(ap.addr.as_str());
+                s.put(", i64 ");
+                s.put(idx.as_str());
+                s.put("\n");
+                return EmPlace { addr: addr, ty: elem_ty };
+            }
             if em_starts(ap.ty.as_str(), "[") && em_ends(ap.ty.as_str(), "]") {
                 let inner = em_slice(ap.ty.as_str(), 1, em_blen(ap.ty.as_str()) - 1);
                 if em_top_semi(inner.as_str()) >= 0 {
@@ -1517,10 +1690,15 @@ fn em_const_string(s: &mut EmSink, dest: int, dest_mir: &str, text: &str) -> () 
     if em_starts(dest_mir, "&") {
         let inner = em_ref_inner(dest_mir);
         if em_str_eq(inner.as_str(), "string") {
-            let slot = s.temp_name();
-            s.put("  ");
-            s.put(slot.as_str());
-            s.put(" = call ptr @zyl_alloc(i64 24, i64 8)\n");
+            let mut slot = "".to_string();
+            if s.fat_stack_ok {
+                slot = em_alloca_ty(s, "{ ptr, i64, i64 }");
+            } else {
+                slot = s.temp_name();
+                s.put("  ");
+                s.put(slot.as_str());
+                s.put(" = call ptr @zyl_alloc(i64 24, i64 8)\n");
+            }
             s.put("  store { ptr, i64, i64 } { ptr ");
             s.put(g.as_str());
             s.put(", i64 ");
@@ -1530,10 +1708,15 @@ fn em_const_string(s: &mut EmSink, dest: int, dest_mir: &str, text: &str) -> () 
             s.put("\n");
             em_store(s, dest, "ptr", slot.as_str());
         } else {
-            let slot = s.temp_name();
-            s.put("  ");
-            s.put(slot.as_str());
-            s.put(" = call ptr @zyl_alloc(i64 16, i64 8)\n");
+            let mut slot = "".to_string();
+            if s.fat_stack_ok {
+                slot = em_alloca_ty(s, "{ ptr, i64 }");
+            } else {
+                slot = s.temp_name();
+                s.put("  ");
+                s.put(slot.as_str());
+                s.put(" = call ptr @zyl_alloc(i64 16, i64 8)\n");
+            }
             let fat = em_make_str2(s, g.as_str(), len_s.as_str());
             s.put("  store { ptr, i64 } ");
             s.put(fat.as_str());
@@ -1998,6 +2181,7 @@ fn em_parse_vtables(mir: &str, fns: &Vec<EmFn>) -> Vec<EmVTable> {
 
 struct EmSink {
     out: string,
+    done: string,
     temp: int,
     label: int,
     msgs: Vec<string>,
@@ -2013,6 +2197,8 @@ struct EmSink {
     dbg_next: int,
     dbg_fns: Vec<EmDbgFn>,
     opt: int,
+    entry_allocas: string,
+    fat_stack_ok: bool,
 }
 
 impl EmSink {
@@ -2758,6 +2944,72 @@ fn em_binary(
     let ty_llvm = em_llvm_ty(ty_text);
     let la = em_operand(s, &f.locals, a);
     let lb = em_operand(s, &f.locals, b);
+    if (em_str_eq(op, "+") || em_str_eq(op, "-")) && em_starts(ty_text, "*") {
+        let inner = em_ref_inner(ty_text);
+        let rhs_ty = f.locals[b].as_str();
+        if em_starts(rhs_ty, "*") {
+            let li = s.temp_name();
+            s.put("  ");
+            s.put(li.as_str());
+            s.put(" = ptrtoint ptr ");
+            s.put(la.as_str());
+            s.put(" to i64\n");
+            let ri = s.temp_name();
+            s.put("  ");
+            s.put(ri.as_str());
+            s.put(" = ptrtoint ptr ");
+            s.put(lb.as_str());
+            s.put(" to i64\n");
+            let d = s.temp_name();
+            s.put("  ");
+            s.put(d.as_str());
+            s.put(" = sub i64 ");
+            s.put(li.as_str());
+            s.put(", ");
+            s.put(ri.as_str());
+            s.put("\n");
+            let mut elem_size = em_size_align(&s.types, inner.as_str()).size;
+            if elem_size < 1 {
+                elem_size = 1;
+            }
+            let q = s.temp_name();
+            s.put("  ");
+            s.put(q.as_str());
+            s.put(" = sdiv i64 ");
+            s.put(d.as_str());
+            s.put(", ");
+            s.push_int(elem_size);
+            s.put("\n");
+            em_store(s, dest, "i64", q.as_str());
+            return;
+        }
+        let rhs_bits = em_bits_of_ty(rhs_ty);
+        let rhs_signed = em_is_signed_ty(rhs_ty);
+        let rhs_llvm = em_llvm_ty(rhs_ty);
+        let mut idx = em_i64_operand(s, lb.as_str(), rhs_llvm.as_str(), rhs_bits, rhs_signed);
+        if em_str_eq(op, "-") {
+            let neg = s.temp_name();
+            s.put("  ");
+            s.put(neg.as_str());
+            s.put(" = sub i64 0, ");
+            s.put(idx.as_str());
+            s.put("\n");
+            idx = neg;
+        }
+        let elem_llvm = em_llvm_ty(inner.as_str());
+        let gep = s.temp_name();
+        s.put("  ");
+        s.put(gep.as_str());
+        s.put(" = getelementptr ");
+        s.put(elem_llvm.as_str());
+        s.put(", ptr ");
+        s.put(la.as_str());
+        s.put(", i64 ");
+        s.put(idx.as_str());
+        s.put("\n");
+        em_store(s, dest, "ptr", gep.as_str());
+        return;
+    }
     if em_is_cmp_op(op) {
         if em_is_str_like(ty_text) {
             em_string_compare(
@@ -2947,6 +3199,107 @@ fn em_unary_not(s: &mut EmSink, f: &EmFn, body: &str, dest: int) -> () {
         s.put(", -1\n");
     }
     em_store(s, dest, ty.as_str(), t.as_str());
+}
+
+/// Coerce an already-loaded scalar operand from `from_ty` to `to_ty`,
+/// mirroring stage 0's assignment coercion when MIR copies a widening
+/// literal temp (for example `int` -> `i128`) into a typed local.
+fn em_coerce_scalar(s: &mut EmSink, from_ty: &str, to_ty: &str, v: &str) -> string {
+    let from_llvm = em_llvm_ty(from_ty);
+    let to_llvm = em_llvm_ty(to_ty);
+    if em_str_eq(from_llvm.as_str(), to_llvm.as_str()) {
+        return em_dup(v);
+    }
+    if em_is_ref_ty(from_ty) || em_is_ref_ty(to_ty) {
+        return em_dup(v);
+    }
+    let from_float = em_is_float_ty(from_ty);
+    let to_float = em_is_float_ty(to_ty);
+    if from_float && to_float {
+        let op = if em_str_eq(from_ty, "float") {
+            "fptrunc"
+        } else {
+            "fpext"
+        };
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = ");
+        s.put(op);
+        s.put(" ");
+        s.put(from_llvm.as_str());
+        s.put(" ");
+        s.put(v);
+        s.put(" to ");
+        s.put(to_llvm.as_str());
+        s.put("\n");
+        return t;
+    }
+    if to_float {
+        let op = if em_is_signed_ty(from_ty) {
+            "sitofp"
+        } else {
+            "uitofp"
+        };
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = ");
+        s.put(op);
+        s.put(" ");
+        s.put(from_llvm.as_str());
+        s.put(" ");
+        s.put(v);
+        s.put(" to ");
+        s.put(to_llvm.as_str());
+        s.put("\n");
+        return t;
+    }
+    if from_float {
+        let op = if em_is_signed_ty(to_ty) {
+            "fptosi"
+        } else {
+            "fptoui"
+        };
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = ");
+        s.put(op);
+        s.put(" ");
+        s.put(from_llvm.as_str());
+        s.put(" ");
+        s.put(v);
+        s.put(" to ");
+        s.put(to_llvm.as_str());
+        s.put("\n");
+        return t;
+    }
+    let fb = em_bits_of_ty(from_ty);
+    let tb = em_bits_of_ty(to_ty);
+    if tb == fb {
+        return em_dup(v);
+    }
+    let t = s.temp_name();
+    s.put("  ");
+    s.put(t.as_str());
+    s.put(" = ");
+    if tb > fb {
+        if em_is_signed_ty(from_ty) {
+            s.put("sext ");
+        } else {
+            s.put("zext ");
+        }
+    } else {
+        s.put("trunc ");
+    }
+    s.put(from_llvm.as_str());
+    s.put(" ");
+    s.put(v);
+    s.put(" to ");
+    s.put(to_llvm.as_str());
+    s.put("\n");
+    t
 }
 
 fn em_cast(s: &mut EmSink, f: &EmFn, body: &str, dest: int) -> () {
@@ -3578,10 +3931,15 @@ fn em_str_as_str(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int) -> () {
     let place = em_paren_inner(rhs);
     let p = em_place_of(s, f, place.as_str());
     let view = em_str_view(s, p.ty.as_str(), p.addr.as_str());
-    let slot = s.temp_name();
-    s.put("  ");
-    s.put(slot.as_str());
-    s.put(" = call ptr @zyl_alloc(i64 16, i64 8)\n");
+    let mut slot = "".to_string();
+    if s.fat_stack_ok {
+        slot = em_alloca_ty(s, "{ ptr, i64 }");
+    } else {
+        slot = s.temp_name();
+        s.put("  ");
+        s.put(slot.as_str());
+        s.put(" = call ptr @zyl_alloc(i64 16, i64 8)\n");
+    }
     let fat = em_make_str2(s, view.ptr.as_str(), view.len.as_str());
     s.put("  store { ptr, i64 } ");
     s.put(fat.as_str());
@@ -3740,6 +4098,945 @@ fn em_vec_push(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -
     s.put(", align 1\n");
     let dest_llvm = em_llvm_ty(dest_mir);
     em_store(s, dest, dest_llvm.as_str(), agg.as_str());
+}
+
+// -- aggregate intrinsics (stage 2 surface) -------------------------------
+
+struct EmVecParts {
+    addr: string,
+    ptr: string,
+    len: string,
+    cap: string,
+    elem_ty: string,
+}
+
+fn em_alloca_ty(s: &mut EmSink, ty: &str) -> string {
+    let t = s.temp_name();
+    s.entry_allocas.push_str("  ");
+    s.entry_allocas.push_str(t.as_str());
+    s.entry_allocas.push_str(" = alloca ");
+    s.entry_allocas.push_str(ty);
+    s.entry_allocas.push('\n');
+    t
+}
+
+/// Address and parts of a `Vec<T>` place (loading through references).
+fn em_vec_parts(s: &mut EmSink, f: &EmFn, text: &str) -> EmVecParts {
+    let p = em_place_of(s, f, text);
+    let vp = em_deref_place(s, p);
+    let elem_ty = em_vec_inner(vp.ty.as_str());
+    let agg = s.temp_name();
+    s.put("  ");
+    s.put(agg.as_str());
+    s.put(" = load { ptr, i64, i64 }, ptr ");
+    s.put(vp.addr.as_str());
+    s.put(", align 1\n");
+    let ptr = s.temp_name();
+    s.put("  ");
+    s.put(ptr.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(agg.as_str());
+    s.put(", 0\n");
+    let len = s.temp_name();
+    s.put("  ");
+    s.put(len.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(agg.as_str());
+    s.put(", 1\n");
+    let cap = s.temp_name();
+    s.put("  ");
+    s.put(cap.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(agg.as_str());
+    s.put(", 2\n");
+    EmVecParts { addr: vp.addr, ptr: ptr, len: len, cap: cap, elem_ty: elem_ty }
+}
+
+/// Store an `Option<T>` variant into local `dest`: the tag byte, then the
+/// payload at byte offset 1 (the enum layout is `{ i8, [N x i8] }`).
+fn em_opt_store(s: &mut EmSink, dest: int, some: bool, payload: &str, payload_ty: &str) -> () {
+    s.put("  store i8 ");
+    if some {
+        s.put("0");
+    } else {
+        s.put("1");
+    }
+    s.put(", ptr %s");
+    s.push_int(dest);
+    s.put(", align 1\n");
+    if some && !em_str_eq(payload_ty, "{}") {
+        let addr = s.temp_name();
+        s.put("  ");
+        s.put(addr.as_str());
+        s.put(" = getelementptr i8, ptr %s");
+        s.push_int(dest);
+        s.put(", i64 1\n  store ");
+        s.put(payload_ty);
+        s.put(" ");
+        s.put(payload);
+        s.put(", ptr ");
+        s.put(addr.as_str());
+        s.put(", align 1\n");
+    }
+}
+
+/// `_d = str_bytes(_v)`: a `&[u8]` fat view of a `str`/`string` place.
+fn em_str_bytes(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 1 {
+        return;
+    }
+    let p = em_place_of(s, f, parts[0].as_str());
+    let view = em_str_view(s, p.ty.as_str(), p.addr.as_str());
+    let agg = em_make_str2(s, view.ptr.as_str(), view.len.as_str());
+    let dest_llvm = em_llvm_ty(dest_mir);
+    if em_str_eq(dest_llvm.as_str(), "{ ptr, i64 }") {
+        em_store(s, dest, dest_llvm.as_str(), agg.as_str());
+        return;
+    }
+    let slot = em_alloca_ty(s, "{ ptr, i64 }");
+    s.put("  store { ptr, i64 } ");
+    s.put(agg.as_str());
+    s.put(", ptr ");
+    s.put(slot.as_str());
+    s.put("\n");
+    em_store(s, dest, dest_llvm.as_str(), slot.as_str());
+}
+
+/// `_d = vec_slice(_v)`: a `&[T]` fat view of a `Vec<T>` place.
+fn em_vec_slice(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 1 {
+        return;
+    }
+    let vp = em_vec_parts(s, f, parts[0].as_str());
+    let agg = em_make_str2(s, vp.ptr.as_str(), vp.len.as_str());
+    let dest_llvm = em_llvm_ty(dest_mir);
+    if em_str_eq(dest_llvm.as_str(), "{ ptr, i64 }") {
+        em_store(s, dest, dest_llvm.as_str(), agg.as_str());
+        return;
+    }
+    let slot = em_alloca_ty(s, "{ ptr, i64 }");
+    s.put("  store { ptr, i64 } ");
+    s.put(agg.as_str());
+    s.put(", ptr ");
+    s.put(slot.as_str());
+    s.put("\n");
+    em_store(s, dest, dest_llvm.as_str(), slot.as_str());
+}
+
+/// `_d = vec_extend(_v, _src)`: append a slice/array's elements.
+fn em_vec_extend(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 2 {
+        return;
+    }
+    let vp = em_vec_parts(s, f, parts[0].as_str());
+    let sid = em_local_id(parts[1].as_str());
+    if sid < 0 || sid >= f.locals.len() {
+        return;
+    }
+    let src_ty = em_dup(f.locals[sid].as_str());
+    let src_raw = em_operand(s, &f.locals, sid);
+    let mut src_ptr: string = "null".to_string();
+    let mut src_len: string = "0".to_string();
+    if em_starts(src_ty.as_str(), "&") {
+        let st_inner = em_ref_inner(src_ty.as_str());
+        if em_starts(st_inner.as_str(), "[") {
+            let body = em_slice(st_inner.as_str(), 1, em_blen(st_inner.as_str()) - 1);
+            if em_top_semi(body.as_str()) >= 0 {
+                src_ptr = em_dup(src_raw.as_str());
+                let cnt = em_trim(em_slice(body.as_str(), em_top_semi(body.as_str()) + 1, em_blen(body.as_str())).as_str());
+                src_len = em_dup(cnt.as_str());
+            } else {
+                let sv = s.temp_name();
+                s.put("  ");
+                s.put(sv.as_str());
+                s.put(" = load { ptr, i64 }, ptr ");
+                s.put(src_raw.as_str());
+                s.put(", align 1\n");
+                let sp = s.temp_name();
+                s.put("  ");
+                s.put(sp.as_str());
+                s.put(" = extractvalue { ptr, i64 } ");
+                s.put(sv.as_str());
+                s.put(", 0\n");
+                let sl = s.temp_name();
+                s.put("  ");
+                s.put(sl.as_str());
+                s.put(" = extractvalue { ptr, i64 } ");
+                s.put(sv.as_str());
+                s.put(", 1\n");
+                src_ptr = sp;
+                src_len = sl;
+            }
+        } else if em_str_eq(st_inner.as_str(), "str") || em_str_eq(st_inner.as_str(), "string") {
+            let view = em_str_view(s, src_ty.as_str(), src_raw.as_str());
+            src_ptr = view.ptr;
+            src_len = view.len;
+        }
+    } else if em_starts(src_ty.as_str(), "[") {
+        let sp = s.temp_name();
+        s.put("  ");
+        s.put(sp.as_str());
+        s.put(" = extractvalue { ptr, i64 } ");
+        s.put(src_raw.as_str());
+        s.put(", 0\n");
+        let sl = s.temp_name();
+        s.put("  ");
+        s.put(sl.as_str());
+        s.put(" = extractvalue { ptr, i64 } ");
+        s.put(src_raw.as_str());
+        s.put(", 1\n");
+        src_ptr = sp;
+        src_len = sl;
+    }
+    let sz = em_size_align(&s.types, vp.elem_ty.as_str());
+    let mut esize = sz.size;
+    if esize < 1 {
+        esize = 1;
+    }
+    let elem_llvm = em_llvm_ty(vp.elem_ty.as_str());
+    let needed = s.temp_name();
+    s.put("  ");
+    s.put(needed.as_str());
+    s.put(" = add i64 ");
+    s.put(vp.len.as_str());
+    s.put(", ");
+    s.put(src_len.as_str());
+    s.put("\n");
+    let newp = s.temp_name();
+    s.put("  ");
+    s.put(newp.as_str());
+    s.put(" = call ptr @zyl_vec_ensure(ptr ");
+    s.put(vp.ptr.as_str());
+    s.put(", i64 ");
+    s.put(vp.len.as_str());
+    s.put(", i64 ");
+    s.put(vp.cap.as_str());
+    s.put(", i64 ");
+    s.push_int(esize);
+    s.put(", i64 ");
+    s.push_int(sz.align);
+    s.put(", i64 ");
+    s.put(needed.as_str());
+    s.put(", ptr %sc0)\n");
+    let newcap = s.temp_name();
+    s.put("  ");
+    s.put(newcap.as_str());
+    s.put(" = load i64, ptr %sc0\n");
+    let dst = s.temp_name();
+    s.put("  ");
+    s.put(dst.as_str());
+    s.put(" = getelementptr ");
+    s.put(elem_llvm.as_str());
+    s.put(", ptr ");
+    s.put(newp.as_str());
+    s.put(", i64 ");
+    s.put(vp.len.as_str());
+    s.put("\n");
+    let bytes = s.temp_name();
+    s.put("  ");
+    s.put(bytes.as_str());
+    s.put(" = mul i64 ");
+    s.put(src_len.as_str());
+    s.put(", ");
+    s.push_int(esize);
+    s.put("\n  call void @zyl_memcpy(ptr ");
+    s.put(dst.as_str());
+    s.put(", ptr ");
+    s.put(src_ptr.as_str());
+    s.put(", i64 ");
+    s.put(bytes.as_str());
+    s.put(")\n");
+    let built = em_make_str3(s, newp.as_str(), needed.as_str(), newcap.as_str());
+    s.put("  store { ptr, i64, i64 } ");
+    s.put(built.as_str());
+    s.put(", ptr ");
+    s.put(vp.addr.as_str());
+    s.put(", align 1\n");
+    let dest_llvm = em_llvm_ty(dest_mir);
+    em_store(s, dest, dest_llvm.as_str(), built.as_str());
+}
+
+/// `_d = vec_pop(_v)`: `Option<T>` of the last element. Like stage 0, the
+/// vector's length is left alone (the following `vec_with_len` sets it).
+fn em_vec_pop(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 1 {
+        return;
+    }
+    let vp = em_vec_parts(s, f, parts[0].as_str());
+    let elem_llvm = em_llvm_ty(vp.elem_ty.as_str());
+    let has = s.temp_name();
+    s.put("  ");
+    s.put(has.as_str());
+    s.put(" = icmp sgt i64 ");
+    s.put(vp.len.as_str());
+    s.put(", 0\n");
+    let k = s.next_label();
+    s.put("  br i1 ");
+    s.put(has.as_str());
+    s.put(", label %pop.some");
+    s.push_int(k);
+    s.put(", label %pop.none");
+    s.push_int(k);
+    s.put("\npop.some");
+    s.push_int(k);
+    s.put(":\n");
+    let last = s.temp_name();
+    s.put("  ");
+    s.put(last.as_str());
+    s.put(" = sub i64 ");
+    s.put(vp.len.as_str());
+    s.put(", 1\n");
+    let addr = s.temp_name();
+    s.put("  ");
+    s.put(addr.as_str());
+    s.put(" = getelementptr ");
+    s.put(elem_llvm.as_str());
+    s.put(", ptr ");
+    s.put(vp.ptr.as_str());
+    s.put(", i64 ");
+    s.put(last.as_str());
+    s.put("\n");
+    let val = s.temp_name();
+    s.put("  ");
+    s.put(val.as_str());
+    s.put(" = load ");
+    s.put(elem_llvm.as_str());
+    s.put(", ptr ");
+    s.put(addr.as_str());
+    s.put(", align 1\n");
+    em_opt_store(s, dest, true, val.as_str(), elem_llvm.as_str());
+    s.put("  br label %pop.join");
+    s.push_int(k);
+    s.put("\npop.none");
+    s.push_int(k);
+    s.put(":\n");
+    em_opt_store(s, dest, false, "", elem_llvm.as_str());
+    s.put("  br label %pop.join");
+    s.push_int(k);
+    s.put("\npop.join");
+    s.push_int(k);
+    s.put(":\n");
+}
+
+/// `_d = vec_get(_v, _i)`: `Option<&T>` for an in-bounds index.
+fn em_vec_get(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 2 {
+        return;
+    }
+    let vp = em_vec_parts(s, f, parts[0].as_str());
+    let iid = em_local_id(parts[1].as_str());
+    if iid < 0 || iid >= f.locals.len() {
+        return;
+    }
+    let ity = em_dup(f.locals[iid].as_str());
+    let iraw = em_operand(s, &f.locals, iid);
+    let idx = em_i64_operand(s, iraw.as_str(), em_llvm_ty(ity.as_str()).as_str(), em_bits_of_ty(ity.as_str()), em_is_signed_ty(ity.as_str()));
+    let inb = s.temp_name();
+    s.put("  ");
+    s.put(inb.as_str());
+    s.put(" = icmp ult i64 ");
+    s.put(idx.as_str());
+    s.put(", ");
+    s.put(vp.len.as_str());
+    s.put("\n");
+    let elem_llvm = em_llvm_ty(vp.elem_ty.as_str());
+    let k = s.next_label();
+    s.put("  br i1 ");
+    s.put(inb.as_str());
+    s.put(", label %get.some");
+    s.push_int(k);
+    s.put(", label %get.none");
+    s.push_int(k);
+    s.put("\nget.some");
+    s.push_int(k);
+    s.put(":\n");
+    let ep = s.temp_name();
+    s.put("  ");
+    s.put(ep.as_str());
+    s.put(" = getelementptr ");
+    s.put(elem_llvm.as_str());
+    s.put(", ptr ");
+    s.put(vp.ptr.as_str());
+    s.put(", i64 ");
+    s.put(idx.as_str());
+    s.put("\n");
+    em_opt_store(s, dest, true, ep.as_str(), "ptr");
+    s.put("  br label %get.join");
+    s.push_int(k);
+    s.put("\nget.none");
+    s.push_int(k);
+    s.put(":\n");
+    em_opt_store(s, dest, false, "", "{}");
+    s.put("  br label %get.join");
+    s.push_int(k);
+    s.put("\nget.join");
+    s.push_int(k);
+    s.put(":\n");
+}
+
+/// `_d = vec_with_len(_v, _n[, drop])`: set the vector's length in place.
+/// The `drop` marker is not yet honored (truncated elements leak).
+fn em_vec_with_len(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 2 {
+        return;
+    }
+    let vp = em_vec_parts(s, f, parts[0].as_str());
+    let nid = em_local_id(parts[1].as_str());
+    if nid < 0 || nid >= f.locals.len() {
+        return;
+    }
+    let nty = em_dup(f.locals[nid].as_str());
+    let nraw = em_operand(s, &f.locals, nid);
+    let n64 = em_i64_operand(s, nraw.as_str(), em_llvm_ty(nty.as_str()).as_str(), em_bits_of_ty(nty.as_str()), em_is_signed_ty(nty.as_str()));
+    let built = em_make_str3(s, vp.ptr.as_str(), n64.as_str(), vp.cap.as_str());
+    s.put("  store { ptr, i64, i64 } ");
+    s.put(built.as_str());
+    s.put(", ptr ");
+    s.put(vp.addr.as_str());
+    s.put(", align 1\n");
+    let dest_llvm = em_llvm_ty(dest_mir);
+    em_store(s, dest, dest_llvm.as_str(), built.as_str());
+}
+
+/// `_d = str_from_bytes(_v)`: `Option<string>` from a `&[u8]`/`[u8]`.
+fn em_str_from_bytes(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 1 {
+        return;
+    }
+    let p = em_place_of(s, f, parts[0].as_str());
+    let ap = em_deref_place(s, p);
+    let mut pptr: string = "null".to_string();
+    let mut plen: string = "0".to_string();
+    if em_starts(ap.ty.as_str(), "[") && em_str_eq(em_llvm_ty(ap.ty.as_str()).as_str(), "{ ptr, i64 }") {
+        let agg = s.temp_name();
+        s.put("  ");
+        s.put(agg.as_str());
+        s.put(" = load { ptr, i64 }, ptr ");
+        s.put(ap.addr.as_str());
+        s.put(", align 1\n");
+        let t0 = s.temp_name();
+        s.put("  ");
+        s.put(t0.as_str());
+        s.put(" = extractvalue { ptr, i64 } ");
+        s.put(agg.as_str());
+        s.put(", 0\n");
+        let t1 = s.temp_name();
+        s.put("  ");
+        s.put(t1.as_str());
+        s.put(" = extractvalue { ptr, i64 } ");
+        s.put(agg.as_str());
+        s.put(", 1\n");
+        pptr = t0;
+        plen = t1;
+    } else if em_starts(ap.ty.as_str(), "[") {
+        // Fixed array: its address is the data pointer.
+        pptr = em_dup(ap.addr.as_str());
+        let body = em_slice(ap.ty.as_str(), 1, em_blen(ap.ty.as_str()) - 1);
+        let semi = em_top_semi(body.as_str());
+        if semi >= 0 {
+            plen = em_trim(em_slice(body.as_str(), semi + 1, em_blen(body.as_str())).as_str());
+        }
+    } else {
+        let agg = s.temp_name();
+        s.put("  ");
+        s.put(agg.as_str());
+        s.put(" = load ");
+        s.put(em_llvm_ty(ap.ty.as_str()).as_str());
+        s.put(", ptr ");
+        s.put(ap.addr.as_str());
+        s.put(", align 1\n");
+        let t0 = s.temp_name();
+        s.put("  ");
+        s.put(t0.as_str());
+        s.put(" = extractvalue ");
+        s.put(em_llvm_ty(ap.ty.as_str()).as_str());
+        s.put(" ");
+        s.put(agg.as_str());
+        s.put(", 0\n");
+        let t1 = s.temp_name();
+        s.put("  ");
+        s.put(t1.as_str());
+        s.put(" = extractvalue ");
+        s.put(em_llvm_ty(ap.ty.as_str()).as_str());
+        s.put(" ");
+        s.put(agg.as_str());
+        s.put(", 1\n");
+        pptr = t0;
+        plen = t1;
+    }
+    let outlen = em_alloca_ty(s, "i64");
+    let outcap = em_alloca_ty(s, "i64");
+    let newp = s.temp_name();
+    s.put("  ");
+    s.put(newp.as_str());
+    s.put(" = call ptr @zyl_str_from_bytes(ptr ");
+    s.put(pptr.as_str());
+    s.put(", i64 ");
+    s.put(plen.as_str());
+    s.put(", ptr ");
+    s.put(outlen.as_str());
+    s.put(", ptr ");
+    s.put(outcap.as_str());
+    s.put(")\n");
+    let isnone = s.temp_name();
+    s.put("  ");
+    s.put(isnone.as_str());
+    s.put(" = icmp eq ptr ");
+    s.put(newp.as_str());
+    s.put(", null\n");
+    let k = s.next_label();
+    s.put("  br i1 ");
+    s.put(isnone.as_str());
+    s.put(", label %fb.none");
+    s.push_int(k);
+    s.put(", label %fb.some");
+    s.push_int(k);
+    s.put("\nfb.some");
+    s.push_int(k);
+    s.put(":\n");
+    let bl = s.temp_name();
+    s.put("  ");
+    s.put(bl.as_str());
+    s.put(" = load i64, ptr ");
+    s.put(outlen.as_str());
+    s.put("\n");
+    let bc = s.temp_name();
+    s.put("  ");
+    s.put(bc.as_str());
+    s.put(" = load i64, ptr ");
+    s.put(outcap.as_str());
+    s.put("\n");
+    let sv = em_make_str3(s, newp.as_str(), bl.as_str(), bc.as_str());
+    em_opt_store(s, dest, true, sv.as_str(), "{ ptr, i64, i64 }");
+    s.put("  br label %fb.join");
+    s.push_int(k);
+    s.put("\nfb.none");
+    s.push_int(k);
+    s.put(":\n");
+    em_opt_store(s, dest, false, "", "{}");
+    s.put("  br label %fb.join");
+    s.push_int(k);
+    s.put("\nfb.join");
+    s.push_int(k);
+    s.put(":\n");
+}
+
+/// `_d = env_args()`: `Vec<string>` from the process argv.
+fn em_env_args(s: &mut EmSink, dest: int, dest_mir: &str) -> () {
+    let slot = em_alloca_ty(s, "{ ptr, i64, i64 }");
+    s.put("  store { ptr, i64, i64 } { ptr null, i64 0, i64 0 }, ptr ");
+    s.put(slot.as_str());
+    s.put("\n");
+    let argc = s.temp_name();
+    s.put("  ");
+    s.put(argc.as_str());
+    s.put(" = call i64 @zyl_env_argc()\n");
+    let idx = em_alloca_ty(s, "i64");
+    s.put("  store i64 0, ptr ");
+    s.put(idx.as_str());
+    s.put("\n");
+    let k = s.next_label();
+    s.put("  br label %envargs.head");
+    s.push_int(k);
+    s.put("\nenvargs.head");
+    s.push_int(k);
+    s.put(":\n");
+    let iv = s.temp_name();
+    s.put("  ");
+    s.put(iv.as_str());
+    s.put(" = load i64, ptr ");
+    s.put(idx.as_str());
+    s.put("\n");
+    let has = s.temp_name();
+    s.put("  ");
+    s.put(has.as_str());
+    s.put(" = icmp slt i64 ");
+    s.put(iv.as_str());
+    s.put(", ");
+    s.put(argc.as_str());
+    s.put("\n  br i1 ");
+    s.put(has.as_str());
+    s.put(", label %envargs.body");
+    s.push_int(k);
+    s.put(", label %envargs.exit");
+    s.push_int(k);
+    s.put("\nenvargs.body");
+    s.push_int(k);
+    s.put(":\n");
+    let i2 = s.temp_name();
+    s.put("  ");
+    s.put(i2.as_str());
+    s.put(" = load i64, ptr ");
+    s.put(idx.as_str());
+    s.put("\n");
+    let argp = s.temp_name();
+    s.put("  ");
+    s.put(argp.as_str());
+    s.put(" = call ptr @zyl_env_argv(i64 ");
+    s.put(i2.as_str());
+    s.put(")\n");
+    let argl = s.temp_name();
+    s.put("  ");
+    s.put(argl.as_str());
+    s.put(" = call i64 @zyl_cstr_len(ptr ");
+    s.put(argp.as_str());
+    s.put(")\n");
+    let strv = em_make_str3(s, argp.as_str(), argl.as_str(), "0");
+    let cur = s.temp_name();
+    s.put("  ");
+    s.put(cur.as_str());
+    s.put(" = load { ptr, i64, i64 }, ptr ");
+    s.put(slot.as_str());
+    s.put(", align 1\n");
+    let cptr = s.temp_name();
+    s.put("  ");
+    s.put(cptr.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(cur.as_str());
+    s.put(", 0\n");
+    let clen = s.temp_name();
+    s.put("  ");
+    s.put(clen.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(cur.as_str());
+    s.put(", 1\n");
+    let ccap = s.temp_name();
+    s.put("  ");
+    s.put(ccap.as_str());
+    s.put(" = extractvalue { ptr, i64, i64 } ");
+    s.put(cur.as_str());
+    s.put(", 2\n");
+    let needed = s.temp_name();
+    s.put("  ");
+    s.put(needed.as_str());
+    s.put(" = add i64 ");
+    s.put(clen.as_str());
+    s.put(", 1\n");
+    let newp = s.temp_name();
+    s.put("  ");
+    s.put(newp.as_str());
+    s.put(" = call ptr @zyl_vec_ensure(ptr ");
+    s.put(cptr.as_str());
+    s.put(", i64 ");
+    s.put(clen.as_str());
+    s.put(", i64 ");
+    s.put(ccap.as_str());
+    s.put(", i64 24, i64 8, i64 ");
+    s.put(needed.as_str());
+    s.put(", ptr %sc0)\n");
+    let newcap = s.temp_name();
+    s.put("  ");
+    s.put(newcap.as_str());
+    s.put(" = load i64, ptr %sc0\n");
+    let elem = s.temp_name();
+    s.put("  ");
+    s.put(elem.as_str());
+    s.put(" = getelementptr { ptr, i64, i64 }, ptr ");
+    s.put(newp.as_str());
+    s.put(", i64 ");
+    s.put(clen.as_str());
+    s.put("\n  store { ptr, i64, i64 } ");
+    s.put(strv.as_str());
+    s.put(", ptr ");
+    s.put(elem.as_str());
+    s.put("\n");
+    let grown = em_make_str3(s, newp.as_str(), needed.as_str(), newcap.as_str());
+    s.put("  store { ptr, i64, i64 } ");
+    s.put(grown.as_str());
+    s.put(", ptr ");
+    s.put(slot.as_str());
+    s.put(", align 1\n");
+    let next = s.temp_name();
+    s.put("  ");
+    s.put(next.as_str());
+    s.put(" = add i64 ");
+    s.put(i2.as_str());
+    s.put(", 1\n  store i64 ");
+    s.put(next.as_str());
+    s.put(", ptr ");
+    s.put(idx.as_str());
+    s.put("\n  br label %envargs.head");
+    s.push_int(k);
+    s.put("\nenvargs.exit");
+    s.push_int(k);
+    s.put(":\n");
+    let result = s.temp_name();
+    s.put("  ");
+    s.put(result.as_str());
+    s.put(" = load { ptr, i64, i64 }, ptr ");
+    s.put(slot.as_str());
+    s.put(", align 1\n");
+    let dest_llvm = em_llvm_ty(dest_mir);
+    em_store(s, dest, dest_llvm.as_str(), result.as_str());
+}
+
+/// `_d = env_var(_name)`: `Option<string>` from the environment.
+fn em_env_var(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 1 {
+        return;
+    }
+    let p = em_place_of(s, f, parts[0].as_str());
+    let view = em_str_view(s, p.ty.as_str(), p.addr.as_str());
+    let res = s.temp_name();
+    s.put("  ");
+    s.put(res.as_str());
+    s.put(" = call ptr @zyl_env_var(ptr ");
+    s.put(view.ptr.as_str());
+    s.put(", i64 ");
+    s.put(view.len.as_str());
+    s.put(")\n");
+    let isnone = s.temp_name();
+    s.put("  ");
+    s.put(isnone.as_str());
+    s.put(" = icmp eq ptr ");
+    s.put(res.as_str());
+    s.put(", null\n");
+    let k = s.next_label();
+    s.put("  br i1 ");
+    s.put(isnone.as_str());
+    s.put(", label %envvar.none");
+    s.push_int(k);
+    s.put(", label %envvar.some");
+    s.push_int(k);
+    s.put("\nenvvar.some");
+    s.push_int(k);
+    s.put(":\n");
+    let len = s.temp_name();
+    s.put("  ");
+    s.put(len.as_str());
+    s.put(" = call i64 @zyl_cstr_len(ptr ");
+    s.put(res.as_str());
+    s.put(")\n");
+    let sv = em_make_str3(s, res.as_str(), len.as_str(), "0");
+    em_opt_store(s, dest, true, sv.as_str(), "{ ptr, i64, i64 }");
+    s.put("  br label %envvar.join");
+    s.push_int(k);
+    s.put("\nenvvar.none");
+    s.push_int(k);
+    s.put(":\n");
+    em_opt_store(s, dest, false, "", "{}");
+    s.put("  br label %envvar.join");
+    s.push_int(k);
+    s.put("\nenvvar.join");
+    s.push_int(k);
+    s.put(":\n");
+}
+
+/// `_d = to_string(_v)`: scalar formatting (and owned copies of strings).
+fn em_to_string(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let inner = em_paren_inner(rhs);
+    let parts = em_split_commas(inner.as_str());
+    if parts.len() < 1 {
+        return;
+    }
+    let p = em_place_of(s, f, parts[0].as_str());
+    let mut vt = em_dup(p.ty.as_str());
+    let mut addr = em_dup(p.addr.as_str());
+    let mut val: string = "".to_string();
+    let mut is_str = false;
+    if em_starts(vt.as_str(), "&") {
+        let pointee = em_ref_inner(vt.as_str());
+        if em_str_eq(pointee.as_str(), "str") || em_str_eq(pointee.as_str(), "string") {
+            is_str = true;
+            vt = pointee;
+        } else {
+            let lt = em_llvm_ty(pointee.as_str());
+            let t = s.temp_name();
+            s.put("  ");
+            s.put(t.as_str());
+            s.put(" = load ");
+            s.put(lt.as_str());
+            s.put(", ptr ");
+            s.put(addr.as_str());
+            s.put(", align 1\n");
+            val = t;
+            vt = pointee;
+        }
+    } else if em_str_eq(vt.as_str(), "str") || em_str_eq(vt.as_str(), "string") {
+        is_str = true;
+    } else {
+        let lt = em_llvm_ty(vt.as_str());
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = load ");
+        s.put(lt.as_str());
+        s.put(", ptr ");
+        s.put(addr.as_str());
+        s.put(", align 1\n");
+        val = t;
+    }
+    let dest_llvm = em_llvm_ty(dest_mir);
+    if is_str {
+        let view = em_str_view(s, p.ty.as_str(), p.addr.as_str());
+        let outlen = em_alloca_ty(s, "i64");
+        let outcap = em_alloca_ty(s, "i64");
+        let newp = s.temp_name();
+        s.put("  ");
+        s.put(newp.as_str());
+        s.put(" = call ptr @zyl_str_from_bytes(ptr ");
+        s.put(view.ptr.as_str());
+        s.put(", i64 ");
+        s.put(view.len.as_str());
+        s.put(", ptr ");
+        s.put(outlen.as_str());
+        s.put(", ptr ");
+        s.put(outcap.as_str());
+        s.put(")\n");
+        let nl = s.temp_name();
+        s.put("  ");
+        s.put(nl.as_str());
+        s.put(" = load i64, ptr ");
+        s.put(outlen.as_str());
+        s.put("\n");
+        let nc = s.temp_name();
+        s.put("  ");
+        s.put(nc.as_str());
+        s.put(" = load i64, ptr ");
+        s.put(outcap.as_str());
+        s.put("\n");
+        let st = em_make_str3(s, newp.as_str(), nl.as_str(), nc.as_str());
+        em_store(s, dest, dest_llvm.as_str(), st.as_str());
+        return;
+    }
+    let slot = em_alloca_ty(s, "{ ptr, i64 }");
+    if em_is_float_ty(vt.as_str()) {
+        let mut v = em_dup(val.as_str());
+        if em_str_eq(vt.as_str(), "f32") {
+            let ext = s.temp_name();
+            s.put("  ");
+            s.put(ext.as_str());
+            s.put(" = fpext float ");
+            s.put(val.as_str());
+            s.put(" to double\n");
+            v = ext;
+        }
+        s.put("  call void @zyl_format_float(ptr ");
+        s.put(slot.as_str());
+        s.put(", double ");
+        s.put(v.as_str());
+        s.put(")\n");
+    } else if em_str_eq(vt.as_str(), "bool") {
+        let v = s.temp_name();
+        s.put("  ");
+        s.put(v.as_str());
+        s.put(" = zext i1 ");
+        s.put(val.as_str());
+        s.put(" to i32\n  call void @zyl_format_bool(ptr ");
+        s.put(slot.as_str());
+        s.put(", i32 ");
+        s.put(v.as_str());
+        s.put(")\n");
+    } else if em_str_eq(vt.as_str(), "char") {
+        s.put("  call void @zyl_format_char(ptr ");
+        s.put(slot.as_str());
+        s.put(", i32 ");
+        s.put(val.as_str());
+        s.put(")\n");
+    } else if em_is_signed_ty(vt.as_str()) {
+        let v = em_i64_operand(s, val.as_str(), em_llvm_ty(vt.as_str()).as_str(), em_bits_of_ty(vt.as_str()), true);
+        s.put("  call void @zyl_format_int(ptr ");
+        s.put(slot.as_str());
+        s.put(", i64 ");
+        s.put(v.as_str());
+        s.put(")\n");
+    } else if em_is_unsigned_ty(vt.as_str()) {
+        let v = em_i64_operand(s, val.as_str(), em_llvm_ty(vt.as_str()).as_str(), em_bits_of_ty(vt.as_str()), false);
+        s.put("  call void @zyl_format_uint(ptr ");
+        s.put(slot.as_str());
+        s.put(", i64 ");
+        s.put(v.as_str());
+        s.put(")\n");
+    }
+    let agg = s.temp_name();
+    s.put("  ");
+    s.put(agg.as_str());
+    s.put(" = load { ptr, i64 }, ptr ");
+    s.put(slot.as_str());
+    s.put("\n");
+    let rp = s.temp_name();
+    s.put("  ");
+    s.put(rp.as_str());
+    s.put(" = extractvalue { ptr, i64 } ");
+    s.put(agg.as_str());
+    s.put(", 0\n");
+    let rl = s.temp_name();
+    s.put("  ");
+    s.put(rl.as_str());
+    s.put(" = extractvalue { ptr, i64 } ");
+    s.put(agg.as_str());
+    s.put(", 1\n");
+    let st = em_make_str3(s, rp.as_str(), rl.as_str(), rl.as_str());
+    em_store(s, dest, dest_llvm.as_str(), st.as_str());
+}
+
+/// `_d = range _a.. _b` (or `..=`): the `Range<T>` aggregate. Stage 0
+/// ignores the inclusive flag here (the end local is already adjusted).
+fn em_range_ctor(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
+    let rest = em_trim(em_slice(rhs, 6, em_blen(rhs)).as_str());
+    let dot = em_find_text(rest.as_str(), 0, "..");
+    if dot < 0 {
+        return;
+    }
+    let a_txt = em_trim(em_slice(rest.as_str(), 0, dot).as_str());
+    let mut b_off = dot + 2;
+    if b_off < em_blen(rest.as_str()) && em_starts(em_slice(rest.as_str(), b_off, b_off + 1).as_str(), "=") {
+        b_off = b_off + 1;
+    }
+    let b_txt = em_trim(em_slice(rest.as_str(), b_off, em_blen(rest.as_str())).as_str());
+    let mut vals: Vec<string> = Vec::new();
+    vals.push(em_operand_text(s, f, a_txt.as_str()));
+    vals.push(em_operand_text(s, f, b_txt.as_str()));
+    let dest_llvm = em_llvm_ty(dest_mir);
+    let mut cur: string = "undef".to_string();
+    let mut i = 0;
+    while i < vals.len() {
+        let ety = em_field_ty(&s.types, dest_mir, i);
+        let elty = em_llvm_ty(ety.as_str());
+        let t = s.temp_name();
+        s.put("  ");
+        s.put(t.as_str());
+        s.put(" = insertvalue ");
+        s.put(dest_llvm.as_str());
+        s.put(" ");
+        s.put(cur.as_str());
+        s.put(", ");
+        s.put(elty.as_str());
+        s.put(" ");
+        s.put(vals[i].as_str());
+        s.put(", ");
+        s.push_int(i);
+        s.put("\n");
+        cur = t;
+        i = i + 1;
+    }
+    em_store(s, dest, dest_llvm.as_str(), cur.as_str());
+}
+
+/// Load an operand given as local id text or a place expression.
+fn em_operand_text(s: &mut EmSink, f: &EmFn, text: &str) -> string {
+    let id = em_local_id(text);
+    if id >= 0 && id < f.locals.len() {
+        return em_operand(s, &f.locals, id);
+    }
+    let pv = em_place_value(s, f, text);
+    pv.val
 }
 
 fn em_aggregate_ctor(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> () {
@@ -4350,6 +5647,19 @@ fn em_type_def(types: &Vec<EmTy>, concrete: &str) -> string {
     let mut out: string = "%zyt_".to_string();
     out.push_str(em_sanitize(base.as_str()).as_str());
     out.push_str(" = type {");
+    if em_str_eq(em_generic_base(base.as_str()).as_str(), "Range") {
+        // Prelude `Range<T>` is a two-field struct (start, end).
+        let args = em_generic_args(base.as_str());
+        let mut elem: string = "i64".to_string();
+        if args.len() > 0 {
+            elem = em_llvm_ty(args[0].as_str());
+        }
+        out.push_str(elem.as_str());
+        out.push_str(", ");
+        out.push_str(elem.as_str());
+        out.push_str("}\n");
+        return out;
+    }
     if decl < 0 {
         out.push_str("}\n");
         return out;
@@ -7330,12 +8640,64 @@ fn em_stmt_inner(
     if em_str_eq(dest_ty.as_str(), "{}") {
         return;
     }
+    if em_starts(rhs.as_str(), "range ") {
+        em_range_ctor(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "size_of(") || em_starts(rhs.as_str(), "align_of(") {
+        let is_size = em_starts(rhs.as_str(), "size_of(");
+        let inner = em_paren_inner(rhs);
+        let sa = em_size_align(&s.types, em_trim(inner.as_str()).as_str());
+        let v = if is_size { sa.size } else { sa.align };
+        em_store(s, dest, dest_ty.as_str(), em_int_str(v).as_str());
+        return;
+    }
     if em_starts(rhs.as_str(), "vec_new(") {
         em_store(s, dest, dest_ty.as_str(), "{ ptr null, i64 0, i64 0 }");
         return;
     }
     if em_starts(rhs.as_str(), "vec_push(") {
         em_vec_push(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "vec_pop(") {
+        em_vec_pop(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "vec_get(") {
+        em_vec_get(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "vec_with_len(") {
+        em_vec_with_len(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "vec_extend(") {
+        em_vec_extend(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "vec_slice(") {
+        em_vec_slice(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "str_bytes(") {
+        em_str_bytes(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "str_from_bytes(") {
+        em_str_from_bytes(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "env_args(") {
+        em_env_args(s, dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "env_var(") {
+        em_env_var(s, f, rhs.as_str(), dest, dest_mir);
+        return;
+    }
+    if em_starts(rhs.as_str(), "to_string(") {
+        em_to_string(s, f, rhs.as_str(), dest, dest_mir);
         return;
     }
     if em_starts(rhs.as_str(), "slice ") {
@@ -7410,10 +8772,15 @@ fn em_stmt_inner(
             s.put(" = load { ptr, i64 }, ptr ");
             s.put(p.addr.as_str());
             s.put(", align 1\n");
-            let slot = s.temp_name();
-            s.put("  ");
-            s.put(slot.as_str());
-            s.put(" = call ptr @zyl_alloc(i64 16, i64 8)\n");
+            let mut slot = "".to_string();
+            if s.fat_stack_ok {
+                slot = em_alloca_ty(s, "{ ptr, i64 }");
+            } else {
+                slot = s.temp_name();
+                s.put("  ");
+                s.put(slot.as_str());
+                s.put(" = call ptr @zyl_alloc(i64 16, i64 8)\n");
+            }
             s.put("  store { ptr, i64 } ");
             s.put(fat.as_str());
             s.put(", ptr ");
@@ -7439,8 +8806,23 @@ fn em_stmt_inner(
     if em_starts(body.as_str(), "_") {
         let src = em_local_id(body.as_str());
         if src >= 0 && src < f.locals.len() {
+            // A unit-typed source carries no value; the match lowerer's
+            // unreachable default arms copy `const ()` into result
+            // locals, and stage 0's IR stores the zero-sized `{}` value.
+            // Emitting a typed load/store pair would mistype the textual
+            // `store` (the destination type disagrees), so skip the copy.
+            let src_mir = f.locals[src].as_str();
+            let src_ty = em_llvm_ty(src_mir);
+            if em_str_eq(src_ty.as_str(), "{}") {
+                return;
+            }
             let v = em_operand(s, &f.locals, src);
-            em_store(s, dest, dest_ty.as_str(), v.as_str());
+            if !em_str_eq(src_mir, dest_mir) && !em_str_eq(src_ty.as_str(), dest_ty.as_str()) {
+                let cv = em_coerce_scalar(s, src_mir, dest_mir, v.as_str());
+                em_store(s, dest, dest_ty.as_str(), cv.as_str());
+            } else {
+                em_store(s, dest, dest_ty.as_str(), v.as_str());
+            }
         } else {
             let pv = em_place_value(s, f, body.as_str());
             em_store(s, dest, dest_ty.as_str(), pv.val.as_str());
@@ -7679,6 +9061,16 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
         s.put(")\n");
         return;
     }
+    // Emit one function into a fresh per-function buffer: the body/
+    // allocas splice below then only copies this function's text, not
+    // all output emitted so far.
+    if em_blen(s.out.as_str()) > 0 {
+        s.done.push_str(s.out.as_str());
+        s.out = "".to_string();
+    }
+    s.entry_allocas = "".to_string();
+    let fat_ok = em_fn_fat_stack_ok(&s.types, f);
+    s.fat_stack_ok = fat_ok;
     let mut dbg_sp = 0;
     let mut dbg_loc = 0;
     if s.debug {
@@ -7720,6 +9112,7 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
     }
     s.put(" {\n");
     let body_start = em_blen(s.out.as_str());
+    let mut alloc_pos = body_start;
     let mut needs_pop = false;
     let mut pci = 0;
     while pci < f.params.len() {
@@ -7766,6 +9159,7 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
         s.push_int(b.id);
         s.put(":\n");
         if bi == 0 {
+            alloc_pos = em_blen(s.out.as_str());
             s.put("  %frametag = alloca i8\n");
             let mut li = 0;
             while li < f.locals.len() {
@@ -7838,10 +9232,21 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
         em_term(s, f, b.term.as_str(), needs_pop);
         bi = bi + 1;
     }
+    if em_blen(s.entry_allocas.as_str()) > 0 {
+        let prefix = em_slice(s.out.as_str(), 0, alloc_pos);
+        let tail = em_slice(s.out.as_str(), alloc_pos, em_blen(s.out.as_str()));
+        let mut rebuilt = prefix;
+        rebuilt.push_str(s.entry_allocas.as_str());
+        rebuilt.push_str(tail.as_str());
+        s.out = rebuilt;
+        s.entry_allocas = "".to_string();
+    }
     s.put("}\n\n");
     if s.debug {
         em_debug_annotate_body(s, body_start, dbg_loc);
     }
+    s.done.push_str(s.out.as_str());
+    s.out = "".to_string();
 }
 
 fn em_str_global(idx: int, text: &str) -> string {
@@ -7876,6 +9281,7 @@ pub fn emit(mir: &str, path: &str, debug_info: bool, opt: int) -> string {
     let path_len = em_blen(path) + 1;
     let mut sink = EmSink {
         out: "".to_string(),
+        done: "".to_string(),
         temp: 0,
         label: 0,
         msgs: Vec::new(),
@@ -7891,6 +9297,8 @@ pub fn emit(mir: &str, path: &str, debug_info: bool, opt: int) -> string {
         dbg_next: 4,
         dbg_fns: Vec::new(),
         opt: opt,
+        entry_allocas: "".to_string(),
+        fat_stack_ok: false,
     };
     let mut fi = 0;
     while fi < fns.len() {
@@ -8008,8 +9416,20 @@ pub fn emit(mir: &str, path: &str, debug_info: bool, opt: int) -> string {
     out.push_str("declare void @zyl_atomic_store_i64(ptr, i64, i8)\n");
     out.push_str("declare i64 @zyl_atomic_fetch_add_i64(ptr, i64, i8)\n");
     out.push_str("declare i64 @zyl_atomic_cas_i64(ptr, i64, i64, i8)\n");
+    out.push_str("declare i64 @zyl_env_argc()\n");
+    out.push_str("declare ptr @zyl_env_argv(i64)\n");
+    out.push_str("declare ptr @zyl_env_var(ptr, i64)\n");
+    out.push_str("declare i64 @zyl_cstr_len(ptr)\n");
+    out.push_str("declare void @zyl_memcpy(ptr, ptr, i64)\n");
+    out.push_str("declare ptr @zyl_str_from_bytes(ptr, i64, ptr, ptr)\n");
+    out.push_str("declare void @zyl_format_int(ptr, i64)\n");
+    out.push_str("declare void @zyl_format_uint(ptr, i64)\n");
+    out.push_str("declare void @zyl_format_float(ptr, double)\n");
+    out.push_str("declare void @zyl_format_bool(ptr, i32)\n");
+    out.push_str("declare void @zyl_format_char(ptr, i32)\n");
     em_decl_overflow_all(&mut out);
     out.push_str("\n");
+    out.push_str(sink.done.as_str());
     out.push_str(sink.out.as_str());
     let mut vti = 0;
     while vti < sink.vtables.len() {
