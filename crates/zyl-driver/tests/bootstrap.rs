@@ -931,3 +931,203 @@ fn bootstrap_llvm_ir_compiles_and_runs() {
         }
     }
 }
+
+fn find_path_tool(names: &[&str]) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        for name in names {
+            let file = if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                (*name).to_string()
+            };
+            let candidate = dir.join(file);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn run_stage2(exe: &Path, args: &[String], label: &str) {
+    let output = Command::new(exe)
+        .args(args)
+        .current_dir(repo_root())
+        .output()
+        .unwrap_or_else(|error| panic!("run {} ({label}): {error}", exe.display()));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stage-2 {label} failed:\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Stage 2: the stage-2 driver in `bootstrap/src/main.zyl` must compile its
+/// own source through B1 -> B2 -> B3, with B2 and B3 producing
+/// byte-identical MIR on the corpus and on the expanded own source, and
+/// corpus MIR matching stage 0.
+#[test]
+fn bootstrap_stage2_fixpoint() {
+    if !bootstrap_gate_available() {
+        return;
+    }
+    let clang = match find_clang() {
+        Some(path) => path,
+        None => {
+            eprintln!("skipping bootstrap stage-2 gate: no clang on PATH");
+            return;
+        }
+    };
+    let Some(runtime) = zyl_driver::link::find_runtime_archive() else {
+        eprintln!("skipping bootstrap stage-2 gate: no runtime archive");
+        return;
+    };
+    let Some(linker) = find_path_tool(&["gcc", "cc", "clang"]) else {
+        eprintln!("skipping bootstrap stage-2 gate: no linker driver on PATH");
+        return;
+    };
+
+    let scratch = std::env::temp_dir().join("zyl-bootstrap-stage2");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).expect("create stage-2 scratch dir");
+    let std_dir = repo_root().join("crates/zyl-stdlib/src");
+    let std_arg = std_dir.display().to_string();
+    let source = repo_root().join("bootstrap/src/main.zyl");
+    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+
+    let b1 = build_bootstrap("bootstrap/src/main.zyl", "stage2-b1");
+    let b2 = scratch.join(format!("b2{exe_suffix}"));
+    let b3 = scratch.join(format!("b3{exe_suffix}"));
+    let build_args = |out: &Path| -> Vec<String> {
+        vec![
+            "build".to_string(),
+            "--std".to_string(),
+            std_arg.clone(),
+            "--runtime".to_string(),
+            runtime.display().to_string(),
+            "--cc".to_string(),
+            clang.display().to_string(),
+            "--ld".to_string(),
+            linker.display().to_string(),
+            "-o".to_string(),
+            out.display().to_string(),
+            source.display().to_string(),
+        ]
+    };
+    run_stage2(&b1, &build_args(&b2), "B1 compiling own source to B2");
+    assert!(b2.is_file(), "stage-2 B1 did not produce B2");
+    run_stage2(&b2, &build_args(&b3), "B2 compiling own source to B3");
+    assert!(b3.is_file(), "stage-2 B2 did not produce B3");
+
+    // B2 and B3 must agree byte-for-byte on the expanded own source: both
+    // the module expansion and the full MIR lowering.
+    let b2_expanded = scratch.join("b2-self.expanded.zyl");
+    let b3_expanded = scratch.join("b3-self.expanded.zyl");
+    let b2_mir = scratch.join("b2-self.mir");
+    let b3_mir = scratch.join("b3-self.mir");
+    for (exe, expanded, mir, label) in [
+        (&b2, &b2_expanded, &b2_mir, "B2"),
+        (&b3, &b3_expanded, &b3_mir, "B3"),
+    ] {
+        let args = vec![
+            "--std".to_string(),
+            std_arg.clone(),
+            "--emit=mir".to_string(),
+            "--dump-expanded".to_string(),
+            expanded.display().to_string(),
+            "-o".to_string(),
+            mir.display().to_string(),
+            source.display().to_string(),
+        ];
+        run_stage2(exe, &args, &format!("{label} emitting own-source MIR"));
+    }
+    let expanded_b2 = std::fs::read(&b2_expanded).expect("read B2 expanded source");
+    let expanded_b3 = std::fs::read(&b3_expanded).expect("read B3 expanded source");
+    assert_eq!(
+        expanded_b2, expanded_b3,
+        "stage-2 B2 and B3 expand the bootstrap sources differently"
+    );
+    let mir_b2 = std::fs::read_to_string(&b2_mir).expect("read B2 self MIR");
+    let mir_b3 = std::fs::read_to_string(&b3_mir).expect("read B3 self MIR");
+    assert!(
+        !mir_b2.is_empty(),
+        "stage-2 B2 produced empty MIR for its own source"
+    );
+    if mir_b2 != mir_b3 {
+        report_mismatch("stage-2 self MIR (B2 vs B3)", &mir_b2, &mir_b3, "zyl-stage2-self-debug");
+    }
+
+    // Corpus MIR: B2 and B3 must agree with each other and with stage 0.
+    let corpus_root = repo_root().join("bootstrap/mir-corpus");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&corpus_root)
+        .unwrap_or_else(|error| panic!("read_dir {}: {error}", corpus_root.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "zyl"))
+        .collect();
+    files.sort();
+    assert!(
+        files.len() >= 5,
+        "bootstrap/mir-corpus unexpectedly small: {} files",
+        files.len()
+    );
+    for (index, path) in files.iter().enumerate() {
+        let outcome = zyl_driver::run::build_path(
+            path,
+            zyl_driver::run::EmitMode::Mir,
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_error| panic!("stage-0 --emit=mir failed on {}", path.display()));
+        assert_eq!(
+            outcome.exit_code, 0,
+            "stage-0 --emit=mir failed on {}:\n{}",
+            path.display(),
+            outcome.stderr
+        );
+        let expected = outcome
+            .stdout
+            .unwrap_or_else(|| panic!("stage-0 --emit=mir produced no output on {}", path.display()));
+        let b2_out = scratch.join(format!("corpus-{index}-b2.mir"));
+        let b3_out = scratch.join(format!("corpus-{index}-b3.mir"));
+        for (exe, out, label) in [(&b2, &b2_out, "B2"), (&b3, &b3_out, "B3")] {
+            let args = vec![
+                "--std".to_string(),
+                std_arg.clone(),
+                "--emit=mir".to_string(),
+                "-o".to_string(),
+                out.display().to_string(),
+                path.display().to_string(),
+            ];
+            run_stage2(
+                exe,
+                &args,
+                &format!("{label} emitting MIR for {}", path.display()),
+            );
+        }
+        let actual_b2 = std::fs::read_to_string(&b2_out).expect("read B2 corpus MIR");
+        let actual_b3 = std::fs::read_to_string(&b3_out).expect("read B3 corpus MIR");
+        if actual_b2 != expected {
+            report_mismatch(
+                &format!("stage-2 B2 MIR for {}", path.display()),
+                &expected,
+                &actual_b2,
+                "zyl-stage2-corpus-debug",
+            );
+        }
+        if actual_b3 != expected {
+            report_mismatch(
+                &format!("stage-2 B3 MIR for {}", path.display()),
+                &expected,
+                &actual_b3,
+                "zyl-stage2-corpus-debug",
+            );
+        }
+    }
+}

@@ -1,0 +1,735 @@
+// The stage-2 self-hosted compiler driver (B1/B2/B3 of the bootstrap).
+//
+// Usage:
+//   stage2 [build] [--std <dir>] [--runtime <archive>] [--cc <clang>]
+//          [--ld <link-driver>] [--emit=mir|llvm-ir|expanded|obj]
+//          [--dump-expanded <path>] [-o <path>]
+//          [-O0|-O2|-O3|--release] [--debug-info] <root-file>
+//
+// The driver expands `mod name;` declarations into inline modules before
+// running the stage-1 front end (`sema` + `llvm_emit`), so the same
+// compiler sources can be consumed as one parse unit. It emits textual
+// LLVM IR, compiles it with clang, and links it against the runtime
+// archive through the host C driver (gcc, or clang when requested).
+//
+// Native-only by construction: reading files uses `std::io`/`std::fs`.
+
+mod tokens;
+mod unicode;
+mod nodes;
+mod parser;
+mod sema;
+mod llvm_emit;
+
+fn arg_eq(a: &str, b: &str) -> bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn has_prefix(a: &str, prefix: &str) -> bool {
+    let ab = a.bytes();
+    let pb = prefix.bytes();
+    if ab.len() < pb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < pb.len() {
+        if ab[i] != pb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn dup(s: &str) -> string {
+    let mut out: string = "".to_string();
+    out.push_str(s);
+    out
+}
+
+fn slice_str(s: &str, lo: int, hi: int) -> string {
+    let bytes = s.bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = lo;
+    while i < hi && i < bytes.len() {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    match from_bytes(out.iter()) {
+        Option::Some(text) => text,
+        Option::None => "".to_string(),
+    }
+}
+
+fn copy_bytes(src: &[u8], lo: int, hi: int, out: &mut Vec<u8>) -> () {
+    let mut i = lo;
+    while i < hi && i < src.len() {
+        out.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn is_ident_byte(c: int) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
+}
+
+fn bytes_eq_word(src: &[u8], at: int, word: &str) -> bool {
+    let wb = word.bytes();
+    if at < 0 || at + wb.len() > src.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < wb.len() {
+        if src[at + i] != wb[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn dir_of(path: &str) -> string {
+    let b = path.bytes();
+    let mut i = b.len();
+    while i > 0 {
+        i = i - 1;
+        if b[i] == 47 || b[i] == 92 {
+            return slice_str(path, 0, i);
+        }
+    }
+    "".to_string()
+}
+
+fn base_stem(path: &str) -> string {
+    let b = path.bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == 47 || b[i] == 92 {
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    let mut end = b.len();
+    let mut j = b.len();
+    while j > start {
+        j = j - 1;
+        if b[j] == 46 {
+            end = j;
+            j = start;
+        }
+    }
+    slice_str(path, start, end)
+}
+
+fn path_exists(path: &str) -> bool {
+    std::fs::exists(path)
+}
+
+/// Scan a `${...}` interpolation section starting just after `${`,
+/// returning the index just past its closing `}`. Braces nest, and
+/// string/char literals inside the section are skipped whole.
+fn skip_interpolation(src: &[u8], start: int) -> int {
+    let mut i = start;
+    let mut depth = 1;
+    while i < src.len() {
+        let c = src[i] as int;
+        if c == 34 {
+            i = i + 1;
+            while i < src.len() {
+                if src[i] == 92 {
+                    i = i + 2;
+                } else if src[i] == 36 && i + 1 < src.len() && src[i + 1] == 123 {
+                    i = skip_interpolation(src, i + 2);
+                } else if src[i] == 34 {
+                    i = i + 1;
+                    break;
+                } else {
+                    i = i + 1;
+                }
+            }
+            continue;
+        }
+        if c == 39 {
+            i = i + 1;
+            while i < src.len() {
+                if src[i] == 92 {
+                    i = i + 2;
+                } else if src[i] == 39 {
+                    i = i + 1;
+                    break;
+                } else {
+                    i = i + 1;
+                }
+            }
+            continue;
+        }
+        if c == 123 {
+            depth = depth + 1;
+        } else if c == 125 {
+            depth = depth - 1;
+            if depth == 0 {
+                return i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    src.len()
+}
+
+fn expand_source(text: &str, base_dir: &str, depth: int) -> Result<string, int> {
+    if depth > 32 {
+        return Result::Err(1);
+    }
+    let src = text.bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < src.len() {
+        let c = src[i] as int;
+        // Line comment.
+        if c == 47 && i + 1 < src.len() && src[i + 1] == 47 {
+            let start = i;
+            i = i + 2;
+            while i < src.len() && src[i] != 10 {
+                i = i + 1;
+            }
+            copy_bytes(src, start, i, &mut out);
+            continue;
+        }
+        // Nested block comment.
+        if c == 47 && i + 1 < src.len() && src[i + 1] == 42 {
+            let start = i;
+            i = i + 2;
+            let mut level = 1;
+            while i < src.len() && level > 0 {
+                if i + 1 < src.len() && src[i] == 47 && src[i + 1] == 42 {
+                    level = level + 1;
+                    i = i + 2;
+                } else if i + 1 < src.len() && src[i] == 42 && src[i + 1] == 47 {
+                    level = level - 1;
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+            }
+            copy_bytes(src, start, i, &mut out);
+            continue;
+        }
+        // Raw string r"..." / r#"..."# (an `r` that starts a word, not the
+        // tail of an identifier).
+        if c == 114 && i + 1 < src.len() && (i == 0 || !is_ident_byte(src[i - 1] as int)) {
+            let mut j = i + 1;
+            let mut hashes = 0;
+            while j < src.len() && src[j] == 35 {
+                hashes = hashes + 1;
+                j = j + 1;
+            }
+            if j < src.len() && src[j] == 34 {
+                let start = i;
+                i = j + 1;
+                while i < src.len() {
+                    if src[i] == 34 {
+                        let mut k = i + 1;
+                        let mut h = 0;
+                        while k < src.len() && h < hashes && src[k] == 35 {
+                            h = h + 1;
+                            k = k + 1;
+                        }
+                        if h == hashes {
+                            i = k;
+                            break;
+                        }
+                    }
+                    i = i + 1;
+                }
+                copy_bytes(src, start, i, &mut out);
+                continue;
+            }
+        }
+        // String literal (with `${...}` interpolation sections, which may
+        // themselves contain braces, strings and character literals).
+        if c == 34 {
+            let start = i;
+            i = i + 1;
+            while i < src.len() {
+                if src[i] == 92 {
+                    i = i + 2;
+                } else if src[i] == 36 && i + 1 < src.len() && src[i + 1] == 123 {
+                    i = skip_interpolation(src, i + 2);
+                } else if src[i] == 34 {
+                    i = i + 1;
+                    break;
+                } else {
+                    i = i + 1;
+                }
+            }
+            copy_bytes(src, start, i, &mut out);
+            continue;
+        }
+        // Char literal.
+        if c == 39 {
+            let start = i;
+            i = i + 1;
+            while i < src.len() {
+                if src[i] == 92 {
+                    i = i + 2;
+                } else if src[i] == 39 {
+                    i = i + 1;
+                    break;
+                } else {
+                    i = i + 1;
+                }
+            }
+            copy_bytes(src, start, i, &mut out);
+            continue;
+        }
+        // Identifier; `mod name;` is expanded from its sibling file.
+        if is_ident_byte(c) {
+            let start = i;
+            i = i + 1;
+            while i < src.len() && is_ident_byte(src[i] as int) {
+                i = i + 1;
+            }
+            if bytes_eq_word(src, start, "mod") && i - start == 3 {
+                let mut j = i;
+                while j < src.len() && (src[j] == 32 || src[j] == 9 || src[j] == 10 || src[j] == 13) {
+                    j = j + 1;
+                }
+                let nstart = j;
+                while j < src.len() && is_ident_byte(src[j] as int) {
+                    j = j + 1;
+                }
+                let nend = j;
+                while j < src.len() && (src[j] == 32 || src[j] == 9 || src[j] == 10 || src[j] == 13) {
+                    j = j + 1;
+                }
+                if nend > nstart && j < src.len() && src[j] == 59 {
+                    let name = slice_str(text, nstart, nend);
+                    let mut fname = dup(name.as_str());
+                    fname.push_str(".zyl");
+                    let cand1 = std::fs::join(base_dir, fname.as_str());
+                    let sub = std::fs::join(base_dir, name.as_str());
+                    let cand2 = std::fs::join(sub.as_str(), "mod.zyl");
+                    let mut target: string = "".to_string();
+                    let mut found = false;
+                    if path_exists(cand1.as_str()) {
+                        target = dup(cand1.as_str());
+                        found = true;
+                    } else if path_exists(cand2.as_str()) {
+                        target = dup(cand2.as_str());
+                        found = true;
+                    }
+                    if !found {
+                        return Result::Err(2);
+                    }
+                    let file_text = match std::io::read_file(target.as_str()) {
+                        Result::Ok(t) => t,
+                        Result::Err(_code) => return Result::Err(3),
+                    };
+                    let inner = match expand_source(file_text.as_str(), sub.as_str(), depth + 1) {
+                        Result::Ok(t) => t,
+                        Result::Err(code) => return Result::Err(code),
+                    };
+                    out.extend("mod ".bytes());
+                    out.extend(name.bytes());
+                    out.extend(" {\n".bytes());
+                    out.extend(inner.bytes());
+                    out.extend("\n}\n".bytes());
+                    i = j + 1;
+                    continue;
+                }
+            }
+            copy_bytes(src, start, i, &mut out);
+            continue;
+        }
+        out.push(src[i]);
+        i = i + 1;
+    }
+    match from_bytes(out.iter()) {
+        Option::Some(text2) => Result::Ok(text2),
+        Option::None => Result::Err(4),
+    }
+}
+
+fn run_cmd(args: &Vec<string>) -> int {
+    match std::process::run(args) {
+        Result::Ok(code) => code,
+        Result::Err(_code) => 0 - 1,
+    }
+}
+
+fn is_windows_host() -> bool {
+    match std::env::var("OS") {
+        Option::Some(v) => {
+            if arg_eq(v.as_str(), "Windows_NT") || has_prefix(v.as_str(), "Windows") {
+                return true;
+            }
+        },
+        Option::None => {},
+    }
+    match std::env::var("WINDIR") {
+        Option::Some(_v) => return true,
+        Option::None => {},
+    }
+    false
+}
+
+fn fail(msg: &str) -> () {
+    print("stage2: ");
+    print(msg);
+    print("\n");
+    std::process::exit(1);
+}
+
+fn find_runtime(explicit: &str) -> string {
+    if explicit.len() > 0 {
+        return dup(explicit);
+    }
+    match std::env::var("ZYL_RUNTIME_DIR") {
+        Option::Some(dir) => {
+            let p1 = std::fs::join(dir.as_str(), "libzyl_runtime.a");
+            if path_exists(p1.as_str()) {
+                return p1;
+            }
+            let p2 = std::fs::join(dir.as_str(), "zyl_runtime.lib");
+            if path_exists(p2.as_str()) {
+                return p2;
+            }
+        },
+        Option::None => {},
+    }
+    if path_exists("target/debug/libzyl_runtime.a") {
+        return "target/debug/libzyl_runtime.a".to_string();
+    }
+    if path_exists("target/release/libzyl_runtime.a") {
+        return "target/release/libzyl_runtime.a".to_string();
+    }
+    "".to_string()
+}
+
+fn push_opt_flag(cmd: &mut Vec<string>, flag: &str) -> () {
+    cmd.push(dup(flag));
+}
+
+fn add_link_libs(cmd: &mut Vec<string>, windows: bool) -> () {
+    let mut libs: Vec<string> = Vec::new();
+    if windows {
+        libs.push("kernel32".to_string());
+        libs.push("ntdll".to_string());
+        libs.push("user32".to_string());
+        libs.push("advapi32".to_string());
+        libs.push("shell32".to_string());
+        libs.push("userenv".to_string());
+        libs.push("ws2_32".to_string());
+        libs.push("bcrypt".to_string());
+        libs.push("secur32".to_string());
+        libs.push("dbghelp".to_string());
+        libs.push("synchronization".to_string());
+        libs.push("ole32".to_string());
+        libs.push("uuid".to_string());
+        libs.push("comctl32".to_string());
+        libs.push("pthread".to_string());
+        libs.push("m".to_string());
+    } else {
+        libs.push("m".to_string());
+        libs.push("dl".to_string());
+        libs.push("pthread".to_string());
+    }
+    let mut i = 0;
+    while i < libs.len() {
+        let mut arg = "-l".to_string();
+        arg.push_str(libs[i].as_str());
+        cmd.push(arg);
+        i = i + 1;
+    }
+}
+
+fn link_args(ld: &str, obj: &str, runtime: &str, out: &str, windows: bool) -> Vec<string> {
+    let mut cmd: Vec<string> = Vec::new();
+    cmd.push(dup(ld));
+    // clang defaults to the MSVC target on Windows, which routes the
+    // MinGW-style `-l` arguments through lld-link and fails to find
+    // `pthread.lib`/`m.lib`; the runtime archive is GNU-targeted.
+    if windows && arg_eq(base_stem(ld).as_str(), "clang") {
+        cmd.push("--target=x86_64-w64-windows-gnu".to_string());
+    }
+    // The front end recurses deeply over its own source; the clang
+    // driver's default 1 MiB PE stack reserve overflows where gcc's
+    // 2 MiB barely fits. Reserve 32 MiB for every native binary.
+    if windows {
+        cmd.push("-Wl,--stack,33554432".to_string());
+    }
+    cmd.push(dup(obj));
+    cmd.push(dup(runtime));
+    cmd.push("-o".to_string());
+    cmd.push(dup(out));
+    add_link_libs(&mut cmd, windows);
+    cmd
+}
+
+fn choose_ld(explicit: &str) -> string {
+    if explicit.len() > 0 {
+        return dup(explicit);
+    }
+    match std::env::var("ZYL_LINKER_CC") {
+        Option::Some(v) => return v,
+        Option::None => {},
+    }
+    "gcc".to_string()
+}
+
+fn main() -> () {
+    let args = std::env::args();
+    let mut std_dir: string = "".to_string();
+    let mut root_file: string = "".to_string();
+    let mut out_path: string = "".to_string();
+    let mut expanded_path: string = "".to_string();
+    let mut runtime: string = "".to_string();
+    let mut cc: string = "".to_string();
+    let mut ld: string = "".to_string();
+    let mut emit: string = "bin".to_string();
+    let mut debug_info = false;
+    let mut opt = 2;
+    let mut i = 1;
+    if i < args.len() && arg_eq(&args[i], "build") {
+        i = i + 1;
+    }
+    while i < args.len() {
+        if arg_eq(&args[i], "--std") {
+            i = i + 1;
+            if i < args.len() {
+                std_dir = args[i].to_string();
+            }
+        } else if arg_eq(&args[i], "--runtime") {
+            i = i + 1;
+            if i < args.len() {
+                runtime = args[i].to_string();
+            }
+        } else if arg_eq(&args[i], "--cc") {
+            i = i + 1;
+            if i < args.len() {
+                cc = args[i].to_string();
+            }
+        } else if arg_eq(&args[i], "--ld") {
+            i = i + 1;
+            if i < args.len() {
+                ld = args[i].to_string();
+            }
+        } else if arg_eq(&args[i], "-o") {
+            i = i + 1;
+            if i < args.len() {
+                out_path = args[i].to_string();
+            }
+        } else if arg_eq(&args[i], "--dump-expanded") {
+            i = i + 1;
+            if i < args.len() {
+                expanded_path = args[i].to_string();
+            }
+        } else if arg_eq(&args[i], "--emit=mir") {
+            emit = "mir".to_string();
+        } else if arg_eq(&args[i], "--emit=llvm-ir") {
+            emit = "llvm-ir".to_string();
+        } else if arg_eq(&args[i], "--emit=expanded") {
+            emit = "expanded".to_string();
+        } else if arg_eq(&args[i], "--emit=obj") {
+            emit = "obj".to_string();
+        } else if arg_eq(&args[i], "--emit=bin") || arg_eq(&args[i], "--emit=binary") || arg_eq(&args[i], "--emit=obj-only") {
+            emit = "bin".to_string();
+        } else if arg_eq(&args[i], "--debug-info") {
+            debug_info = true;
+        } else if arg_eq(&args[i], "--release") || arg_eq(&args[i], "-O3") {
+            opt = 3;
+        } else if arg_eq(&args[i], "-O0") {
+            opt = 0;
+        } else if arg_eq(&args[i], "-O2") {
+            opt = 2;
+        } else if has_prefix(&args[i], "-") {
+            // Ignore unknown flags for forward compatibility.
+        } else {
+            root_file = args[i].to_string();
+        }
+        i = i + 1;
+    }
+    if root_file.len() == 0 {
+        fail("missing input file");
+        return;
+    }
+    let root_text = match std::io::read_file(root_file.as_str()) {
+        Result::Ok(t) => t,
+        Result::Err(_code) => {
+            fail("cannot read input file");
+            "".to_string()
+        },
+    };
+    let base_dir = dir_of(root_file.as_str());
+    let expanded = match expand_source(root_text.as_str(), base_dir.as_str(), 0) {
+        Result::Ok(t) => t,
+        Result::Err(_code) => {
+            fail("cannot expand module declarations");
+            "".to_string()
+        },
+    };
+    if expanded_path.len() > 0 {
+        match std::io::write_file(expanded_path.as_str(), expanded.as_str()) {
+            Result::Ok(_u) => {},
+            Result::Err(_code) => fail("cannot write expanded source"),
+        }
+    }
+    if arg_eq(emit.as_str(), "expanded") {
+        if out_path.len() > 0 {
+            match std::io::write_file(out_path.as_str(), expanded.as_str()) {
+                Result::Ok(_u) => {},
+                Result::Err(_code) => fail("cannot write expanded source"),
+            }
+        } else {
+            print(expanded);
+        }
+        return;
+    }
+    let mut std_mods: Vec<sema::ModInfo> = Vec::new();
+    if std_dir.len() > 0 {
+        std_mods = sema::mount_std(std_dir.as_str());
+    }
+    let mir = sema::mir_text_std(&std_mods, expanded.as_str());
+    if arg_eq(emit.as_str(), "mir") {
+        if out_path.len() > 0 {
+            match std::io::write_file(out_path.as_str(), mir.as_str()) {
+                Result::Ok(_u) => {},
+                Result::Err(_code) => fail("cannot write MIR output"),
+            }
+        } else {
+            print(mir);
+        }
+        return;
+    }
+    let ir = llvm_emit::emit(mir.as_str(), root_file.as_str(), debug_info, opt);
+    if arg_eq(emit.as_str(), "llvm-ir") {
+        if out_path.len() > 0 {
+            match std::io::write_file(out_path.as_str(), ir.as_str()) {
+                Result::Ok(_u) => {},
+                Result::Err(_code) => fail("cannot write IR output"),
+            }
+        } else {
+            print(ir);
+        }
+        return;
+    }
+    let windows = is_windows_host();
+    if out_path.len() == 0 {
+        let stem = base_stem(root_file.as_str());
+        let mut base = stem;
+        if windows {
+            base.push_str(".exe");
+        }
+        out_path = base;
+    }
+    let cc_path = if cc.len() > 0 {
+        dup(cc.as_str())
+    } else {
+        match std::env::var("ZYL_CLANG") {
+            Option::Some(v) => v,
+            Option::None => "clang".to_string(),
+        }
+    };
+    let mut ll_path = dup(out_path.as_str());
+    ll_path.push_str(".ll");
+    let mut obj_path = dup(out_path.as_str());
+    if windows {
+        obj_path.push_str(".obj");
+    } else {
+        obj_path.push_str(".o");
+    }
+    match std::io::write_file(ll_path.as_str(), ir.as_str()) {
+        Result::Ok(_u) => {},
+        Result::Err(_code) => {
+            fail("cannot write temporary LLVM IR");
+            return;
+        },
+    }
+    let mut compile_cmd: Vec<string> = Vec::new();
+    compile_cmd.push(dup(cc_path.as_str()));
+    if windows {
+        // MinGW ABI: the runtime archive is built for
+        // x86_64-pc-windows-gnu, and the MSVC-targeted default would
+        // emit `__chkstk` (absent from MinGW's libgcc) for large
+        // stack frames.
+        compile_cmd.push("--target=x86_64-w64-windows-gnu".to_string());
+    }
+    if opt == 0 {
+        push_opt_flag(&mut compile_cmd, "-O0");
+    } else if opt == 3 {
+        push_opt_flag(&mut compile_cmd, "-O3");
+    } else {
+        push_opt_flag(&mut compile_cmd, "-O2");
+    }
+    compile_cmd.push("-c".to_string());
+    compile_cmd.push(dup(ll_path.as_str()));
+    compile_cmd.push("-o".to_string());
+    compile_cmd.push(dup(obj_path.as_str()));
+    let compile_code = run_cmd(&compile_cmd);
+    if compile_code != 0 {
+        fail("clang failed to compile LLVM IR");
+        return;
+    }
+    if arg_eq(emit.as_str(), "obj") {
+        if !arg_eq(obj_path.as_str(), out_path.as_str()) {
+            // Copy isn't available natively; rerun clang with the target path.
+            let mut obj_cmd: Vec<string> = Vec::new();
+            obj_cmd.push(dup(cc_path.as_str()));
+            if windows {
+                obj_cmd.push("--target=x86_64-w64-windows-gnu".to_string());
+            }
+            if opt == 0 {
+                push_opt_flag(&mut obj_cmd, "-O0");
+            } else if opt == 3 {
+                push_opt_flag(&mut obj_cmd, "-O3");
+            } else {
+                push_opt_flag(&mut obj_cmd, "-O2");
+            }
+            obj_cmd.push("-c".to_string());
+            obj_cmd.push(dup(ll_path.as_str()));
+            obj_cmd.push("-o".to_string());
+            obj_cmd.push(dup(out_path.as_str()));
+            let c2 = run_cmd(&obj_cmd);
+            if c2 != 0 {
+                fail("clang failed to write object");
+                return;
+            }
+        }
+        let _r1 = std::fs::remove_file(ll_path.as_str());
+        if !arg_eq(obj_path.as_str(), out_path.as_str()) {
+            let _r2 = std::fs::remove_file(obj_path.as_str());
+        }
+        return;
+    }
+    let rt = find_runtime(runtime.as_str());
+    if rt.len() == 0 {
+        fail("cannot find runtime archive (pass --runtime or set ZYL_RUNTIME_DIR)");
+        return;
+    }
+    let ld_path = choose_ld(ld.as_str());
+    let mut cmd = link_args(ld_path.as_str(), obj_path.as_str(), rt.as_str(), out_path.as_str(), windows);
+    let mut code = run_cmd(&cmd);
+    if code < 0 && ld.len() == 0 {
+        let mut cmd2 = link_args("clang", obj_path.as_str(), rt.as_str(), out_path.as_str(), windows);
+        code = run_cmd(&cmd2);
+    }
+    if code != 0 {
+        fail("link failed");
+        return;
+    }
+    let _r1 = std::fs::remove_file(ll_path.as_str());
+    let _r2 = std::fs::remove_file(obj_path.as_str());
+}

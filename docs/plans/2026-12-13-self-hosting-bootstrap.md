@@ -30,7 +30,8 @@ drops, dyn traits, contracts, bounds/unwinding, closures, threads/sync,
 and async poll lowering), 1f (lexer/parser diagnostics, `E0001`–`E0013`,
 error-corpus parity) and 1e-o (LLVM IR debug info and optimization
 levels) also landed.
-Stage 1e is complete; the stage-2 fixpoint is open.
+Stage 1e is complete and stage 2 (the self-hosted driver and the
+B1 → B2 → B3 fixpoint) landed; all ten bootstrap gates are green.
 
 ## Terms
 
@@ -88,6 +89,7 @@ wrapping arithmetic and `HashMap` shipped 2026-12-12).
 | 1d-ii[b24] | Contracts and refinements: `requires`/`ensures`/`invariant` checks, refinement newtypes, `@level(strict)` caller requires (`bootstrap/mir-corpus/contracts.zyl`) | Same gate; seven more files match: `tests/contracts/{div,invariant,refine,refine_runtime,strict,violate}` and `tests/ffi/raw.zyl` |
 | 1d-ii[b25] | Indexing operator dispatch: `Index`/`IndexMut` impls on ADT bases (`bootstrap/mir-corpus/indexing.zyl`) | Same gate; `tests/generics/{indexmut,operators}` match |
 | 1d-ii[b26] | Elision precision: i128 endpoint products for `Mul` and the `|MIN|` divisor bound for `Rem` (`bootstrap/mir-corpus/elision_precision.zyl`) | Same gate; `bench/zyl/fannkuch.zyl` and `tests/book/collections.zyl` match |
+| 2 | `bootstrap/src/main.zyl` — self-hosted compiler driver and B1 → B2 → B3 fixpoint | `bootstrap_stage2_fixpoint`: B1 builds B2, B2 builds B3, B2/B3 expanded own source and MIR are byte-identical, and corpus MIR matches stage 0 |
 | 1d-ii[b] | MIR lowering, remaining constructs (closures, generics, traits, async) | MIR text equality widened corpus by corpus toward `tests/std` |
 | 1d | MIR lowering (complete) | MIR text equality on the corpus (stage 0's `--emit=mir` format is already stable and tested) |
 | 1e-a | LLVM IR text emission, integer arithmetic core (`bootstrap/llvm-corpus/{int_arith,print_call}.zyl`) | Emitted IR compiles with `clang` (the LLVM IR parser) and links against the runtime; the native binary matches the stage-0 native binary's exit code and stdout (`bootstrap_llvm_ir_compiles_and_runs`) |
@@ -1975,14 +1977,71 @@ Gate on Windows after 1e-o: 9/9 green (900.11 s test time), with the
 LLVM gate covering plain/debug IR and clang `-O0`/`-O2`/`-O3` over all
 eighteen corpus files.
 
-## Remaining work after 1e-o
+## Stage 2 — self-hosted driver and fixpoint (landed)
 
-Stage 2: build stage-2 `bootstrap/src/main.zyl` with stage 0 and verify
-the B1 → B2 → B3 fixpoint.
+Stage 2 closes the bootstrap with `bootstrap/src/main.zyl` and the
+`bootstrap_stage2_fixpoint` gate:
 
-The elision-cost note from b21 still stands: remaining sweep cost is
-text slicing and per-block state copies, worth revisiting only if a
-corpus file regresses (per-block-transfer is 15× stage 0's, not 176×).
+- `main.zyl` is a normal Zyl program using `std::fs`, `std::io`,
+  `std::process` and `mod` declarations. It expands file-backed
+  `mod name;` declarations (recursively, skipping comments, strings,
+  char literals and interpolations) into inline modules, then calls
+  the stage-1 front end (`sema::mir_text_std`) and emitter
+  (`llvm_emit::emit`) on the expanded source.
+- The driver emits textual LLVM IR, invokes clang (`-O2` by default;
+  `-O0`/`-O3`/`--release` supported; `--debug-info` passes metadata),
+  and links the object with the runtime archive. It accepts `--std`,
+  `--runtime`, `--cc`, `--ld`, `-o`, `--emit=mir|llvm-ir|expanded|obj`
+  and `--dump-expanded`, and falls back to `clang` for linking when no
+  explicit linker is given. On Windows both compilation and GNU-targeted
+  clang linking pass `--target=x86_64-w64-windows-gnu` because the
+  runtime archive is MinGW-targeted, and links reserve a 32 MiB PE stack
+  (`-Wl,--stack,33554432`) so the recursive front end does not overflow
+  clang's 1 MiB default; the default linker is `gcc`.
+- The fixpoint gate builds B1 = stage 0 compiling `main.zyl`, runs
+  B1 → B2 and B2 → B3, and asserts B2/B3 expanded own source and
+  own-source MIR are byte-identical and that B2/B3 corpus MIR matches
+  stage 0 on all twenty-seven `mir-corpus` files (including `--std`).
+  Stage 1's lexer, parser, diagnostics, resolver, signature, body,
+  MIR and LLVM gates now also include `main.zyl` in their corpus.
+
+Self-compilation exposed and fixed several scaling and fidelity issues:
+
+- Parser token-text caching was paired with a raw `Parser::swap_with`
+  (byte swap via `alloc_bytes`/`copy_bytes`/`free_bytes`) so the
+  drop-on-assign codegen never destructs a moved parser; `token_text`
+  deep-copies cached strings and `token_text_is` compares without
+  allocating.
+- `Tokens::splice` replaces a single `>>` token in place instead of
+  rebuilding three token vectors; parsing the expanded self source
+  dropped from ~69.7 s to ~1.17 s.
+- Sema's interval-elision transfer was rewritten with sparse/liveness-
+  based per-statement state and i128 endpoint arithmetic that falls
+  back to the full type range on overflow or unmodeled operations,
+  preserving byte-identical MIR while reducing self-compile time.
+- Shallow-string aliasing was closed in parser `token_text` and sema
+  type cloning/rendering (`ty_clone`, `ty_substitute`, `ty_render_depth`,
+  prelude/dynamic `Ty` constructors own their strings), keeping
+  returned `&str` values valid after the callee frame exits.
+- Both stage-0 and stage-1 emitters hoist dynamic allocas to function
+  entry blocks and place fat `&str`/`&[T]` slots on the stack only when
+  the function cannot let a reference escape (otherwise heap slots).
+  The stage-1 emitter buffers each function body separately before
+  assembling the module, removing its quadratic output splicing.
+- The stage-1 emitter coerces scalar operands when a MIR copy narrows or
+  widens between local types (e.g. an `int` literal temp into an `i128`
+  local), matching stage 0's assignment casts; otherwise corpus output
+  is unchanged. `tests/std/str_return.zyl` continues to pin returned
+  `&str` lifetime semantics.
+- Runtime `CleanupStack` became O(1): a data-pointer index maps live
+  entries to slots, removed slots become tombstones, and frame pops
+  unwind the top live segment instead of scanning. Sibling files with
+  their own top-level `fn main` are no longer reported as orphaned
+  `E7001` modules, so the bootstrap's dump drivers can coexist beside
+  `main.zyl`.
+
+Gate on Windows after stage 2: 10/10 green, including
+`bootstrap_stage2_fixpoint` (B1 → B2 → B3).
 
 ## Why the corpus gate is honest
 
@@ -1991,5 +2050,3 @@ corpus includes the stage-1 source (`bootstrap/src`), so the Zyl
 front end parses its own source and must agree with stage 0 there too.
 No expected files are checked in: the expectation is computed by stage 0
 at test time, so a stage-0 change automatically re-pins stage 1.
-
-Next: the stage-2 fixpoint.

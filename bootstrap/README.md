@@ -95,6 +95,16 @@ The self-hosted Zyl compiler, written in Zyl.
   (`--std <dir>`, `--debug-info`, `-O0`/`-O2`/`-O3`/`--release`);
   behaviorally gated against stage-0 native binaries over
   `llvm-corpus/`, including clang `-O0`/`-O2`/`-O3` and debug-info IR.
+- `src/main.zyl` — stage 2: the self-hosted compiler driver. It expands
+  file-backed `mod name;` declarations into inline modules, runs the
+  stage-1 front end and LLVM emitter, compiles the IR with clang, and
+  links it against the runtime archive through `gcc` or `clang`
+  (`--std`, `--runtime`, `--cc`, `--ld`, `--emit=mir|llvm-ir|expanded|obj`,
+  `--dump-expanded`, `-o`, `-O0`/`-O2`/`-O3`/`--release`, `--debug-info`).
+  Stage 0 builds it as B1; the `bootstrap_stage2_fixpoint` gate then
+  builds B2 from B1 and B3 from B2 and requires B2/B3 agreement on the
+  expanded own source, own-source MIR and corpus MIR, with corpus MIR
+  matching stage 0.
 - The plan, the slice ladder and the stage-1 limits live in
   `docs/plans/2026-12-13-self-hosting-bootstrap.md`.
 - Stages 1a, 1b, 1c-i, 1c-ii[a], 1c-ii[b1], 1c-ii[b2], 1d-i,
@@ -104,12 +114,13 @@ The self-hosted Zyl compiler, written in Zyl.
   1d-ii[b15], 1d-ii[b16], 1d-ii[b17], 1d-ii[b18], 1d-ii[b19],
   1d-ii[b20], 1d-ii[b21], 1d-ii[b22], 1d-ii[b23], 1d-ii[b24],
   1d-ii[b25], 1d-ii[b26], 1e-a, 1e-b, 1e-c, 1e-d, 1e-e, 1e-f, 1e-g,
-  1e-h, 1e-i, 1e-j, 1e-k, 1e-l, 1e-m, 1e-n, 1e-o and 1f are differentially
-  gated by `cargo test -p zyl-driver --test bootstrap` (nine gates; the
-  MIR gate's corpus is now twenty-seven files, the LLVM gate has
-  eighteen behavioral corpus files compiled at clang `-O0`/`-O2`/`-O3`
-  with and without debug info, and the diagnostics gate runs over
-  the 126-file `error-corpus/`, the sema corpus and `tests/std`).
+  1e-h, 1e-i, 1e-j, 1e-k, 1e-l, 1e-m, 1e-n, 1e-o, 1f and 2 are
+  differentially gated by `cargo test -p zyl-driver --test bootstrap`
+  (ten gates; the MIR gate's corpus is now twenty-seven files, the LLVM
+  gate has eighteen behavioral corpus files compiled at clang
+  `-O0`/`-O2`/`-O3` with and without debug info, the diagnostics gate
+  runs over the 126-file `error-corpus/`, the sema corpus and
+  `tests/std`, and the stage-2 fixpoint gate builds B1 → B2 → B3).
 
 Run one front end directly on one file (native; stage 0 compiles and
 executes it):
