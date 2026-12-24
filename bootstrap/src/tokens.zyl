@@ -682,6 +682,12 @@ impl Tokens {
         });
     }
     pub fn splice(&mut self, at: int, count: int, kinds: &Vec<int>, starts: &Vec<int>, ends: &Vec<int>) -> () {
+        if count == 1 && kinds.len() == 2 {
+            tok_replace_one(&mut self.kinds, at, kinds[0], kinds[1]);
+            tok_replace_one(&mut self.starts, at, starts[0], starts[1]);
+            tok_replace_one(&mut self.ends, at, ends[0], ends[1]);
+            return;
+        }
         let mut out = Tokens::new();
         let mut i = 0;
         while i < at {
@@ -707,6 +713,27 @@ impl Tokens {
             m = m + 1;
         }
     }
+}
+
+/// Replace `v[at]` with `first` and insert `second` after it in place.
+/// The tail shifts right in place: 35 `>>` closers in the self source
+/// used to rebuild three token vectors twice each (tens of millions
+/// of `Vec::push` calls, ~58 s of parse time).
+fn tok_replace_one(v: &mut Vec<int>, at: int, first: int, second: int) -> () {
+    let old = v.len();
+    if at >= old {
+        v.push(first);
+        v.push(second);
+        return;
+    }
+    v.push(second);
+    let mut i = old;
+    while i > at + 1 {
+        v[i] = v[i - 1];
+        i = i - 1;
+    }
+    v[at + 1] = second;
+    v[at] = first;
 }
 
 pub fn is_trivia(kind: int) -> bool {
@@ -789,8 +816,9 @@ fn wrap_msg(prefix: &str, inner: &str, suffix: &str) -> string {
     out
 }
 
-fn valid_escape_help() -> &str {
-    "valid escapes are `\\n \\r \\t \\0 \\\\ \\' \\\" \\$ \\u{...}`"
+fn valid_escape_help() -> string {
+    let out: string = "valid escapes are `\\n \\r \\t \\0 \\\\ \\' \\\" \\$ \\u{...}`".to_string();
+    out
 }
 
 fn utf8_width(b0: int) -> int {
@@ -1574,12 +1602,14 @@ impl Lexer {
             let ch = self.char_text(self.pos);
             self.advance_char();
             let msg = wrap_msg("unknown escape `\\", ch.as_str(), "`");
-            self.add_diag("E0007", start, self.pos, msg.as_str(), valid_escape_help());
+            let help = valid_escape_help();
+            self.add_diag("E0007", start, self.pos, msg.as_str(), help.as_str());
         } else {
             let ch = self.char_text(self.pos);
             self.pos = self.pos + 1;
             let msg = wrap_msg("unknown escape `\\", ch.as_str(), "`");
-            self.add_diag("E0007", start, self.pos, msg.as_str(), valid_escape_help());
+            let help = valid_escape_help();
+            self.add_diag("E0007", start, self.pos, msg.as_str(), help.as_str());
         }
     }
     fn unicode_escape(&mut self, escape_start: int) -> () {

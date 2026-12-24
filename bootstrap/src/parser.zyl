@@ -182,6 +182,7 @@ fn p_str_eq(a: &str, b: &str) -> bool {
 pub struct Parser {
     src: Vec<u8>,
     toks: crate::tokens::Tokens,
+    texts: Vec<string>,
     pos: int,
     builder: Builder,
     depth: int,
@@ -250,12 +251,28 @@ impl Parser {
         Parser {
             src: src,
             toks: toks,
+            texts: Vec::new(),
             pos: 0,
             builder: Builder::new(),
             depth: 0,
             eof_emitted: false,
             diags: Vec::new(),
         }
+    }
+    /// Bitwise swap of two whole parser values. `std::mem::swap`
+    /// copies through `*a`, which the drop-on-assign codegen
+    /// miscompiles for Drop-bearing aggregates; raw byte copies never
+    /// run destructors, so both parsers keep their exact ownership.
+    pub fn swap_with(&mut self, other: &mut Parser) -> () {
+        let n = crate::std::mem::size_of::<Parser>();
+        let align = crate::std::mem::align_of::<Parser>();
+        let tmp = crate::std::mem::alloc_bytes(n, align);
+        let a = unsafe { self as *mut Parser as *mut u8 };
+        let b = unsafe { other as *mut Parser as *mut u8 };
+        crate::std::mem::copy_bytes(tmp, a as *const u8, n);
+        crate::std::mem::copy_bytes(a, b as *const u8, n);
+        crate::std::mem::copy_bytes(b, tmp as *const u8, n);
+        crate::std::mem::free_bytes(tmp, n, align);
     }
     /// Number of load diagnostics: lexer diagnostics first, then parser
     /// diagnostics, each in emission order (stage-0 diagnostic order).
@@ -299,7 +316,29 @@ impl Parser {
         self.toks.end(id)
     }
     pub fn token_text(&self, id: int) -> string {
+        if id >= 0 && id < self.texts.len() {
+            let mut out: string = "";
+            out.push_str(self.texts[id].as_str());
+            return out;
+        }
         self.text_range(self.toks.start(id), self.toks.end(id))
+    }
+    /// Compare a token's source text with `want` without allocating.
+    pub fn token_text_is(&self, id: int, want: &str) -> bool {
+        let start = self.toks.start(id);
+        let end = self.toks.end(id);
+        let wantb = want.bytes();
+        if end - start != wantb.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < wantb.len() {
+            if (self.src[start + i] as int) != (wantb[i] as int) {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
     }
     pub fn text_range(&self, start: int, end: int) -> string {
         let mut bytes: Vec<u8> = Vec::new();
@@ -561,6 +600,19 @@ impl Parser {
         }
         self.builder.finish_node();
         self.builder.finish();
+        let mut cached: Vec<string> = Vec::new();
+        let mut ti = 0;
+        while ti < self.toks.len() {
+            let st = self.toks.start(ti);
+            let en = self.toks.end(ti);
+            if st == en {
+                cached.push("".to_string());
+            } else {
+                cached.push(self.text_range(st, en));
+            }
+            ti = ti + 1;
+        }
+        self.texts = cached;
     }
     fn skip_one_into_error(&mut self) -> () {
         if self.at_eof() {
