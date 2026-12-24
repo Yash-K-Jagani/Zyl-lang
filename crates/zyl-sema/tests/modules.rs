@@ -46,6 +46,18 @@ fn an_undeclared_file_is_e7001() {
 }
 
 #[test]
+fn sibling_binary_root_is_not_e7001() {
+    let dir = tempdir();
+    write(&dir.join("src/main.zyl"), "fn main() -> () {}\n");
+    write(&dir.join("src/tool.zyl"), "fn main() -> () {}\n");
+    let codes = codes_in(&dir);
+    assert!(
+        !codes.iter().any(|code| code == "E7001"),
+        "{codes:?}"
+    );
+}
+
+#[test]
 fn both_module_files_existing_is_e7002() {
     let dir = tempdir();
     write(&dir.join("src/main.zyl"), "mod a;\nfn main() -> () {}\n");

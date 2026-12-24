@@ -744,6 +744,26 @@ impl Loader {
             if self.by_canonical.contains_key(&canonical) {
                 continue;
             }
+            // A sibling file with a top-level `fn main` is another binary
+            // root in the same source directory (the bootstrap keeps its
+            // dump drivers beside its compiler modules), not an orphaned
+            // module of this root.
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let (tree, _) = zyl_parser::parse(&text, FileId(0));
+                let mut is_binary_root = false;
+                for item in syntax::items_in(&tree, tree.root()) {
+                    if tree.kind(item) == NodeKind::Fn {
+                        if let Some((name, _)) = syntax::item_name(&tree, &text, item) {
+                            if name == "main" {
+                                is_binary_root = true;
+                            }
+                        }
+                    }
+                }
+                if is_binary_root {
+                    continue;
+                }
+            }
             let file_name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
