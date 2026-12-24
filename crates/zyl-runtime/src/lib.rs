@@ -1204,9 +1204,25 @@ pub extern "C" fn zyl_flush() {
 // entries registered by generated code for live drop-type locals.
 // Normal scope exits remove their entry; a panic drains the stack
 // LIFO — innermost scope first, across frames — before reporting.
+//
+// Every operation must be O(1): component functions register dozens
+// of values per call and recurse deeply, so the stack can hold tens of
+// thousands of entries and a linear scan per push/remove/pop turns
+// compilation into quadratic time. `index` maps a live local's data
+// pointer to its slot; removed slots become tombstones (`glue == 0`)
+// and their index entry is dropped. Frame entries are strictly nested
+// LIFO, so a returning frame's live entries are the top live segment.
+struct CleanupStack {
+    entries: Vec<[usize; 3]>,
+    index: std::collections::HashMap<usize, usize>,
+}
+
 thread_local! {
-    static CLEANUP_STACK: std::cell::RefCell<Vec<(usize, usize, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static CLEANUP_STACK: std::cell::RefCell<CleanupStack> =
+        std::cell::RefCell::new(CleanupStack {
+            entries: Vec::new(),
+            index: std::collections::HashMap::new(),
+        });
 }
 
 /// Register one live drop-type local. Re-registering the same data
@@ -1215,14 +1231,15 @@ thread_local! {
 pub extern "C" fn zyl_cleanup_push(glue: *const (), data: *const (), frame_tag: *const ()) {
     CLEANUP_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
-        if let Some(slot) = stack
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.1 == data as usize)
-        {
-            *slot = (glue as usize, data as usize, frame_tag as usize);
+        let glue = glue as usize;
+        let data = data as usize;
+        let tag = frame_tag as usize;
+        if let Some(&idx) = stack.index.get(&data) {
+            stack.entries[idx] = [glue, data, tag];
         } else {
-            stack.push((glue as usize, data as usize, frame_tag as usize));
+            let idx = stack.entries.len();
+            stack.entries.push([glue, data, tag]);
+            stack.index.insert(data, idx);
         }
     });
 }
@@ -1233,8 +1250,11 @@ pub extern "C" fn zyl_cleanup_push(glue: *const (), data: *const (), frame_tag: 
 pub extern "C" fn zyl_cleanup_remove(data: *const ()) {
     CLEANUP_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
-        if let Some(pos) = stack.iter().rposition(|entry| entry.1 == data as usize) {
-            stack.remove(pos);
+        if let Some(idx) = stack.index.remove(&(data as usize)) {
+            stack.entries[idx][0] = 0;
+        }
+        while matches!(stack.entries.last(), Some(entry) if entry[0] == 0) {
+            stack.entries.pop();
         }
     });
 }
@@ -1245,17 +1265,17 @@ pub extern "C" fn zyl_cleanup_remove(data: *const ()) {
 pub extern "C" fn zyl_cleanup_pop_frame(frame_tag: *const ()) {
     CLEANUP_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
-        // Fast path: a returning frame's entries are the contiguous
-        // top segment (callees pop theirs before returning, and
-        // mid-frame removals preserve order). Fall back to a full
-        // retain scan only if a straggler with this tag sits below
-        // another frame's entries.
         let tag = frame_tag as usize;
-        while matches!(stack.last(), Some(entry) if entry.2 == tag) {
-            stack.pop();
-        }
-        if stack.iter().any(|entry| entry.2 == tag) {
-            stack.retain(|entry| entry.2 != tag);
+        while let Some(entry) = stack.entries.last().copied() {
+            if entry[0] == 0 {
+                stack.entries.pop();
+                continue;
+            }
+            if entry[2] != tag {
+                break;
+            }
+            stack.entries.pop();
+            stack.index.remove(&entry[1]);
         }
     });
 }
@@ -1265,9 +1285,21 @@ pub extern "C" fn zyl_cleanup_pop_frame(frame_tag: *const ()) {
 #[unsafe(no_mangle)]
 pub extern "C" fn zyl_cleanup_unwind() {
     loop {
-        let next = CLEANUP_STACK.with(|stack| stack.borrow_mut().pop());
+        let next = CLEANUP_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            loop {
+                match stack.entries.pop() {
+                    Some(entry) if entry[0] == 0 => continue,
+                    Some(entry) => {
+                        stack.index.remove(&entry[1]);
+                        return Some((entry[0], entry[1]));
+                    }
+                    None => return None,
+                }
+            }
+        });
         match next {
-            Some((glue, data, _)) => {
+            Some((glue, data)) => {
                 let drop_fn: extern "C" fn(*const ()) =
                     // SAFETY: glue pointers come from generated code.
                     unsafe { std::mem::transmute(glue) };
