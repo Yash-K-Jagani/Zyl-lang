@@ -3751,6 +3751,7 @@ fn em_call(
         let tgt = &fns[found];
         let mut args_out: string = "".to_string();
         em_build_args(s, f, &args, &mut args_out);
+        em_cleanup_remove_consumed_args(s, f, &args);
         let rty = em_llvm_ty(tgt.ret.as_str());
         let sym = em_sym(tgt.symbol.as_str());
         if em_str_eq(rty.as_str(), "{}") {
@@ -3794,6 +3795,7 @@ fn em_call(
         s.put("\n");
         let mut args_out: string = "".to_string();
         em_build_args(s, f, &args, &mut args_out);
+        em_cleanup_remove_consumed_args(s, f, &args);
         let mut call_args: string = "ptr ".to_string();
         call_args.push_str(obj.as_str());
         if em_blen(args_out.as_str()) > 0 {
@@ -4047,6 +4049,7 @@ fn em_vec_push(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -
         let pv = em_place_value(s, f, parts[1].as_str());
         val = pv.val;
     }
+    em_cleanup_remove_local(s, f, vid);
     let needed = s.temp_name();
     s.put("  ");
     s.put(needed.as_str());
@@ -5090,6 +5093,7 @@ fn em_aggregate_ctor(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &
         cur = t;
         i = i + 1;
     }
+    em_cleanup_remove_consumed_args(s, f, &parts);
     em_store(s, dest, dest_llvm.as_str(), cur.as_str());
 }
 
@@ -5219,6 +5223,7 @@ fn em_box_cast(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str, h
     }
     let src_llvm = em_llvm_ty(f.locals[src].as_str());
     let val = em_operand(s, &f.locals, src);
+    em_cleanup_remove_local(s, f, src);
     let sa = em_size_align(&s.types, self_ty.as_str());
     let heap = s.temp_name();
     s.put("  ");
@@ -5329,6 +5334,7 @@ fn em_call_dyn(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -
         }
         ai = ai + 1;
     }
+    em_cleanup_remove_consumed_args(s, f, &args);
     let ret_ty = em_llvm_ty(dest_mir);
     if em_str_eq(ret_ty.as_str(), "{}") {
         s.put("  call {} ");
@@ -5410,6 +5416,7 @@ fn em_variant_ctor(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &st
         }
         i = i + 1;
     }
+    em_cleanup_remove_consumed_args(s, f, &parts);
     s.put("  store i8 ");
     s.push_int(variant);
     s.put(", ptr %s");
@@ -5520,6 +5527,9 @@ fn em_enum_payload_rd(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_ty: &
     s.put(", ptr ");
     s.put(addr.as_str());
     s.put(", align 1\n");
+    if !em_mir_is_copy(fty.as_str()) {
+        em_cleanup_remove_local(s, f, lid);
+    }
     em_store(s, dest, dest_ty, v.as_str());
 }
 
@@ -5820,7 +5830,11 @@ fn em_deref_once(t: &str) -> string {
 }
 
 fn em_is_cleanup_ty(types: &Vec<EmTy>, drops: &Vec<EmDrop>, t: &str) -> bool {
-    let base = em_deref_once(t);
+    let base = em_trim(t);
+    // References and raw pointers own nothing; their slot holds an address.
+    if em_starts(base.as_str(), "&") || em_starts(base.as_str(), "*") {
+        return false;
+    }
     if em_starts(base.as_str(), "[") && em_ends(base.as_str(), "]") {
         let inner = em_slice(base.as_str(), 1, em_blen(base.as_str()) - 1);
         if em_top_semi(inner.as_str()) >= 0 {
@@ -5870,6 +5884,112 @@ fn em_cleanup_remove(s: &mut EmSink, data: &str) -> () {
     s.put(")\n");
 }
 
+/// Mirrors `zyl_mir::lower::mir_is_copy` / stage-0 `ty_is_copy`: places of
+/// Copy types are duplicated by projections rather than moved out of their
+/// root.
+fn em_mir_is_copy(t: &str) -> bool {
+    let x = em_trim(t);
+    if em_str_eq(x.as_str(), "bool")
+        || em_str_eq(x.as_str(), "i8")
+        || em_str_eq(x.as_str(), "i16")
+        || em_str_eq(x.as_str(), "i32")
+        || em_str_eq(x.as_str(), "int")
+        || em_str_eq(x.as_str(), "i128")
+        || em_str_eq(x.as_str(), "u8")
+        || em_str_eq(x.as_str(), "u16")
+        || em_str_eq(x.as_str(), "u32")
+        || em_str_eq(x.as_str(), "u64")
+        || em_str_eq(x.as_str(), "u128")
+        || em_str_eq(x.as_str(), "float")
+        || em_str_eq(x.as_str(), "f32")
+        || em_str_eq(x.as_str(), "char")
+        || em_str_eq(x.as_str(), "()")
+        || em_str_eq(x.as_str(), "!")
+        || em_str_eq(x.as_str(), "_")
+    {
+        return true;
+    }
+    if em_starts(x.as_str(), "&") || em_starts(x.as_str(), "*") {
+        return true;
+    }
+    if em_starts(x.as_str(), "(") && em_ends(x.as_str(), ")") {
+        let inner = em_slice(x.as_str(), 1, em_blen(x.as_str()) - 1);
+        if em_blen(em_trim(inner.as_str()).as_str()) == 0 {
+            return true;
+        }
+        let parts = em_split_commas(inner.as_str());
+        let mut i = 0;
+        while i < parts.len() {
+            if !em_mir_is_copy(parts[i].as_str()) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+    false
+}
+
+fn em_cleanup_remove_local(s: &mut EmSink, f: &EmFn, id: int) -> () {
+    if id < 0 || id >= f.locals.len() {
+        return;
+    }
+    if !em_is_cleanup_ty(&s.types, &s.drops, f.locals[id].as_str()) {
+        return;
+    }
+    let mut data: string = "%s".to_string();
+    data.push_str(em_int_str(id).as_str());
+    em_cleanup_remove(s, data.as_str());
+}
+
+/// Root local id of a MIR place text (`_0`, `_0.1`, `_0[_1]`, `*_0`,
+/// `payload(_0, 0, 1)`, ...).
+fn em_place_root_id(text: &str) -> int {
+    let t = em_trim(text);
+    if em_starts(t.as_str(), "*") {
+        let rest = em_trim(em_slice(t.as_str(), 1, em_blen(t.as_str())).as_str());
+        return em_place_root_id(rest.as_str());
+    }
+    if em_starts(t.as_str(), "payload(") {
+        let lp = em_find(t.as_str(), 0, 40);
+        if lp >= 0 {
+            let comma = em_find(t.as_str(), lp + 1, 44);
+            if comma > lp {
+                let base = em_trim(em_slice(t.as_str(), lp + 1, comma).as_str());
+                return em_place_root_id(base.as_str());
+            }
+        }
+        return -1;
+    }
+    let b = t.bytes();
+    if b.len() < 2 || (b[0] as int) != 95 {
+        return -1;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        let c = b[i] as int;
+        if c < 48 || c > 57 {
+            return em_local_id(em_slice(t.as_str(), 0, i).as_str());
+        }
+        i = i + 1;
+    }
+    em_local_id(t.as_str())
+}
+
+fn em_cleanup_remove_place_root(s: &mut EmSink, f: &EmFn, text: &str) -> () {
+    let id = em_place_root_id(text);
+    em_cleanup_remove_local(s, f, id);
+}
+
+fn em_cleanup_remove_consumed_args(s: &mut EmSink, f: &EmFn, args: &Vec<string>) -> () {
+    let mut i = 0;
+    while i < args.len() {
+        let id = em_local_id(em_trim(args[i].as_str()).as_str());
+        em_cleanup_remove_local(s, f, id);
+        i = i + 1;
+    }
+}
+
 fn em_bounds_check(s: &mut EmSink, idx: &str, len: &str) -> () {
     let ok = s.temp_name();
     s.put("  ");
@@ -5901,11 +6021,20 @@ fn em_bounds_check(s: &mut EmSink, idx: &str, len: &str) -> () {
 
 fn em_drop_place(s: &mut EmSink, f: &EmFn, ptxt: &str) -> () {
     let p = em_place_of(s, f, ptxt);
-    if !em_needs_drop(&s.types, &s.drops, p.ty.as_str()) {
-        return;
+    let needs = em_needs_drop(&s.types, &s.drops, p.ty.as_str());
+    if needs {
+        let mut visiting: Vec<int> = Vec::new();
+        em_drop_at(s, p.ty.as_str(), p.addr.as_str(), &mut visiting);
     }
-    let mut visiting: Vec<int> = Vec::new();
-    em_drop_at(s, p.ty.as_str(), p.addr.as_str(), &mut visiting);
+    // Mirror stage-0 `Stmt::Drop`: a local drop removes its own cleanup
+    // entry; projecting a value out of an aggregate invalidates the
+    // aggregate's conservatively-tracked entry when the projection acts.
+    let id = em_local_id(ptxt);
+    if id >= 0 {
+        em_cleanup_remove_local(s, f, id);
+    } else if needs {
+        em_cleanup_remove_place_root(s, f, ptxt);
+    }
 }
 
 /// Emit a front-to-back element drop loop over `ptr[0..len]` for element
@@ -6700,6 +6829,7 @@ fn em_sync_new(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -
     if vid >= 0 && vid < f.locals.len() {
         let elem_llvm = em_llvm_ty(elem.as_str());
         let v = em_operand(s, &f.locals, vid);
+        em_cleanup_remove_local(s, f, vid);
         s.put("  store ");
         s.put(elem_llvm.as_str());
         s.put(" ");
@@ -6779,6 +6909,7 @@ fn em_guard_unlock(
     let ptxt = em_paren_inner(rhs);
     let p = em_place_of(s, f, ptxt.as_str());
     let ap = em_deref_place(s, p);
+    em_cleanup_remove_place_root(s, f, ptxt.as_str());
     let pty = em_dup(ap.ty.as_str());
     let pl = em_llvm_ty(pty.as_str());
     let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
@@ -6828,6 +6959,7 @@ fn em_atomic_new(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str)
     s.put(" = call ptr @zyl_alloc(i64 8, i64 8)\n");
     if vid >= 0 && vid < f.locals.len() {
         let v0 = em_operand(s, &f.locals, vid);
+        em_cleanup_remove_local(s, f, vid);
         let mut v = v0;
         if is_bool {
             let z = s.temp_name();
@@ -7084,6 +7216,7 @@ fn em_chan_send(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) 
         slot_owned = true;
         let vid = em_local_id(em_trim(parts[1].as_str()).as_str());
         let v = em_operand(s, &f.locals, vid);
+        em_cleanup_remove_local(s, f, vid);
         s.put("  store ");
         s.put(elem_llvm.as_str());
         s.put(" ");
@@ -7357,6 +7490,7 @@ fn em_rc_new(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str) -> 
         let elem_llvm = em_llvm_ty(elem.as_str());
         if !em_str_eq(elem_llvm.as_str(), "{}") {
             let v = em_operand(s, &f.locals, vid);
+            em_cleanup_remove_local(s, f, vid);
             s.put("  store ");
             s.put(elem_llvm.as_str());
             s.put(" ");
@@ -7418,6 +7552,7 @@ fn em_rc_release(s: &mut EmSink, f: &EmFn, rhs: &str) -> () {
     let ptxt = em_paren_inner(rhs);
     let p = em_place_of(s, f, ptxt.as_str());
     let ap = em_deref_place(s, p);
+    em_cleanup_remove_place_root(s, f, ptxt.as_str());
     let pty = em_dup(ap.ty.as_str());
     let pl = em_llvm_ty(pty.as_str());
     let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
@@ -7888,6 +8023,13 @@ fn em_spawn_handle(
     let closure_ty = em_dup(f.locals[closure_id].as_str());
     let site = em_closure_site(f, closure_id);
     if site.found && em_is_poll_fn(fns, site.fidx) {
+        if env_drop {
+            let mut di = 0;
+            while di < site.caps.len() {
+                em_cleanup_remove_local(s, f, site.caps[di]);
+                di = di + 1;
+            }
+        }
         return em_poll_spawn(s, fns, f, &site, closure_ty.as_str(), obj.as_str(), env_drop);
     }
     let use_drop = env_drop && site.found;
@@ -7900,6 +8042,13 @@ fn em_spawn_handle(
                 caps.push(em_dup(f.locals[cid].as_str()));
             }
             ci = ci + 1;
+        }
+    }
+    if env_drop && site.found {
+        let mut di = 0;
+        while di < site.caps.len() {
+            em_cleanup_remove_local(s, f, site.caps[di]);
+            di = di + 1;
         }
     }
     let adapter = em_spawn_adapter(s, closure_ty.as_str(), &caps, use_drop);
@@ -7936,6 +8085,7 @@ fn em_thread_join(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int, dest_mir: &str
     let ptxt = em_paren_inner(rhs);
     let p = em_place_of(s, f, ptxt.as_str());
     let ap = em_deref_place(s, p);
+    em_cleanup_remove_place_root(s, f, ptxt.as_str());
     let pty = em_dup(ap.ty.as_str());
     let pl = em_llvm_ty(pty.as_str());
     let raw = em_load_field(s, pl.as_str(), ap.addr.as_str(), 0, "ptr");
@@ -8471,9 +8621,13 @@ fn em_stmt_inner(
             let rid = em_local_id(rhs.as_str());
             if rid >= 0 && rid < f.locals.len() {
                 let rv = em_operand(s, &f.locals, rid);
+                em_cleanup_remove_local(s, f, rid);
                 em_store_addr(s, p.addr.as_str(), lt.as_str(), rv.as_str());
             } else if em_starts(rhs.as_str(), "_") || em_starts(rhs.as_str(), "*_") {
                 let pv = em_place_value(s, f, rhs.as_str());
+                if !em_mir_is_copy(pv.ty.as_str()) {
+                    em_cleanup_remove_place_root(s, f, rhs.as_str());
+                }
                 em_store_addr(s, p.addr.as_str(), lt.as_str(), pv.val.as_str());
             }
         }
@@ -8800,6 +8954,9 @@ fn em_stmt_inner(
     }
     if em_starts(body.as_str(), "*_") {
         let pv = em_place_value(s, f, body.as_str());
+        if !em_mir_is_copy(pv.ty.as_str()) {
+            em_cleanup_remove_place_root(s, f, body.as_str());
+        }
         em_store(s, dest, dest_ty.as_str(), pv.val.as_str());
         return;
     }
@@ -8817,6 +8974,7 @@ fn em_stmt_inner(
                 return;
             }
             let v = em_operand(s, &f.locals, src);
+            em_cleanup_remove_local(s, f, src);
             if !em_str_eq(src_mir, dest_mir) && !em_str_eq(src_ty.as_str(), dest_ty.as_str()) {
                 let cv = em_coerce_scalar(s, src_mir, dest_mir, v.as_str());
                 em_store(s, dest, dest_ty.as_str(), cv.as_str());
@@ -8825,6 +8983,9 @@ fn em_stmt_inner(
             }
         } else {
             let pv = em_place_value(s, f, body.as_str());
+            if !em_mir_is_copy(pv.ty.as_str()) {
+                em_cleanup_remove_place_root(s, f, body.as_str());
+            }
             em_store(s, dest, dest_ty.as_str(), pv.val.as_str());
         }
         return;
@@ -8864,13 +9025,6 @@ fn em_stmt(
 ) -> () {
     em_stmt_inner(s, fns, f, stmt, path_len);
     if em_starts(stmt, "drop ") {
-        let ptxt = em_trim(em_slice(stmt, 5, em_blen(stmt)).as_str());
-        let id = em_local_id(ptxt.as_str());
-        if id >= 0 && id < f.locals.len() && em_is_cleanup_ty(&s.types, &s.drops, f.locals[id].as_str()) {
-            let mut data: string = "%s".to_string();
-            data.push_str(em_int_str(id).as_str());
-            em_cleanup_remove(s, data.as_str());
-        }
         return;
     }
     let eq = em_find(stmt, 0, 61);
@@ -8879,21 +9033,24 @@ fn em_stmt(
         let dest = em_local_id(lhs.as_str());
         if dest >= 0 && dest < f.locals.len() {
             let dt = f.locals[dest].as_str();
-            if em_is_cleanup_ty(&s.types, &s.drops, dt) {
+            // In-place container/string updates mutate the receiver and
+            // return a copy of its header; the destination temp aliases the
+            // receiver. `closure_cap` likewise copies a creator-owned
+            // capture into a closure-local alias. Skip cleanup registration
+            // for those so unwinding cannot double-free the receiver.
+            let rhs = em_trim(em_slice(stmt, eq + 1, em_blen(stmt)).as_str());
+            let aliases_receiver = em_starts(rhs.as_str(), "vec_push(")
+                || em_starts(rhs.as_str(), "arena_vec_push(")
+                || em_starts(rhs.as_str(), "vec_extend(")
+                || em_starts(rhs.as_str(), "vec_with_len(")
+                || em_starts(rhs.as_str(), "arena_vec_with_len(")
+                || em_starts(rhs.as_str(), "str_push_char(")
+                || em_starts(rhs.as_str(), "str_push_str(")
+                || em_starts(rhs.as_str(), "closure_cap(");
+            if em_is_cleanup_ty(&s.types, &s.drops, dt) && !aliases_receiver {
                 let mut data: string = "%s".to_string();
                 data.push_str(em_int_str(dest).as_str());
                 em_cleanup_push(s, dt, data.as_str());
-                // Moving a drop-type local transfers cleanup ownership to
-                // the destination; remove the stale source entry.
-                let rhs = em_trim(em_slice(stmt, eq + 1, em_blen(stmt)).as_str());
-                let src = em_local_id(rhs.as_str());
-                if src >= 0 && src < f.locals.len() && src != dest
-                    && em_is_cleanup_ty(&s.types, &s.drops, f.locals[src].as_str())
-                {
-                    let mut sdata: string = "%s".to_string();
-                    sdata.push_str(em_int_str(src).as_str());
-                    em_cleanup_remove(s, sdata.as_str());
-                }
             }
         }
     }

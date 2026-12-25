@@ -632,7 +632,10 @@ impl<'p> Codegen<'p> {
     /// apply to values of this type: `Vec` buffers and ADTs with a
     /// `drop` method — exactly what `gen_drop` acts on.
     fn is_drop_local_ty(&mut self, ty: &MirTy) -> bool {
-        match ty.deref_ref() {
+        // References and raw pointers are never cleanup-owned: the slot holds
+        // an address, not a value, so unwinding must not drop through it as
+        // if it were the pointee (which would drop the aliased object twice).
+        match ty {
             MirTy::Adt { id, name, .. } => {
                 matches!(name.as_str(), "Vec" | "Map" | "ArenaVec")
                     || self
@@ -735,6 +738,31 @@ impl<'p> Codegen<'p> {
     fn emit_cleanup_remove(&mut self, data: Value) {
         let (func, ty) = self.runtime.cleanup_remove;
         self.builder.call(ty, func, &[data], "cleanup.remove");
+    }
+
+    /// Remove the panic-cleanup entry for `local` when its type registers
+    /// one. Moving or consuming a value transfers ownership away from the
+    /// source local; leaving its entry behind would double-drop on unwind.
+    fn cleanup_remove_local(&mut self, state: &FnState, local: LocalId) {
+        let cleanup_ty = self.is_drop_local_ty(&state.func.local_ty(local));
+        if !cleanup_ty {
+            return;
+        }
+        if let Some(data) = state.allocas.get(&local) {
+            let data = *data;
+            self.emit_cleanup_remove(data);
+        }
+    }
+
+    fn cleanup_remove_place_root(&mut self, state: &FnState, place: &Place) {
+        let root = place.root();
+        self.cleanup_remove_local(state, root);
+    }
+
+    fn cleanup_remove_consumed_args(&mut self, state: &FnState, args: &[LocalId]) {
+        for local in args {
+            self.cleanup_remove_local(state, *local);
+        }
     }
 
     fn emit_cleanup_pop_frame(&mut self, frame_tag: Value) {
@@ -1116,24 +1144,30 @@ impl<'p> Codegen<'p> {
                         };
                         let addr = self.gen_place_addr(&mut state, place, *span)?;
                         self.builder.store(computed, addr);
+                        // In-place container/string updates mutate the
+                        // receiver and return a copy of its header; the
+                        // destination temp aliases the receiver, so
+                        // registering it again would double-free on unwind.
+                        // `closure_cap` likewise copies a creator-owned
+                        // capture into a closure-local alias.
+                        let aliases_receiver = matches!(
+                            value,
+                            Rvalue::VecPush { .. }
+                                | Rvalue::ArenaVecPush { .. }
+                                | Rvalue::VecExtend { .. }
+                                | Rvalue::VecWithLen { .. }
+                                | Rvalue::ArenaVecWithLen { .. }
+                                | Rvalue::StrPushChar { .. }
+                                | Rvalue::StrPushStr { .. }
+                                | Rvalue::ClosureCap { .. }
+                        );
                         if let Place::Local(dest) = place
                             && self.is_drop_local_ty(&func.local_ty(*dest))
+                            && !aliases_receiver
                         {
                             let ty = func.local_ty(*dest);
                             let glue = self.glue_for(&ty, index, *dest, *span)?;
                             self.emit_cleanup_push(glue, addr, frame_tag);
-                            // Moving a drop-type local transfers cleanup
-                            // ownership to the destination; drop the stale
-                            // source entry so unwinding cannot drop the value
-                            // twice.
-                            if let Rvalue::Use(source) = value
-                                && source != dest
-                                && self.is_drop_local_ty(&func.local_ty(*source))
-                                && let Some(source_data) = allocas.get(source)
-                            {
-                                let source_data = *source_data;
-                                self.emit_cleanup_remove(source_data);
-                            }
                         }
                     }
                     Stmt::Drop { place, span } => {
@@ -1142,12 +1176,19 @@ impl<'p> Codegen<'p> {
                         // (see the assign path); removing a never-pushed
                         // local is a wasted TLS scan — and passing its
                         // address to an opaque call pins it in memory.
-                        if let Place::Local(local) = place
-                            && self.is_drop_local_ty(&func.local_ty(*local))
-                            && let Some(data) = allocas.get(local)
-                        {
-                            let data = *data;
-                            self.emit_cleanup_remove(data);
+                        // Dropping a projection out of an aggregate also
+                        // invalidates the aggregate's conservatively
+                        // tracked cleanup entry; leak the rest rather than
+                        // double-drop the projected value on unwind.
+                        if let Place::Local(local) = place {
+                            if self.is_drop_local_ty(&func.local_ty(*local)) {
+                                self.cleanup_remove_local(&state, *local);
+                            }
+                        } else {
+                            let place_ty = self.place_ty_of(&state, place);
+                            if self.ty_needs_drop_action(&place_ty) {
+                                self.cleanup_remove_place_root(&state, place);
+                            }
                         }
                     }
                     Stmt::FreeArena { local, .. } => {
@@ -2160,6 +2201,11 @@ impl<'p> Codegen<'p> {
         if let Some((slot, caps)) = &site
             && let Some(info) = self.program.poll_infos.get(slot).cloned()
         {
+            if env_drop {
+                for (cap, _) in caps {
+                    self.cleanup_remove_local(state, *cap);
+                }
+            }
             return self.gen_poll_spawn(state, &closure_ty, obj, &info, caps, env_drop, span);
         }
         // With `env_drop`, the capture types come from the
@@ -2190,6 +2236,11 @@ impl<'p> Codegen<'p> {
         } else {
             None
         };
+        if env_drop && let Some(caps) = &captures {
+            for (cap, _) in caps {
+                self.cleanup_remove_local(state, *cap);
+            }
+        }
         let (adapter, _adapter_ty) =
             self.spawn_adapter(state, &closure_ty, captures.as_deref(), span)?;
         let (spawn_fn, spawn_ty) = self.runtime.thread_spawn;
@@ -2622,7 +2673,11 @@ impl<'p> Codegen<'p> {
         dest_ty: Option<&MirTy>,
     ) -> Result<Value, String> {
         Ok(match rvalue {
-            Rvalue::Use(local) => self.gen_use(state, *local, span)?,
+            Rvalue::Use(local) => {
+                let value = self.gen_use(state, *local, span)?;
+                self.cleanup_remove_local(state, *local);
+                value
+            }
             Rvalue::Const(constant) => self.gen_const(state, constant, span, dest_ty)?,
             Rvalue::Binary {
                 op,
@@ -2689,21 +2744,33 @@ impl<'p> Codegen<'p> {
                 let addr = self.gen_place_addr(state, &deref_place, span)?;
                 let ty = self.place_ty_of(state, &deref_place);
                 let llvm_ty = self.ty(&ty);
-                self.builder.load(llvm_ty, addr, "deref")
+                let value = self.builder.load(llvm_ty, addr, "deref");
+                if !ty_is_copy(&ty) {
+                    self.cleanup_remove_place_root(state, place);
+                }
+                value
             }
             Rvalue::Field { place, index } => {
                 let addr = self.gen_place_addr_field(state, place, *index, span)?;
                 let base_ty = self.place_ty_of(state, place);
                 let field_ty = self.field_ty_of(&base_ty, *index);
                 let llvm_ty = self.ty(&field_ty);
-                self.builder.load(llvm_ty, addr, "field")
+                let value = self.builder.load(llvm_ty, addr, "field");
+                if !ty_is_copy(&field_ty) {
+                    self.cleanup_remove_place_root(state, place);
+                }
+                value
             }
             Rvalue::Index { place, index } => {
                 let addr = self.gen_place_addr_index(state, place, *index, span)?;
                 let base_ty = self.place_ty_of(state, place);
                 let elem_ty = index_elem_ty(&base_ty);
                 let llvm_ty = self.ty(&elem_ty);
-                self.builder.load(llvm_ty, addr, "index")
+                let value = self.builder.load(llvm_ty, addr, "index");
+                if !ty_is_copy(&elem_ty) {
+                    self.cleanup_remove_place_root(state, place);
+                }
+                value
             }
             Rvalue::MakeSlice { place, elem } => {
                 let (addr, base_ty) = self.aggregate_addr(state, place, span)?;
@@ -2743,7 +2810,7 @@ impl<'p> Codegen<'p> {
                 let (adt, args) = whole_ty.adt().expect("payload on enum");
                 let payload_tys = self.variant_field_tys(adt, args, *variant);
                 let field_ty = payload_tys.get(*index).cloned().unwrap_or(MirTy::Error);
-                if payload_tys.is_empty() {
+                let value = if payload_tys.is_empty() {
                     self.ctx.undef(self.ctx.struct_ty(&[]))
                 } else {
                     let addr = state.allocas[local];
@@ -2756,8 +2823,11 @@ impl<'p> Codegen<'p> {
                     let loaded = self.builder.load(payload_struct_ty, payload_ptr, "payload");
                     self.builder
                         .extract_value(loaded, *index as u32, "payloadf")
+                };
+                if !ty_is_copy(&field_ty) {
+                    self.cleanup_remove_local(state, *local);
                 }
-                .also(field_ty)
+                value
             }
             Rvalue::Call { callee, args, ty } => self.gen_call(state, callee, args, ty, span)?,
             Rvalue::ArenaNew => {
@@ -2805,6 +2875,7 @@ impl<'p> Codegen<'p> {
                     "syncdata",
                 );
                 let v = self.gen_use(state, *value, span)?;
+                self.cleanup_remove_local(state, *value);
                 self.builder.store(v, storage);
                 let (new_fn, new_ty) = match &dest {
                     MirTy::Adt { name, .. } if name == "RwLock" => self.runtime.rwlock_new,
@@ -2848,6 +2919,7 @@ impl<'p> Codegen<'p> {
             Rvalue::GuardUnlock { place, write } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
                 let addr = self.deref_place_addr(state, place, span)?;
+                self.cleanup_remove_place_root(state, place);
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -2892,6 +2964,7 @@ impl<'p> Codegen<'p> {
                     "atomicdata",
                 );
                 let v = self.gen_use(state, *value, span)?;
+                self.cleanup_remove_local(state, *value);
                 let stored = if matches!(dest, MirTy::Adt { ref name, .. } if name == "AtomicBool")
                 {
                     self.builder.zext(v, i64t, "atomicbool")
@@ -3039,6 +3112,7 @@ impl<'p> Codegen<'p> {
                 let elem_llvm = self.ty(&elem_ty);
                 let slot = self.entry_alloca(state, elem_llvm, "chansend");
                 let v = self.gen_use(state, *value, span)?;
+                self.cleanup_remove_local(state, *value);
                 self.builder.store(v, slot);
                 let size = size_of_type(self.tm.data, elem_llvm).max(1);
                 let i64t = self.ctx.int64();
@@ -3121,6 +3195,7 @@ impl<'p> Codegen<'p> {
             Rvalue::ThreadJoin { handle } => {
                 let handle_ty = self.place_ty_of(state, handle).deref_ref().clone();
                 let addr = self.deref_place_addr(state, handle, span)?;
+                self.cleanup_remove_place_root(state, handle);
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -3313,6 +3388,7 @@ impl<'p> Codegen<'p> {
                     self.builder
                         .gep(i8t, block, &[self.ctx.const_int(i64t, 16, false)], "rcdata");
                 let v = self.gen_use(state, *value, span)?;
+                self.cleanup_remove_local(state, *value);
                 self.builder.store(v, data_ptr);
                 self.build_aggregate(
                     state,
@@ -3359,6 +3435,7 @@ impl<'p> Codegen<'p> {
             Rvalue::RcRelease { place } => {
                 let place_ty = self.place_ty_of(state, place).deref_ref().clone();
                 let addr = self.deref_place_addr(state, place, span)?;
+                self.cleanup_remove_place_root(state, place);
                 let ptr_ty_mir = MirTy::RawPtr {
                     mutable: false,
                     inner: Box::new(MirTy::Unit),
@@ -3450,6 +3527,7 @@ impl<'p> Codegen<'p> {
                     .builder
                     .add(len, self.ctx.const_int(i64t, 1, false), "needed");
                 let concrete = self.gen_use(state, *value, span)?;
+                self.cleanup_remove_local(state, *value);
                 // Fast path: capacity already suffices — store
                 // inline instead of calling zyl_vec_ensure per push.
                 let full = self.builder.icmp(ICMP_ULT, cap, needed, "push.full");
@@ -3632,6 +3710,7 @@ impl<'p> Codegen<'p> {
                     .builder
                     .add(len, self.ctx.const_int(i64t, 1, false), "needed");
                 let concrete = self.gen_use(state, *value, span)?;
+                self.cleanup_remove_local(state, *value);
                 let full = self.builder.icmp(ICMP_ULT, cap, needed, "push.full");
                 let grow_block = self.ctx.append_block(state.llvm_fn, "apush.grow");
                 let fast_block = self.ctx.append_block(state.llvm_fn, "apush.fast");
@@ -4172,6 +4251,7 @@ impl<'p> Codegen<'p> {
                 let acc_llvm0 = self.ty(&acc_ty);
                 let acc_slot = self.entry_alloca(state, acc_llvm0, "foldacc");
                 let init_val = self.gen_use(state, *init, span)?;
+                self.cleanup_remove_local(state, *init);
                 self.builder.store(init_val, acc_slot);
                 let i_slot = self.entry_alloca(state, i64t, "foldi");
                 self.builder
@@ -4864,9 +4944,11 @@ impl<'p> Codegen<'p> {
                 let val_off = key_size.div_ceil(val_align.max(1)) * val_align.max(1);
                 let key_slot = self.entry_alloca(state, key_llvm, "mapkey");
                 let key_val = self.gen_use(state, *key, span)?;
+                self.cleanup_remove_local(state, *key);
                 self.builder.store(key_val, key_slot);
                 let val_slot = self.entry_alloca(state, val_llvm, "mapval");
                 let value_val = self.gen_use(state, *value, span)?;
+                self.cleanup_remove_local(state, *value);
                 self.builder.store(value_val, val_slot);
                 let (cmp_fn, _cmp_ty) = self.map_cmp(state, &key_ty)?;
                 let out_cap = self.entry_alloca(state, i64t, "mapcap");
@@ -5039,6 +5121,7 @@ impl<'p> Codegen<'p> {
                 let val_off = key_size.div_ceil(val_align.max(1)) * val_align.max(1);
                 let key_slot = self.entry_alloca(state, key_llvm, "mapkey");
                 let key_val = self.gen_use(state, *key, span)?;
+                self.cleanup_remove_local(state, *key);
                 self.builder.store(key_val, key_slot);
                 let (cmp_fn, _cmp_ty) = self.map_cmp(state, &key_ty)?;
                 let out_old = self.entry_alloca(state, val_llvm, "mapold");
@@ -5122,6 +5205,7 @@ impl<'p> Codegen<'p> {
                     .iter()
                     .map(|local| self.gen_use(state, *local, span))
                     .collect::<Result<Vec<_>, _>>()?;
+                self.cleanup_remove_consumed_args(state, elems);
                 let elem_tys: Vec<MirTy> = elems
                     .iter()
                     .map(|local| state.func.local_ty(*local))
@@ -5139,12 +5223,14 @@ impl<'p> Codegen<'p> {
                 let repeated = !elems.is_empty() && elems.iter().all(|local| *local == elems[0]);
                 if repeated && elems.len() > 16 {
                     let value = self.gen_use(state, elems[0], span)?;
+                    self.cleanup_remove_consumed_args(state, elems);
                     self.build_array_repeat(state, &ty, &elem_ty, value, elems.len(), span)?
                 } else {
                     let values: Vec<Value> = elems
                         .iter()
                         .map(|local| self.gen_use(state, *local, span))
                         .collect::<Result<Vec<_>, _>>()?;
+                    self.cleanup_remove_consumed_args(state, elems);
                     self.build_aggregate(state, &ty, &values, span)?
                 }
             }
@@ -5153,6 +5239,7 @@ impl<'p> Codegen<'p> {
                     .iter()
                     .map(|local| self.gen_use(state, *local, span))
                     .collect::<Result<Vec<_>, _>>()?;
+                self.cleanup_remove_consumed_args(state, fields);
                 self.build_aggregate(state, ty, &values, span)?
             }
             Rvalue::Variant {
@@ -5165,6 +5252,7 @@ impl<'p> Codegen<'p> {
                     .iter()
                     .map(|local| self.gen_use(state, *local, span))
                     .collect::<Result<Vec<_>, _>>()?;
+                self.cleanup_remove_consumed_args(state, fields);
                 self.build_variant(state, whole, *variant, &values, span)?
             }
             Rvalue::Range {
@@ -6494,6 +6582,7 @@ impl<'p> Codegen<'p> {
         span: Span,
     ) -> Result<Value, String> {
         let value = self.gen_use(state, operand, span)?;
+        self.cleanup_remove_local(state, operand);
         let self_llvm_ty = self.ty(self_ty);
         let size = size_of_type(self.tm.data, self_llvm_ty);
         let i64t = self.ctx.int64();
@@ -6546,6 +6635,7 @@ impl<'p> Codegen<'p> {
         for local in args {
             values.push(self.gen_use(state, *local, span)?);
         }
+        self.cleanup_remove_consumed_args(state, args);
         Ok(self.builder.call_value(fn_ty, fn_ptr, &values, "dyncall"))
     }
 
@@ -6564,6 +6654,7 @@ impl<'p> Codegen<'p> {
                     .iter()
                     .map(|local| self.gen_use(state, *local, span))
                     .collect::<Result<Vec<_>, _>>()?;
+                self.cleanup_remove_consumed_args(state, args);
                 Ok(self.builder.call(fn_ty, func, &values, "call"))
             }
             Callee::Local(callee_local) => {
@@ -6583,6 +6674,7 @@ impl<'p> Codegen<'p> {
                 for arg in args {
                     values.push(self.gen_use(state, *arg, span)?);
                 }
+                self.cleanup_remove_consumed_args(state, args);
                 let mut call_param_tys = vec![self.ctx.ptr_ty()];
                 call_param_tys.extend(params.iter().map(|param| self.ty(param)));
                 let ret_llvm = self.ty(&ret_ty);
@@ -6782,12 +6874,30 @@ impl<'p> Codegen<'p> {
     }
 }
 
-trait Also {
-    fn also(self, _ty: MirTy) -> Self;
-}
-impl Also for Value {
-    fn also(self, _ty: MirTy) -> Self {
-        self
+/// Mirrors `zyl_mir::lower::mir_is_copy`: places of Copy types are
+/// duplicated by projections rather than moved out of their root.
+fn ty_is_copy(ty: &MirTy) -> bool {
+    match ty {
+        MirTy::Bool
+        | MirTy::I8
+        | MirTy::I16
+        | MirTy::I32
+        | MirTy::Int
+        | MirTy::I128
+        | MirTy::U8
+        | MirTy::U16
+        | MirTy::U32
+        | MirTy::U64
+        | MirTy::U128
+        | MirTy::Float
+        | MirTy::F32
+        | MirTy::Char
+        | MirTy::Unit
+        | MirTy::Never
+        | MirTy::Error => true,
+        MirTy::Ref { .. } | MirTy::RawPtr { .. } => true,
+        MirTy::Tuple(elems) => elems.iter().all(ty_is_copy),
+        _ => false,
     }
 }
 

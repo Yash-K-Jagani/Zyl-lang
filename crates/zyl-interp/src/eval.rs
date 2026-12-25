@@ -366,8 +366,22 @@ impl<'p> Interpreter<'p> {
             if !inits.contains(&local.id) {
                 continue;
             }
+            let declared = func.local_ty(local.id);
+            // References/pointers own nothing; never drop through them.
+            if matches!(declared, MirTy::Ref { .. } | MirTy::RawPtr { .. }) {
+                continue;
+            }
             let value = locals[local.id.0 as usize].clone();
-            let adt = match &value {
+            // A mutable borrow wraps an owned local in `Value::Ref` in
+            // place; unwrap it for declared owned ADTs so unwinding still
+            // drops the pointee.
+            let owned = match &value {
+                Value::Ref(cell) if matches!(declared, MirTy::Adt { .. }) => {
+                    cell.borrow().clone()
+                }
+                other => other.clone(),
+            };
+            let adt = match &owned {
                 Value::Struct { adt, .. } | Value::Enum { adt, .. } => Some(*adt),
                 _ => None,
             };
@@ -382,14 +396,13 @@ impl<'p> Interpreter<'p> {
                 // Secondary panics during unwinding are ignored: the
                 // original panic wins.
                 let _ = self.call_function(drop_fn, vec![value], span);
-            } else if matches!(&value, Value::Enum { .. })
+            } else if matches!(&owned, Value::Enum { .. })
                 && self.program.adts[adt.unwrap().0 as usize].kind == zyl_mir::AdtKind::Enum
             {
                 // Enum payloads drop on unwind too (mirrors codegen's
                 // cleanup glue); secondary panics are ignored as above.
                 locals[local.id.0 as usize] = Value::Unit;
-                let value_ty = func.local_ty(local.id);
-                let _ = self.drop_value_typed(&value, &value_ty, span);
+                let _ = self.drop_value_typed(&owned, &declared, span);
             }
         }
     }
@@ -524,25 +537,93 @@ impl<'p> Interpreter<'p> {
             Stmt::Assign { place, value, span } => {
                 let computed = self.eval_rvalue(func, locals, value, *span)?;
                 self.set_place(func, locals, place, computed, *span)?;
-                if let Place::Local(dest) = place {
-                    if let Some(inits) = self.frame_inits.last_mut() {
-                        inits.insert(*dest);
+                let dest_local = match place {
+                    Place::Local(dest) => Some(*dest),
+                    _ => None,
+                };
+                if let Some(dest) = dest_local
+                    && let Some(inits) = self.frame_inits.last_mut()
+                {
+                    inits.insert(dest);
+                }
+                // Moving/consuming a source local transfers ownership into
+                // the destination; clearing its slot (and unwind registry)
+                // keeps a later panic from dropping the moved ADT twice.
+                // Projection moves conservatively invalidate the root's
+                // unwind entry (mirrors emitters' move-aware cleanup).
+                let result_copy = dest_local
+                    .map(|dest| Self::mir_is_copy(&func.local_ty(dest)))
+                    .unwrap_or(false);
+                let mut consumed: Vec<LocalId> = Vec::new();
+                let mut moved_roots: Vec<LocalId> = Vec::new();
+                match value {
+                    Rvalue::Use(src) => consumed.push(*src),
+                    Rvalue::Struct { fields, .. } | Rvalue::Variant { fields, .. } => {
+                        consumed.extend(fields.iter().copied());
                     }
-                    // A non-copy `Use` source is moved into the dest.
-                    // (Only ADT locals are tracked: they are the ones
-                    // panic-unwind drops act on.)
-                    if let Rvalue::Use(src) = value
-                        && *src != *dest
-                        && matches!(func.local_ty(*src), MirTy::Adt { .. })
-                    {
-                        locals[src.0 as usize] = Value::Unit;
-                        if let Some(inits) = self.frame_inits.last_mut() {
-                            inits.remove(src);
+                    Rvalue::Tuple(elems) | Rvalue::Array(elems) => {
+                        consumed.extend(elems.iter().copied());
+                    }
+                    Rvalue::BoxCast { operand, .. } => consumed.push(*operand),
+                    Rvalue::Field { place, .. }
+                    | Rvalue::Index { place, .. }
+                    | Rvalue::Deref(place) => {
+                        if !result_copy {
+                            moved_roots.push(place.root());
+                        }
+                    }
+                    Rvalue::EnumPayload { value: src, .. } => {
+                        if !result_copy {
+                            moved_roots.push(*src);
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(inits) = self.frame_inits.last_mut() {
+                    for src in consumed {
+                        if Some(src) == dest_local {
+                            continue;
+                        }
+                        if matches!(func.local_ty(src), MirTy::Adt { .. }) {
+                            locals[src.0 as usize] = Value::Unit;
+                            inits.remove(&src);
+                        }
+                    }
+                    for root in moved_roots {
+                        if Some(root) != dest_local {
+                            inits.remove(&root);
                         }
                     }
                 }
                 Ok(Flow::Continue)
             }
+        }
+    }
+
+    /// Mirrors `zyl_mir::lower::mir_is_copy`: places of Copy types do not
+    /// move ownership out of their root.
+    fn mir_is_copy(ty: &MirTy) -> bool {
+        match ty {
+            MirTy::Bool
+            | MirTy::I8
+            | MirTy::I16
+            | MirTy::I32
+            | MirTy::Int
+            | MirTy::I128
+            | MirTy::U8
+            | MirTy::U16
+            | MirTy::U32
+            | MirTy::U64
+            | MirTy::U128
+            | MirTy::Float
+            | MirTy::F32
+            | MirTy::Char
+            | MirTy::Unit
+            | MirTy::Never
+            | MirTy::Error => true,
+            MirTy::Ref { .. } | MirTy::RawPtr { .. } => true,
+            MirTy::Tuple(elems) => elems.iter().all(Self::mir_is_copy),
+            _ => false,
         }
     }
 

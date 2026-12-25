@@ -238,6 +238,140 @@ fn panic_after_overwrite_drops_each_value_once_on_all_engines() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn assert_panic_drops_once_all_engines(
+    name: &str,
+    source: &str,
+    expected_stdout: &str,
+) {
+    let dir = tempdir();
+    std::fs::write(dir.join("a.zyl"), source).unwrap();
+    for engine in ["interp", "native", "jit"] {
+        let output = zyl()
+            .current_dir(&dir)
+            .args(["run", &format!("--engine={engine}"), "a.zyl"])
+            .output()
+            .expect("run panic-drop program");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name} [{engine}]: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected_stdout,
+            "{name} [{engine}]: moved value must drop exactly once"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("panic: division by zero"),
+            "{name} [{engine}]: {stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn panic_after_struct_field_move_drops_moved_value_once() {
+    assert_panic_drops_once_all_engines(
+        "struct-field-move",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nstruct S { g: G }\nfn main() -> () {\n    let s = S { g: G { id: 4 } };\n    let g = s.g;\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v + g.id);\n}\n",
+        "after G4 ",
+    );
+}
+
+#[test]
+fn panic_after_enum_payload_move_drops_moved_value_once() {
+    assert_panic_drops_once_all_engines(
+        "enum-payload-move",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let x: Option<G> = Option::Some(G { id: 7 });\n    let g = match x { Option::Some(v) => v, Option::None => G { id: 9 } };\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v + g.id);\n}\n",
+        "after G7 ",
+    );
+}
+
+#[test]
+fn panic_after_large_array_element_move_drops_moved_value_once() {
+    assert_panic_drops_once_all_engines(
+        "array-element-move",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let a: [G; 2048] = [G { id: 8 }; 2048];\n    let g = a[10];\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v + g.id);\n}\n",
+        "after G8 ",
+    );
+}
+
+#[test]
+fn panic_in_mut_ref_method_drops_owner_once() {
+    assert_panic_drops_once_all_engines(
+        "mut-ref-method",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nimpl G {\n    fn boom(&mut self) -> int {\n        print(\"in \");\n        let zero = 0;\n        10 / zero\n    }\n}\nfn main() -> () {\n    let mut g = G { id: 5 };\n    print(g.boom());\n    print(\"after \");\n}\n",
+        "in G5 ",
+    );
+}
+
+#[test]
+fn panic_after_consuming_call_arg_drops_once() {
+    assert_panic_drops_once_all_engines(
+        "call-arg",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn boom(g: G) -> int {\n    print(\"in \");\n    let zero = 0;\n    g.id + 10 / zero\n}\nfn main() -> () {\n    let g = G { id: 5 };\n    print(boom(g));\n}\n",
+        "in G5 ",
+    );
+}
+
+#[test]
+fn panic_during_later_argument_drops_earlier_temp_once() {
+    assert_panic_drops_once_all_engines(
+        "arg-order",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn f(g: G, x: int) -> int {\n    print(\"in \");\n    g.id + x\n}\nfn main() -> () {\n    print(\"start \");\n    let zero = 0;\n    let n = f(G { id: 5 }, 10 / zero);\n    print(n);\n}\n",
+        "start G5 ",
+    );
+}
+
+#[test]
+fn panic_after_compound_reassignment_drops_result_once() {
+    assert_panic_drops_once_all_engines(
+        "compound-reassign",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"D\"); print(self.id); print(\" \"); } }\nimpl Add for G { fn add(self, other: G) -> G { G { id: self.id + other.id } } }\nfn main() -> () {\n    let mut g = G { id: 5 };\n    g += G { id: 6 };\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v + g.id);\n}\n",
+        "D6 D5 after D11 ",
+    );
+}
+
+#[test]
+fn panic_after_vec_push_drops_element_once() {
+    assert_panic_drops_once_all_engines(
+        "vec-push",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let mut v: Vec<G> = Vec::new();\n    v.push(G { id: 1 });\n    print(\"before \");\n    let zero = 0;\n    let v2 = 10 / zero;\n    print(v2);\n}\n",
+        "before G1 ",
+    );
+}
+
+#[test]
+fn panic_after_closure_capture_alias_drops_once() {
+    let dir = tempdir();
+    std::fs::write(
+        dir.join("a.zyl"),
+        "struct D { id: int }\nimpl Drop for D { fn drop(&mut self) -> () { print(\"D\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let d = D { id: 1 };\n    let f = || { d.id };\n    print(\"call \");\n    print(f());\n    print(\" after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v);\n}\n",
+    )
+    .unwrap();
+    for engine in ["interp", "native", "jit"] {
+        let output = zyl()
+            .current_dir(&dir)
+            .args(["run", &format!("--engine={engine}"), "a.zyl"])
+            .output()
+            .expect("run closure-capture panic program");
+        assert_eq!(output.status.code(), Some(1), "{engine}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "call 1 after D1 ",
+            "{engine}: capture alias must not double-drop"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("panic: division by zero"),
+            "{engine}: {stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn doc_check_requires_doc_comments() {
     let dir = tempdir();

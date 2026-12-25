@@ -2054,6 +2054,27 @@ Follow-up hardening and cleanup:
   runtime cleanup index uses a pointer-specific hasher. Both emitters
   drop the per-function first-push tracking that duplicated O(n²)
   scans during self-compilation.
+- Move-aware panic cleanup extends past direct assignments: non-Copy
+  projection reads (`Field`, `Index`, `Deref`, `EnumPayload`) invalidate
+  the root cleanup entry, consumed operands are removed for calls,
+  aggregate/variant constructors, `Vec::push`, boxing, channels, `Rc`,
+  sync/atomic construction, and guard/thread/Rc-release places, and
+  spawn capture entries are removed with `env_drop`. Aliasing in-place
+  container/string updates and `closure_cap` no longer register a
+  duplicate cleanup entry, and references/pointers are never
+  cleanup-owned. MIR lowering skips a whole-local drop once a projected
+  field/element was moved (mirrored in `bootstrap/src/sema.zyl`), and
+  match pattern tests skip dead non-Copy payload extractions for
+  binding/wildcard payloads.
+- The interpreter mirrors the same consumed-operand and projection-root
+  unwind tracking and unwraps mutably-borrowed owned locals, so panic
+  drop behavior matches native and JIT. Compound assignment clears move
+  records before writing its result back, so the reassigned target still
+  drops normally.
+- Regression tests cover struct-field, enum-payload, and large-array
+  moves, mutable-ref method panics, consumed call arguments, argument
+  evaluation order, `Vec::push`, and closure capture aliases on
+  `interp`, `native`, and `jit`.
 - Stage-2 fixpoint and all Rust, driver, and bootstrap gates remain green
   after these follow-ups.
 

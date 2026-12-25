@@ -11020,6 +11020,15 @@ impl Checker {
         if vec_has_int(&self.mir_moved, local) {
             return;
         }
+        // A non-Copy field/element moved out of this local invalidates
+        // a whole-local drop (leak remaining fields; never double-drop).
+        let mut mi = 0;
+        while mi < self.mir_moved_places.len() {
+            if self.mir_place_root(self.mir_moved_places[mi]) == local {
+                return;
+            }
+            mi = mi + 1;
+        }
         let ty = self.mir_local_ty(local);
         if mir_is_copy_ty(&ty) {
             return;
@@ -12032,6 +12041,23 @@ impl Checker {
         self.mir_assign_new(&bt, text.as_str())
     }
 
+    /// A pattern that matches every value of its type without inspecting it.
+    /// Skip extracting a non-Copy payload temp when only such a pattern tests it.
+    fn mir_pattern_always_matches(&self, pattern: int) -> bool {
+        let kind = self.parser.node_kind(pattern);
+        if kind == crate::nodes::N_WILDCARD_PATTERN {
+            return true;
+        }
+        if kind == crate::nodes::N_BINDING_PATTERN {
+            let kids = child_nodes(&self.parser, pattern);
+            if kids.len() == 0 {
+                return true;
+            }
+            return self.mir_pattern_always_matches(kids[0]);
+        }
+        false
+    }
+
     fn mir_lower_pattern_test(&mut self, m: int, pattern: int, place: int, ty: &Ty, success: int, failure: int) -> () {
         let kind = self.parser.node_kind(pattern);
         if kind == crate::nodes::N_WILDCARD_PATTERN || kind == crate::nodes::N_BINDING_PATTERN {
@@ -12264,6 +12290,18 @@ impl Checker {
             let mut index = payload_nodes.len();
             while index > 0 {
                 index = index - 1;
+                let next = if index == 0 {
+                    success
+                } else {
+                    self.mir_new_block()
+                };
+                // A binding/wildcard payload is only bound in the arm body;
+                // testing it here would extract a dead non-Copy temp.
+                if self.mir_pattern_always_matches(payload_nodes[index]) {
+                    self.mir_goto(next);
+                    self.mir_current = next;
+                    continue;
+                }
                 let payload_ty = if index < field_tys.len() {
                     ty_clone(&field_tys[index])
                 } else {
@@ -12277,11 +12315,6 @@ impl Checker {
                 p_text.push_str(int_str(index).as_str());
                 let pt = ty_clone(&payload_ty);
                 let payload_local = self.mir_assign_new(&pt, p_text.as_str());
-                let next = if index == 0 {
-                    success
-                } else {
-                    self.mir_new_block()
-                };
                 let pp = self.mir_place_local(payload_local);
                 let et = ty_clone(&payload_ty);
                 self.mir_lower_pattern_test(m, payload_nodes[index], pp, &et, next, failure);
@@ -12336,6 +12369,10 @@ impl Checker {
             } else {
                 ty_error()
             };
+            let subs = child_nodes(&self.parser, field_node);
+            if subs.len() == 0 || self.mir_pattern_always_matches(subs[0]) {
+                continue;
+            }
             let field_place = if is_variant {
                 let mut p_text: string = "payload _".to_string();
                 p_text.push_str(int_str(root).as_str());
@@ -12350,12 +12387,9 @@ impl Checker {
                 let rp = self.mir_place_local(root);
                 self.mir_place_field(rp, idx)
             };
-            let subs = child_nodes(&self.parser, field_node);
-            if subs.len() > 0 {
-                pending_nodes.push(subs[0]);
-                pending_places.push(field_place);
-                pending_tys.push(field_ty);
-            }
+            pending_nodes.push(subs[0]);
+            pending_places.push(field_place);
+            pending_tys.push(field_ty);
         }
         if pending_nodes.len() == 0 {
             self.mir_goto(success);
@@ -14145,6 +14179,7 @@ impl Checker {
                 let computed = self.mir_call_operator(entry, current, &oargs, &tt5);
                 let mut vt3: string = "_".to_string();
                 vt3.push_str(int_str(computed).as_str());
+                self.mir_clear_moved_under(place);
                 self.mir_emit(place, vt3.as_str());
                 return self.mir_unit_local();
             }
@@ -14183,6 +14218,7 @@ impl Checker {
         let computed = self.mir_assign_new(&tt4, text.as_str());
         let mut vt2: string = "_".to_string();
         vt2.push_str(int_str(computed).as_str());
+        self.mir_clear_moved_under(place);
         self.mir_emit(place, vt2.as_str());
         self.mir_unit_local()
     }

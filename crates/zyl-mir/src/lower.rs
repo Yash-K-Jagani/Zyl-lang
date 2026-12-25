@@ -536,6 +536,19 @@ impl<'g> Lowerer<'g> {
     }
 }
 
+/// A pattern that matches every value of its type without inspecting it.
+/// Skip extracting a non-Copy payload temp when only such a pattern tests it.
+fn pattern_always_matches(tree: &zyl_parser::Tree, pattern: NodeId) -> bool {
+    match tree.kind(pattern) {
+        NodeKind::WildcardPattern => true,
+        NodeKind::BindingPattern => match syntax::child_nodes(tree, pattern).first().copied() {
+            None => true,
+            Some(sub) => pattern_always_matches(tree, sub),
+        },
+        _ => false,
+    }
+}
+
 fn mir_is_copy(ty: &MirTy) -> bool {
     match ty {
         MirTy::Bool
@@ -827,6 +840,16 @@ impl Builder {
 
     fn emit_drop_if_live(&mut self, local: LocalId) {
         if self.moved.contains(&local) {
+            return;
+        }
+        // A non-Copy field/element moved out of this local invalidates
+        // a whole-local drop: dropping the root would double-drop the
+        // moved part. Leak whatever remains (conservative v1 rule).
+        if self
+            .moved_places
+            .iter()
+            .any(|entry| entry.root() == local)
+        {
             return;
         }
         let def = &self.locals[local.0 as usize];
@@ -5234,6 +5257,7 @@ impl<'g> Lowerer<'g> {
                 target_ty.clone(),
                 span,
             );
+            builder.clear_moved_under(&place);
             builder.emit(place, Rvalue::Use(computed), span);
             return self.unit_local(builder, span);
         }
@@ -5249,6 +5273,7 @@ impl<'g> Lowerer<'g> {
             },
             span,
         );
+        builder.clear_moved_under(&place);
         builder.emit(place, Rvalue::Use(computed), span);
         self.unit_local(builder, span)
     }
@@ -10016,6 +10041,22 @@ impl<'g> Lowerer<'g> {
                 } else {
                     let mut current_success = success;
                     for (payload_index, payload_node) in payload_nodes.iter().enumerate().rev() {
+                        let next = if payload_index == 0 {
+                            success
+                        } else {
+                            let block = builder.new_block();
+                            current_success = block;
+                            block
+                        };
+                        // A binding/wildcard payload is only bound in the
+                        // arm body; testing it here would extract a dead
+                        // non-Copy temp that cleanup registration would
+                        // later drop a second time on panic.
+                        if pattern_always_matches(tree, *payload_node) {
+                            builder.goto(next);
+                            builder.set_current(next);
+                            continue;
+                        }
                         let payload_ty = field_tys
                             .get(payload_index)
                             .cloned()
@@ -10029,13 +10070,6 @@ impl<'g> Lowerer<'g> {
                             },
                             span,
                         );
-                        let next = if payload_index == 0 {
-                            success
-                        } else {
-                            let block = builder.new_block();
-                            current_success = block;
-                            block
-                        };
                         self.lower_pattern_test(
                             module,
                             builder,
@@ -10149,6 +10183,12 @@ impl<'g> Lowerer<'g> {
                 continue;
             };
             let field_ty = field_tys.get(field_index).cloned().unwrap_or(MirTy::Error);
+            let Some(sub) = syntax::child_nodes(tree, *field_node).first().copied() else {
+                continue;
+            };
+            if pattern_always_matches(tree, sub) {
+                continue;
+            }
             let place = if is_variant {
                 let payload = builder.assign_new(
                     field_ty.clone(),
@@ -10163,9 +10203,7 @@ impl<'g> Lowerer<'g> {
             } else {
                 Place::Field(Box::new(Place::Local(root)), field_index)
             };
-            if let Some(sub) = syntax::child_nodes(tree, *field_node).first().copied() {
-                pending.push((sub, place, field_ty));
-            }
+            pending.push((sub, place, field_ty));
         }
         if pending.is_empty() {
             builder.goto(success);
