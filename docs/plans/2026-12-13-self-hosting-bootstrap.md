@@ -2043,6 +2043,20 @@ Self-compilation exposed and fixed several scaling and fidelity issues:
 Gate on Windows after stage 2: 10/10 green, including
 `bootstrap_stage2_fixpoint` (B1 → B2 → B3).
 
+Follow-up hardening and cleanup:
+
+- Borrow checking tracks structural place prefixes, so moving a field
+  twice is `E4001` while moving sibling fields remains valid, and `E4005`
+  covers moves of non-Copy projections through references and roots with
+  live loans.
+- Cleanup registration in both emitters follows assignment moves
+  (destination registers, moved source entry is removed), and the
+  runtime cleanup index uses a pointer-specific hasher. Both emitters
+  drop the per-function first-push tracking that duplicated O(n²)
+  scans during self-compilation.
+- Stage-2 fixpoint and all Rust, driver, and bootstrap gates remain green
+  after these follow-ups.
+
 ## Why the corpus gate is honest
 
 Stage 0's lexer and parser are themselves pinned by unit tests, and the

@@ -8861,7 +8861,6 @@ fn em_stmt(
     f: &EmFn,
     stmt: &str,
     path_len: int,
-    pushed: &mut Vec<int>,
 ) -> () {
     em_stmt_inner(s, fns, f, stmt, path_len);
     if em_starts(stmt, "drop ") {
@@ -8880,11 +8879,21 @@ fn em_stmt(
         let dest = em_local_id(lhs.as_str());
         if dest >= 0 && dest < f.locals.len() {
             let dt = f.locals[dest].as_str();
-            if em_is_cleanup_ty(&s.types, &s.drops, dt) && !em_has_int(pushed, dest) {
+            if em_is_cleanup_ty(&s.types, &s.drops, dt) {
                 let mut data: string = "%s".to_string();
                 data.push_str(em_int_str(dest).as_str());
                 em_cleanup_push(s, dt, data.as_str());
-                pushed.push(dest);
+                // Moving a drop-type local transfers cleanup ownership to
+                // the destination; remove the stale source entry.
+                let rhs = em_trim(em_slice(stmt, eq + 1, em_blen(stmt)).as_str());
+                let src = em_local_id(rhs.as_str());
+                if src >= 0 && src < f.locals.len() && src != dest
+                    && em_is_cleanup_ty(&s.types, &s.drops, f.locals[src].as_str())
+                {
+                    let mut sdata: string = "%s".to_string();
+                    sdata.push_str(em_int_str(src).as_str());
+                    em_cleanup_remove(s, sdata.as_str());
+                }
             }
         }
     }
@@ -9151,7 +9160,7 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
         param_locals.push(found);
         pmi = pmi + 1;
     }
-    let mut pushed: Vec<int> = Vec::new();
+
     let mut bi = 0;
     while bi < f.blocks.len() {
         let b = &f.blocks[bi];
@@ -9213,11 +9222,10 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
                         s.put("\n");
                     }
                     let lmir = f.locals[pli].as_str();
-                    if em_is_cleanup_ty(&s.types, &s.drops, lmir) && !em_has_int(&mut pushed, pli) {
+                    if em_is_cleanup_ty(&s.types, &s.drops, lmir) {
                         let mut data: string = "%s".to_string();
                         data.push_str(em_int_str(pli).as_str());
                         em_cleanup_push(s, lmir, data.as_str());
-                        pushed.push(pli);
                     }
                 }
                 pj = pj + 1;
@@ -9226,7 +9234,7 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
         }
         let mut si = 0;
         while si < b.stmts.len() {
-            em_stmt(s, fns, f, b.stmts[si].as_str(), path_len, &mut pushed);
+            em_stmt(s, fns, f, b.stmts[si].as_str(), path_len);
             si = si + 1;
         }
         em_term(s, f, b.term.as_str(), needs_pop);

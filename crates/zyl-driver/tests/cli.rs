@@ -210,6 +210,35 @@ fn panic_runs_drop_innermost_first_on_all_engines() {
 }
 
 #[test]
+fn panic_after_overwrite_drops_each_value_once_on_all_engines() {
+    let dir = tempdir();
+    std::fs::write(
+        dir.join("a.zyl"),
+        "struct D { id: int }\nimpl Drop for D { fn drop(&mut self) -> () { print(\"D\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let mut x = D { id: 1 };\n    x = D { id: 2 };\n    print(\"before \");\n    let zero = 0;\n    let v = 10 / zero;\n    print(v);\n}\n",
+    )
+    .unwrap();
+    for engine in ["interp", "native", "jit"] {
+        let output = zyl()
+            .current_dir(&dir)
+            .args(["run", &format!("--engine={engine}"), "a.zyl"])
+            .output()
+            .expect("run overwrite-panic program");
+        assert_eq!(output.status.code(), Some(1), "{engine}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "D1 before D2 ",
+            "{engine}: drop-on-assign and unwind must each drop once"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("panic: division by zero"),
+            "{engine}: {stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn doc_check_requires_doc_comments() {
     let dir = tempdir();
     std::fs::create_dir_all(&dir).unwrap();

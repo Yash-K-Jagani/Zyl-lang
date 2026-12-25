@@ -1070,21 +1070,17 @@ impl<'p> Codegen<'p> {
             };
             allocas.insert(local.id, ptr);
         }
-        // Push a cleanup entry only on a local's first assignment:
-        // reassignments reuse the same slot (and glue), and the
-        // runtime replaces the existing entry by data pointer.
-        // Pushing per assignment makes Vec-heavy code pay a TLS
-        // access plus a linear stack scan for every temporary.
+        // Every assignment (re)registers the cleanup entry: drop-on-assign
+        // emits a Drop first, which removes the old entry, so skipping
+        // later assignments would leave overwritten values un-unwound on
+        // panic. The runtime replaces an existing entry in O(1).
         let fat_stack_ok = self.can_stack_fat_slot(&func);
-        let mut cleanup_pushed: std::collections::HashSet<LocalId> =
-            std::collections::HashSet::new();
         for (param, value) in func.params.iter().zip(params.iter()) {
             self.builder.store(*value, allocas[&param.local]);
             if self.is_drop_local_ty(&param.ty) {
                 let glue = self.glue_for(&param.ty, index, param.local, func.span)?;
                 let data = allocas[&param.local];
                 self.emit_cleanup_push(glue, data, frame_tag);
-                cleanup_pushed.insert(param.local);
             }
         }
         for (block_pos, block) in func.blocks.iter().enumerate() {
@@ -1122,11 +1118,22 @@ impl<'p> Codegen<'p> {
                         self.builder.store(computed, addr);
                         if let Place::Local(dest) = place
                             && self.is_drop_local_ty(&func.local_ty(*dest))
-                            && cleanup_pushed.insert(*dest)
                         {
                             let ty = func.local_ty(*dest);
                             let glue = self.glue_for(&ty, index, *dest, *span)?;
                             self.emit_cleanup_push(glue, addr, frame_tag);
+                            // Moving a drop-type local transfers cleanup
+                            // ownership to the destination; drop the stale
+                            // source entry so unwinding cannot drop the value
+                            // twice.
+                            if let Rvalue::Use(source) = value
+                                && source != dest
+                                && self.is_drop_local_ty(&func.local_ty(*source))
+                                && let Some(source_data) = allocas.get(source)
+                            {
+                                let source_data = *source_data;
+                                self.emit_cleanup_remove(source_data);
+                            }
                         }
                     }
                     Stmt::Drop { place, span } => {

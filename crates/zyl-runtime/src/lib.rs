@@ -1214,14 +1214,43 @@ pub extern "C" fn zyl_flush() {
 // LIFO, so a returning frame's live entries are the top live segment.
 struct CleanupStack {
     entries: Vec<[usize; 3]>,
-    index: std::collections::HashMap<usize, usize>,
+    index: std::collections::HashMap<usize, usize, std::hash::BuildHasherDefault<PointerHasher>>,
+}
+
+/// Cheap hasher for stack-slot pointers: cleanup push/remove runs on
+/// every owned temporary, so SipHash dominates small generated programs.
+/// SplitMix64's finalizer spreads aligned addresses across the whole table.
+#[derive(Default)]
+struct PointerHasher(u64);
+
+impl std::hash::Hasher for PointerHasher {
+    fn finish(&self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.0 = value as u64;
+    }
 }
 
 thread_local! {
     static CLEANUP_STACK: std::cell::RefCell<CleanupStack> =
         std::cell::RefCell::new(CleanupStack {
             entries: Vec::new(),
-            index: std::collections::HashMap::new(),
+            index: std::collections::HashMap::with_hasher(
+                std::hash::BuildHasherDefault::default(),
+            ),
         });
 }
 
@@ -2255,6 +2284,66 @@ mod tests {
     #[test]
     fn cstr_len_handles_null() {
         assert_eq!(zyl_cstr_len(std::ptr::null()), 0);
+    }
+
+    static CLEANUP_TEST_SUM: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    static CLEANUP_TEST_DROPS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn cleanup_test_glue(data: *const ()) {
+        // SAFETY: the test passes pointers to its live stack locals.
+        let value = unsafe { *(data as *const i64) };
+        CLEANUP_TEST_SUM.fetch_add(value, std::sync::atomic::Ordering::SeqCst);
+        CLEANUP_TEST_DROPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn cleanup_stack_replaces_removes_pops_and_unwinds() {
+        CLEANUP_TEST_SUM.store(0, std::sync::atomic::Ordering::SeqCst);
+        CLEANUP_TEST_DROPS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let glue = cleanup_test_glue as extern "C" fn(*const ()) as *const ();
+        let mut a = 1i64;
+        let mut b = 2i64;
+        let c = 3i64;
+        let d = 4i64;
+        let frame1 = 1i64;
+        let frame2 = 2i64;
+        let ptr_a = &mut a as *mut i64 as *const ();
+        let ptr_b = &mut b as *mut i64 as *const ();
+        let ptr_c = &c as *const i64 as *const ();
+        let ptr_d = &d as *const i64 as *const ();
+        zyl_cleanup_push(glue, ptr_a, &frame1 as *const i64 as *const ());
+        zyl_cleanup_push(glue, ptr_b, &frame1 as *const i64 as *const ());
+        zyl_cleanup_push(glue, ptr_c, &frame2 as *const i64 as *const ());
+        // Re-pushing the same data pointer replaces the live entry.
+        a = 10;
+        zyl_cleanup_push(glue, ptr_a, &frame1 as *const i64 as *const ());
+        // Middle removal tombstones without touching the live top.
+        zyl_cleanup_remove(ptr_b);
+        // Popping frame2 removes c and trims the trailing tombstone.
+        zyl_cleanup_pop_frame(&frame2 as *const i64 as *const ());
+        // Removing the current top trims it immediately.
+        zyl_cleanup_push(glue, ptr_d, &frame1 as *const i64 as *const ());
+        zyl_cleanup_remove(ptr_d);
+        CLEANUP_STACK.with(|stack| {
+            let stack = stack.borrow();
+            assert_eq!(stack.entries.len(), 1);
+            assert_eq!(stack.index.len(), 1);
+        });
+        zyl_cleanup_unwind();
+        assert_eq!(
+            CLEANUP_TEST_SUM.load(std::sync::atomic::Ordering::SeqCst),
+            10
+        );
+        assert_eq!(
+            CLEANUP_TEST_DROPS.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        CLEANUP_STACK.with(|stack| {
+            let stack = stack.borrow();
+            assert!(stack.entries.is_empty());
+            assert!(stack.index.is_empty());
+        });
     }
 
     #[test]
