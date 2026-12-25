@@ -17,6 +17,80 @@ fn codes(source: &str) -> Vec<String> {
 }
 
 #[test]
+fn moving_non_copy_field_twice_is_e4001() {
+    let source = "\
+struct S { text: string }
+fn f(x: S) -> int {
+    let a = x.text;
+    let b = x.text;
+    print(a);
+    print(b);
+    0
+}
+";
+    let diagnostics = borrow_diags(source);
+    assert!(
+        diagnostics.iter().any(|d| d.code.0 == "E4001"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn moving_distinct_fields_of_one_struct_is_fine() {
+    let source = "\
+struct S { a: string, b: string }
+fn f(x: S) -> int {
+    let a = x.a;
+    let b = x.b;
+    print(a);
+    print(b);
+    0
+}
+";
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+}
+
+#[test]
+fn moving_field_out_of_borrowed_struct_is_e4005() {
+    let source = "\
+struct S { text: string }
+fn take(s: &S) -> string { s.text }
+";
+    let diagnostics = borrow_diags(source);
+    assert!(
+        diagnostics.iter().any(|d| d.code.0 == "E4005"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn copying_field_out_of_borrowed_struct_is_fine() {
+    let source = "\
+struct S { n: int }
+fn take(s: &S) -> int { s.n }
+";
+    assert!(codes(source).is_empty(), "{:?}", borrow_diags(source));
+}
+
+#[test]
+fn moving_field_out_of_locally_borrowed_struct_is_e4005() {
+    let source = "\
+struct S { text: string }
+fn f(x: S) -> string {
+    let view = &x;
+    let owned = x.text;
+    print(view);
+    owned
+}
+";
+    let diagnostics = borrow_diags(source);
+    assert!(
+        diagnostics.iter().any(|d| d.code.0 == "E4005"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
 fn use_after_move_is_e4001_with_both_spans() {
     let source = "\
 fn f(text: string) -> int {

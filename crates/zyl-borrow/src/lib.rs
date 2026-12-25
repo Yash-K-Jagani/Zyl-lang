@@ -433,6 +433,81 @@ struct FunctionChecker<'p> {
 
 type State = HashMap<Place, Status>;
 
+/// Whether `prefix` names the same place as `place` or an ancestor of it.
+fn place_is_prefix(prefix: &Place, place: &Place) -> bool {
+    match prefix {
+        Place::Local(id) => place.root() == *id,
+        Place::Field(base, index) => match place {
+            Place::Field(other, other_index) if index == other_index => {
+                place_is_prefix(base, other)
+            }
+            _ => false,
+        },
+        Place::Index(base, index) => match place {
+            Place::Index(other, other_index) if index == other_index => {
+                place_is_prefix(base, other)
+            }
+            _ => false,
+        },
+        Place::Deref(base) => match place {
+            Place::Deref(other) => place_is_prefix(base, other),
+            _ => false,
+        },
+        Place::EnumPayload(base, variant, index) => match place {
+            Place::EnumPayload(other, other_variant, other_index)
+                if variant == other_variant && index == other_index =>
+            {
+                place_is_prefix(base, other)
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Immediate base place of a projection, or `None` for a local.
+fn place_base(place: &Place) -> Option<&Place> {
+    match place {
+        Place::Local(_) => None,
+        Place::Field(base, _)
+        | Place::Index(base, _)
+        | Place::Deref(base)
+        | Place::EnumPayload(base, _, _) => Some(base),
+    }
+}
+
+/// Status of reading `place`: an exact move/uninit wins, and a whole or
+/// projected read also observes moved subplaces (e.g. reading a whole
+/// struct after moving one of its fields). Sibling projections stay
+/// independent so destructuring can move each field once.
+fn place_status(state: &State, place: &Place) -> Option<Status> {
+    let direct = state.get(place).copied();
+    if let Some(status) = direct
+        && !matches!(status, Status::Init)
+    {
+        return Some(status);
+    }
+    for (key, status) in state {
+        if key.root() == place.root()
+            && matches!(status, Status::Moved(_))
+            && (place_is_prefix(key, place) || place_is_prefix(place, key))
+        {
+            return Some(*status);
+        }
+    }
+    let mut fallback = direct;
+    let mut parent = place_base(place);
+    while let Some(base) = parent {
+        if let Some(&status) = state.get(base) {
+            if !matches!(status, Status::Init) {
+                return Some(status);
+            }
+            fallback = fallback.or(Some(status));
+        }
+        parent = place_base(base);
+    }
+    fallback.or_else(|| state.get(&Place::Local(place.root())).copied())
+}
+
 impl<'p> FunctionChecker<'p> {
     fn local_name(&self, id: LocalId) -> String {
         self.func
@@ -489,6 +564,26 @@ impl<'p> FunctionChecker<'p> {
                         .unwrap_or(MirTy::Error),
                     _ => MirTy::Error,
                 }
+            }
+        }
+    }
+
+    /// Whether reading `place` passes through a reference projection
+    /// (`s.field` where `s: &S`, or `*r`).
+    fn place_reads_through_ref(&self, place: &Place) -> bool {
+        match place {
+            Place::Local(_) => false,
+            Place::Field(base, _) | Place::Index(base, _) => {
+                matches!(self.place_ty(base), MirTy::Ref { .. })
+                    || self.place_reads_through_ref(base)
+            }
+            Place::EnumPayload(base, _, _) => {
+                matches!(self.place_ty(base), MirTy::Ref { .. })
+                    || self.place_reads_through_ref(base)
+            }
+            Place::Deref(base) => {
+                matches!(self.place_ty(base), MirTy::Ref { .. })
+                    || self.place_reads_through_ref(base)
             }
         }
     }
@@ -645,21 +740,7 @@ impl<'p> FunctionChecker<'p> {
         if !report {
             return;
         }
-        let root_status = state.get(&Place::Local(place.root())).copied();
-        // A whole-local read after a partial move is a use-after-move
-        // of the moved field's span, not an uninitialized read.
-        let partial_moved = if matches!(place, Place::Local(_)) {
-            state
-                .iter()
-                .find_map(|(key, status)| match (key, status) {
-                    (key, Status::Moved(span)) if key.root() == place.root() => Some(*span),
-                    _ => None,
-                })
-                .map(Status::Moved)
-        } else {
-            None
-        };
-        let status = state.get(place).copied().or(root_status).or(partial_moved);
+        let status = place_status(state, place);
         match status {
             Some(Status::Moved(move_span)) => {
                 let name = self.local_name(place.root());
@@ -1003,26 +1084,48 @@ impl<'p> FunctionChecker<'p> {
                     }
                 }
             }
-            // Move out of borrowed content.
-            if let Rvalue::Use(src) = value {
-                let src_ty = self.func.local_ty(*src);
-                if !is_copy(&src_ty) {
-                    for loan in &loans {
-                        if loan.root == *src && loan.from <= index && index <= loan.to {
-                            let name = self.local_name(*src);
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    E_MOVE_OUT_OF_BORROW,
-                                    format!("cannot move `{name}` out of borrowed content"),
-                                    *span,
-                                )
-                                .with_primary_label("moved here")
-                                .with_secondary(loan.span, "borrow starts here")
-                                .with_help("copy the value, or end the borrow first"),
-                            );
-                            break;
-                        }
-                    }
+            // Move out of borrowed content: either a projection through a
+            // reference (`s.text` where `s: &S`) or a move of a root that
+            // has a live loan in this function.
+            let mut moved_sources = Vec::new();
+            collect_moves(self.program, self.func, value, &mut moved_sources);
+            let mut reported: HashSet<LocalId> = HashSet::new();
+            for source in &moved_sources {
+                let ty = self.place_ty(source);
+                if is_copy(&ty) {
+                    continue;
+                }
+                let root = source.root();
+                if !reported.insert(root) {
+                    continue;
+                }
+                let name = self.local_name(root);
+                if self.place_reads_through_ref(source) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            E_MOVE_OUT_OF_BORROW,
+                            format!("cannot move `{name}` out of borrowed content"),
+                            *span,
+                        )
+                        .with_primary_label("moved here")
+                        .with_help("copy the value, or end the borrow first"),
+                    );
+                    continue;
+                }
+                if let Some(loan) = loans
+                    .iter()
+                    .find(|loan| loan.root == root && loan.from <= index && index <= loan.to)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            E_MOVE_OUT_OF_BORROW,
+                            format!("cannot move `{name}` out of borrowed content"),
+                            *span,
+                        )
+                        .with_primary_label("moved here")
+                        .with_secondary(loan.span, "borrow starts here")
+                        .with_help("copy the value, or end the borrow first"),
+                    );
                 }
             }
         }
@@ -1152,15 +1255,25 @@ fn read_places(value: &Rvalue) -> Vec<Place> {
         Rvalue::Cast { operand, .. } => out.push(Place::Local(*operand)),
         Rvalue::Ref { place, .. } => push_place(place, &mut out),
         Rvalue::Deref(place) => out.push(place.clone()),
-        Rvalue::Field { place, .. } => out.push(place.clone()),
+        Rvalue::Field { place, index } => {
+            out.push(Place::Field(Box::new(place.clone()), *index));
+        }
         Rvalue::Index { place, index } => {
-            out.push(place.clone());
+            out.push(Place::Index(Box::new(place.clone()), *index));
             out.push(Place::Local(*index));
         }
         Rvalue::Len(place) => out.push(place.clone()),
         Rvalue::MakeSlice { place, .. } => out.push(place.clone()),
         Rvalue::EnumTag(local) => out.push(Place::Local(*local)),
-        Rvalue::EnumPayload { value, .. } => out.push(Place::Local(*value)),
+        Rvalue::EnumPayload {
+            value,
+            variant,
+            index,
+        } => out.push(Place::EnumPayload(
+            Box::new(Place::Local(*value)),
+            *variant,
+            *index,
+        )),
         Rvalue::Call { callee, args, .. } => {
             // A closure callee local is read by the call.
             if let Callee::Local(local) = callee {
