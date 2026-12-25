@@ -2001,7 +2001,7 @@ Stage 2 closes the bootstrap with `bootstrap/src/main.zyl` and the
 - The fixpoint gate builds B1 = stage 0 compiling `main.zyl`, runs
   B1 → B2 and B2 → B3, and asserts B2/B3 expanded own source and
   own-source MIR are byte-identical and that B2/B3 corpus MIR matches
-  stage 0 on all twenty-seven `mir-corpus` files (including `--std`).
+  stage 0 on all twenty-eight `mir-corpus` files (including `--std`).
   Stage 1's lexer, parser, diagnostics, resolver, signature, body,
   MIR and LLVM gates now also include `main.zyl` in their corpus.
 
@@ -2077,6 +2077,24 @@ Follow-up hardening and cleanup:
   `interp`, `native`, and `jit`.
 - Stage-2 fixpoint and all Rust, driver, and bootstrap gates remain green
   after these follow-ups.
+- Partial-move drop precision: both MIR lowerers (`zyl-mir` and
+  `bootstrap/src/sema.zyl`) drop only still-live tuple fields when a
+  sibling field moved, keep whole-place drops for arrays (large arrays
+  just free their buffer; elements never drop individually), and stay
+  conservative for enums/structs/containers/`Box`. Pattern ownership is
+  tracked for destructuring `let` roots, `let _`, match scrutinee temps,
+  enum payload temps (including wildcard and named payloads), and match
+  arm bindings; match arms emit scope drops on normal exit (a failed
+  guard leaves its bindings un-dropped because a later arm may extract
+  the same scrutinee payload), and by-value enum payload extraction
+  records moved payload places so roots do not double-drop.
+- Regression coverage for these semantics lives in the std fixtures and
+  driver CLI cross-engine tests (partial tuple move, partial tuple
+  replacement, destructuring wildcard, `let _`, match arm drops, enum
+  wildcard payload, guarded arms, and panic unwind paths).
+  `tests/std/pattern_drop.zyl` pins cross-engine drop order, and is
+  mirrored into `bootstrap/mir-corpus` and `bootstrap/llvm-corpus` so
+  the stage-1 MIR and LLVM gates exercise the new lowering.
 
 ## Why the corpus gate is honest
 

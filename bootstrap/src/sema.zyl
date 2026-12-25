@@ -11020,22 +11020,66 @@ impl Checker {
         if vec_has_int(&self.mir_moved, local) {
             return;
         }
-        // A non-Copy field/element moved out of this local invalidates
-        // a whole-local drop (leak remaining fields; never double-drop).
-        let mut mi = 0;
-        while mi < self.mir_moved_places.len() {
-            if self.mir_place_root(self.mir_moved_places[mi]) == local {
-                return;
-            }
-            mi = mi + 1;
-        }
         let ty = self.mir_local_ty(local);
         if mir_is_copy_ty(&ty) {
             return;
         }
-        let mut text: string = "drop _".to_string();
-        text.push_str(int_str(local).as_str());
-        self.mir_push_stmt(text.as_str());
+        let place = self.mir_place_local(local);
+        self.mir_emit_drop_place_if_live(place, &ty);
+    }
+
+    /// Drop `place` without double-dropping any subplace moved out
+    /// earlier. Untouched places drop whole (unchanged MIR); partially
+    /// moved tuples drop their live fields individually; arrays keep
+    /// their whole drop (buffer free; elements never drop individually);
+    /// enum payloads, structs, containers and `Box` stay conservative.
+    fn mir_emit_drop_place_if_live(&mut self, place: int, ty: &Ty) -> () {
+        if mir_is_copy_ty(ty) {
+            return;
+        }
+        if vec_has_int(&self.mir_moved, self.mir_place_root(place)) {
+            return;
+        }
+        let mut i = 0;
+        while i < self.mir_moved_places.len() {
+            if self.mir_place_is_prefix(self.mir_moved_places[i], place) {
+                return;
+            }
+            i = i + 1;
+        }
+        let mut has_moved_descendant = false;
+        let mut j = 0;
+        while j < self.mir_moved_places.len() {
+            if self.mir_place_is_prefix(place, self.mir_moved_places[j]) {
+                has_moved_descendant = true;
+            }
+            j = j + 1;
+        }
+        if !has_moved_descendant {
+            let mut text: string = "drop ".to_string();
+            let pt = self.mir_place_text(place);
+            text.push_str(pt.as_str());
+            self.mir_push_stmt(text.as_str());
+            return;
+        }
+        if ty.kind == TY_TUPLE {
+            let mut k = 0;
+            while k < ty.args.len() {
+                let elem_ty = ty_clone(&ty.args[k]);
+                if !mir_is_copy_ty(&elem_ty) {
+                    let child = self.mir_place_field(place, k);
+                    self.mir_emit_drop_place_if_live(child, &elem_ty);
+                }
+                k = k + 1;
+            }
+            return;
+        }
+        if ty.kind == TY_ARRAY {
+            let mut text: string = "drop ".to_string();
+            let pt = self.mir_place_text(place);
+            text.push_str(pt.as_str());
+            self.mir_push_stmt(text.as_str());
+        }
     }
 
     fn mir_emit_scope_drops(&mut self) -> () {
@@ -11179,21 +11223,6 @@ impl Checker {
             }
             cur = self.mir_places[cur].base;
         }
-    }
-
-    fn mir_place_moved_out(&self, place: int) -> bool {
-        if vec_has_int(&self.mir_moved, self.mir_place_root(place)) {
-            return true;
-        }
-        let mut i = 0;
-        while i < self.mir_moved_places.len() {
-            let entry = self.mir_moved_places[i];
-            if self.mir_place_is_prefix(entry, place) || self.mir_place_is_prefix(place, entry) {
-                return true;
-            }
-            i = i + 1;
-        }
-        false
     }
 
     fn mir_clear_moved_under(&mut self, place: int) -> () {
@@ -11774,6 +11803,21 @@ impl Checker {
             }
             return;
         }
+        if kind == crate::nodes::N_WILDCARD_PATTERN {
+            // `_` still owns the value it matched: track a local temp or
+            // move a projected/scrutinee value into a fresh temp so
+            // scope/arm exit drops it without touching siblings.
+            if !by_ref && !mir_is_copy_ty(ty) {
+                if self.mir_places[place].kind == MP_LOCAL {
+                    let lid = self.mir_places[place].local;
+                    self.mir_track_temp(lid);
+                } else {
+                    let tmp = self.mir_copy_place(place, ty);
+                    self.mir_track_temp(tmp);
+                }
+            }
+            return;
+        }
         if kind == crate::nodes::N_TUPLE_PATTERN {
             let kids = child_nodes(&self.parser, pattern);
             let d = mir_deref_ty(ty);
@@ -11842,6 +11886,11 @@ impl Checker {
                 text.push_str(".");
                 text.push_str(int_str(idx).as_str());
                 let local = self.mir_assign_new(&field_ty, text.as_str());
+                if !mir_is_copy_ty(&field_ty) {
+                    let moved = self.mir_place_payload(place, vidx, idx);
+                    self.mir_moved_places.push(moved);
+                    self.mir_track_temp(local);
+                }
                 self.mir_place_local(local)
             }
         } else {
@@ -11940,6 +11989,11 @@ impl Checker {
                         text.push_str(".");
                         text.push_str(int_str(j).as_str());
                         let local = self.mir_assign_new(&payload_ty, text.as_str());
+                        if !mir_is_copy_ty(&payload_ty) {
+                            let moved = self.mir_place_payload(place, rv[3], j);
+                            self.mir_moved_places.push(moved);
+                            self.mir_track_temp(local);
+                        }
                         let lp = self.mir_place_local(local);
                         self.mir_bind_pattern(m, payload_nodes[j], lp, &payload_ty, false, false);
                     }
@@ -12417,7 +12471,11 @@ impl Checker {
             return self.mir_unit_local();
         }
         let no_expected = ty_error();
+        self.mir_push_scope();
         let scrut = self.mir_lower_expr(m, kids[0], &no_expected);
+        // The scrutinee temp owns the matched value; arm bindings move
+        // payloads out of it and the rest drops at match exit.
+        self.mir_track_temp(scrut);
         let scrut_ty0 = self.mir_local_ty(scrut);
         // Ergonomics: matching `&Enum` tests through a deref copy but
         // binds payload references into the original scrutinee place.
@@ -12489,6 +12547,10 @@ impl Checker {
                     cases.push(1);
                     let mut ct: Vec<int> = Vec::new();
                     ct.push(guard_ok);
+                    // A false guard abandons this arm without dropping
+                    // pattern bindings: later arms may extract the same
+                    // payload from the scrutinee, so dropping here would
+                    // double-drop it (leak conservatively instead).
                     self.mir_terminate_switch(guard_local, &cases, &ct, after_block);
                     self.mir_current = guard_ok;
                 } else {
@@ -12505,6 +12567,9 @@ impl Checker {
                     let mut t: string = "_".to_string();
                     t.push_str(int_str(value).as_str());
                     self.mir_emit(rp, t.as_str());
+                    // Drop arm-scoped bindings and payload temps on the
+                    // normal arm exit path (moved results are skipped).
+                    self.mir_emit_scope_drops();
                     self.mir_goto(merge);
                 }
             }
@@ -12516,6 +12581,8 @@ impl Checker {
         let no_targets: Vec<int> = Vec::new();
         self.mir_terminate("unreachable", &no_targets);
         self.mir_current = merge;
+        self.mir_emit_scope_drops();
+        self.mir_pop_scope();
         result
     }
 
@@ -13434,6 +13501,10 @@ impl Checker {
             ty_error()
         };
         let local = self.mir_lower_expr(m, init, &ann_ty);
+        // The initializer temp owns the value until a binding pattern
+        // claims it; track it so destructured tuples/arrays drop
+        // untouched parts (direct bindings dedup the same local).
+        self.mir_track_temp(local);
         let ty = if has_ann {
             ty_clone(&ann_ty)
         } else {
@@ -14129,15 +14200,8 @@ impl Checker {
         if op_kind == crate::tokens::T_EQ {
             let tt = ty_clone(&target_ty);
             let value = self.mir_lower_expr(m, rhs_node, &tt);
-            if self.mir_places[place].kind == MP_LOCAL {
-                let lid = self.mir_places[place].local;
-                self.mir_emit_drop_if_live(lid);
-            } else if !mir_is_copy_ty(&target_ty) && !self.mir_place_moved_out(place) {
-                let mut t: string = "drop ".to_string();
-                let pt = self.mir_place_text(place);
-                t.push_str(pt.as_str());
-                self.mir_push_stmt(t.as_str());
-            }
+            let drop_ty = ty_clone(&target_ty);
+            self.mir_emit_drop_place_if_live(place, &drop_ty);
             self.mir_clear_moved_under(place);
             let mut vt: string = "_".to_string();
             vt.push_str(int_str(value).as_str());

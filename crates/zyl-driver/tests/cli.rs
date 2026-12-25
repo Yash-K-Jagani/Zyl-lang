@@ -344,6 +344,42 @@ fn panic_after_vec_push_drops_element_once() {
 }
 
 #[test]
+fn panic_after_partial_tuple_move_drops_moved_value_once() {
+    assert_panic_drops_once_all_engines(
+        "partial-tuple-move",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let t = (G { id: 1 }, G { id: 2 });\n    let g = t.0;\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v + g.id);\n}\n",
+        "after G1 ",
+    );
+}
+
+#[test]
+fn panic_after_destructuring_wildcard_drops_each_live_value_once() {
+    assert_panic_drops_once_all_engines(
+        "destructure-wildcard",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let t = (G { id: 1 }, G { id: 2 });\n    let (a, _) = t;\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v + a.id);\n}\n",
+        "after G2 G1 ",
+    );
+}
+
+#[test]
+fn panic_after_let_wildcard_drops_temp_once() {
+    assert_panic_drops_once_all_engines(
+        "let-wildcard",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let _ = G { id: 9 };\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v);\n}\n",
+        "after G9 ",
+    );
+}
+
+#[test]
+fn panic_in_match_arm_drops_binding_once() {
+    assert_panic_drops_once_all_engines(
+        "match-arm-panic",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nenum E { V(G), W }\nfn main() -> () {\n    let e: E = E::V(G { id: 4 });\n    match e { E::V(a) => { print(\"arm \"); let zero = 0; let v = 1 / zero; print(v + a.id); }, E::W => {} }\n    print(\"after \");\n}\n",
+        "arm G4 ",
+    );
+}
+
+#[test]
 fn panic_after_closure_capture_alias_drops_once() {
     let dir = tempdir();
     std::fs::write(

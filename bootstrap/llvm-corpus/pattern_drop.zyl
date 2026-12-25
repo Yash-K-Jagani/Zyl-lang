@@ -1,0 +1,79 @@
+// Patterns own their values: destructured let roots, `_` wildcards,
+// match scrutinee temps, enum payload temps, and arm bindings drop
+// once at scope/arm exit, while moved tuple fields stay excluded.
+struct D { id: int }
+
+impl Drop for D { fn drop(&mut self) -> () { print("D"); print(self.id); print(" "); } }
+
+enum E { V(D, D), W }
+
+fn partial_tuple() -> () {
+    let t = (D { id: 1 }, D { id: 2 });
+    let first = t.0;
+    print("tuple ");
+    print(first.id);
+    print("\n");
+}
+
+fn replace_tuple() -> () {
+    let mut t = (D { id: 3 }, D { id: 4 });
+    let first = t.0;
+    t = (D { id: 5 }, D { id: 6 });
+    print("replace ");
+    print(first.id);
+    print("\n");
+}
+
+fn destructure_wild() -> () {
+    let t = (D { id: 7 }, D { id: 8 });
+    let (a, _) = t;
+    print("destruct ");
+    print(a.id);
+    print("\n");
+}
+
+fn wildcard_let() -> () {
+    let _ = D { id: 9 };
+    print("wild\n");
+}
+
+fn match_pair() -> () {
+    match E::V(D { id: 10 }, D { id: 11 }) {
+        E::V(a, _) => {
+            print("arm ");
+            print(a.id);
+            print("\n");
+        },
+        E::W => {},
+    }
+}
+
+fn let_enum() -> () {
+    let e: E = E::V(D { id: 12 }, D { id: 13 });
+    let E::V(a, b) = e;
+    print("enum ");
+    print(a.id);
+    print("\n");
+}
+
+fn guarded() -> () {
+    match E::V(D { id: 14 }, D { id: 15 }) {
+        E::V(a, _) if a.id > 100 => { print("big\n"); },
+        E::V(a, _) => {
+            print("small ");
+            print(a.id);
+            print("\n");
+        },
+        E::W => {},
+    }
+}
+
+fn main() -> () {
+    partial_tuple();
+    replace_tuple();
+    destructure_wild();
+    wildcard_let();
+    match_pair();
+    let_enum();
+    guarded();
+}

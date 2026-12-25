@@ -842,38 +842,66 @@ impl Builder {
         if self.moved.contains(&local) {
             return;
         }
-        // A non-Copy field/element moved out of this local invalidates
-        // a whole-local drop: dropping the root would double-drop the
-        // moved part. Leak whatever remains (conservative v1 rule).
-        if self
-            .moved_places
-            .iter()
-            .any(|entry| entry.root() == local)
-        {
-            return;
-        }
         let def = &self.locals[local.0 as usize];
         if mir_is_copy(&def.ty) {
             return;
         }
+        let ty = def.ty.clone();
         let span = def.span;
-        self.blocks[self.current.0 as usize].stmts.push(Stmt::Drop {
-            place: Place::Local(local),
-            span,
-        });
+        self.emit_drop_place_if_live(&Place::Local(local), &ty, span);
     }
 
-    /// Whether `place` (or anything containing it / contained in it) was
-    /// read by value anywhere in this function, or its root local was
-    /// moved wholesale. Drop-on-assign skips such places: the value now
-    /// lives elsewhere and dropping it here would double-drop.
-    fn place_moved_out(&self, place: &Place) -> bool {
-        if self.moved.contains(&place.root()) {
-            return true;
+    /// Drop `place` without double-dropping any subplace that was moved
+    /// out earlier (moved tracking is flow-insensitive and whole-local
+    /// drops are emitted from it). An untouched place drops as one whole
+    /// value, preserving the previous MIR. A partially moved tuple recurses
+    /// into its fields and drops only the untouched ones. Arrays keep their
+    /// whole drop (for large arrays that just frees the buffer; elements
+    /// never drop individually). Everything else — enum payloads, structs
+    /// (whose `Drop` cannot run on a partially moved value), containers and
+    /// `Box` — stays conservative and leaks rather than double-dropping.
+    fn emit_drop_place_if_live(&mut self, place: &Place, ty: &MirTy, span: Span) {
+        if mir_is_copy(ty) || self.moved.contains(&place.root()) {
+            return;
         }
-        self.moved_places
+        // The place itself (or an ancestor) was moved out.
+        if self
+            .moved_places
             .iter()
-            .any(|entry| place_is_prefix(self, entry, place) || place_is_prefix(self, place, entry))
+            .any(|entry| place_is_prefix(self, entry, place))
+        {
+            return;
+        }
+        let has_moved_descendant = self
+            .moved_places
+            .iter()
+            .any(|entry| place_is_prefix(self, place, entry));
+        if !has_moved_descendant {
+            self.blocks[self.current.0 as usize].stmts.push(Stmt::Drop {
+                place: place.clone(),
+                span,
+            });
+            return;
+        }
+        match ty {
+            MirTy::Tuple(elems) => {
+                let elems = elems.clone();
+                for (index, elem_ty) in elems.iter().enumerate() {
+                    if mir_is_copy(elem_ty) {
+                        continue;
+                    }
+                    let child = Place::Field(Box::new(place.clone()), index);
+                    self.emit_drop_place_if_live(&child, elem_ty, span);
+                }
+            }
+            MirTy::Array(_, _) => {
+                self.blocks[self.current.0 as usize].stmts.push(Stmt::Drop {
+                    place: place.clone(),
+                    span,
+                });
+            }
+            _ => {}
+        }
     }
 
     /// Assignment to `place` re-initializes it: forget move records at
@@ -3021,6 +3049,11 @@ impl<'g> Lowerer<'g> {
         }
         let Some(init_node) = init else { return };
         let local = self.lower_expr(module, builder, init_node, annotation.clone());
+        // The initializer temp owns the value until a binding pattern
+        // claims it. Tracking it drops untouched parts of destructured
+        // tuples/arrays (direct bindings also add the same local, which
+        // `track_owned_temp` deduplicates).
+        builder.track_owned_temp(local);
         let ty = annotation.unwrap_or_else(|| builder.local_ty(local));
         let Some(pattern_node) = pattern else { return };
         self.bind_pattern(
@@ -3104,6 +3137,20 @@ impl<'g> Lowerer<'g> {
                             _ => self.copy_place(builder, &place, ty.clone(), tree.span(pattern)),
                         };
                         builder.bind(&name, local, ty, mutable);
+                    }
+                }
+            }
+            NodeKind::WildcardPattern => {
+                // `_` still owns the value it matched. A local payload
+                // temp is already uniquely owned (track it); a projected
+                // or scrutinee place moves its value into a fresh temp so
+                // scope/arm exit drops it without touching siblings.
+                if !by_ref && !mir_is_copy(&ty) {
+                    if let Place::Local(id) = place {
+                        builder.track_owned_temp(id);
+                    } else {
+                        let temp = self.copy_place(builder, &place, ty, tree.span(pattern));
+                        builder.track_owned_temp(temp);
                     }
                 }
             }
@@ -3230,6 +3277,16 @@ impl<'g> Lowerer<'g> {
                             },
                             tree.span(*payload_node),
                         );
+                        if !mir_is_copy(&payload_ty) {
+                            // The payload moved out of `place` (the root
+                            // enum); any root drop must not drop it again.
+                            builder.moved_places.push(Place::EnumPayload(
+                                Box::new(place.clone()),
+                                index,
+                                payload_index,
+                            ));
+                            builder.track_owned_temp(payload);
+                        }
                         self.bind_pattern(
                             module,
                             builder,
@@ -3315,6 +3372,14 @@ impl<'g> Lowerer<'g> {
                     },
                     tree.span(field_node),
                 );
+                if !mir_is_copy(&field_ty) {
+                    builder.moved_places.push(Place::EnumPayload(
+                        Box::new(place.clone()),
+                        variant,
+                        field_index,
+                    ));
+                    builder.track_owned_temp(payload);
+                }
                 let _ = adt;
                 Place::Local(payload)
             }
@@ -5212,21 +5277,10 @@ impl<'g> Lowerer<'g> {
             // RHS lowers first, so self-assignment and
             // move-then-reassign land the target in the flow-insensitive
             // moved tracking and are skipped — leaking beats
-            // double-dropping. Compound assignment keeps its copy-out
+            // double-dropping. Partially moved tuples drop only their
+            // live fields. Compound assignment keeps its copy-out
             // semantics for now.
-            match &place {
-                Place::Local(id) => builder.emit_drop_if_live(*id),
-                _ => {
-                    if !mir_is_copy(&target_ty) && !builder.place_moved_out(&place) {
-                        builder.blocks[builder.current.0 as usize]
-                            .stmts
-                            .push(Stmt::Drop {
-                                place: place.clone(),
-                                span,
-                            });
-                    }
-                }
-            }
+            builder.emit_drop_place_if_live(&place, &target_ty, span);
             builder.clear_moved_under(&place);
             builder.emit(place, Rvalue::Use(value), span);
             return self.unit_local(builder, span);
@@ -9596,7 +9650,11 @@ impl<'g> Lowerer<'g> {
         let Some(scrutinee) = scrutinee else {
             return self.unit_local(builder, span);
         };
+        builder.push_scope();
         let scrut = self.lower_expr(module, builder, scrutinee, None);
+        // The scrutinee temp owns the matched value; arm bindings move
+        // payloads out of it and the rest drops at match exit.
+        builder.track_owned_temp(scrut);
         let scrut_ty = builder.local_ty(scrut);
         // Ergonomics: matching `&Enum` tests through a deref copy but
         // binds payload references into the original scrutinee place.
@@ -9669,6 +9727,10 @@ impl<'g> Lowerer<'g> {
                     let guard_local =
                         self.lower_expr(module, builder, guard_node, Some(MirTy::Bool));
                     let guard_ok = builder.new_block();
+                    // A false guard abandons this arm without dropping
+                    // pattern bindings: later arms may extract the same
+                    // payload from the scrutinee, so dropping here would
+                    // double-drop it (leak conservatively instead).
                     builder.terminate(Terminator::Switch {
                         value: guard_local,
                         cases: vec![(1, guard_ok)],
@@ -9684,6 +9746,10 @@ impl<'g> Lowerer<'g> {
                 builder.set_local_ty(result, builder.local_ty(value));
                 if !builder.terminated() {
                     builder.emit(Place::Local(result), Rvalue::Use(value), span);
+                    // Drop arm-scoped bindings and payload temps on the
+                    // normal arm exit path (moved results are skipped by
+                    // move tracking).
+                    builder.emit_scope_drops();
                     builder.goto(merge);
                 }
             }
@@ -9694,6 +9760,8 @@ impl<'g> Lowerer<'g> {
         builder.set_current(next_block);
         builder.terminate(Terminator::Unreachable);
         builder.set_current(merge);
+        builder.emit_scope_drops();
+        builder.pop_scope();
         result
     }
 

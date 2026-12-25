@@ -1,0 +1,8 @@
+tuple 1
+D1 D2 D4 replace 3
+D3 D5 D6 destruct 7
+D8 D7 wild
+D9 arm 10
+D11 D10 enum 12
+D13 D12 small 14
+D15 D14 
