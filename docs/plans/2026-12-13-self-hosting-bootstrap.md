@@ -2095,6 +2095,17 @@ Follow-up hardening and cleanup:
   `tests/std/pattern_drop.zyl` pins cross-engine drop order, and is
   mirrored into `bootstrap/mir-corpus` and `bootstrap/llvm-corpus` so
   the stage-1 MIR and LLVM gates exercise the new lowering.
+- Tuple panic-cleanup parity: both LLVM emitters register per-leaf
+  cleanup entries for tuple locals/params (nested tuples recurse) and
+  remove exact leaf entries on field moves, whole tuple moves,
+  `drop` statements, and tuple reassignments; large-array element moves
+  keep the buffer cleanup entry, and the interpreter clears moved tuple
+  fields and recursively drops live tuple fields on unwind. MIR lowering
+  is unchanged. Cross-engine CLI panic tests cover untouched tuples,
+  whole tuple moves, tuple literal consumption, nested tuple field
+  moves, partial move plus replacement, and declaration order;
+  `bootstrap/llvm-corpus/tuple_unwind.zyl` exercises nested tuple field
+  moves and panic unwind in the LLVM gate.
 
 ## Why the corpus gate is honest
 
