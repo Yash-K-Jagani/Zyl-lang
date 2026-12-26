@@ -65,8 +65,9 @@ $ zyl run src/main.zyl -- get owner.name sample.json
 $ zyl build --offline src/main.zyl
 ```
 
-See [examples/README.md](examples/README.md) for all commands and
-[eval/README.md](eval/README.md) for the reproducible evaluation anchor.
+See [examples/README.md](examples/README.md) for all commands, including the
+Zyl/Python/Rust comparison programs under [examples/compare/](examples/compare),
+and [eval/README.md](eval/README.md) for the reproducible evaluation anchor.
 
 ## Documents
 

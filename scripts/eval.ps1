@@ -4,6 +4,7 @@ Set-Location (Split-Path -Parent $PSScriptRoot)
 
 $full = $args -contains '--full'
 $runtime = $args -contains '--runtime'
+$compare = $args -contains '--compare'
 
 function Invoke-Step([string]$Name, [scriptblock]$Body) {
     Write-Host "==> $Name"
@@ -26,9 +27,13 @@ Invoke-Step 'bootstrap MIR parity' { cargo test -q -p zyl-driver --test bootstra
 
 if ($full) {
     Invoke-Step 'bootstrap LLVM IR parity' { cargo test -q -p zyl-driver --test bootstrap bootstrap_llvm_ir_compiles_and_runs }
+    Invoke-Step 'bootstrap stage-2 fixpoint' { cargo test -q -p zyl-driver --test bootstrap bootstrap_stage2_fixpoint }
 }
 if ($runtime) {
     Invoke-Step 'runtime benchmark check' { & 'scripts\bench.ps1' --check }
+}
+if ($compare) {
+    Invoke-Step 'example comparison suite' { cargo test -q -p zyl-driver --test examples -- --nocapture }
 }
 
 Write-Host 'eval: ok'

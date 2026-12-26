@@ -44,5 +44,12 @@
     "budget_vs_c": 1.15,
     "cold_check_ms": 5568.9,
     "incremental_check_ms": 887.6
+  },
+  "comparison": {
+    "languages": ["zyl", "python", "rust"],
+    "programs": ["zcalc", "zlog"],
+    "results_file": "eval/compare-results.json",
+    "test": "examples::compare_examples_agree_and_record_metrics",
+    "note": "Run time averages 10 CLI invocations including process startup; build time and artifact size use release builds."
   }
 }

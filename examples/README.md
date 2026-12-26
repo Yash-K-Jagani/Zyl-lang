@@ -39,3 +39,29 @@ or `jit` engine; the interpreter intentionally refuses those extern modules.
 
 The project is also the first entry in the evaluation anchor described in
 [`eval/README.md`](../eval/README.md).
+
+## Language comparison suite
+
+[`compare/`](compare) contains small, deterministic CLI programs implemented
+three times — in Zyl, Python, and Rust — with the same command-line contract
+and byte-identical stdout/exit codes. Each directory has a shared `cases.txt`
+(one argument per line, passed together) and `expected.txt`.
+
+- [`compare/zcalc/`](compare/zcalc) — recursive-descent integer expression
+  evaluator: `zcalc "1 + 2 * 3" ...`. Exercises structs, methods, `Result`,
+  char/string parsing, recursion, and error exits.
+- [`compare/zlog/`](compare/zlog) — access-log summarizer:
+  `zlog sample.log`. Exercises file I/O, string splitting/trimming/parsing,
+  `Vec`, structs, closures, and custom sorting.
+
+Run the equality checks and print the comparison metrics:
+
+```console
+$ cargo test -p zyl-driver --test examples -- --nocapture
+$ ./scripts/eval.ps1 --compare
+```
+
+The test also checks matching error behavior (usage, invalid expression,
+division by zero, missing file) across the implementations. Python and Rust
+runs are skipped with a note if those toolchains are not installed; the Zyl
+implementation is always checked.

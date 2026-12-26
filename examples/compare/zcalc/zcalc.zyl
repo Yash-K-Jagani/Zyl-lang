@@ -1,0 +1,178 @@
+// zcalc — evaluate integer arithmetic expressions.
+//
+//   zcalc "1 + 2 * (3 - 4)" ...
+//
+// One result per argument; exits 1 on a parse error or division by zero,
+// exits 2 when invoked without arguments.
+
+struct Parser {
+    chars: Vec<char>,
+    pos: int,
+}
+
+impl Parser {
+    fn skip_space(&mut self) -> () {
+        while self.pos < self.chars.len()
+            && (self.chars[self.pos] == ' ' || self.chars[self.pos] == '\t')
+        {
+            self.pos = self.pos + 1;
+        }
+    }
+
+    fn peek(&mut self) -> int {
+        self.skip_space();
+        if self.pos >= self.chars.len() {
+            return -1;
+        }
+        self.chars[self.pos] as int
+    }
+
+    fn number(&mut self) -> Result<int, string> {
+        self.skip_space();
+        let start = self.pos;
+        let mut value = 0;
+        while self.pos < self.chars.len()
+            && self.chars[self.pos] >= '0'
+            && self.chars[self.pos] <= '9'
+        {
+            value = value * 10 + (self.chars[self.pos] as int - '0' as int);
+            self.pos = self.pos + 1;
+        }
+        if self.pos == start {
+            Result::Err("invalid expression".to_string())
+        } else {
+            Result::Ok(value)
+        }
+    }
+
+    fn factor(&mut self) -> Result<int, string> {
+        self.skip_space();
+        if self.pos < self.chars.len() && self.chars[self.pos] == '-' {
+            self.pos = self.pos + 1;
+            match self.factor() {
+                Result::Ok(v) => Result::Ok(0 - v),
+                Result::Err(e) => Result::Err(e),
+            }
+        } else if self.peek() == '(' as int {
+            self.pos = self.pos + 1;
+            let inner = match self.expr() {
+                Result::Ok(v) => v,
+                Result::Err(e) => return Result::Err(e),
+            };
+            self.skip_space();
+            if self.pos >= self.chars.len() || self.chars[self.pos] != ')' {
+                return Result::Err("invalid expression".to_string());
+            }
+            self.pos = self.pos + 1;
+            Result::Ok(inner)
+        } else {
+            self.number()
+        }
+    }
+
+    fn term(&mut self) -> Result<int, string> {
+        let mut value = match self.factor() {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        };
+        loop {
+            let next = self.peek();
+            if next == '*' as int {
+                self.pos = self.pos + 1;
+                let rhs = match self.factor() {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => return Result::Err(e),
+                };
+                value = value * rhs;
+            } else if next == '/' as int {
+                self.pos = self.pos + 1;
+                let rhs = match self.factor() {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => return Result::Err(e),
+                };
+                if rhs == 0 {
+                    return Result::Err("division by zero".to_string());
+                }
+                value = value / rhs;
+            } else if next == '%' as int {
+                self.pos = self.pos + 1;
+                let rhs = match self.factor() {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => return Result::Err(e),
+                };
+                if rhs == 0 {
+                    return Result::Err("division by zero".to_string());
+                }
+                value = value % rhs;
+            } else {
+                break;
+            }
+        }
+        Result::Ok(value)
+    }
+
+    fn expr(&mut self) -> Result<int, string> {
+        let mut value = match self.term() {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        };
+        loop {
+            let next = self.peek();
+            if next == '+' as int {
+                self.pos = self.pos + 1;
+                let rhs = match self.term() {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => return Result::Err(e),
+                };
+                value = value + rhs;
+            } else if next == '-' as int {
+                self.pos = self.pos + 1;
+                let rhs = match self.term() {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => return Result::Err(e),
+                };
+                value = value - rhs;
+            } else {
+                break;
+            }
+        }
+        Result::Ok(value)
+    }
+}
+
+fn evaluate(text: &str) -> Result<int, string> {
+    let mut parser = Parser { chars: text.chars(), pos: 0 };
+    let value = match parser.expr() {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    };
+    parser.skip_space();
+    if parser.pos != parser.chars.len() {
+        return Result::Err("invalid expression".to_string());
+    }
+    Result::Ok(value)
+}
+
+fn main() -> () {
+    let args = std::env::args();
+    if args.len() < 2 {
+        eprint("usage: zcalc <expression>...\n");
+        std::process::exit(2);
+    }
+    let mut i = 1;
+    while i < args.len() {
+        match evaluate(args[i].as_str()) {
+            Result::Ok(value) => {
+                print(value);
+                print("\n");
+            }
+            Result::Err(message) => {
+                eprint("error: ");
+                eprint(message.as_str());
+                eprint("\n");
+                std::process::exit(1);
+            }
+        }
+        i = i + 1;
+    }
+}

@@ -4,9 +4,11 @@ cd "$(dirname "$0")/.."
 
 FULL=0
 RUNTIME=0
+COMPARE=0
 for arg in "$@"; do
   if [ "$arg" = "--full" ]; then FULL=1; fi
   if [ "$arg" = "--runtime" ]; then RUNTIME=1; fi
+  if [ "$arg" = "--compare" ]; then COMPARE=1; fi
 done
 
 step() {
@@ -27,9 +29,13 @@ step 'bootstrap MIR parity' cargo test -q -p zyl-driver --test bootstrap bootstr
 
 if [ "$FULL" = 1 ]; then
   step 'bootstrap LLVM IR parity' cargo test -q -p zyl-driver --test bootstrap bootstrap_llvm_ir_compiles_and_runs
+  step 'bootstrap stage-2 fixpoint' cargo test -q -p zyl-driver --test bootstrap bootstrap_stage2_fixpoint
 fi
 if [ "$RUNTIME" = 1 ]; then
   step 'runtime benchmark check' ./scripts/bench.sh --check
+fi
+if [ "$COMPARE" = 1 ]; then
+  step 'example comparison suite' cargo test -q -p zyl-driver --test examples -- --nocapture
 fi
 
 echo 'eval: ok'

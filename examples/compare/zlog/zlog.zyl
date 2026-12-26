@@ -1,0 +1,144 @@
+// zlog — summarize an access log.
+//
+//   zlog <file>
+//
+// Reads lines of the form
+//   TIMESTAMP METHOD PATH STATUS LATENCY_MS
+// and prints request/error totals, average latency, per-method counts,
+// and the three busiest paths (count descending, then path ascending).
+
+struct KeyCount {
+    key: string,
+    count: int,
+}
+
+fn bump(counts: &mut Vec<KeyCount>, key: &str) -> () {
+    let mut i = 0;
+    while i < counts.len() {
+        if counts[i].key.as_str() == key {
+            counts[i].count = counts[i].count + 1;
+            return ();
+        }
+        i = i + 1;
+    }
+    counts.push(KeyCount { key: key.to_string(), count: 1 });
+}
+
+fn text_less(a: &str, b: &str) -> bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    let mut i = 0;
+    while i < ab.len() && i < bb.len() {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i];
+        }
+        i = i + 1;
+    }
+    ab.len() < bb.len()
+}
+
+fn read_or_exit(path: &str) -> string {
+    match std::io::read_file(path) {
+        Result::Ok(value) => return value,
+        Result::Err(_) => {
+            eprint("error: cannot read file\n");
+            std::process::exit(2);
+        }
+    }
+    "".to_string()
+}
+
+fn parse_field(text: &str) -> Option<int> {
+    match text.parse::<int>() {
+        Option::Some(value) => Option::Some(value),
+        Option::None => Option::None,
+    }
+}
+
+fn main() -> () {
+    let args = std::env::args();
+    if args.len() != 2 {
+        eprint("usage: zlog <logfile>\n");
+        std::process::exit(2);
+    }
+    let path = args[1].as_str();
+    let text = read_or_exit(path);
+    let mut requests = 0;
+    let mut errors = 0;
+    let mut total_ms = 0;
+    let mut methods: Vec<KeyCount> = Vec::new();
+    let mut paths: Vec<KeyCount> = Vec::new();
+    let lines = text.split("\n");
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if line.len() > 0 {
+            let fields = line.split(" ");
+            if fields.len() >= 5 {
+                let method = fields[1].as_str();
+                let path_text = fields[2].as_str();
+                let status = parse_field(fields[3].as_str());
+                let latency = parse_field(fields[4].as_str());
+                match status {
+                    Option::Some(code) => {
+                        match latency {
+                            Option::Some(ms) => {
+                                requests = requests + 1;
+                                if code >= 400 {
+                                    errors = errors + 1;
+                                }
+                                total_ms = total_ms + ms;
+                                bump(&mut methods, method);
+                                bump(&mut paths, path_text);
+                            }
+                            Option::None => {}
+                        }
+                    }
+                    Option::None => {}
+                }
+            }
+        }
+        i = i + 1;
+    }
+    methods.sort_by(|a: KeyCount, b: KeyCount| {
+        if text_less(a.key.as_str(), b.key.as_str()) { 0 - 1 } else if text_less(b.key.as_str(), a.key.as_str()) { 1 } else { 0 }
+    });
+    paths.sort_by(|a: KeyCount, b: KeyCount| {
+        if a.count > b.count { 0 - 1 } else if a.count < b.count { 1 } else if text_less(a.key.as_str(), b.key.as_str()) { 0 - 1 } else if text_less(b.key.as_str(), a.key.as_str()) { 1 } else { 0 }
+    });
+    print("requests: ");
+    print(requests);
+    print("\nerrors: ");
+    print(errors);
+    print("\navg_ms: ");
+    if requests > 0 {
+        print(total_ms / requests);
+    } else {
+        print(0);
+    }
+    print("\nmethods:\n");
+    let mut m = 0;
+    while m < methods.len() {
+        print("  ");
+        print(methods[m].key.as_str());
+        print(" ");
+        print(methods[m].count);
+        print("\n");
+        m = m + 1;
+    }
+    print("paths:\n");
+    let mut limit = paths.len();
+    if limit > 3 {
+        limit = 3;
+    }
+    let mut p = 0;
+    while p < limit {
+        print("  ");
+        print(paths[p].count);
+        print(" ");
+        print(paths[p].key.as_str());
+        print("\n");
+        p = p + 1;
+    }
+}
+
