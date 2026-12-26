@@ -4,16 +4,23 @@
     {
       "name": "zcalc",
       "source_lines": {"zyl": 163, "python": 93, "rust": 125},
-      "build_ms": {"zyl": 2624.59, "rust": 1115.96},
+      "build_ms": {"zyl": 3902.08, "rust": 1096.75},
       "artifact_bytes": {"zyl": 1155584, "rust": 5066468},
-      "run_ms": {"zyl": 22.19, "python": 72.44, "rust": 16.61}
+      "run_ms": {"zyl": 18.76, "python": 62.73, "rust": 16.23}
+    },
+    {
+      "name": "zlisp",
+      "source_lines": {"zyl": 839, "python": 428, "rust": 605},
+      "build_ms": {"zyl": 5154.89, "rust": 2027.01},
+      "artifact_bytes": {"zyl": 1254912, "rust": 5102741},
+      "run_ms": {"zyl": 149.01, "python": 137.45, "rust": 28.09}
     },
     {
       "name": "zlog",
       "source_lines": {"zyl": 129, "python": 54, "rust": 59},
-      "build_ms": {"zyl": 2638.17, "rust": 1467.20},
+      "build_ms": {"zyl": 2612.04, "rust": 1417.79},
       "artifact_bytes": {"zyl": 1153024, "rust": 5099514},
-      "run_ms": {"zyl": 17.53, "python": 75.51, "rust": 16.58}
+      "run_ms": {"zyl": 16.13, "python": 72.55, "rust": 16.18}
     }
   ]
 }

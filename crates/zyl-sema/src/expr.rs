@@ -3688,6 +3688,18 @@ impl<'g> Checker<'g> {
         self.current_module = module;
         let resolved = self.resolve_path(module, &segments, true);
         self.current_module = saved;
+        if let Some(Resolved::Variant { adt, index }) = resolved {
+            return self.infer_variant_struct_literal(
+                module,
+                node,
+                adt,
+                index,
+                env,
+                expected,
+                path_node,
+                tree.span(path_node),
+            );
+        }
         let adt = match resolved {
             Some(Resolved::Adt(id)) => id,
             Some(Resolved::Alias(id)) => {
@@ -3819,6 +3831,112 @@ impl<'g> Checker<'g> {
             self.expect_ty(tree.span(spread_node), spread_ty, whole);
         }
         whole
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn infer_variant_struct_literal(
+        &mut self,
+        module: ModuleId,
+        node: NodeId,
+        adt: AdtId,
+        index: usize,
+        env: &mut Env,
+        expected: Option<TyId>,
+        path_node: NodeId,
+        path_span: Span,
+    ) -> TyId {
+        let tree = self.tree_of(module);
+        let variant = self.adts[adt.0 as usize].variants[index].clone();
+        let fields = variant.fields;
+        let mut provided: Vec<String> = Vec::new();
+        let mut subs: std::collections::HashMap<u32, TyId> = std::collections::HashMap::new();
+        if let Some(exp) = expected
+            && let Ty::Adt(expected_id, args) = self.interner.get(exp).clone()
+            && expected_id == adt
+        {
+            for (index, ty) in args.iter().enumerate() {
+                subs.insert(index as u32, *ty);
+            }
+        }
+        let mut field_checks: Vec<(crate::check::FieldDef, TyId, Span)> = Vec::new();
+        for element in syntax::sig_children(tree, node) {
+            match element {
+                Element::Token(t) if tree.token(t).kind == TokenKind::DotDot => {
+                    self.diag(
+                        "E2011",
+                        "`..` spread is not allowed in a variant literal".to_string(),
+                        tree.token(t).span,
+                    );
+                }
+                Element::Node(child) => {
+                    if child == path_node {
+                        continue;
+                    }
+                    if tree.kind(child) == NodeKind::FieldInit {
+                        let init_ty = self.check_field_init(
+                            module,
+                            child,
+                            adt,
+                            &fields,
+                            env,
+                            &mut provided,
+                            &subs,
+                        );
+                        if let Some(init_ty) = init_ty
+                            && let Some((name, _)) = first_ident(self, module, child)
+                            && let Some(field) = fields.iter().find(|field| field.name == name)
+                        {
+                            field_checks.push((field.clone(), init_ty, tree.span(child)));
+                            let formal = match &field.payload {
+                                Some(crate::check::PayloadTy::Generic(index)) => {
+                                    self.interner.intern(Ty::Param(*index as u32))
+                                }
+                                _ => field.ty,
+                            };
+                            self.unify(formal, init_ty, &mut subs);
+                        }
+                    } else {
+                        self.infer_expr(module, child, env, None);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(missing) = fields.iter().find(|field| !provided.contains(&field.name)) {
+            let name = self.adt_name(adt).to_string();
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E2012",
+                    format!(
+                        "missing field `{}` in `{name}::{}` literal",
+                        missing.name, variant.name
+                    ),
+                    path_span,
+                )
+                .with_primary_label("field not initialized"),
+            );
+        }
+        for (field, init_ty, span) in &field_checks {
+            let formal = match &field.payload {
+                Some(crate::check::PayloadTy::Generic(index)) => {
+                    self.interner.intern(Ty::Param(*index as u32))
+                }
+                _ => field.ty,
+            };
+            let expected_ty = self.substitute(formal, &subs);
+            if !self.contains_param(expected_ty) {
+                self.expect_ty(*span, *init_ty, expected_ty);
+            }
+        }
+        let generic_count = self.adts[adt.0 as usize].generic_params;
+        let whole_args: Vec<TyId> = (0..generic_count)
+            .map(|index| {
+                subs.get(&(index as u32))
+                    .copied()
+                    .unwrap_or_else(|| self.error_ty())
+            })
+            .collect();
+        self.interner.intern(Ty::Adt(adt, whole_args))
     }
 
     #[allow(clippy::too_many_arguments)]

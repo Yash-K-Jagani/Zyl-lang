@@ -1,0 +1,884 @@
+// zlisp — a small Lisp interpreter.
+//
+//   zlisp <program.lisp>
+//
+// Evaluates top-level forms in order. `(define ...)` forms print nothing;
+// every other top-level form prints its display value. Supports integers,
+// booleans, symbols, lists, `quote`/`'`, `define`, `lambda`, `let`, `if`,
+// `begin`, lexical closures, and a small builtin set.
+
+enum Value {
+    Nil,
+    Bool(bool),
+    Int(int),
+    Sym(string),
+    List(Vec<Value>),
+    Closure { params: Vec<string>, body: Vec<Value>, env: int },
+    Builtin(string),
+}
+
+struct Frame {
+    parent: int,
+    names: Vec<string>,
+    vals: Vec<Value>,
+}
+
+struct Parser {
+    chars: Vec<char>,
+    pos: int,
+}
+
+fn parse_error() -> string {
+    "parse error".to_string()
+}
+
+fn arity_error() -> string {
+    "wrong number of arguments".to_string()
+}
+
+fn type_error() -> string {
+    "type error".to_string()
+}
+
+fn parse_error_result() -> Result<Value, string> {
+    Result::Err(parse_error())
+}
+
+fn is_int_token(text: &str) -> bool {
+    let cs = text.chars();
+    if cs.len() == 0 {
+        return false;
+    }
+    let mut i = 0;
+    if cs[0] == '-' {
+        if cs.len() == 1 {
+            return false;
+        }
+        i = 1;
+    }
+    while i < cs.len() {
+        if cs[i] < '0' || cs[i] > '9' {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+impl Parser {
+    fn skip_space(&mut self) -> () {
+        loop {
+            if self.pos >= self.chars.len() {
+                break;
+            }
+            let c = self.chars[self.pos];
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                self.pos = self.pos + 1;
+            } else if c == ';' {
+                while self.pos < self.chars.len() && self.chars[self.pos] != '\n' {
+                    self.pos = self.pos + 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Value, string> {
+        self.skip_space();
+        if self.pos >= self.chars.len() {
+            return parse_error_result();
+        }
+        let c = self.chars[self.pos];
+        if c == '(' {
+            self.pos = self.pos + 1;
+            let mut items: Vec<Value> = Vec::new();
+            loop {
+                self.skip_space();
+                if self.pos >= self.chars.len() {
+                    return parse_error_result();
+                }
+                if self.chars[self.pos] == ')' {
+                    self.pos = self.pos + 1;
+                    break;
+                }
+                let item = match self.parse_expr() {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => return Result::Err(e),
+                };
+                items.push(item);
+            }
+            if items.len() == 0 {
+                return Result::Ok(Value::Nil);
+            }
+            return Result::Ok(Value::List(items));
+        }
+        if c == ')' {
+            return parse_error_result();
+        }
+        if c == '\'' {
+            self.pos = self.pos + 1;
+            let inner = match self.parse_expr() {
+                Result::Ok(v) => v,
+                Result::Err(e) => return Result::Err(e),
+            };
+            let mut items: Vec<Value> = Vec::new();
+            items.push(Value::Sym("quote".to_string()));
+            items.push(inner);
+            return Result::Ok(Value::List(items));
+        }
+        let start = self.pos;
+        while self.pos < self.chars.len() {
+            let ch = self.chars[self.pos];
+            if ch == ' '
+                || ch == '\t'
+                || ch == '\n'
+                || ch == '\r'
+                || ch == '('
+                || ch == ')'
+                || ch == '\''
+                || ch == ';'
+            {
+                break;
+            }
+            self.pos = self.pos + 1;
+        }
+        if self.pos == start {
+            return parse_error_result();
+        }
+        let mut atom = "".to_string();
+        let mut i = start;
+        while i < self.pos {
+            atom.push(self.chars[i]);
+            i = i + 1;
+        }
+        if is_int_token(atom.as_str()) {
+            match atom.parse::<int>() {
+                Option::Some(n) => Result::Ok(Value::Int(n)),
+                Option::None => parse_error_result(),
+            }
+        } else {
+            Result::Ok(Value::Sym(atom))
+        }
+    }
+
+    fn parse_all(&mut self) -> Result<Vec<Value>, string> {
+        let mut forms: Vec<Value> = Vec::new();
+        self.skip_space();
+        while self.pos < self.chars.len() {
+            let form = match self.parse_expr() {
+                Result::Ok(v) => v,
+                Result::Err(e) => return Result::Err(e),
+            };
+            forms.push(form);
+            self.skip_space();
+        }
+        Result::Ok(forms)
+    }
+}
+
+fn copy_value(v: &Value) -> Value {
+    match v {
+        Value::Nil => Value::Nil,
+        Value::Bool(b) => Value::Bool(*b),
+        Value::Int(n) => Value::Int(*n),
+        Value::Sym(s) => Value::Sym(s.to_string()),
+        Value::List(items) => {
+            let mut out: Vec<Value> = Vec::new();
+            let mut i = 0;
+            while i < items.len() {
+                out.push(copy_value(&items[i]));
+                i = i + 1;
+            }
+            Value::List(out)
+        }
+        Value::Closure { params, body, env } => {
+            let mut p: Vec<string> = Vec::new();
+            let mut i = 0;
+            while i < params.len() {
+                p.push(params[i].to_string());
+                i = i + 1;
+            }
+            let mut b: Vec<Value> = Vec::new();
+            i = 0;
+            while i < body.len() {
+                b.push(copy_value(&body[i]));
+                i = i + 1;
+            }
+            Value::Closure { params: p, body: b, env: *env }
+        }
+        Value::Builtin(name) => Value::Builtin(name.to_string()),
+    }
+}
+
+fn display(v: &Value) -> string {
+    match v {
+        Value::Nil => "()".to_string(),
+        Value::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        Value::Int(n) => (*n).to_string(),
+        Value::Sym(s) => s.to_string(),
+        Value::List(items) => {
+            let mut out = "(".to_string();
+            let mut i = 0;
+            while i < items.len() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                let part = display(&items[i]);
+                out.push_str(part.as_str());
+                i = i + 1;
+            }
+            out.push(')');
+            out
+        }
+        Value::Closure { params: _, body: _, env: _ } => "<lambda>".to_string(),
+        Value::Builtin(name) => {
+            let mut out = "<builtin:".to_string();
+            out.push_str(name.as_str());
+            out.push('>');
+            out
+        }
+    }
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Nil => false,
+        _ => true,
+    }
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match a {
+        Value::Nil => match b {
+            Value::Nil => true,
+            _ => false,
+        },
+        Value::Bool(x) => match b {
+            Value::Bool(y) => *x == *y,
+            _ => false,
+        },
+        Value::Int(x) => match b {
+            Value::Int(y) => *x == *y,
+            _ => false,
+        },
+        Value::Sym(x) => match b {
+            Value::Sym(y) => x.as_str() == y.as_str(),
+            _ => false,
+        },
+        Value::List(xs) => match b {
+            Value::List(ys) => {
+                if xs.len() != ys.len() {
+                    return false;
+                }
+                let mut i = 0;
+                while i < xs.len() {
+                    if !values_equal(&xs[i], &ys[i]) {
+                        return false;
+                    }
+                    i = i + 1;
+                }
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn int_at(args: &Vec<Value>, index: int) -> Result<int, string> {
+    match &args[index] {
+        Value::Int(n) => Result::Ok(*n),
+        _ => Result::Err(type_error()),
+    }
+}
+
+fn call_builtin(name: &str, args: Vec<Value>) -> Result<Value, string> {
+    if name == "+" {
+        let mut total = 0;
+        let mut i = 0;
+        while i < args.len() {
+            total = total + match int_at(&args, i) {
+                Result::Ok(n) => n,
+                Result::Err(e) => return Result::Err(e),
+            };
+            i = i + 1;
+        }
+        return Result::Ok(Value::Int(total));
+    }
+    if name == "*" {
+        let mut total = 1;
+        let mut i = 0;
+        while i < args.len() {
+            total = total * match int_at(&args, i) {
+                Result::Ok(n) => n,
+                Result::Err(e) => return Result::Err(e),
+            };
+            i = i + 1;
+        }
+        return Result::Ok(Value::Int(total));
+    }
+    if name == "-" {
+        if args.len() == 0 {
+            return Result::Err(arity_error());
+        }
+        let first = match int_at(&args, 0) {
+            Result::Ok(n) => n,
+            Result::Err(e) => return Result::Err(e),
+        };
+        if args.len() == 1 {
+            return Result::Ok(Value::Int(0 - first));
+        }
+        let mut total = first;
+        let mut i = 1;
+        while i < args.len() {
+            total = total - match int_at(&args, i) {
+                Result::Ok(n) => n,
+                Result::Err(e) => return Result::Err(e),
+            };
+            i = i + 1;
+        }
+        return Result::Ok(Value::Int(total));
+    }
+    if name == "/" || name == "%" {
+        if args.len() != 2 {
+            return Result::Err(arity_error());
+        }
+        let a = match int_at(&args, 0) {
+            Result::Ok(n) => n,
+            Result::Err(e) => return Result::Err(e),
+        };
+        let b = match int_at(&args, 1) {
+            Result::Ok(n) => n,
+            Result::Err(e) => return Result::Err(e),
+        };
+        if b == 0 {
+            return Result::Err("division by zero".to_string());
+        }
+        if name == "/" {
+            return Result::Ok(Value::Int(a / b));
+        }
+        return Result::Ok(Value::Int(a % b));
+    }
+    if name == "=" {
+        if args.len() != 2 {
+            return Result::Err(arity_error());
+        }
+        return Result::Ok(Value::Bool(values_equal(&args[0], &args[1])));
+    }
+    if name == "<" || name == ">" || name == "<=" || name == ">=" {
+        if args.len() != 2 {
+            return Result::Err(arity_error());
+        }
+        let a = match int_at(&args, 0) {
+            Result::Ok(n) => n,
+            Result::Err(e) => return Result::Err(e),
+        };
+        let b = match int_at(&args, 1) {
+            Result::Ok(n) => n,
+            Result::Err(e) => return Result::Err(e),
+        };
+        let result = if name == "<" {
+            a < b
+        } else if name == ">" {
+            a > b
+        } else if name == "<=" {
+            a <= b
+        } else {
+            a >= b
+        };
+        return Result::Ok(Value::Bool(result));
+    }
+    if name == "list" {
+        if args.len() == 0 {
+            return Result::Ok(Value::Nil);
+        }
+        return Result::Ok(Value::List(args));
+    }
+    if name == "cons" {
+        if args.len() != 2 {
+            return Result::Err(arity_error());
+        }
+        match &args[1] {
+            Value::Nil => {
+                let mut out: Vec<Value> = Vec::new();
+                out.push(copy_value(&args[0]));
+                return Result::Ok(Value::List(out));
+            }
+            Value::List(items) => {
+                let mut out: Vec<Value> = Vec::new();
+                out.push(copy_value(&args[0]));
+                let mut i = 0;
+                while i < items.len() {
+                    out.push(copy_value(&items[i]));
+                    i = i + 1;
+                }
+                return Result::Ok(Value::List(out));
+            }
+            _ => return Result::Err("cons expects a list".to_string()),
+        }
+    }
+    if name == "car" {
+        if args.len() != 1 {
+            return Result::Err(arity_error());
+        }
+        match &args[0] {
+            Value::List(items) => {
+                if items.len() == 0 {
+                    return Result::Err("car of empty list".to_string());
+                }
+                return Result::Ok(copy_value(&items[0]));
+            }
+            Value::Nil => return Result::Err("car of empty list".to_string()),
+            _ => return Result::Err(type_error()),
+        }
+    }
+    if name == "cdr" {
+        if args.len() != 1 {
+            return Result::Err(arity_error());
+        }
+        match &args[0] {
+            Value::List(items) => {
+                let mut out: Vec<Value> = Vec::new();
+                let mut i = 1;
+                while i < items.len() {
+                    out.push(copy_value(&items[i]));
+                    i = i + 1;
+                }
+                if out.len() == 0 {
+                    return Result::Ok(Value::Nil);
+                }
+                return Result::Ok(Value::List(out));
+            }
+            Value::Nil => return Result::Err("cdr of empty list".to_string()),
+            _ => return Result::Err(type_error()),
+        }
+    }
+    if name == "null?" {
+        if args.len() != 1 {
+            return Result::Err(arity_error());
+        }
+        return Result::Ok(Value::Bool(match &args[0] {
+            Value::Nil => true,
+            _ => false,
+        }));
+    }
+    if name == "list?" {
+        if args.len() != 1 {
+            return Result::Err(arity_error());
+        }
+        return Result::Ok(Value::Bool(match &args[0] {
+            Value::List(_) => true,
+            Value::Nil => true,
+            _ => false,
+        }));
+    }
+    Result::Err("not a function".to_string())
+}
+
+struct Interp {
+    frames: Vec<Frame>,
+}
+
+impl Interp {
+    fn new() -> Interp {
+        let mut frames: Vec<Frame> = Vec::new();
+        frames.push(Frame { parent: -1, names: Vec::new(), vals: Vec::new() });
+        let mut interp = Interp { frames: frames };
+        interp.add_builtin("+");
+        interp.add_builtin("-");
+        interp.add_builtin("*");
+        interp.add_builtin("/");
+        interp.add_builtin("%");
+        interp.add_builtin("=");
+        interp.add_builtin("<");
+        interp.add_builtin(">");
+        interp.add_builtin("<=");
+        interp.add_builtin(">=");
+        interp.add_builtin("list");
+        interp.add_builtin("cons");
+        interp.add_builtin("car");
+        interp.add_builtin("cdr");
+        interp.add_builtin("null?");
+        interp.add_builtin("list?");
+        interp
+    }
+
+    fn add_builtin(&mut self, name: &str) -> () {
+        self.define(0, name.to_string(), Value::Builtin(name.to_string()));
+    }
+
+    fn define(&mut self, env: int, name: string, value: Value) -> () {
+        let frame = &mut self.frames[env];
+        let mut i = 0;
+        while i < frame.names.len() {
+            if frame.names[i].as_str() == name.as_str() {
+                frame.vals[i] = value;
+                return ();
+            }
+            i = i + 1;
+        }
+        frame.names.push(name);
+        frame.vals.push(value);
+    }
+
+    fn lookup(&self, env: int, name: &str) -> Option<Value> {
+        let mut current = env;
+        while current >= 0 {
+            let frame = &self.frames[current];
+            let mut i = 0;
+            while i < frame.names.len() {
+                if frame.names[i].as_str() == name {
+                    return Option::Some(copy_value(&frame.vals[i]));
+                }
+                i = i + 1;
+            }
+            current = frame.parent;
+        }
+        Option::None
+    }
+
+    fn new_frame(&mut self, parent: int) -> int {
+        self.frames.push(Frame { parent: parent, names: Vec::new(), vals: Vec::new() });
+        self.frames.len() - 1
+    }
+
+    fn eval(&mut self, expr: &Value, env: int) -> Result<Value, string> {
+        match expr {
+            Value::Nil => Result::Ok(Value::Nil),
+            Value::Bool(b) => Result::Ok(Value::Bool(*b)),
+            Value::Int(n) => Result::Ok(Value::Int(*n)),
+            Value::Sym(name) => match self.lookup(env, name.as_str()) {
+                Option::Some(v) => Result::Ok(v),
+                Option::None => {
+                    let mut msg = "unbound symbol: ".to_string();
+                    msg.push_str(name.as_str());
+                    Result::Err(msg)
+                }
+            },
+            Value::List(items) => self.eval_list(items, env),
+            Value::Closure { params: _, body: _, env: _ } => Result::Ok(copy_value(expr)),
+            Value::Builtin(_) => Result::Ok(copy_value(expr)),
+        }
+    }
+
+    fn eval_list(&mut self, items: &Vec<Value>, env: int) -> Result<Value, string> {
+        if items.len() == 0 {
+            return Result::Ok(Value::Nil);
+        }
+        match &items[0] {
+            Value::Sym(sym) => {
+                let name = sym.as_str();
+                if name == "quote" {
+                    if items.len() != 2 {
+                        return Result::Err(arity_error());
+                    }
+                    return Result::Ok(copy_value(&items[1]));
+                }
+                if name == "if" {
+                    return self.eval_if(items, env);
+                }
+                if name == "define" {
+                    return self.eval_define(items, env);
+                }
+                if name == "lambda" {
+                    return self.eval_lambda(items, env);
+                }
+                if name == "let" {
+                    return self.eval_let(items, env);
+                }
+                if name == "begin" {
+                    return self.eval_begin(items, env);
+                }
+            }
+            _ => {}
+        }
+        let func = match self.eval(&items[0], env) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        };
+        let mut args: Vec<Value> = Vec::new();
+        let mut i = 1;
+        while i < items.len() {
+            let value = match self.eval(&items[i], env) {
+                Result::Ok(v) => v,
+                Result::Err(e) => return Result::Err(e),
+            };
+            args.push(value);
+            i = i + 1;
+        }
+        self.apply(func, args)
+    }
+
+    fn eval_if(&mut self, items: &Vec<Value>, env: int) -> Result<Value, string> {
+        if items.len() != 3 && items.len() != 4 {
+            return Result::Err(arity_error());
+        }
+        let cond = match self.eval(&items[1], env) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        };
+        if truthy(&cond) {
+            return self.eval(&items[2], env);
+        }
+        if items.len() == 4 {
+            return self.eval(&items[3], env);
+        }
+        Result::Ok(Value::Nil)
+    }
+
+    fn parse_params(sig: &Vec<Value>) -> Result<Vec<string>, string> {
+        let mut params: Vec<string> = Vec::new();
+        let mut i = 0;
+        while i < sig.len() {
+            match &sig[i] {
+                Value::Sym(name) => params.push(name.to_string()),
+                _ => return Result::Err(type_error()),
+            }
+            i = i + 1;
+        }
+        Result::Ok(params)
+    }
+
+    fn copy_body(items: &Vec<Value>, start: int) -> Vec<Value> {
+        let mut body: Vec<Value> = Vec::new();
+        let mut i = start;
+        while i < items.len() {
+            body.push(copy_value(&items[i]));
+            i = i + 1;
+        }
+        body
+    }
+
+    fn eval_define(&mut self, items: &Vec<Value>, env: int) -> Result<Value, string> {
+        if items.len() < 3 {
+            return Result::Err(arity_error());
+        }
+        match &items[1] {
+            Value::Sym(name) => {
+                if items.len() != 3 {
+                    return Result::Err(arity_error());
+                }
+                let value = match self.eval(&items[2], env) {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => return Result::Err(e),
+                };
+                self.define(env, name.to_string(), value);
+                Result::Ok(Value::Nil)
+            }
+            Value::List(sig) => {
+                if sig.len() == 0 {
+                    return Result::Err(parse_error());
+                }
+                let fname = match &sig[0] {
+                    Value::Sym(name) => name.to_string(),
+                    _ => return Result::Err(type_error()),
+                };
+                let mut param_exprs: Vec<Value> = Vec::new();
+                let mut i = 1;
+                while i < sig.len() {
+                    param_exprs.push(copy_value(&sig[i]));
+                    i = i + 1;
+                }
+                let params = match Interp::parse_params(&param_exprs) {
+                    Result::Ok(p) => p,
+                    Result::Err(e) => return Result::Err(e),
+                };
+                let body = Interp::copy_body(items, 2);
+                let closure = Value::Closure { params: params, body: body, env: env };
+                self.define(env, fname, closure);
+                Result::Ok(Value::Nil)
+            }
+            _ => Result::Err(type_error()),
+        }
+    }
+
+    fn eval_lambda(&mut self, items: &Vec<Value>, env: int) -> Result<Value, string> {
+        if items.len() < 3 {
+            return Result::Err(arity_error());
+        }
+        match &items[1] {
+            Value::List(sig) => {
+                let mut param_exprs: Vec<Value> = Vec::new();
+                let mut i = 0;
+                while i < sig.len() {
+                    param_exprs.push(copy_value(&sig[i]));
+                    i = i + 1;
+                }
+                let params = match Interp::parse_params(&param_exprs) {
+                    Result::Ok(p) => p,
+                    Result::Err(e) => return Result::Err(e),
+                };
+                let body = Interp::copy_body(items, 2);
+                Result::Ok(Value::Closure { params: params, body: body, env: env })
+            }
+            _ => Result::Err(type_error()),
+        }
+    }
+
+    fn eval_let(&mut self, items: &Vec<Value>, env: int) -> Result<Value, string> {
+        if items.len() < 3 {
+            return Result::Err(arity_error());
+        }
+        match &items[1] {
+            Value::List(bindings) => {
+                let mut names: Vec<string> = Vec::new();
+                let mut vals: Vec<Value> = Vec::new();
+                let mut i = 0;
+                while i < bindings.len() {
+                    match &bindings[i] {
+                        Value::List(pair) => {
+                            if pair.len() != 2 {
+                                return Result::Err(parse_error());
+                            }
+                            let name = match &pair[0] {
+                                Value::Sym(n) => n.to_string(),
+                                _ => return Result::Err(type_error()),
+                            };
+                            let value = match self.eval(&pair[1], env) {
+                                Result::Ok(v) => v,
+                                Result::Err(e) => return Result::Err(e),
+                            };
+                            names.push(name);
+                            vals.push(value);
+                        }
+                        _ => return Result::Err(type_error()),
+                    }
+                    i = i + 1;
+                }
+                let child = self.new_frame(env);
+                let mut k = 0;
+                while k < names.len() {
+                    self.define(child, names[k].to_string(), copy_value(&vals[k]));
+                    k = k + 1;
+                }
+                let mut result = Value::Nil;
+                let mut j = 2;
+                while j < items.len() {
+                    result = match self.eval(&items[j], child) {
+                        Result::Ok(v) => v,
+                        Result::Err(e) => return Result::Err(e),
+                    };
+                    j = j + 1;
+                }
+                Result::Ok(result)
+            }
+            _ => Result::Err(type_error()),
+        }
+    }
+
+    fn eval_begin(&mut self, items: &Vec<Value>, env: int) -> Result<Value, string> {
+        let mut result = Value::Nil;
+        let mut i = 1;
+        while i < items.len() {
+            result = match self.eval(&items[i], env) {
+                Result::Ok(v) => v,
+                Result::Err(e) => return Result::Err(e),
+            };
+            i = i + 1;
+        }
+        Result::Ok(result)
+    }
+
+    fn apply(&mut self, func: Value, args: Vec<Value>) -> Result<Value, string> {
+        match func {
+            Value::Builtin(name) => call_builtin(name.as_str(), args),
+            Value::Closure { params, body, env } => {
+                if args.len() != params.len() {
+                    return Result::Err(arity_error());
+                }
+                let call_env = self.new_frame(env);
+                let mut i = 0;
+                while i < params.len() {
+                    self.define(call_env, params[i].to_string(), copy_value(&args[i]));
+                    i = i + 1;
+                }
+                let mut result = Value::Nil;
+                i = 0;
+                while i < body.len() {
+                    result = match self.eval(&body[i], call_env) {
+                        Result::Ok(v) => v,
+                        Result::Err(e) => return Result::Err(e),
+                    };
+                    i = i + 1;
+                }
+                Result::Ok(result)
+            }
+            _ => Result::Err("not a function".to_string()),
+        }
+    }
+}
+
+fn is_define_form(expr: &Value) -> bool {
+    match expr {
+        Value::List(items) => {
+            if items.len() == 0 {
+                return false;
+            }
+            match &items[0] {
+                Value::Sym(name) => name.as_str() == "define",
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn read_or_exit(path: &str) -> string {
+    match std::io::read_file(path) {
+        Result::Ok(value) => return value,
+        Result::Err(_) => {
+            eprint("error: cannot read file\n");
+            std::process::exit(2);
+        }
+    }
+    "".to_string()
+}
+
+fn parse_or_exit(source: &str) -> Vec<Value> {
+    let mut parser = Parser { chars: source.chars(), pos: 0 };
+    match parser.parse_all() {
+        Result::Ok(forms) => return forms,
+        Result::Err(_) => {
+            eprint("error: parse error\n");
+            std::process::exit(1);
+        }
+    }
+    Vec::new()
+}
+
+fn main() -> () {
+    let args = std::env::args();
+    if args.len() != 2 {
+        eprint("usage: zlisp <program>\n");
+        std::process::exit(2);
+    }
+    let source = read_or_exit(args[1].as_str());
+    let forms = parse_or_exit(source.as_str());
+    let mut interp = Interp::new();
+    let mut i = 0;
+    while i < forms.len() {
+        match interp.eval(&forms[i], 0) {
+            Result::Ok(value) => {
+                if !is_define_form(&forms[i]) {
+                    print(display(&value));
+                    print("\n");
+                }
+            }
+            Result::Err(message) => {
+                eprint("error: ");
+                eprint(message.as_str());
+                eprint("\n");
+                std::process::exit(1);
+            }
+        }
+        i = i + 1;
+    }
+}

@@ -12,17 +12,20 @@ clang from the host PATH). Commands are in [`README.md`](README.md).
 | Ownership/book conformance | 9/9 pass | 104 documented codes, 4 reserved |
 | `zjson` real program | pass | every command, error exit and native build |
 | Borrowed string lowering | pass | interp/native/JIT agree |
-| Bootstrap MIR parity | pass | 29 corpus files, ~115 s |
-| Bootstrap LLVM-IR parity | pass | 21 corpus files, six clang configs, ~365 s |
+| Bootstrap MIR parity | pass | 30 corpus files, ~115 s |
+| Bootstrap LLVM-IR parity | pass | 22 corpus files, six clang configs, ~376 s |
 | Bootstrap stage-2 fixpoint | pending run | wired into `scripts/eval.* --full` |
 
 ## Self-hosting corpus
 
-- MIR: 29 files under `bootstrap/mir-corpus/`.
-- LLVM: 21 files under `bootstrap/llvm-corpus/`.
+- MIR: 30 files under `bootstrap/mir-corpus/`.
+- LLVM: 22 files under `bootstrap/llvm-corpus/`.
 - New borrowed-string case: `bootstrap/{mir,llvm}-corpus/string_borrows.zyl`
   covers temporary `string` → `&str` coercion, deep-copied borrowed
   `to_string`, chained `.as_str()`, and `str_trim` lowering.
+- New enum-literal case: `bootstrap/{mir,llvm}-corpus/enum_named_literals.zyl`
+  covers construction and matching of named-field enum variants, including
+  shorthand field initialization.
 
 ## Runtime baseline (historical row)
 
@@ -50,8 +53,9 @@ messages for the shared fixtures. Machine-readable values are in
 
 | Program | Source lines (Zyl/Py/Rust) | Release build ms (Zyl/Rust) | Artifact bytes (Zyl/Rust) | Run ms (Zyl/Py/Rust) |
 |---|---|---|---|---|
-| `zcalc` | 163/93/125 | 2624.6/1116.0 | 1155584/5066468 | 22.2/72.4/16.6 |
-| `zlog` | 129/54/59 | 2638.2/1467.2 | 1153024/5099514 | 17.5/75.5/16.6 |
+| `zcalc` | 163/93/125 | 3902.1/1096.7 | 1155584/5066468 | 18.8/62.7/16.2 |
+| `zlisp` | 839/428/605 | 5154.9/2027.0 | 1254912/5102741 | 149.0/137.4/28.1 |
+| `zlog` | 129/54/59 | 2612.0/1417.8 | 1153024/5099514 | 16.1/72.5/16.2 |
 
 Run time is the average of 10 process invocations with the fixture arguments,
 so it includes process startup (which is why Python's interpreter startup is
@@ -59,3 +63,11 @@ visible); build time is one release build on the recorded host. Artifact bytes
 are the stripped Zyl executable and the Rust executable; Python has no build
 artifact. These are developer-visible observations on one host, not a
 statistical benchmark.
+
+`zlisp` (`examples/zlisp/`) is the largest comparison program and the first
+where Zyl is slower than Python on wall-clock run time (149.0 ms vs 137.4 ms;
+Rust 28.1 ms) on this host. Writing it exposed a compiler bug: named-field
+enum variant literals were parsed and checked but lowered as unit values;
+stage-0 sema/MIR and the self-hosted compiler now construct real variant
+payloads, covered by `tests/std/enum_named_fields.zyl` and
+`bootstrap/{mir,llvm}-corpus/enum_named_literals.zyl`.

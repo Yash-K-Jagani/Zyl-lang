@@ -15,7 +15,7 @@
     "documented_codes": 104,
     "reserved_codes": ["E0000", "E4002", "E4008", "E5006"],
     "byte_exact_corpus_cases": 33,
-    "std_programs": 42,
+    "std_programs": 43,
     "tests": [
       "corpus::diagnostic_corpus_matches_byte_for_byte",
       "never_panics::every_prefix_of_every_input_returns_a_result",
@@ -24,8 +24,8 @@
     ]
   },
   "verification": {
-    "bootstrap_mir_corpus_files": 29,
-    "bootstrap_llvm_corpus_files": 21,
+    "bootstrap_mir_corpus_files": 30,
+    "bootstrap_llvm_corpus_files": 22,
     "gates": [
       "bootstrap::bootstrap_mir_matches_stage0",
       "bootstrap::bootstrap_llvm_ir_compiles_and_runs"
@@ -47,7 +47,7 @@
   },
   "comparison": {
     "languages": ["zyl", "python", "rust"],
-    "programs": ["zcalc", "zlog"],
+    "programs": ["zcalc", "zlog", "zlisp"],
     "results_file": "eval/compare-results.json",
     "test": "examples::compare_examples_agree_and_record_metrics",
     "note": "Run time averages 10 CLI invocations including process startup; build time and artifact size use release builds."

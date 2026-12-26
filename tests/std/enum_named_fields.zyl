@@ -1,0 +1,31 @@
+// Named-field enum variants can be built with struct-literal syntax,
+// including shorthand field initialization.
+
+enum Shape {
+    Dot,
+    Rect { w: int, h: int },
+}
+
+fn area(s: Shape) -> int {
+    match s {
+        Shape::Dot => 0,
+        Shape::Rect { w, h } => w * h,
+    }
+}
+
+fn main() -> () {
+    let a = Shape::Rect { w: 3, h: 4 };
+    print(area(a));
+    print(" ");
+    let c = Shape::Rect { w: 5, h: 8 };
+    match c {
+        Shape::Rect { w, h } => print(w + h),
+        Shape::Dot => print(0),
+    }
+    print("\n");
+    let w = 6;
+    let h = 7;
+    let d = Shape::Rect { w, h };
+    print(area(d));
+    print("\n");
+}

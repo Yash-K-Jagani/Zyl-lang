@@ -1,10 +1,10 @@
 //! End-to-end checks for the programs under `examples/`.
 //!
-//! Every directory under `examples/compare/` is one program implemented in
-//! Zyl, Python and Rust. All implementations must produce byte-identical
-//! stdout and exit codes for `cases.txt`, and matching error behavior. The
-//! test also prints developer-visible comparison metrics (source lines,
-//! release build time, artifact size, average run time); set
+//! Every directory under `examples/compare/` and `examples/zlisp/` is one
+//! program implemented in Zyl, Python and Rust. All implementations must
+//! produce byte-identical stdout and exit codes for `cases.txt`, and matching
+//! error behavior. The test also prints developer-visible comparison metrics
+//! (source lines, release build time, artifact size, average run time); set
 //! `ZYL_COMPARE_RESULTS` to a path to write them as JSON.
 
 use std::fs;
@@ -17,8 +17,12 @@ fn zyl() -> Command {
     Command::new(env!("CARGO_BIN_EXE_zyl"))
 }
 
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
 fn compare_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/compare")
+    repo_root().join("examples/compare")
 }
 
 struct Runner {
@@ -135,7 +139,11 @@ fn source_lines(path: &Path, comment: &str) -> usize {
 }
 
 fn program_dir(name: &str) -> PathBuf {
-    compare_root().join(name)
+    let compare = compare_root().join(name);
+    if compare.is_dir() {
+        return compare;
+    }
+    repo_root().join("examples").join(name)
 }
 
 fn load_program(name: &str) -> Program {
@@ -219,6 +227,10 @@ fn compare_examples_agree_and_record_metrics() {
         .filter(|entry| entry.path().is_dir())
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
+    let zlisp = repo_root().join("examples/zlisp");
+    if zlisp.is_dir() && !names.iter().any(|name| name == "zlisp") {
+        names.push("zlisp".to_string());
+    }
     names.sort();
     assert!(
         !names.is_empty(),
@@ -367,6 +379,48 @@ fn compare_examples_agree_and_record_metrics() {
                     "missing file",
                 );
             }
+            "zlisp" => {
+                assert_error(
+                    &program,
+                    &runners,
+                    &[],
+                    2,
+                    "usage: zlisp <program>\n",
+                    "no arguments",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["missing.lisp".to_string()],
+                    2,
+                    "error: cannot read file\n",
+                    "missing file",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["parse-error.lisp".to_string()],
+                    1,
+                    "error: parse error\n",
+                    "parse error",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["unbound.lisp".to_string()],
+                    1,
+                    "error: unbound symbol: nope\n",
+                    "unbound symbol",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["div-zero.lisp".to_string()],
+                    1,
+                    "error: division by zero\n",
+                    "division by zero",
+                );
+            }
             _ => {}
         }
 
@@ -433,8 +487,14 @@ fn compare_examples_agree_and_record_metrics() {
     }
 
     if let Ok(path) = std::env::var("ZYL_COMPARE_RESULTS") {
+        let path = PathBuf::from(&path);
+        let path = if path.is_relative() {
+            repo_root().join(path)
+        } else {
+            path
+        };
         fs::write(&path, metrics_json(&rows))
-            .unwrap_or_else(|error| panic!("write {path}: {error}"));
+            .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
     }
     let _ = fs::remove_dir_all(&scratch);
 }

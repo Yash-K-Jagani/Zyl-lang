@@ -9281,16 +9281,34 @@ impl Checker {
         let path_node = kids[0];
         let et = ty_error();
         let segments = segment_tokens(&self.parser, path_node);
-        let mut loc = self.resolve_type_item(m, &segments);
-        if loc[0] >= 0 && self.mods[loc[0]].items[loc[1]].kind == K_ALIAS {
-            let anode = self.item_node_at(loc[0], loc[1]);
-            if anode >= 0 {
-                let target = last_type_child_of(&self.parser, anode);
-                if target >= 0 {
-                    let tty = self.ty_of_type_node(loc[0], target);
-                    let aloc = self.adt_of_ty(&tty);
-                    if aloc[0] >= 0 {
-                        loc = aloc;
+        let rv = self.mir_resolve_variant(m, &segments);
+        let mut variant_found = false;
+        let mut vidx = 0 - 1;
+        let mut vname: string = "".to_string();
+        let mut loc: Vec<int> = Vec::new();
+        loc.push(0 - 1);
+        loc.push(0 - 1);
+        if rv[0] == 1 && rv[1] >= 0 {
+            variant_found = true;
+            loc[0] = rv[1];
+            loc[1] = rv[2];
+            vidx = rv[3];
+            let vnames = clone_strings(&self.mods[rv[1]].items[rv[2]].variants);
+            if vidx >= 0 && vidx < vnames.len() {
+                vname = vnames[vidx].to_string();
+            }
+        } else {
+            loc = self.resolve_type_item(m, &segments);
+            if loc[0] >= 0 && self.mods[loc[0]].items[loc[1]].kind == K_ALIAS {
+                let anode = self.item_node_at(loc[0], loc[1]);
+                if anode >= 0 {
+                    let target = last_type_child_of(&self.parser, anode);
+                    if target >= 0 {
+                        let tty = self.ty_of_type_node(loc[0], target);
+                        let aloc = self.adt_of_ty(&tty);
+                        if aloc[0] >= 0 {
+                            loc = aloc;
+                        }
                     }
                 }
             }
@@ -9305,7 +9323,11 @@ impl Checker {
         }
         let rmod = loc[0];
         let ridx = loc[1];
-        let fields = self.adt_fields(rmod, ridx);
+        let fields = if variant_found {
+            self.variant_named_fields(rmod, ridx, vname.as_str())
+        } else {
+            self.adt_fields(rmod, ridx)
+        };
         let inode = self.item_node_at(rmod, ridx);
         let mut param_names: Vec<string> = Vec::new();
         if inode >= 0 {
@@ -9342,8 +9364,19 @@ impl Checker {
             let el = self.parser.node_child(node, ei);
             if el >= 0 {
                 if self.parser.token_kind(el) == crate::tokens::T_DOT_DOT {
-                    has_spread = true;
-                    after_spread = true;
+                    if variant_found {
+                        let d = make_diag(
+                            "E2011",
+                            self.parser.token_start(el),
+                            self.parser.token_end(el),
+                            "here",
+                            "`..` spread is not allowed in a variant literal",
+                        );
+                        self.diags.push(d);
+                    } else {
+                        has_spread = true;
+                        after_spread = true;
+                    }
                 }
             } else {
                 let child = el_node(el);
@@ -9460,10 +9493,20 @@ impl Checker {
                 if !is_provided {
                     let mut message: string = "missing field `".to_string();
                     message.push_str(fname2.as_str());
-                    message.push_str("` in struct literal");
-                    let mut d = make_diag("E2012", self.parser.node_start(node), self.parser.node_end(node), "field not initialized", message.as_str());
-                    d.help = "set every field, or end with `..base` to fill the rest".to_string();
-                    self.diags.push(d);
+                    if variant_found {
+                        message.push_str("` in `");
+                        message.push_str(self.mods[rmod].items[ridx].name.as_str());
+                        message.push_str("::");
+                        message.push_str(vname.as_str());
+                        message.push_str("` literal");
+                        let d = make_diag("E2012", self.parser.node_start(node), self.parser.node_end(node), "field not initialized", message.as_str());
+                        self.diags.push(d);
+                    } else {
+                        message.push_str("` in struct literal");
+                        let mut d = make_diag("E2012", self.parser.node_start(node), self.parser.node_end(node), "field not initialized", message.as_str());
+                        d.help = "set every field, or end with `..base` to fill the rest".to_string();
+                        self.diags.push(d);
+                    }
                     reported = true;
                 }
                 q = q + 1;
@@ -15092,16 +15135,33 @@ impl Checker {
         let path_node = kids[0];
         let segs = segment_tokens(&self.parser, path_node);
         let rv = self.mir_resolve_variant(m, &segs);
-        if rv[0] == 1 {
-            return self.mir_error_unit();
+        let mut variant_found = false;
+        let mut vidx = 0 - 1;
+        let mut rmod = 0;
+        let mut ritem = 0;
+        if rv[0] == 1 && rv[1] >= 0 {
+            variant_found = true;
+            rmod = rv[1];
+            ritem = rv[2];
+            vidx = rv[3];
+        } else {
+            let ra = self.mir_resolve_adt(m, &segs);
+            if ra[0] < 0 {
+                return self.mir_error_unit();
+            }
+            rmod = ra[0];
+            ritem = ra[1];
         }
-        let ra = self.mir_resolve_adt(m, &segs);
-        if ra[0] < 0 {
-            return self.mir_error_unit();
-        }
-        let rmod = ra[0];
-        let ritem = ra[1];
-        let fields = self.adt_fields(rmod, ritem);
+        let fields = if variant_found {
+            let vnames = clone_strings(&self.mods[rmod].items[ritem].variants);
+            let mut vname: string = "".to_string();
+            if vidx >= 0 && vidx < vnames.len() {
+                vname = vnames[vidx].to_string();
+            }
+            self.variant_named_fields(rmod, ritem, vname.as_str())
+        } else {
+            self.adt_fields(rmod, ritem)
+        };
         let mut pair_formals: Vec<Ty> = Vec::new();
         let mut pair_actuals: Vec<Ty> = Vec::new();
         let mut locals: Vec<int> = Vec::new();
@@ -15163,7 +15223,16 @@ impl Checker {
                             // where resolution already substituted them.
                             let saved_subs = clone_subs(&self.mir_cur_subst);
                             self.mir_cur_subst = Vec::new();
-                            let raw_fields = self.adt_fields(rmod, ritem);
+                            let raw_fields = if variant_found {
+                                let vnames2 = clone_strings(&self.mods[rmod].items[ritem].variants);
+                                let mut vname2: string = "".to_string();
+                                if vidx >= 0 && vidx < vnames2.len() {
+                                    vname2 = vnames2[vidx].to_string();
+                                }
+                                self.variant_named_fields(rmod, ritem, vname2.as_str())
+                            } else {
+                                self.adt_fields(rmod, ritem)
+                            };
                             self.mir_cur_subst = saved_subs;
                             let raw_template = ty_clone(&raw_fields[idx].ty);
                             let expected_field = if ty_contains_param(&raw_template) {
@@ -15196,7 +15265,7 @@ impl Checker {
         }
         let et2 = ty_clone(expected);
         let whole = self.mir_adt_whole(rmod, ritem, &et2, &pair_formals, &pair_actuals);
-        if spread_place >= 0 {
+        if spread_place >= 0 && !variant_found {
             let wargs = self.mir_whole_args(&whole, rmod, ritem);
             let mut idx2 = 0;
             while idx2 < locals.len() {
@@ -15220,8 +15289,16 @@ impl Checker {
             li = li + 1;
         }
         let adt_id = self.mir_adt_id(rmod, ritem);
-        let mut text: string = "struct ".to_string();
+        let mut text: string = if variant_found {
+            "variant ".to_string()
+        } else {
+            "struct ".to_string()
+        };
         text.push_str(int_str(adt_id).as_str());
+        if variant_found {
+            text.push_str(".");
+            text.push_str(int_str(vidx).as_str());
+        }
         text.push_str("(");
         let mut k = 0;
         while k < field_locals.len() {

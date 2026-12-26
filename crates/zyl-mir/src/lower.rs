@@ -9319,12 +9319,13 @@ impl<'g> Lowerer<'g> {
         self.checker.current_module = module;
         let resolved = self.checker.resolve_path(module, &segments, false);
         self.checker.current_module = self.graph.root;
-        let adt = match resolved {
-            Some(Resolved::Adt(id)) => id,
+        let (adt, variant_index) = match resolved {
+            Some(Resolved::Adt(id)) => (id, None),
+            Some(Resolved::Variant { adt, index }) => (adt, Some(index)),
             Some(Resolved::Alias(id)) => {
                 let target = self.checker.alias_resolved(id);
                 match self.mir_ty(target) {
-                    MirTy::Adt { id, .. } => id,
+                    MirTy::Adt { id, .. } => (id, None),
                     _ => {
                         return builder.assign_new(
                             MirTy::Error,
@@ -9340,7 +9341,14 @@ impl<'g> Lowerer<'g> {
             .checker
             .adts
             .get(adt.0 as usize)
-            .map(|def| def.fields.clone())
+            .map(|def| match variant_index {
+                Some(index) => def
+                    .variants
+                    .get(index)
+                    .map(|variant| variant.fields.clone())
+                    .unwrap_or_default(),
+                None => def.fields.clone(),
+            })
             .unwrap_or_default();
         let templates: Vec<MirTy> = field_defs.iter().map(|f| self.field_template(f)).collect();
         let mut pairs: Vec<(MirTy, MirTy)> = Vec::new();
@@ -9414,7 +9422,9 @@ impl<'g> Lowerer<'g> {
         }
         let whole = self.adt_whole_with_args(adt, expected.as_ref(), &pairs);
         let whole_args = whole_args(&whole, adt);
-        if let Some(spread) = spread_place {
+        if let Some(spread) = spread_place
+            && variant_index.is_none()
+        {
             for (index, slot) in locals.iter_mut().enumerate() {
                 if slot.is_none() {
                     let template = templates.get(index).cloned().unwrap_or(MirTy::Error);
@@ -9432,15 +9442,28 @@ impl<'g> Lowerer<'g> {
             .into_iter()
             .map(|slot| slot.unwrap_or_else(|| self.unit_local(builder, span)))
             .collect();
-        builder.assign_new(
-            whole.clone(),
-            Rvalue::Struct {
-                adt,
-                ty: whole,
-                fields,
-            },
-            span,
-        )
+        if let Some(variant) = variant_index {
+            builder.assign_new(
+                whole.clone(),
+                Rvalue::Variant {
+                    adt,
+                    variant,
+                    ty: whole,
+                    fields,
+                },
+                span,
+            )
+        } else {
+            builder.assign_new(
+                whole.clone(),
+                Rvalue::Struct {
+                    adt,
+                    ty: whole,
+                    fields,
+                },
+                span,
+            )
+        }
     }
 }
 

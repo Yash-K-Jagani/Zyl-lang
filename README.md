@@ -66,8 +66,9 @@ $ zyl build --offline src/main.zyl
 ```
 
 See [examples/README.md](examples/README.md) for all commands, including the
-Zyl/Python/Rust comparison programs under [examples/compare/](examples/compare),
-and [eval/README.md](eval/README.md) for the reproducible evaluation anchor.
+Zyl/Python/Rust comparison programs under [examples/compare/](examples/compare)
+and the Lisp interpreter in [examples/zlisp/](examples/zlisp), and
+[eval/README.md](eval/README.md) for the reproducible evaluation anchor.
 
 ## Documents
 

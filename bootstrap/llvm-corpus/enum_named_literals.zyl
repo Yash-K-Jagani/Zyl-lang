@@ -1,0 +1,24 @@
+// Named-field enum variant literals (including shorthand fields).
+
+enum Shape {
+    Dot,
+    Rect { w: int, h: int },
+}
+
+fn area(s: &Shape) -> int {
+    match s {
+        Shape::Dot => 0,
+        Shape::Rect { w, h } => *w * *h,
+    }
+}
+
+fn main() -> () {
+    let a = Shape::Rect { w: 3, h: 4 };
+    print(area(&a));
+    print(" ");
+    let w = 6;
+    let h = 7;
+    let c = Shape::Rect { w, h };
+    print(area(&c));
+    print("\n");
+}

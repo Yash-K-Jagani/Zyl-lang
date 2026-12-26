@@ -54,6 +54,14 @@ and byte-identical stdout/exit codes. Each directory has a shared `cases.txt`
   `zlog sample.log`. Exercises file I/O, string splitting/trimming/parsing,
   `Vec`, structs, closures, and custom sorting.
 
+[`zlisp/`](zlisp) is a fourth comparison project and the largest of the real
+programs so far: a Lisp interpreter (`zlisp <program>`) with a lexer/parser,
+quoted data, lexical closures, `define`/`lambda`/`let`/`begin`/`if`, an
+environment of frames, and integer/list builtins. It uses named-field enum
+variants such as `Value::Closure { params, body, env }` to model runtime
+values, and its `sample.lisp`, `parse-error.lisp`, `unbound.lisp`, and
+`div-zero.lisp` fixtures cover the success and error paths.
+
 Run the equality checks and print the comparison metrics:
 
 ```console
@@ -62,6 +70,10 @@ $ ./scripts/eval.ps1 --compare
 ```
 
 The test also checks matching error behavior (usage, invalid expression,
-division by zero, missing file) across the implementations. Python and Rust
-runs are skipped with a note if those toolchains are not installed; the Zyl
-implementation is always checked.
+division by zero, missing file, parse error, unbound symbol) across the
+implementations. Python and Rust runs are skipped with a note if those
+toolchains are not installed; the Zyl implementation is always checked.
+
+`zlisp` lives directly under [`zlisp/`](zlisp) rather than `compare/`; the
+same test discovers it, runs its fixtures, and records its metrics alongside
+`zcalc` and `zlog`.

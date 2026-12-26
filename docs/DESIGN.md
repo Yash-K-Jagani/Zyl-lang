@@ -226,6 +226,8 @@ impl Area for Shape {
 ```
 
 - Single-field variants may be positional; multi-field variants use named fields (**L**).
+- Named-field variants are constructed with struct-literal syntax:
+  `Shape::Rect { w: 2.0, h: 3.0 }`, with shorthand `Shape::Rect { w, h }`.
 - One impl per (trait, type) pair; the orphan rule applies.
 - `dyn Trait` for dynamic dispatch; static dispatch is the default.
 
