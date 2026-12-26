@@ -740,11 +740,168 @@ impl<'p> Codegen<'p> {
         self.builder.call(ty, func, &[data], "cleanup.remove");
     }
 
+    /// Front-to-back `(path, leaf_ty)` cleanup leaves of a tuple type.
+    /// Nested tuples recurse; a non-tuple leaf is emitted only when it is
+    /// already a cleanup type.
+    fn cleanup_tuple_leaves(&mut self, ty: &MirTy) -> Vec<(Vec<usize>, MirTy)> {
+        let mut leaves = Vec::new();
+        if let MirTy::Tuple(elems) = ty {
+            let elems = elems.clone();
+            self.cleanup_tuple_leaves_inner(&elems, &mut Vec::new(), &mut leaves);
+        }
+        leaves
+    }
+
+    fn cleanup_tuple_leaves_inner(
+        &mut self,
+        elems: &[MirTy],
+        prefix: &mut Vec<usize>,
+        leaves: &mut Vec<(Vec<usize>, MirTy)>,
+    ) {
+        for (index, elem) in elems.iter().enumerate() {
+            prefix.push(index);
+            if let MirTy::Tuple(inner) = elem {
+                let inner = inner.clone();
+                self.cleanup_tuple_leaves_inner(&inner, prefix, leaves);
+            } else if self.is_drop_local_ty(elem) {
+                leaves.push((prefix.clone(), elem.clone()));
+            }
+            prefix.pop();
+        }
+    }
+
+    fn cleanup_has_entries(&mut self, ty: &MirTy) -> bool {
+        self.is_drop_local_ty(ty) || !self.cleanup_tuple_leaves(ty).is_empty()
+    }
+
+    fn tuple_leaf_address(
+        &mut self,
+        state: &FnState,
+        local: LocalId,
+        path: &[usize],
+        _span: Span,
+    ) -> Result<Value, String> {
+        let mut addr = *state
+            .allocas
+            .get(&local)
+            .ok_or_else(|| format!("missing alloca for local {}", local.0))?;
+        let mut cur_ty = state.func.local_ty(local);
+        for &index in path {
+            let elems = match cur_ty.deref_ref() {
+                MirTy::Tuple(elems) => elems.clone(),
+                _ => break,
+            };
+            let tuple_llvm = self.ty(&MirTy::Tuple(elems.clone()));
+            let i32t = self.ctx.int32();
+            let zero = self.ctx.const_int(i32t, 0, false);
+            let idx = self.ctx.const_int(i32t, index as u128, false);
+            addr = self
+                .builder
+                .gep(tuple_llvm, addr, &[zero, idx], "tuplecleanup.field");
+            cur_ty = elems.get(index).cloned().unwrap_or(MirTy::Error);
+        }
+        Ok(addr)
+    }
+
+    fn cleanup_register_local(
+        &mut self,
+        state: &FnState,
+        local: LocalId,
+        func_index: usize,
+        frame_tag: Value,
+        span: Span,
+    ) -> Result<(), String> {
+        let ty = state.func.local_ty(local);
+        if matches!(ty, MirTy::Tuple(_)) {
+            let leaves = self.cleanup_tuple_leaves(&ty);
+            for (path, leaf_ty) in leaves.into_iter().rev() {
+                let glue = self.glue_for(&leaf_ty, func_index, local, span)?;
+                let addr = self.tuple_leaf_address(state, local, &path, span)?;
+                self.emit_cleanup_push(glue, addr, frame_tag);
+            }
+            return Ok(());
+        }
+        if !self.is_drop_local_ty(&ty) {
+            return Ok(());
+        }
+        let glue = self.glue_for(&ty, func_index, local, span)?;
+        let data = *state
+            .allocas
+            .get(&local)
+            .ok_or_else(|| format!("missing alloca for local {}", local.0))?;
+        self.emit_cleanup_push(glue, data, frame_tag);
+        Ok(())
+    }
+
+    fn cleanup_remove_tuple_under(
+        &mut self,
+        state: &FnState,
+        local: LocalId,
+        prefix: &[usize],
+        span: Span,
+    ) {
+        let ty = state.func.local_ty(local);
+        if !matches!(ty, MirTy::Tuple(_)) {
+            return;
+        }
+        let leaves = self.cleanup_tuple_leaves(&ty);
+        for (path, _leaf) in leaves {
+            if path.starts_with(prefix)
+                && let Ok(addr) = self.tuple_leaf_address(state, local, &path, span)
+            {
+                self.emit_cleanup_remove(addr);
+            }
+        }
+    }
+
+    /// If `place` is a pure chain of tuple-field projections rooted at a
+    /// tuple local, return the root local and field-index path.
+    fn tuple_field_path(&self, state: &FnState, place: &Place) -> Option<(LocalId, Vec<usize>)> {
+        let mut rev: Vec<usize> = Vec::new();
+        let mut cur = place;
+        loop {
+            match cur {
+                Place::Field(base, index) => {
+                    rev.push(*index);
+                    cur = base;
+                }
+                Place::Local(local) => {
+                    rev.reverse();
+                    let root_ty = state.func.local_ty(*local);
+                    let mut cur_ty = root_ty.clone();
+                    for &index in &rev {
+                        match cur_ty {
+                            MirTy::Tuple(elems) => {
+                                cur_ty = elems.get(index).cloned()?;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    if matches!(root_ty, MirTy::Tuple(_)) {
+                        return Some((*local, rev));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// Remove the panic-cleanup entry for `local` when its type registers
     /// one. Moving or consuming a value transfers ownership away from the
     /// source local; leaving its entry behind would double-drop on unwind.
     fn cleanup_remove_local(&mut self, state: &FnState, local: LocalId) {
-        let cleanup_ty = self.is_drop_local_ty(&state.func.local_ty(local));
+        let ty = state.func.local_ty(local);
+        if matches!(ty, MirTy::Tuple(_)) {
+            let leaves = self.cleanup_tuple_leaves(&ty);
+            for (path, _leaf) in leaves {
+                if let Ok(addr) = self.tuple_leaf_address(state, local, &path, state.func.span) {
+                    self.emit_cleanup_remove(addr);
+                }
+            }
+            return;
+        }
+        let cleanup_ty = self.is_drop_local_ty(&ty);
         if !cleanup_ty {
             return;
         }
@@ -1069,11 +1226,11 @@ impl<'p> Codegen<'p> {
         let needs_cleanup_pop = func
             .params
             .iter()
-            .any(|param| self.is_drop_local_ty(&param.ty))
+            .any(|param| self.cleanup_has_entries(&param.ty))
             || func
                 .locals
                 .iter()
-                .any(|local| self.is_drop_local_ty(&local.ty));
+                .any(|local| self.cleanup_has_entries(&local.ty));
         for local in &func.locals {
             let ty = self.ty(&local.ty);
             let ptr = if self.is_drop_local_ty(&local.ty)
@@ -1103,12 +1260,18 @@ impl<'p> Codegen<'p> {
         // later assignments would leave overwritten values un-unwound on
         // panic. The runtime replaces an existing entry in O(1).
         let fat_stack_ok = self.can_stack_fat_slot(&func);
+        let init_state = FnState {
+            func: &func,
+            llvm_fn: self.functions[index].0,
+            allocas: &allocas,
+            current: blocks[&func.entry],
+            entry: blocks[&func.entry],
+            fat_stack_ok,
+        };
         for (param, value) in func.params.iter().zip(params.iter()) {
             self.builder.store(*value, allocas[&param.local]);
-            if self.is_drop_local_ty(&param.ty) {
-                let glue = self.glue_for(&param.ty, index, param.local, func.span)?;
-                let data = allocas[&param.local];
-                self.emit_cleanup_push(glue, data, frame_tag);
+            if self.cleanup_has_entries(&param.ty) {
+                self.cleanup_register_local(&init_state, param.local, index, frame_tag, func.span)?;
             }
         }
         for (block_pos, block) in func.blocks.iter().enumerate() {
@@ -1162,12 +1325,10 @@ impl<'p> Codegen<'p> {
                                 | Rvalue::ClosureCap { .. }
                         );
                         if let Place::Local(dest) = place
-                            && self.is_drop_local_ty(&func.local_ty(*dest))
+                            && self.cleanup_has_entries(&func.local_ty(*dest))
                             && !aliases_receiver
                         {
-                            let ty = func.local_ty(*dest);
-                            let glue = self.glue_for(&ty, index, *dest, *span)?;
-                            self.emit_cleanup_push(glue, addr, frame_tag);
+                            self.cleanup_register_local(&state, *dest, index, frame_tag, *span)?;
                         }
                     }
                     Stmt::Drop { place, span } => {
@@ -1181,8 +1342,12 @@ impl<'p> Codegen<'p> {
                         // tracked cleanup entry; leak the rest rather than
                         // double-drop the projected value on unwind.
                         if let Place::Local(local) = place {
-                            if self.is_drop_local_ty(&func.local_ty(*local)) {
+                            if self.cleanup_has_entries(&func.local_ty(*local)) {
                                 self.cleanup_remove_local(&state, *local);
+                            }
+                        } else if let Some((root, path)) = self.tuple_field_path(&state, place) {
+                            if !path.is_empty() {
+                                self.cleanup_remove_tuple_under(&state, root, &path, *span);
                             }
                         } else {
                             let place_ty = self.place_ty_of(&state, place);
@@ -2757,7 +2922,12 @@ impl<'p> Codegen<'p> {
                 let llvm_ty = self.ty(&field_ty);
                 let value = self.builder.load(llvm_ty, addr, "field");
                 if !ty_is_copy(&field_ty) {
-                    self.cleanup_remove_place_root(state, place);
+                    if let Some((root, mut path)) = self.tuple_field_path(state, place) {
+                        path.push(*index);
+                        self.cleanup_remove_tuple_under(state, root, &path, span);
+                    } else {
+                        self.cleanup_remove_place_root(state, place);
+                    }
                 }
                 value
             }
@@ -2767,7 +2937,7 @@ impl<'p> Codegen<'p> {
                 let elem_ty = index_elem_ty(&base_ty);
                 let llvm_ty = self.ty(&elem_ty);
                 let value = self.builder.load(llvm_ty, addr, "index");
-                if !ty_is_copy(&elem_ty) {
+                if !ty_is_copy(&elem_ty) && !matches!(base_ty.deref_ref(), MirTy::Array(..)) {
                     self.cleanup_remove_place_root(state, place);
                 }
                 value

@@ -348,7 +348,61 @@ fn panic_after_partial_tuple_move_drops_moved_value_once() {
     assert_panic_drops_once_all_engines(
         "partial-tuple-move",
         "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let t = (G { id: 1 }, G { id: 2 });\n    let g = t.0;\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v + g.id);\n}\n",
-        "after G1 ",
+        "after G1 G2 ",
+    );
+}
+
+#[test]
+fn panic_drops_untouched_tuple_fields_once() {
+    assert_panic_drops_once_all_engines(
+        "untouched-tuple",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let t = (G { id: 1 }, G { id: 2 });\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v);\n}\n",
+        "after G1 G2 ",
+    );
+}
+
+#[test]
+fn panic_after_whole_tuple_move_drops_once() {
+    assert_panic_drops_once_all_engines(
+        "whole-tuple-move",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let t = (G { id: 1 }, G { id: 2 });\n    let u = t;\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v);\n}\n",
+        "after G1 G2 ",
+    );
+}
+
+#[test]
+fn panic_after_tuple_literal_consumption_drops_once() {
+    assert_panic_drops_once_all_engines(
+        "tuple-literal-consumption",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let t = (G { id: 1 }, G { id: 2 });\n    let u = (t, G { id: 3 });\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v);\n}\n",
+        "after G1 G2 G3 ",
+    );
+}
+
+#[test]
+fn panic_after_nested_tuple_field_move_drops_live_leaves_once() {
+    assert_panic_drops_once_all_engines(
+        "nested-tuple-field-move",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let t = ((G { id: 1 }, G { id: 2 }), G { id: 3 });\n    let pair = t.0;\n    let x = pair.1;\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v + x.id);\n}\n",
+        "after G2 G1 G3 ",
+    );
+}
+
+#[test]
+fn panic_after_tuple_partial_move_and_replacement_drops_once() {
+    assert_panic_drops_once_all_engines(
+        "tuple-partial-replace",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn take(x: G) -> () {}\nfn main() -> () {\n    let mut t = (G { id: 1 }, G { id: 2 });\n    take(t.1);\n    t = (G { id: 3 }, G { id: 4 });\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v);\n}\n",
+        "G2 G1 after G3 G4 ",
+    );
+}
+
+#[test]
+fn panic_drops_tuple_fields_in_declaration_order() {
+    assert_panic_drops_once_all_engines(
+        "tuple-declaration-order",
+        "struct G { id: int }\nimpl Drop for G { fn drop(&mut self) -> () { print(\"G\"); print(self.id); print(\" \"); } }\nfn main() -> () {\n    let t = (G { id: 1 }, G { id: 2 });\n    let later = G { id: 3 };\n    print(\"after \");\n    let zero = 0;\n    let v = 1 / zero;\n    print(v + later.id);\n}\n",
+        "after G3 G1 G2 ",
     );
 }
 

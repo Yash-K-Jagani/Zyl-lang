@@ -376,7 +376,9 @@ impl<'p> Interpreter<'p> {
             // place; unwrap it for declared owned ADTs so unwinding still
             // drops the pointee.
             let owned = match &value {
-                Value::Ref(cell) if matches!(declared, MirTy::Adt { .. }) => {
+                Value::Ref(cell)
+                    if matches!(declared, MirTy::Adt { .. } | MirTy::Tuple(_)) =>
+                {
                     cell.borrow().clone()
                 }
                 other => other.clone(),
@@ -396,6 +398,11 @@ impl<'p> Interpreter<'p> {
                 // Secondary panics during unwinding are ignored: the
                 // original panic wins.
                 let _ = self.call_function(drop_fn, vec![value], span);
+            } else if matches!(declared, MirTy::Tuple(_)) {
+                // Unwinding drops live tuple fields front to back; moved
+                // fields were cleared to `Unit` when they were moved out.
+                locals[local.id.0 as usize] = Value::Unit;
+                let _ = self.drop_value_typed(&owned, &declared, span);
             } else if matches!(&owned, Value::Enum { .. })
                 && self.program.adts[adt.unwrap().0 as usize].kind == zyl_mir::AdtKind::Enum
             {
@@ -565,16 +572,33 @@ impl<'p> Interpreter<'p> {
                         consumed.extend(elems.iter().copied());
                     }
                     Rvalue::BoxCast { operand, .. } => consumed.push(*operand),
-                    Rvalue::Field { place, .. }
-                    | Rvalue::Index { place, .. }
-                    | Rvalue::Deref(place) => {
+                    Rvalue::Field { place, index } => {
+                        let moved = Place::Field(Box::new(place.clone()), *index);
+                        let field_ty = self.place_ty(func, &moved);
+                        if !Self::mir_is_copy(&field_ty) {
+                            if tuple_field_path(func, &moved).is_some() {
+                                // Moving a tuple field transfers ownership to
+                                // the destination; clear the source field so
+                                // unwinding does not drop it twice.
+                                self.set_place(func, locals, &moved, Value::Unit, *span)?;
+                            } else if !result_copy {
+                                moved_roots.push(place.root());
+                            }
+                        }
+                    }
+                    Rvalue::Index { place, .. } | Rvalue::Deref(place) => {
                         if !result_copy {
-                            moved_roots.push(place.root());
+                            let root = place.root();
+                            if !matches!(func.local_ty(root), MirTy::Tuple(_)) {
+                                moved_roots.push(root);
+                            }
                         }
                     }
                     Rvalue::EnumPayload { value: src, .. } => {
                         if !result_copy {
-                            moved_roots.push(*src);
+                            if !matches!(func.local_ty(*src), MirTy::Tuple(_)) {
+                                moved_roots.push(*src);
+                            }
                         }
                     }
                     _ => {}
@@ -584,7 +608,11 @@ impl<'p> Interpreter<'p> {
                         if Some(src) == dest_local {
                             continue;
                         }
-                        if matches!(func.local_ty(src), MirTy::Adt { .. }) {
+                        let src_ty = func.local_ty(src);
+                        if matches!(src_ty, MirTy::Adt { .. })
+                            || (matches!(src_ty, MirTy::Tuple(_))
+                                && !Self::mir_is_copy(&src_ty))
+                        {
                             locals[src.0 as usize] = Value::Unit;
                             inits.remove(&src);
                         }
@@ -644,6 +672,9 @@ impl<'p> Interpreter<'p> {
             Place::Field(base, index) => {
                 let base_ty = self.place_ty(func, base);
                 match base_ty.deref_ref() {
+                    MirTy::Tuple(elems) => {
+                        elems.get(*index).cloned().unwrap_or(MirTy::Error)
+                    }
                     MirTy::Adt { id, args, .. } => {
                         let def = &self.program.adts[id.0 as usize];
                         // Struct fields live in `fields`; `variants` is
@@ -707,6 +738,10 @@ impl<'p> Interpreter<'p> {
     /// places and their elements, whose types fully determine the
     /// recursion (`Map` entries are `[key, value]` tuples here).
     fn drop_value_typed(&mut self, value: &Value, ty: &MirTy, span: Span) -> Result<(), Panic> {
+        if matches!(value, Value::Unit) {
+            // A moved/cleared slot is no longer owned.
+            return Ok(());
+        }
         if let Value::Ref(cell) = value {
             let inner = cell.borrow().clone();
             let next_ty = match ty.deref_ref() {
@@ -1542,12 +1577,17 @@ impl<'p> Interpreter<'p> {
                     .map(|arg| locals[arg.0 as usize].clone())
                     .collect();
                 let result = self.eval_call(func, locals, callee, &arg_values, args, ty, span);
-                // By-value ADT arguments are moved into the callee (whose
-                // frame owns their drops), on success and on panic alike.
-                // (Other types are left alone: intrinsic receivers such as
-                // strings are passed as place values, not moves.)
+                // By-value ADT and non-Copy tuple arguments are moved into
+                // the callee (whose frame owns their drops), on success and
+                // on panic alike. (Other types are left alone: intrinsic
+                // receivers such as strings are passed as place values, not
+                // moves.)
                 for arg in args {
-                    if matches!(func.local_ty(*arg), MirTy::Adt { .. }) {
+                    let arg_ty = func.local_ty(*arg);
+                    if matches!(arg_ty, MirTy::Adt { .. })
+                        || (matches!(arg_ty, MirTy::Tuple(_))
+                            && !Self::mir_is_copy(&arg_ty))
+                    {
                         locals[arg.0 as usize] = Value::Unit;
                         if let Some(inits) = self.frame_inits.last_mut() {
                             inits.remove(arg);
@@ -3417,6 +3457,39 @@ impl<'p> Interpreter<'p> {
                     }),
                 }
             }
+        }
+    }
+}
+
+/// If `place` is a pure chain of tuple-field projections rooted at a
+/// tuple local, return the root local and field-index path.
+fn tuple_field_path(func: &zyl_mir::Function, place: &Place) -> Option<(LocalId, Vec<usize>)> {
+    let mut rev: Vec<usize> = Vec::new();
+    let mut cur = place;
+    loop {
+        match cur {
+            Place::Field(base, index) => {
+                rev.push(*index);
+                cur = base;
+            }
+            Place::Local(local) => {
+                rev.reverse();
+                let root_ty = func.local_ty(*local);
+                let mut cur_ty = root_ty.clone();
+                for &index in &rev {
+                    match cur_ty {
+                        MirTy::Tuple(elems) => {
+                            cur_ty = elems.get(index).cloned()?;
+                        }
+                        _ => return None,
+                    }
+                }
+                if matches!(root_ty, MirTy::Tuple(_)) {
+                    return Some((*local, rev));
+                }
+                return None;
+            }
+            _ => return None,
         }
     }
 }
