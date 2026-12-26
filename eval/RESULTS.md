@@ -16,6 +16,35 @@ clang from the host PATH). Commands are in [`README.md`](README.md).
 | Bootstrap LLVM-IR parity | pass | 22 corpus files, six clang configs, ~376 s |
 | Bootstrap stage-2 fixpoint | pass | B2/B3 self-hosted MIR and corpus agree, ~423 s |
 
+## Clean-machine release install
+
+Validated 2026-12-26 on Windows x86-64 with the release archive rebuilt from
+HEAD (`zyl-1.0.0-x86_64-pc-windows-gnu.zip`, 98,483,518 bytes). The archive
+bundles `bin/LLVM-C.dll`, `bin/rust-lld.exe` plus its MinGW runtime DLLs,
+`lib/libzyl_runtime.a`, and `lib/zyl-crt/` (the toolchain's self-contained CRT
+and import libraries). It was installed with `scripts/install.ps1` into a fresh
+prefix, then exercised with `PATH` limited to the installed `bin`, `System32`,
+and `Windows`; `RUSTUP_HOME` and `CARGO_HOME` pointed at nonexistent
+directories; all `ZYL_*` overrides were unset; and `clang` was absent from
+that `PATH`.
+
+| Step | Result |
+|---|---|
+| `zyl doctor` | exit 0; bundled `rust-lld` and runtime reported; LLVM linked in-process |
+| `zyl new hello` | exit 0; creates `zyl.toml` and `src/main.zyl` |
+| `zyl check src/main.zyl` | exit 0; 0 errors, 0 warnings |
+| `zyl fmt --check src/main.zyl` | exit 0; generated template is formatter-clean |
+| `zyl run --engine=native` | `hello, zyl`, exit 0 (linked with bundled `rust-lld` + CRT) |
+| `zyl run --engine=jit` | `hello, zyl`, exit 0 |
+| `zyl run --engine=interp` | `hello, zyl`, exit 0 without waiting on stdin |
+| `zyl build --offline` | built `main.exe`; runs and prints `hello, zyl` |
+| `zyl build --release --offline -o hello-release.exe` | built stripped binary; runs and prints `hello, zyl` |
+| piped stdin to interp `std::io::read_line` | `piped-input`, exit 0 |
+
+The local validation archive was rebuilt without `ZYL_RELEASE_KEY` (no signing
+seed was available), so signature verification was not re-run for this row;
+the `scripts/install.*` `ZYL_TRUSTED_KEY` verification path is unchanged.
+
 ## Self-hosting corpus
 
 - MIR: 30 files under `bootstrap/mir-corpus/`.

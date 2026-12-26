@@ -35,6 +35,7 @@ harness.
 | Bootstrap reaches a stage-2 fixpoint | `cargo test -p zyl-driver --test bootstrap bootstrap_stage2_fixpoint` | B2 and B3 produce identical expanded source and MIR, and corpus MIR matches stage 0 |
 | Runtime stays within the Rust budget | `./scripts/bench.ps1 --check` | twelve programs with equal checksums; geomean ≤ 1.05× Rust (C budget is a recorded exception; see below) |
 | Language comparison suite runs identically in Zyl, Python and Rust | `./scripts/eval.ps1 --compare` | same as above through the one-shot eval runner; metrics recorded in `eval/RESULTS.md` and `eval/compare-results.json` |
+| Installed release runs without Rust, LLVM, clang, or a C compiler on `PATH` | install an archive with `scripts/install.*` and follow the README Quickstart under a restricted `PATH` | `zyl doctor` exits 0 with bundled `rust-lld`/runtime; `new`, `check`, `fmt`, `run` (native/JIT/interp), and `build` pass; recorded in `eval/RESULTS.md` |
 
 ## Artifact layout
 

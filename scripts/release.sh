@@ -18,6 +18,17 @@ install -m644 target/release/libzyl_runtime.a "$dist/lib/"
 # The zyl binary links LLVM-C dynamically; bundle the shared library
 # the build copied next to the artifacts.
 install -m755 target/release/libLLVM-C.so* "$dist/bin/" 2>/dev/null || true
+# Standalone linking: bundle rust-lld (+ the GNU CRT/import libraries when
+# the target ships them) so installed builds do not need Rust or a C toolchain.
+sysroot="$(rustc --print sysroot)"
+lld="$sysroot/lib/rustlib/$target/bin/rust-lld"
+[ -f "$lld" ] || { echo "rust-lld not found at $lld" >&2; exit 1; }
+install -m755 "$lld" "$dist/bin/rust-lld"
+crt="$sysroot/lib/rustlib/$target/lib/self-contained"
+if [ -d "$crt" ]; then
+  mkdir -p "$dist/lib/zyl-crt"
+  cp -R "$crt/." "$dist/lib/zyl-crt/"
+fi
 install -m644 docs/book.md docs/DIAGNOSTICS.md docs/GRAMMAR.md "$dist/share/doc/zyl/"
 
 archive="zyl-$version-$target.tar.gz"

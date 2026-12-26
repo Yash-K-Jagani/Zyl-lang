@@ -51,6 +51,30 @@ $ echo $?
 1
 ```
 
+## Quickstart
+
+Install a release archive with `scripts/install.ps1` (Windows) or
+`scripts/install.sh` (Linux), then put its `bin` directory on `PATH`:
+
+```console
+$ ./scripts/install.ps1 zyl-1.0.0-x86_64-pc-windows-gnu.zip zyl-dist
+$ $env:PATH = "$PWD\zyl-dist\bin;$env:PATH"
+$ zyl doctor
+$ zyl new hello
+$ cd hello
+$ zyl run          # hello, zyl
+$ zyl run --engine=interp
+$ zyl build --offline
+$ .\main.exe
+```
+
+The archive bundles LLVM-C, `rust-lld`, the runtime archive, and (on
+windows-gnu) the MinGW CRT/import libraries, so `check`, `run`, and `build`
+work without Rust, LLVM, clang, or a C compiler on `PATH`. Inside a project,
+`zyl run` and `zyl build` default to `src/main.zyl`; pass a file to override
+it. For signed archives, set `ZYL_TRUSTED_KEY` to the pinned Ed25519 public
+key during install.
+
 ## Examples
 
 Start with the tour in [docs/book.md](docs/book.md) and

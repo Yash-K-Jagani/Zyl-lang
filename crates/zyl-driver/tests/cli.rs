@@ -238,11 +238,7 @@ fn panic_after_overwrite_drops_each_value_once_on_all_engines() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn assert_panic_drops_once_all_engines(
-    name: &str,
-    source: &str,
-    expected_stdout: &str,
-) {
+fn assert_panic_drops_once_all_engines(name: &str, source: &str, expected_stdout: &str) {
     let dir = tempdir();
     std::fs::write(dir.join("a.zyl"), source).unwrap();
     for engine in ["interp", "native", "jit"] {
@@ -1102,6 +1098,60 @@ fn completions_and_man_come_from_the_command_table() {
     assert!(stdout.contains("source.zyl"), "{stdout}");
     assert!(stdout.contains("unchecked"), "{stdout}");
     assert!(stdout.contains("i128"), "{stdout}");
+}
+
+#[test]
+fn new_project_runs_and_builds_without_an_explicit_file() {
+    let dir = tempdir();
+    let created = zyl()
+        .current_dir(&dir)
+        .args(["new", "hello"])
+        .output()
+        .expect("run zyl new");
+    assert_eq!(created.status.code(), Some(0));
+
+    let project = dir.join("hello");
+    for engine in ["native", "jit", "interp"] {
+        let output = zyl()
+            .current_dir(&project)
+            .args(["run", &format!("--engine={engine}")])
+            .output()
+            .expect("run zyl run in new project");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{engine}: {stdout} {stderr}");
+        assert_eq!(stdout, "hello, zyl", "{engine}: {stdout} {stderr}");
+    }
+
+    let formatted = zyl()
+        .current_dir(&project)
+        .args(["fmt", "--check", "src/main.zyl"])
+        .output()
+        .expect("check new project formatting");
+    assert_eq!(
+        formatted.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&formatted.stdout)
+    );
+
+    let built = zyl()
+        .current_dir(&project)
+        .args(["build", "--offline"])
+        .output()
+        .expect("run zyl build in new project");
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let exe = project.join(if cfg!(windows) { "main.exe" } else { "main" });
+    assert!(exe.is_file(), "missing {}", exe.display());
+    let output = Command::new(&exe).output().expect("run built hello");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "hello, zyl");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

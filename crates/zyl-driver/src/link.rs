@@ -166,18 +166,22 @@ fn gnu_crt_dir() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let root = sysroot()?;
-    let candidates = [
-        root.join("lib")
-            .join("rustlib")
-            .join(TARGET)
-            .join("lib")
-            .join("self-contained"),
-        // Packaged layout: lib/zyl-crt next to the runtime archive.
-        find_runtime_archive()
-            .and_then(|archive| archive.parent().map(|dir| dir.join("zyl-crt")))
-            .unwrap_or_default(),
-    ];
+    let mut candidates = Vec::new();
+    if let Some(root) = sysroot() {
+        candidates.push(
+            root.join("lib")
+                .join("rustlib")
+                .join(TARGET)
+                .join("lib")
+                .join("self-contained"),
+        );
+    }
+    // Packaged layout: lib/zyl-crt next to the runtime archive.
+    if let Some(dir) =
+        find_runtime_archive().and_then(|archive| archive.parent().map(|dir| dir.join("zyl-crt")))
+    {
+        candidates.push(dir);
+    }
     candidates
         .into_iter()
         .find(|path| path.join("crt2.o").is_file())

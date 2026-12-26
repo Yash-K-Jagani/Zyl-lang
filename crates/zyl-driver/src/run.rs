@@ -282,6 +282,7 @@ pub fn run_path_workers(
         Engine::Interp => {
             let input: Vec<u8> = match stdin_bytes {
                 Some(bytes) => bytes.to_vec(),
+                None if !program.reads_stdin() => Vec::new(),
                 None => {
                     let mut buf = Vec::new();
                     let _ = std::io::stdin().lock().read_to_end(&mut buf);

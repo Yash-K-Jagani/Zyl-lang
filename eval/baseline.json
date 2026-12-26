@@ -52,5 +52,11 @@
     "results_file": "eval/compare-results.json",
     "test": "examples::compare_examples_agree_and_record_metrics",
     "note": "Run time averages 10 CLI invocations including process startup; build time and artifact size use release builds."
+  },
+  "release": {
+    "archive": "zyl-1.0.0-x86_64-pc-windows-gnu.zip",
+    "bundled": ["LLVM-C.dll", "rust-lld.exe", "MinGW runtime DLLs", "libzyl_runtime.a", "lib/zyl-crt"],
+    "clean_path_smoke": "pass",
+    "quickstart": "zyl new hello && cd hello && zyl run"
   }
 }

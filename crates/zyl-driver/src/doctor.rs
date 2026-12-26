@@ -3,7 +3,7 @@
 //! Every line is measured, not assumed. If LLVM is not linked, the report says
 //! so and the command exits 3 instead of claiming a working codegen backend.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use zyl_common::json::quote;
@@ -168,18 +168,39 @@ fn run_capture(program: &str, args: &[&str]) -> Option<String> {
 }
 
 pub fn find_rust_lld() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("ZYL_LLD").map(PathBuf::from)
+        && path.is_file()
+    {
+        return Some(path);
+    }
+    if let Some(path) = find_bundled_rust_lld() {
+        return Some(path);
+    }
     let sysroot = run_capture("rustc", &["--print", "sysroot"])?;
-    let name = if cfg!(windows) {
+    rust_lld_in_sysroot(Path::new(&sysroot), TARGET)
+}
+
+fn rust_lld_name() -> &'static str {
+    if cfg!(windows) {
         "rust-lld.exe"
     } else {
         "rust-lld"
-    };
-    let path = PathBuf::from(sysroot)
+    }
+}
+
+fn find_bundled_rust_lld() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join(rust_lld_name());
+    candidate.is_file().then_some(candidate)
+}
+
+fn rust_lld_in_sysroot(sysroot: &Path, target: &str) -> Option<PathBuf> {
+    let path = sysroot
         .join("lib")
         .join("rustlib")
-        .join(TARGET)
+        .join(target)
         .join("bin")
-        .join(name);
+        .join(rust_lld_name());
     path.is_file().then_some(path)
 }
 

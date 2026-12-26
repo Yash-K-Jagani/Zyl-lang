@@ -25,6 +25,24 @@ if (-not (Test-Path (Join-Path $dist 'bin\zyl.exe'))) {
 Copy-Item 'target\release\libzyl_runtime.a' (Join-Path $dist 'lib')
 # The zyl binary links LLVM-C dynamically; bundle the DLL the build copied.
 Copy-Item 'target\release\LLVM-C.dll' (Join-Path $dist 'bin')
+# Standalone linking: bundle rust-lld and the GNU CRT/import libraries so
+# installed builds do not need a Rust toolchain, gcc, or LLVM on PATH.
+$sysroot = (rustc --print sysroot).Trim()
+$lld = Join-Path $sysroot "lib\rustlib\$target\bin\rust-lld.exe"
+if (-not (Test-Path $lld)) { throw "rust-lld not found at $lld" }
+Copy-Item $lld (Join-Path $dist 'bin\rust-lld.exe')
+# rust-lld on windows-gnu imports the toolchain's GCC/pthread DLLs from its
+# own directory; bundle them beside the linker.
+Get-ChildItem (Split-Path -Parent $lld) -Filter '*.dll' | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $dist 'bin') -Force
+}
+$crt = Join-Path $sysroot "lib\rustlib\$target\lib\self-contained"
+if (Test-Path $crt) {
+    New-Item -ItemType Directory -Force (Join-Path $dist 'lib\zyl-crt') | Out-Null
+    Copy-Item (Join-Path $crt '*') (Join-Path $dist 'lib\zyl-crt') -Recurse -Force
+} elseif ($target -like '*windows*') {
+    throw "CRT self-contained directory not found at $crt (rustup component add rust-mingw)"
+}
 Copy-Item 'docs\book.md' (Join-Path $dist 'share\doc\zyl')
 Copy-Item 'docs\DIAGNOSTICS.md' (Join-Path $dist 'share\doc\zyl')
 Copy-Item 'docs\GRAMMAR.md' (Join-Path $dist 'share\doc\zyl')

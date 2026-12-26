@@ -8,6 +8,24 @@ tour is the real project in [`examples/zjson/`](../examples/zjson);
 `zjson_example_formats_queries_validates_and_rewrites` in the CLI
 tests keeps its commands and output honest.
 
+## Getting started
+
+Install a release archive with `scripts/install.ps1` or `scripts/install.sh`
+(see the README), or build from source with `cargo build -p zyl-driver`.
+Then create and run a project:
+
+```console
+$ zyl new hello
+$ cd hello
+$ zyl run                     # hello, zyl
+$ zyl run --engine=interp     # hello, zyl
+$ zyl build --offline         # builds main
+```
+
+Inside a project, `zyl run` and `zyl build` default to `src/main.zyl`.
+The release archive bundles LLVM-C, `rust-lld`, the runtime archive, and the
+windows-gnu CRT, so it does not need a separate LLVM, clang, or C toolchain.
+
 ## Hello
 
 `tests/book/hello.zyl`:

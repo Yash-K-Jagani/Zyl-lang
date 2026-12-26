@@ -1,4 +1,4 @@
-use zyl_mir::{Program, lower_graph};
+use zyl_mir::{Callee, Function, Program, Rvalue, Stmt, lower_graph};
 use zyl_sema::module::ModuleGraph;
 
 fn lower(source: &str) -> Program {
@@ -70,6 +70,61 @@ fn interpolated_strings_lower_to_concatenation() {
         !text.contains("const \"\""),
         "interpolation must not lower to an empty string:\\n{text}"
     );
+}
+
+fn replace_calls(func: &mut Function, from: &Callee, to: &Callee) -> bool {
+    let mut changed = false;
+    for block in &mut func.blocks {
+        for stmt in &mut block.stmts {
+            if let Stmt::Assign {
+                value: Rvalue::Call { callee, .. },
+                ..
+            } = stmt
+                && callee == from
+            {
+                *callee = to.clone();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+#[test]
+fn reads_stdin_tracks_entry_reachable_calls() {
+    let print_only = lower("fn main() -> () { print(1); }");
+    assert!(!print_only.reads_stdin());
+
+    let mut direct = print_only.clone();
+    assert!(replace_calls(
+        &mut direct.functions[0],
+        &Callee::Print,
+        &Callee::ReadLine
+    ));
+    assert!(direct.reads_stdin());
+
+    // A helper that reads stdin, called from main, counts.
+    let mut helper = print_only.clone();
+    let mut dead = helper.functions[0].clone();
+    dead.symbol = "crate.helper".to_string();
+    assert!(replace_calls(&mut dead, &Callee::Print, &Callee::ReadLine));
+    let helper_index = helper.functions.len();
+    helper.functions.push(dead);
+    assert!(replace_calls(
+        &mut helper.functions[0],
+        &Callee::Print,
+        &Callee::Fn(helper_index)
+    ));
+    assert!(helper.reads_stdin());
+
+    // An unreachable helper that reads stdin must not make a print-only
+    // entry point wait for stdin.
+    let mut unreachable = print_only.clone();
+    let mut dead = unreachable.functions[0].clone();
+    dead.symbol = "crate.dead".to_string();
+    assert!(replace_calls(&mut dead, &Callee::Print, &Callee::ReadLine));
+    unreachable.functions.push(dead);
+    assert!(!unreachable.reads_stdin());
 }
 
 #[test]

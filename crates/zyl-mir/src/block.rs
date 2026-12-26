@@ -6,7 +6,7 @@ use zyl_common::Span;
 use zyl_sema::ty::AdtId;
 
 use crate::place::{LocalDef, LocalId, Place};
-use crate::rvalue::Rvalue;
+use crate::rvalue::{Callee, Rvalue};
 use crate::ty::{MirTy, PayloadTy};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -260,6 +260,58 @@ impl Program {
 
     pub fn find_function(&self, symbol: &str) -> Option<usize> {
         self.functions.iter().position(|func| func.symbol == symbol)
+    }
+
+    /// Whether the entry-reachable program reads stdin. The interpreter
+    /// eagerly fills its input buffer, so callers use this to avoid
+    /// blocking print-only programs on an interactive or still-open stdin.
+    pub fn reads_stdin(&self) -> bool {
+        let Some(entry) = self.entry else {
+            return false;
+        };
+        let mut seen = vec![false; self.functions.len()];
+        let mut stack = vec![entry];
+        let mut dyn_expanded = false;
+        while let Some(index) = stack.pop() {
+            if index >= self.functions.len() || seen[index] {
+                continue;
+            }
+            seen[index] = true;
+            for block in &self.functions[index].blocks {
+                for stmt in &block.stmts {
+                    let Stmt::Assign { value, .. } = stmt else {
+                        continue;
+                    };
+                    match value {
+                        Rvalue::Call { callee, .. } => match callee {
+                            Callee::ReadLine
+                            | Callee::ReadInts
+                            | Callee::ReadBytes
+                            | Callee::ReadText => return true,
+                            Callee::Fn(next) => stack.push(*next),
+                            _ => {}
+                        },
+                        Rvalue::MakeClosure { func, .. } => stack.push(*func),
+                        Rvalue::VecSort {
+                            cmp_fn: Some(func), ..
+                        } => stack.push(*func),
+                        Rvalue::CallDyn { .. } if !dyn_expanded => {
+                            // An indirect call can reach any instantiated
+                            // trait method or drop implementation.
+                            dyn_expanded = true;
+                            for vtable in &self.vtables {
+                                stack.extend(vtable.slots.iter().copied());
+                                if let Some(drop_fn) = vtable.drop_fn {
+                                    stack.push(drop_fn);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Instantiate a payload list against whole-type generic arguments.

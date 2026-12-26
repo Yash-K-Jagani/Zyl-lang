@@ -519,7 +519,7 @@ fn cmd_run(args: &[String]) -> i32 {
     if workers.is_some() && engine != run::Engine::Interp {
         return usage_error("`--workers` is a deterministic-scheduler flag for `--engine=interp`");
     }
-    let Some(path) = path else {
+    let Some(path) = path.or_else(default_project_entry) else {
         return usage_error("`run` takes exactly one file");
     };
     apply_link_libs(&link_libs);
@@ -839,7 +839,7 @@ fn cmd_build(args: &[String]) -> i32 {
         }
         index += 1;
     }
-    let Some(path) = path else {
+    let Some(path) = path.or_else(default_project_entry) else {
         return usage_error("`build` takes exactly one file");
     };
     let _ = link::find_runtime_archive;
@@ -1014,7 +1014,7 @@ fn cmd_new(args: &[String]) -> i32 {
     let _ = std::fs::write(dir.join("zyl.toml"), manifest.render());
     let _ = std::fs::write(
         src.join("main.zyl"),
-        "fn main() -> () { print(\"hello, zyl\"); }\n",
+        "fn main() -> () {\n    print(\"hello, zyl\");\n}\n",
     );
     println!("created {name}");
     exit::OK
@@ -1022,6 +1022,14 @@ fn cmd_new(args: &[String]) -> i32 {
 
 fn project_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Default entry for a `zyl new` project: `src/main.zyl` in the current
+/// project directory. Explicit file arguments still win.
+fn default_project_entry() -> Option<PathBuf> {
+    let dir = project_dir();
+    let entry = dir.join("src").join("main.zyl");
+    (dir.join("zyl.toml").is_file() && entry.is_file()).then_some(entry)
 }
 
 fn load_project() -> Result<(PathBuf, zyl_manifest::Manifest), i32> {
