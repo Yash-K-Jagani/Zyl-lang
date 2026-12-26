@@ -44,6 +44,18 @@ with a static message naming the operation. Bounds checks lower to
 | `zyl_print_newline` | `void()` | `\n`. |
 | `zyl_flush` | `void()` | Flush the buffered writer. |
 
+`eprint` writes the same rendering to stderr, unbuffered, with no
+implicit newline:
+
+| Symbol | Signature | Meaning |
+|---|---|---|
+| `zyl_eprint_int` | `void(i64)` | Decimal integer. |
+| `zyl_eprint_uint` | `void(u64)` | Decimal unsigned. |
+| `zyl_eprint_float` | `void(float)` | Rust `Display` for `f64`. |
+| `zyl_eprint_bool` | `void(i32)` | `true`/`false` (nonzero is true). |
+| `zyl_eprint_char` | `void(u32)` | One Unicode scalar (invalid → U+FFFD). |
+| `zyl_eprint_str` | `void(const u8*, usize)` | Raw UTF-8 bytes. |
+
 ## Input
 
 Each writes its result through an out-pointer to the 16-byte slice

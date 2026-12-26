@@ -1519,21 +1519,48 @@ pub extern "C" fn zyl_str_from_bytes(
     buf
 }
 
-/// `eprint` sink: integers and text to stderr, unbuffered.
+/// `eprint` sink: same formatting as `print`, written unbuffered to
+/// stderr with no implicit newline.
+fn write_stderr(bytes: &[u8]) {
+    let _ = std::io::stderr().lock().write_all(bytes);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn zyl_eprint_int(value: i64) {
-    let _ = writeln!(std::io::stderr().lock(), "{value}");
+    write_stderr(value.to_string().as_bytes());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_eprint_uint(value: u64) {
+    write_stderr(value.to_string().as_bytes());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_eprint_float(value: f64) {
+    write_stderr(value.to_string().as_bytes());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_eprint_bool(value: i32) {
+    write_stderr(if value != 0 { b"true" } else { b"false" });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_eprint_char(value: u32) {
+    let ch = char::from_u32(value).unwrap_or('\u{FFFD}');
+    let mut buf = [0u8; 4];
+    write_stderr(ch.encode_utf8(&mut buf).as_bytes());
 }
 
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: generated code passes valid UTF-8 views.
 pub extern "C" fn zyl_eprint_str(ptr: *const u8, len: usize) {
-    if ptr.is_null() {
+    if ptr.is_null() || len == 0 {
         return;
     }
     // SAFETY: forwarded from the caller contract.
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let _ = std::io::stderr().lock().write_all(bytes);
+    write_stderr(bytes);
 }
 
 /// Length in bytes of a NUL-free C string argument (argv/env helpers for

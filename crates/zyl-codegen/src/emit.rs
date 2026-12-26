@@ -100,6 +100,10 @@ struct RuntimeFns {
     str_split: (Function, Type),
     str_chars: (Function, Type),
     eprint_int: (Function, Type),
+    eprint_uint: (Function, Type),
+    eprint_float: (Function, Type),
+    eprint_bool: (Function, Type),
+    eprint_char: (Function, Type),
     eprint_str: (Function, Type),
     read_line: (Function, Type),
     str_from_bytes: (Function, Type),
@@ -352,6 +356,10 @@ impl<'p> Codegen<'p> {
                 str_split: declare("zyl_str_split", ptr, &[ptr, i64t, ptr, i64t, ptr, ptr, ptr])?,
                 str_chars: declare("zyl_str_chars", ptr, &[ptr, i64t, ptr, ptr, ptr])?,
                 eprint_int: declare("zyl_eprint_int", void, &[i64t])?,
+                eprint_uint: declare("zyl_eprint_uint", void, &[i64t])?,
+                eprint_float: declare("zyl_eprint_float", void, &[double])?,
+                eprint_bool: declare("zyl_eprint_bool", void, &[i32t])?,
+                eprint_char: declare("zyl_eprint_char", void, &[i32t])?,
                 eprint_str: declare("zyl_eprint_str", void, &[ptr, i64t])?,
                 read_line: declare("zyl_read_line", void, &[ptr])?,
                 str_from_bytes: declare("zyl_str_from_bytes", ptr, &[ptr, i64t, ptr, ptr])?,
@@ -6968,38 +6976,38 @@ impl<'p> Codegen<'p> {
             MirTy::Bool => {
                 let i32t = self.ctx.int32();
                 let extended = self.builder.zext(value, i32t, "printbool");
-                self.builder.call(
-                    self.runtime.print_bool.1,
-                    self.runtime.print_bool.0,
-                    &[extended],
-                    "print",
-                );
+                let (func, fn_ty) = if err {
+                    self.runtime.eprint_bool
+                } else {
+                    self.runtime.print_bool
+                };
+                self.builder.call(fn_ty, func, &[extended], "print");
             }
             MirTy::Float => {
-                self.builder.call(
-                    self.runtime.print_float.1,
-                    self.runtime.print_float.0,
-                    &[value],
-                    "print",
-                );
+                let (func, fn_ty) = if err {
+                    self.runtime.eprint_float
+                } else {
+                    self.runtime.print_float
+                };
+                self.builder.call(fn_ty, func, &[value], "print");
             }
             MirTy::F32 => {
                 let double = self.ctx.double_ty();
                 let extended = self.builder.fpext(value, double, "printf32");
-                self.builder.call(
-                    self.runtime.print_float.1,
-                    self.runtime.print_float.0,
-                    &[extended],
-                    "print",
-                );
+                let (func, fn_ty) = if err {
+                    self.runtime.eprint_float
+                } else {
+                    self.runtime.print_float
+                };
+                self.builder.call(fn_ty, func, &[extended], "print");
             }
             MirTy::Char => {
-                self.builder.call(
-                    self.runtime.print_char.1,
-                    self.runtime.print_char.0,
-                    &[value],
-                    "print",
-                );
+                let (func, fn_ty) = if err {
+                    self.runtime.eprint_char
+                } else {
+                    self.runtime.print_char
+                };
+                self.builder.call(fn_ty, func, &[value], "print");
             }
             MirTy::Str | MirTy::String => {
                 let ptr = self.builder.extract_value(value, 0, "printptr");
@@ -7032,6 +7040,8 @@ impl<'p> Codegen<'p> {
                 };
                 let (func, fn_ty) = if err && ty.is_signed() {
                     self.runtime.eprint_int
+                } else if err {
+                    self.runtime.eprint_uint
                 } else if ty.is_signed() {
                     self.runtime.print_int
                 } else {

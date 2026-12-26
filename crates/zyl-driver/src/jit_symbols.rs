@@ -187,12 +187,28 @@ pub fn runtime_symbols() -> Vec<(&'static str, usize)> {
             zyl_runtime::zyl_fs_remove_dir as *const () as usize,
         ),
         (
+            "zyl_eprint_bool",
+            zyl_runtime::zyl_eprint_bool as *const () as usize,
+        ),
+        (
+            "zyl_eprint_char",
+            zyl_runtime::zyl_eprint_char as *const () as usize,
+        ),
+        (
+            "zyl_eprint_float",
+            zyl_runtime::zyl_eprint_float as *const () as usize,
+        ),
+        (
             "zyl_eprint_int",
             zyl_runtime::zyl_eprint_int as *const () as usize,
         ),
         (
             "zyl_eprint_str",
             zyl_runtime::zyl_eprint_str as *const () as usize,
+        ),
+        (
+            "zyl_eprint_uint",
+            zyl_runtime::zyl_eprint_uint as *const () as usize,
         ),
         ("zyl_flush", zyl_runtime::zyl_flush as *const () as usize),
         (

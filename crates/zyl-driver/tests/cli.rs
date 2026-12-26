@@ -104,6 +104,29 @@ fn jit_engine_runs_a_program_in_process() {
 }
 
 #[test]
+fn eprint_formats_like_print_on_stderr_without_a_newline() {
+    let dir = tempdir();
+    std::fs::write(
+        dir.join("a.zyl"),
+        "fn main() -> () {\n    print(\"out\");\n    eprint(\"i=\");\n    eprint(42);\n    eprint(\" u=\");\n    let u: u32 = 7;\n    eprint(u);\n    eprint(\" f=\");\n    eprint(1.5);\n    eprint(\" b=\");\n    eprint(true);\n    eprint(\" c=\");\n    eprint('x');\n    eprint(\"\\n\");\n}\n",
+    )
+    .unwrap();
+    for engine in ["interp", "native", "jit"] {
+        let output = zyl()
+            .current_dir(&dir)
+            .args(["run", &format!("--engine={engine}"), "a.zyl"])
+            .output()
+            .expect("run zyl");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{engine}: {stderr}");
+        assert_eq!(stdout, "out", "{engine} stdout");
+        assert_eq!(stderr, "i=42 u=7 f=1.5 b=true c=x\n", "{engine} stderr");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn pgo_generate_and_consume_round_trip() {
     let dir = tempdir();
     std::fs::write(
