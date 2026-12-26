@@ -1,0 +1,29 @@
+// Panic unwind drops live tuple leaves only: moved fields live in their
+// destination locals, untouched leaves are removed at their exact field
+// addresses, and nested tuple leaves register/remove recursively.
+
+struct Guard {
+    id: int,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) -> () {
+        print("G");
+        print(self.id);
+        print(" ");
+    }
+}
+
+fn main() -> () {
+    let t = (Guard { id: 1 }, Guard { id: 2 }, Guard { id: 3 });
+    let x = t.1;
+    let u = (Guard { id: 4 }, Guard { id: 5 });
+    let y = u.0;
+    let nested = ((Guard { id: 6 }, Guard { id: 7 }), Guard { id: 8 });
+    let inner = nested.0;
+    let n = inner.1;
+    print("before ");
+    let zero = 0;
+    let v = 1 / zero;
+    print(v + x.id + y.id + n.id);
+}

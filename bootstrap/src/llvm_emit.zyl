@@ -5853,6 +5853,111 @@ fn em_is_cleanup_ty(types: &Vec<EmTy>, drops: &Vec<EmDrop>, t: &str) -> bool {
     em_drop_index(drops, base.as_str()) >= 0
 }
 
+/// Inner fields of a non-empty tuple type string; `""` for anything else
+/// (including the unit type `()`).
+fn em_tuple_inner(t: &str) -> string {
+    let base = em_trim(t);
+    if em_starts(base.as_str(), "(") && em_ends(base.as_str(), ")") {
+        let inner = em_slice(base.as_str(), 1, em_blen(base.as_str()) - 1);
+        if em_blen(em_trim(inner.as_str()).as_str()) > 0 {
+            return inner;
+        }
+    }
+    "".to_string()
+}
+
+fn em_cleanup_has_entries(types: &Vec<EmTy>, drops: &Vec<EmDrop>, t: &str) -> bool {
+    if em_is_cleanup_ty(types, drops, t) {
+        return true;
+    }
+    let inner = em_tuple_inner(t);
+    if em_blen(inner.as_str()) == 0 {
+        return false;
+    }
+    let parts = em_split_commas(inner.as_str());
+    let mut i = 0;
+    while i < parts.len() {
+        if em_cleanup_has_entries(types, drops, parts[i].as_str()) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn em_cleanup_register_ty(s: &mut EmSink, ty: &str, addr: &str) -> () {
+    let inner = em_tuple_inner(ty);
+    if em_blen(inner.as_str()) > 0 {
+        let parts = em_split_commas(inner.as_str());
+        let tuple_llvm = em_llvm_ty(ty);
+        let mut i = parts.len() - 1;
+        while i >= 0 {
+            let fty = parts[i].as_str();
+            if em_cleanup_has_entries(&s.types, &s.drops, fty) {
+                let fa = s.temp_name();
+                s.put("  ");
+                s.put(fa.as_str());
+                s.put(" = getelementptr ");
+                s.put(tuple_llvm.as_str());
+                s.put(", ptr ");
+                s.put(addr);
+                s.put(", i32 0, i32 ");
+                s.push_int(i);
+                s.put("\n");
+                em_cleanup_register_ty(s, fty, fa.as_str());
+            }
+            i = i - 1;
+        }
+        return;
+    }
+    if em_is_cleanup_ty(&s.types, &s.drops, ty) {
+        em_cleanup_push(s, ty, addr);
+    }
+}
+
+fn em_cleanup_register_local(s: &mut EmSink, f: &EmFn, id: int) -> () {
+    if id < 0 || id >= f.locals.len() {
+        return;
+    }
+    let ty = f.locals[id].as_str();
+    if !em_cleanup_has_entries(&s.types, &s.drops, ty) {
+        return;
+    }
+    let mut data: string = "%s".to_string();
+    data.push_str(em_int_str(id).as_str());
+    em_cleanup_register_ty(s, ty, data.as_str());
+}
+
+fn em_cleanup_remove_ty(s: &mut EmSink, ty: &str, addr: &str) -> () {
+    let inner = em_tuple_inner(ty);
+    if em_blen(inner.as_str()) > 0 {
+        let parts = em_split_commas(inner.as_str());
+        let tuple_llvm = em_llvm_ty(ty);
+        let mut i = 0;
+        while i < parts.len() {
+            let fty = parts[i].as_str();
+            if em_cleanup_has_entries(&s.types, &s.drops, fty) {
+                let fa = s.temp_name();
+                s.put("  ");
+                s.put(fa.as_str());
+                s.put(" = getelementptr ");
+                s.put(tuple_llvm.as_str());
+                s.put(", ptr ");
+                s.put(addr);
+                s.put(", i32 0, i32 ");
+                s.push_int(i);
+                s.put("\n");
+                em_cleanup_remove_ty(s, fty, fa.as_str());
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    if em_is_cleanup_ty(&s.types, &s.drops, ty) {
+        em_cleanup_remove(s, addr);
+    }
+}
+
 fn em_cleanup_glue(s: &mut EmSink, t: &str) -> string {
     let mut i = 0;
     while i < s.glues.len() {
@@ -5934,12 +6039,176 @@ fn em_cleanup_remove_local(s: &mut EmSink, f: &EmFn, id: int) -> () {
     if id < 0 || id >= f.locals.len() {
         return;
     }
-    if !em_is_cleanup_ty(&s.types, &s.drops, f.locals[id].as_str()) {
+    let ty = f.locals[id].as_str();
+    if !em_cleanup_has_entries(&s.types, &s.drops, ty) {
         return;
     }
     let mut data: string = "%s".to_string();
     data.push_str(em_int_str(id).as_str());
-    em_cleanup_remove(s, data.as_str());
+    em_cleanup_remove_ty(s, ty, data.as_str());
+}
+
+/// True when `text` is a pure dot-field chain rooted at a tuple local
+/// (`_4.0`, `_4.0.1`, ...), mirroring stage-0 `tuple_field_path`.
+fn em_tuple_field_path_ok(f: &EmFn, text: &str) -> bool {
+    let t = em_trim(text);
+    let b = t.bytes();
+    if b.len() < 2 || (b[0] as int) != 95 {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        let c = b[i] as int;
+        if c < 48 || c > 57 {
+            break;
+        }
+        i = i + 1;
+    }
+    if i == 1 || i >= b.len() {
+        return false;
+    }
+    let root = em_local_id(em_slice(t.as_str(), 0, i).as_str());
+    if root < 0 || root >= f.locals.len() {
+        return false;
+    }
+    let mut cur_ty = em_dup(f.locals[root].as_str());
+    if em_blen(em_tuple_inner(cur_ty.as_str()).as_str()) == 0 {
+        return false;
+    }
+    while i < b.len() {
+        if (b[i] as int) != 46 {
+            return false;
+        }
+        i = i + 1;
+        let start = i;
+        while i < b.len() {
+            let c = b[i] as int;
+            if c < 48 || c > 57 {
+                break;
+            }
+            i = i + 1;
+        }
+        if i == start {
+            return false;
+        }
+        let idx = em_parse_int(em_slice(t.as_str(), start, i).as_str());
+        let inner = em_tuple_inner(cur_ty.as_str());
+        if em_blen(inner.as_str()) == 0 {
+            return false;
+        }
+        let parts = em_split_commas(inner.as_str());
+        if idx < 0 || idx >= parts.len() {
+            return false;
+        }
+        cur_ty = em_dup(parts[idx].as_str());
+    }
+    true
+}
+
+fn em_cleanup_remove_tuple_place(s: &mut EmSink, f: &EmFn, text: &str) -> bool {
+    if !em_tuple_field_path_ok(f, text) {
+        return false;
+    }
+    let p = em_place_of(s, f, text);
+    em_cleanup_remove_ty(s, p.ty.as_str(), p.addr.as_str());
+    true
+}
+
+/// Best-effort static type of a place text without emitting IR; used to
+/// recognize fixed-array index moves.
+fn em_place_ty_fast(types: &Vec<EmTy>, f: &EmFn, text: &str) -> string {
+    let t = em_trim(text);
+    if em_starts(t.as_str(), "*") {
+        let rest = em_trim(em_slice(t.as_str(), 1, em_blen(t.as_str())).as_str());
+        let base = em_place_ty_fast(types, f, rest.as_str());
+        let mut pointee = em_ref_inner(base.as_str());
+        if em_starts(base.as_str(), "Box<") {
+            let inner = em_box_inner(base.as_str());
+            if em_blen(inner.as_str()) > 0 {
+                pointee = inner;
+            }
+        }
+        return pointee;
+    }
+    if em_ends(t.as_str(), "]") {
+        let lb = em_match_lbracket(t.as_str());
+        if lb > 0 {
+            let base_txt = em_trim(em_slice(t.as_str(), 0, lb).as_str());
+            let bty = em_deref_once(em_place_ty_fast(types, f, base_txt.as_str()).as_str());
+            if em_starts(bty.as_str(), "[") && em_ends(bty.as_str(), "]") {
+                let inner = em_slice(bty.as_str(), 1, em_blen(bty.as_str()) - 1);
+                if em_top_semi(inner.as_str()) >= 0 {
+                    return em_array_elem(bty.as_str());
+                }
+                return em_slice_elem(bty.as_str());
+            }
+            if em_starts(bty.as_str(), "Vec<") && em_ends(bty.as_str(), ">") {
+                return em_vec_inner(bty.as_str());
+            }
+            if em_str_eq(bty.as_str(), "str") || em_str_eq(bty.as_str(), "string") {
+                return "u8".to_string();
+            }
+        }
+        return "".to_string();
+    }
+    let dot = em_top_last_dot(t.as_str());
+    if dot > 0 {
+        let suffix = em_trim(em_slice(t.as_str(), dot + 1, em_blen(t.as_str())).as_str());
+        let sb = suffix.bytes();
+        let mut all_digits = sb.len() > 0;
+        let mut si = 0;
+        while si < sb.len() {
+            let c = sb[si] as int;
+            if c < 48 || c > 57 {
+                all_digits = false;
+            }
+            si = si + 1;
+        }
+        if all_digits {
+            let base_txt = em_trim(em_slice(t.as_str(), 0, dot).as_str());
+            let bp = em_place_ty_fast(types, f, base_txt.as_str());
+            let ap = em_deref_once(bp.as_str());
+            let idx = em_parse_int(suffix.as_str());
+            return em_field_ty(types, ap.as_str(), idx);
+        }
+        return "".to_string();
+    }
+    let id = em_local_id(t.as_str());
+    if id >= 0 && id < f.locals.len() {
+        return em_dup(f.locals[id].as_str());
+    }
+    "".to_string()
+}
+
+/// True for an index move whose base place is a fixed array; stage 0
+/// deliberately keeps the buffer cleanup entry in that case.
+fn em_place_base_is_array(types: &Vec<EmTy>, f: &EmFn, text: &str) -> bool {
+    let t = em_trim(text);
+    if !em_ends(t.as_str(), "]") {
+        return false;
+    }
+    let lb = em_match_lbracket(t.as_str());
+    if lb <= 0 {
+        return false;
+    }
+    let base_txt = em_trim(em_slice(t.as_str(), 0, lb).as_str());
+    let bty = em_place_ty_fast(types, f, base_txt.as_str());
+    let base = em_deref_once(bty.as_str());
+    if em_starts(base.as_str(), "[") && em_ends(base.as_str(), "]") {
+        let inner = em_slice(base.as_str(), 1, em_blen(base.as_str()) - 1);
+        return em_top_semi(inner.as_str()) >= 0;
+    }
+    false
+}
+
+fn em_cleanup_remove_moved_place(s: &mut EmSink, f: &EmFn, text: &str) -> () {
+    if em_cleanup_remove_tuple_place(s, f, text) {
+        return;
+    }
+    if em_place_base_is_array(&s.types, f, text) {
+        return;
+    }
+    em_cleanup_remove_place_root(s, f, text);
 }
 
 /// Root local id of a MIR place text (`_0`, `_0.1`, `_0[_1]`, `*_0`,
@@ -6032,6 +6301,8 @@ fn em_drop_place(s: &mut EmSink, f: &EmFn, ptxt: &str) -> () {
     let id = em_local_id(ptxt);
     if id >= 0 {
         em_cleanup_remove_local(s, f, id);
+    } else if em_tuple_field_path_ok(f, ptxt) {
+        em_cleanup_remove_ty(s, p.ty.as_str(), p.addr.as_str());
     } else if needs {
         em_cleanup_remove_place_root(s, f, ptxt);
     }
@@ -8626,7 +8897,7 @@ fn em_stmt_inner(
             } else if em_starts(rhs.as_str(), "_") || em_starts(rhs.as_str(), "*_") {
                 let pv = em_place_value(s, f, rhs.as_str());
                 if !em_mir_is_copy(pv.ty.as_str()) {
-                    em_cleanup_remove_place_root(s, f, rhs.as_str());
+                    em_cleanup_remove_moved_place(s, f, rhs.as_str());
                 }
                 em_store_addr(s, p.addr.as_str(), lt.as_str(), pv.val.as_str());
             }
@@ -8955,7 +9226,7 @@ fn em_stmt_inner(
     if em_starts(body.as_str(), "*_") {
         let pv = em_place_value(s, f, body.as_str());
         if !em_mir_is_copy(pv.ty.as_str()) {
-            em_cleanup_remove_place_root(s, f, body.as_str());
+            em_cleanup_remove_moved_place(s, f, body.as_str());
         }
         em_store(s, dest, dest_ty.as_str(), pv.val.as_str());
         return;
@@ -8984,7 +9255,7 @@ fn em_stmt_inner(
         } else {
             let pv = em_place_value(s, f, body.as_str());
             if !em_mir_is_copy(pv.ty.as_str()) {
-                em_cleanup_remove_place_root(s, f, body.as_str());
+                em_cleanup_remove_moved_place(s, f, body.as_str());
             }
             em_store(s, dest, dest_ty.as_str(), pv.val.as_str());
         }
@@ -9047,10 +9318,8 @@ fn em_stmt(
                 || em_starts(rhs.as_str(), "str_push_char(")
                 || em_starts(rhs.as_str(), "str_push_str(")
                 || em_starts(rhs.as_str(), "closure_cap(");
-            if em_is_cleanup_ty(&s.types, &s.drops, dt) && !aliases_receiver {
-                let mut data: string = "%s".to_string();
-                data.push_str(em_int_str(dest).as_str());
-                em_cleanup_push(s, dt, data.as_str());
+            if em_cleanup_has_entries(&s.types, &s.drops, dt) && !aliases_receiver {
+                em_cleanup_register_local(s, f, dest);
             }
         }
     }
@@ -9282,14 +9551,14 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
     let mut needs_pop = false;
     let mut pci = 0;
     while pci < f.params.len() {
-        if em_is_cleanup_ty(&s.types, &s.drops, f.params[pci].as_str()) {
+        if em_cleanup_has_entries(&s.types, &s.drops, f.params[pci].as_str()) {
             needs_pop = true;
         }
         pci = pci + 1;
     }
     let mut lci = 0;
     while lci < f.locals.len() {
-        if em_is_cleanup_ty(&s.types, &s.drops, f.locals[lci].as_str()) {
+        if em_cleanup_has_entries(&s.types, &s.drops, f.locals[lci].as_str()) {
             needs_pop = true;
         }
         lci = lci + 1;
@@ -9379,10 +9648,8 @@ fn em_emit_fn(fns: &Vec<EmFn>, fi: int, path_len: int, s: &mut EmSink) -> () {
                         s.put("\n");
                     }
                     let lmir = f.locals[pli].as_str();
-                    if em_is_cleanup_ty(&s.types, &s.drops, lmir) {
-                        let mut data: string = "%s".to_string();
-                        data.push_str(em_int_str(pli).as_str());
-                        em_cleanup_push(s, lmir, data.as_str());
+                    if em_cleanup_has_entries(&s.types, &s.drops, lmir) {
+                        em_cleanup_register_local(s, f, pli);
                     }
                 }
                 pj = pj + 1;
