@@ -1,0 +1,14 @@
+region,product,units,revenue
+north,widget,4,1200
+south,gadget,2,900
+north,gizmo,3,2100
+east,widget,5,1600
+south,widget,6,1900
+east,gadget,4,1800
+north,gadget,3,1100
+east,gizmo,2,1400
+south,gizmo,4,2300
+north,widget,2,650
+east,widget,1,350
+south,gadget,3,1350
+east,cable,5,250

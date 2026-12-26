@@ -48,7 +48,7 @@
   },
   "comparison": {
     "languages": ["zyl", "python", "rust"],
-    "programs": ["zcalc", "zlog", "zlisp"],
+    "programs": ["zcalc", "zcsv", "zlisp", "zlog", "zmandel", "zmd"],
     "results_file": "eval/compare-results.json",
     "test": "examples::compare_examples_agree_and_record_metrics",
     "note": "Run time averages 10 CLI invocations including process startup; build time and artifact size use release builds."

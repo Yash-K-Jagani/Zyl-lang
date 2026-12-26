@@ -1,0 +1,11 @@
+rows: 13
+units: 44
+revenue: 16900
+regions:
+  east 5 17 5400
+  north 4 12 5050
+  south 4 15 6450
+products:
+  gizmo 9 5800
+  widget 18 5700
+  gadget 12 5150

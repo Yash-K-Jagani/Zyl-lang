@@ -90,9 +90,11 @@ $ zyl build --offline src/main.zyl
 ```
 
 See [examples/README.md](examples/README.md) for all commands, including the
-Zyl/Python/Rust comparison programs under [examples/compare/](examples/compare)
-and the Lisp interpreter in [examples/zlisp/](examples/zlisp), and
-[eval/README.md](eval/README.md) for the reproducible evaluation anchor.
+Zyl/Python/Rust comparison programs (five under
+[examples/compare/](examples/compare) plus
+[examples/zlisp/](examples/zlisp)), [eval/README.md](eval/README.md) for the
+reproducible evaluation anchor, and [docs/RESEARCH.md](docs/RESEARCH.md) for
+the measured research note and limits.
 
 ## Documents
 
@@ -101,6 +103,7 @@ and the Lisp interpreter in [examples/zlisp/](examples/zlisp), and
 | [docs/DESIGN.md](docs/DESIGN.md) | The language: strictness rules, grammar, memory model, contracts, diagnostics |
 | [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) | The diagnostic contract: human form, JSON schema, codes, exit codes |
 | [docs/GRAMMAR.md](docs/GRAMMAR.md) | The reference grammar the parser implements |
+| [docs/RESEARCH.md](docs/RESEARCH.md) | Research note: evidence, language comparison results, findings, and limits |
 | [docs/plans/README.md](docs/plans/README.md) | How the plans work |
 | [docs/plans/2026-12-09-zyl-1.0-master-plan.md](docs/plans/2026-12-09-zyl-1.0-master-plan.md) | Phase spine, global constraints, gate protocol |
 | `docs/plans/2026-12-09-phase-*.md` | One file per phase, each with its own gate |

@@ -1,0 +1,15 @@
+<h1>Zyl Markdown</h1>
+<p>Zyl turns a <strong>small</strong> subset of <em>Markdown</em> into HTML.</p>
+<h2>Features</h2>
+<ul>
+<li>headings &amp; paragraphs</li>
+<li><strong>bold</strong>, <em>italic</em>, and <code>code</code></li>
+<li><a href="https://example.com/zyl">links</a></li>
+</ul>
+<ol>
+<li>lex the input</li>
+<li>render blocks</li>
+<li>escape &lt;tags&gt; &amp; ampersands</li>
+</ol>
+<h3>Done</h3>
+<p>Paragraphs can span lines.</p>

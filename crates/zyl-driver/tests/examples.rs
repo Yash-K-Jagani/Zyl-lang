@@ -379,6 +379,84 @@ fn compare_examples_agree_and_record_metrics() {
                     "missing file",
                 );
             }
+            "zcsv" => {
+                assert_error(
+                    &program,
+                    &runners,
+                    &[],
+                    2,
+                    "usage: zcsv <csvfile>\n",
+                    "no arguments",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["missing.csv".to_string()],
+                    2,
+                    "error: cannot read file\n",
+                    "missing file",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["bad-header.csv".to_string()],
+                    1,
+                    "error: invalid header\n",
+                    "invalid header",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["bad-row.csv".to_string()],
+                    1,
+                    "error: malformed row 3\n",
+                    "malformed row",
+                );
+            }
+            "zmandel" => {
+                assert_error(
+                    &program,
+                    &runners,
+                    &[],
+                    2,
+                    "usage: zmandel <width> <height> <max_iter>\n",
+                    "no arguments",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["1".to_string(), "2".to_string(), "3".to_string()],
+                    2,
+                    "usage: zmandel <width> <height> <max_iter>\n",
+                    "width too small",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["4".to_string(), "4".to_string(), "bad".to_string()],
+                    2,
+                    "usage: zmandel <width> <height> <max_iter>\n",
+                    "non-integer max_iter",
+                );
+            }
+            "zmd" => {
+                assert_error(
+                    &program,
+                    &runners,
+                    &[],
+                    2,
+                    "usage: zmd <file>\n",
+                    "no arguments",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["missing.md".to_string()],
+                    2,
+                    "error: cannot read file\n",
+                    "missing file",
+                );
+            }
             "zlisp" => {
                 assert_error(
                     &program,

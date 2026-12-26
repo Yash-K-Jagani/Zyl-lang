@@ -4,23 +4,44 @@
     {
       "name": "zcalc",
       "source_lines": {"zyl": 163, "python": 93, "rust": 125},
-      "build_ms": {"zyl": 3902.08, "rust": 1096.75},
-      "artifact_bytes": {"zyl": 1155584, "rust": 5066468},
-      "run_ms": {"zyl": 18.76, "python": 62.73, "rust": 16.23}
+      "build_ms": {"zyl": 2697.79, "rust": 1118.92},
+      "artifact_bytes": {"zyl": 1155072, "rust": 5066468},
+      "run_ms": {"zyl": 15.99, "python": 63.21, "rust": 16.18}
+    },
+    {
+      "name": "zcsv",
+      "source_lines": {"zyl": 160, "python": 81, "rust": 74},
+      "build_ms": {"zyl": 2557.47, "rust": 1760.66},
+      "artifact_bytes": {"zyl": 1153024, "rust": 5112046},
+      "run_ms": {"zyl": 16.38, "python": 63.68, "rust": 16.59}
     },
     {
       "name": "zlisp",
       "source_lines": {"zyl": 839, "python": 428, "rust": 605},
-      "build_ms": {"zyl": 5154.89, "rust": 2027.01},
-      "artifact_bytes": {"zyl": 1254912, "rust": 5102741},
-      "run_ms": {"zyl": 149.01, "python": 137.45, "rust": 28.09}
+      "build_ms": {"zyl": 5245.84, "rust": 2096.84},
+      "artifact_bytes": {"zyl": 1254400, "rust": 5102741},
+      "run_ms": {"zyl": 148.69, "python": 137.64, "rust": 28.93}
     },
     {
       "name": "zlog",
       "source_lines": {"zyl": 129, "python": 54, "rust": 59},
-      "build_ms": {"zyl": 2612.04, "rust": 1417.79},
-      "artifact_bytes": {"zyl": 1153024, "rust": 5099514},
-      "run_ms": {"zyl": 16.13, "python": 72.55, "rust": 16.18}
+      "build_ms": {"zyl": 2723.07, "rust": 1459.37},
+      "artifact_bytes": {"zyl": 1152512, "rust": 5099514},
+      "run_ms": {"zyl": 16.89, "python": 74.65, "rust": 16.75}
+    },
+    {
+      "name": "zmandel",
+      "source_lines": {"zyl": 70, "python": 61, "rust": 61},
+      "build_ms": {"zyl": 2582.05, "rust": 849.17},
+      "artifact_bytes": {"zyl": 1148928, "rust": 5064869},
+      "run_ms": {"zyl": 17.88, "python": 86.52, "rust": 16.47}
+    },
+    {
+      "name": "zmd",
+      "source_lines": {"zyl": 243, "python": 142, "rust": 212},
+      "build_ms": {"zyl": 2723.44, "rust": 1529.55},
+      "artifact_bytes": {"zyl": 1157120, "rust": 5082675},
+      "run_ms": {"zyl": 16.94, "python": 65.11, "rust": 17.04}
     }
   ]
 }

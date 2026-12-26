@@ -85,7 +85,9 @@ file and process externs are outside the interpreter.
 [`examples/compare/`](../examples/compare) keeps the same small CLI programs
 in Zyl, Python, and Rust. `zcalc` evaluates integer expressions with a
 recursive-descent parser, `zlog` summarizes an access log with file I/O,
-splitting, parsing, and sorting, and `zlisp` (under
+splitting, parsing, and sorting, `zcsv` validates and aggregates a sales CSV,
+`zmandel` renders a fixed-point ASCII Mandelbrot set, `zmd` converts a small
+Markdown subset to HTML, and `zlisp` (under
 [`examples/zlisp/`](../examples/zlisp)) is a small Lisp interpreter with
 closures, quoted lists, and named-field enum variants for runtime values.
 `cargo test -p zyl-driver --test examples` runs every implementation against

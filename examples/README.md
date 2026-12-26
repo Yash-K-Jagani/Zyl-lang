@@ -53,8 +53,20 @@ and byte-identical stdout/exit codes. Each directory has a shared `cases.txt`
 - [`compare/zlog/`](compare/zlog) — access-log summarizer:
   `zlog sample.log`. Exercises file I/O, string splitting/trimming/parsing,
   `Vec`, structs, closures, and custom sorting.
+- [`compare/zcsv/`](compare/zcsv) — CSV sales aggregator:
+  `zcsv sales.csv`. Validates the header and row width, parses integers,
+  aggregates by region and product, sorts with an explicit byte comparator,
+  and reports malformed-row line numbers. Fixtures cover a valid file, an
+  invalid header, and a malformed row.
+- [`compare/zmandel/`](compare/zmandel) — fixed-point ASCII Mandelbrot
+  renderer: `zmandel <width> <height> <max_iter>`. Exercises integer-only
+  numeric loops, truncating division, `char` iteration, and argument
+  validation with deterministic output across implementations.
+- [`compare/zmd/`](compare/zmd) — Markdown-to-HTML renderer for a small
+  subset: `zmd sample.md`. Handles headings, unordered and ordered lists,
+  paragraphs, inline strong/emphasis/code/links, and HTML escaping.
 
-[`zlisp/`](zlisp) is a fourth comparison project and the largest of the real
+[`zlisp/`](zlisp) is the largest comparison project and the largest of the real
 programs so far: a Lisp interpreter (`zlisp <program>`) with a lexer/parser,
 quoted data, lexical closures, `define`/`lambda`/`let`/`begin`/`if`, an
 environment of frames, and integer/list builtins. It uses named-field enum
@@ -70,10 +82,12 @@ $ ./scripts/eval.ps1 --compare
 ```
 
 The test also checks matching error behavior (usage, invalid expression,
-division by zero, missing file, parse error, unbound symbol) across the
-implementations. Python and Rust runs are skipped with a note if those
-toolchains are not installed; the Zyl implementation is always checked.
+division by zero, missing file, parse error, unbound symbol, invalid CSV
+header, malformed CSV row, invalid Mandelbrot arguments, and missing
+Markdown input) across the implementations. Python and Rust runs are skipped
+with a note if those toolchains are not installed; the Zyl implementation is
+always checked.
 
 `zlisp` lives directly under [`zlisp/`](zlisp) rather than `compare/`; the
 same test discovers it, runs its fixtures, and records its metrics alongside
-`zcalc` and `zlog`.
+the `compare/` programs.

@@ -1,0 +1,80 @@
+// zmandel — print an ASCII Mandelbrot set.
+//
+//   zmandel <width> <height> <max_iter>
+//
+// Fixed-point integer arithmetic keeps the output byte-identical across
+// implementations: Q10 coordinates, truncating division, escape radius 2.
+
+fn usage() -> () {
+    eprint("usage: zmandel <width> <height> <max_iter>\n");
+    std::process::exit(2);
+}
+
+fn parse_arg(text: &str) -> int {
+    match text.parse::<int>() {
+        Option::Some(value) => value,
+        Option::None => 0,
+    }
+}
+
+fn tdiv(a: int, b: int) -> int {
+    if a >= 0 {
+        a / b
+    } else {
+        0 - ((0 - a) / b)
+    }
+}
+
+fn main() -> () {
+    let args = std::env::args();
+    if args.len() != 4 {
+        usage();
+        return ();
+    }
+    let width = parse_arg(args[1].as_str());
+    let height = parse_arg(args[2].as_str());
+    let max_iter = parse_arg(args[3].as_str());
+    if width < 2 || height < 2 || max_iter < 1 {
+        usage();
+        return ();
+    }
+    let scale = 1024;
+    let min_x = 0 - 2 * scale;
+    let max_x = 1 * scale;
+    let min_y = 0 - 1 * scale;
+    let max_y = 1 * scale;
+    let limit = 4 * scale * scale;
+    let span_x = max_x - min_x;
+    let span_y = max_y - min_y;
+    let palette = " .:-=+*#%@".chars();
+    let mut py = 0;
+    while py < height {
+        let ci = max_y - (py * span_y) / (height - 1);
+        let mut px = 0;
+        while px < width {
+            let cr = min_x + (px * span_x) / (width - 1);
+            let mut zr = 0;
+            let mut zi = 0;
+            let mut iter = 0;
+            while iter < max_iter {
+                let zr2 = tdiv(zr * zr, scale);
+                let zi2 = tdiv(zi * zi, scale);
+                if zr2 + zi2 > limit {
+                    break;
+                }
+                let cross = tdiv(2 * zr * zi, scale);
+                zr = zr2 - zi2 + cr;
+                zi = cross + ci;
+                iter = iter + 1;
+            }
+            let mut index = 9;
+            if iter < max_iter {
+                index = iter % 9;
+            }
+            print(palette[index]);
+            px = px + 1;
+        }
+        print("\n");
+        py = py + 1;
+    }
+}

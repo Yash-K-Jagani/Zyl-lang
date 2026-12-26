@@ -82,9 +82,12 @@ messages for the shared fixtures. Machine-readable values are in
 
 | Program | Source lines (Zyl/Py/Rust) | Release build ms (Zyl/Rust) | Artifact bytes (Zyl/Rust) | Run ms (Zyl/Py/Rust) |
 |---|---|---|---|---|
-| `zcalc` | 163/93/125 | 3902.1/1096.7 | 1155584/5066468 | 18.8/62.7/16.2 |
-| `zlisp` | 839/428/605 | 5154.9/2027.0 | 1254912/5102741 | 149.0/137.4/28.1 |
-| `zlog` | 129/54/59 | 2612.0/1417.8 | 1153024/5099514 | 16.1/72.5/16.2 |
+| `zcalc` | 163/93/125 | 2697.8/1118.9 | 1155072/5066468 | 16.0/63.2/16.2 |
+| `zcsv` | 160/81/74 | 2557.5/1760.7 | 1153024/5112046 | 16.4/63.7/16.6 |
+| `zlisp` | 839/428/605 | 5245.8/2096.8 | 1254400/5102741 | 148.7/137.6/28.9 |
+| `zlog` | 129/54/59 | 2723.1/1459.4 | 1152512/5099514 | 16.9/74.6/16.8 |
+| `zmandel` | 70/61/61 | 2582.0/849.2 | 1148928/5064869 | 17.9/86.5/16.5 |
+| `zmd` | 243/142/212 | 2723.4/1529.5 | 1157120/5082675 | 16.9/65.1/17.0 |
 
 Run time is the average of 10 process invocations with the fixture arguments,
 so it includes process startup (which is why Python's interpreter startup is
@@ -94,9 +97,18 @@ artifact. These are developer-visible observations on one host, not a
 statistical benchmark.
 
 `zlisp` (`examples/zlisp/`) is the largest comparison program and the first
-where Zyl is slower than Python on wall-clock run time (149.0 ms vs 137.4 ms;
-Rust 28.1 ms) on this host. Writing it exposed a compiler bug: named-field
+where Zyl is slower than Python on wall-clock run time (148.7 ms vs 137.6 ms;
+Rust 28.9 ms) on this host. Writing it exposed a compiler bug: named-field
 enum variant literals were parsed and checked but lowered as unit values;
 stage-0 sema/MIR and the self-hosted compiler now construct real variant
 payloads, covered by `tests/std/enum_named_fields.zyl` and
 `bootstrap/{mir,llvm}-corpus/enum_named_literals.zyl`.
+
+`zcsv`, `zmandel`, and `zmd` cover file-backed aggregation, numeric compute,
+and text rendering. Writing `zcsv` exposed a runtime/codegen inconsistency in
+`eprint`: native `eprint(int)` appended an extra newline, and native
+`eprint` of unsigned integers, floats, booleans, and chars wrote to stdout
+instead of stderr. The runtime now provides the full `zyl_eprint_*` family
+with `print`-identical, newline-free formatting, and
+`cli::eprint_formats_like_print_on_stderr_without_a_newline` checks interp,
+native, and JIT agreement.

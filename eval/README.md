@@ -30,6 +30,7 @@ harness.
 | Strictness rules R1–R15, reserved codes, book examples | `cargo test -p zyl-driver --test conformance` | 9 tests pass including 104 documented codes, 4 reserved |
 | Comparison programs agree in Zyl, Python and Rust | `cargo test -p zyl-driver --test examples -- --nocapture` | every `examples/compare/*` program and `examples/zlisp` produces identical stdout, exit codes and error behavior; metrics table printed |
 | Named-field enum variant literals agree across engines | `cargo test -p zyl-driver --test std std_agrees_across_engines` | `tests/std/enum_named_fields.zyl` matches on interp/native/JIT |
+| `eprint` formatting matches `print` on stderr across engines | `cargo test -p zyl-driver --test cli eprint_formats_like_print_on_stderr_without_a_newline` | interp/native/JIT agree; no implicit newline |
 | Self-hosted compiler matches stage-0 MIR | `cargo test -p zyl-driver --test bootstrap bootstrap_mir_matches_stage0` | identical MIR over `bootstrap/mir-corpus/` (30 files) |
 | Self-hosted LLVM IR compiles and behaves like stage 0 | `cargo test -p zyl-driver --test bootstrap bootstrap_llvm_ir_compiles_and_runs` | six clang configurations agree on stdout and exit code over 22 corpus files |
 | Bootstrap reaches a stage-2 fixpoint | `cargo test -p zyl-driver --test bootstrap bootstrap_stage2_fixpoint` | B2 and B3 produce identical expanded source and MIR, and corpus MIR matches stage 0 |
@@ -42,6 +43,8 @@ harness.
 - `eval/baseline.json` — machine-readable snapshot of the claims, file counts,
   gate names, runtime numbers and comparison suite.
 - `eval/RESULTS.md` — human-readable measured tables and environment details.
+- `../docs/RESEARCH.md` — research note interpreting the evidence, findings,
+  and threats to validity.
 - `eval/compare-results.json` — last recorded metrics for the comparison suite
   (source lines, build time, artifact size, run time); regenerate with
   `ZYL_COMPARE_RESULTS=eval/compare-results.json cargo test -p zyl-driver --test examples -- --nocapture`.
