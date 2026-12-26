@@ -1,0 +1,52 @@
+// Borrowed string method lowering: temporary `string` to `&str`, deep
+// `to_string` copies, and chained intrinsic receivers.
+
+enum Tag {
+    Text(string),
+    Count(int),
+}
+
+fn make() -> string {
+    let mut s = "ab".to_string();
+    s.push('c');
+    s
+}
+
+fn take(text: &str) -> int {
+    text.len()
+}
+
+fn clone_tag(t: &Tag) -> string {
+    match t {
+        Tag::Text(s) => s.to_string(),
+        Tag::Count(_) => "count".to_string(),
+    }
+}
+
+fn main() -> () {
+    print(take(make()));
+    print("\n");
+    let mut original = "x".to_string();
+    original.push('y');
+    let tag = Tag::Text(original);
+    let mut copy = clone_tag(&tag);
+    copy.push('!');
+    print(copy.as_str());
+    print(" ");
+    match &tag {
+        Tag::Text(s) => print(s.as_str()),
+        Tag::Count(_) => print("count"),
+    }
+    print("\n");
+    let owned = make();
+    let view = owned.as_str();
+    print(view.trim());
+    print(" ");
+    print(view.as_str().trim().len());
+    print("\n");
+    let mut source = "  hi  ".to_string();
+    let mut trimmed = source.as_str().trim().to_string();
+    trimmed.push('?');
+    print(trimmed.as_str());
+    print("\n");
+}

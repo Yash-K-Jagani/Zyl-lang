@@ -3666,6 +3666,10 @@ impl<'g> Lowerer<'g> {
                 let intrinsic_ret = match name.as_str() {
                     "len" => Some(MirTy::Int),
                     "is_empty" => Some(MirTy::Bool),
+                    "as_str" => Some(MirTy::Ref {
+                        mutable: false,
+                        inner: Box::new(MirTy::Str),
+                    }),
                     // Wrapping/saturating arithmetic keeps the receiver's
                     // integral type, so a chain (`seed.wrapping_mul(a)
                     // .wrapping_add(b)`) types correctly at each step.
@@ -7787,8 +7791,38 @@ impl<'g> Lowerer<'g> {
                     self.lower_string_parse(builder, place.clone(), target, span)
                 }
                 "to_string" => {
-                    let local = self.copy_place(builder, &place, MirTy::String, span);
-                    builder.assign_new(MirTy::String, Rvalue::Use(local), span)
+                    let place_ty = self.place_ty(builder, &place);
+                    let borrowed_text = match &place_ty {
+                        MirTy::Str => true,
+                        MirTy::Ref { inner, .. } => {
+                            matches!(&**inner, MirTy::Str | MirTy::String)
+                        }
+                        _ => false,
+                    };
+                    if borrowed_text {
+                        let src = builder.assign_new(
+                            ref_str_ty.clone(),
+                            Rvalue::StrAsStr { string: place },
+                            span,
+                        );
+                        let empty = self.const_local(
+                            builder,
+                            Constant::Str(String::new()),
+                            MirTy::String,
+                            span,
+                        );
+                        builder.assign_new(
+                            MirTy::String,
+                            Rvalue::StrPushStr {
+                                string: Place::Local(empty),
+                                src,
+                            },
+                            span,
+                        )
+                    } else {
+                        let local = self.copy_place(builder, &place, MirTy::String, span);
+                        builder.assign_new(MirTy::String, Rvalue::Use(local), span)
+                    }
                 }
                 "as_str" => builder.assign_new(
                     ref_str_ty.clone(),
@@ -9460,7 +9494,21 @@ fn lower_arg_locals(
                     }
                 }
             }
-            lowerer.lower_expr(module, builder, *arg, expected)
+            let span = tree.span(*arg);
+            let local = lowerer.lower_expr(module, builder, *arg, expected.clone());
+            if let Some(expected_ty) = &expected
+                && builder.local_ty(local) == MirTy::String
+                && matches!(expected_ty, MirTy::Ref { inner, .. } if matches!(&**inner, MirTy::Str))
+            {
+                return builder.assign_new(
+                    expected_ty.clone(),
+                    Rvalue::StrAsStr {
+                        string: Place::Local(local),
+                    },
+                    span,
+                );
+            }
+            local
         })
         .collect()
 }

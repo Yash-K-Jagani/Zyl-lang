@@ -3,7 +3,10 @@
 A short tour. Every program below is a tested file under
 `tests/book/` — `conformance::book_examples_agree_across_engines`
 runs each on both engines and compares against its `.out` file, so
-the examples cannot drift from the compiler.
+the examples cannot drift from the compiler. The closing `zjson`
+tour is the real project in [`examples/zjson/`](../examples/zjson);
+`zjson_example_formats_queries_validates_and_rewrites` in the CLI
+tests keeps its commands and output honest.
 
 ## Hello
 
@@ -36,3 +39,25 @@ explicit `Ordering`; `join_all` returns results in spawn order,
 which is what makes the output deterministic. Captures that are
 not `Send` (such as `Rc<T>`) are rejected at compile time with
 `E4011`.
+
+## A real program: zjson
+
+[`examples/zjson/`](../examples/zjson) is a small JSON command-line
+tool split across `src/main.zyl`, `src/format.zyl`, and
+`src/query.zyl`. It has a `zyl.toml` manifest and uses
+`std::json`, `std::io`, `std::env`, and `std::process`:
+
+```console
+$ cd examples/zjson
+$ zyl check src/main.zyl
+$ zyl run src/main.zyl -- format sample.json
+$ zyl run src/main.zyl -- get owner.name sample.json
+"Yash"
+$ zyl build --offline src/main.zyl
+```
+
+`format --write` rewrites in place, `minify` prints compact JSON, and
+`validate` exits silently on success. Invalid JSON exits `1` with the
+standard-library parse code, missing files and usage errors exit `2`,
+and a missing `get` path exits `1`. The project is run natively because
+file and process externs are outside the interpreter.

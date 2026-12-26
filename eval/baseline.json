@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "compiler": "1.0.0",
+  "edge": "2027",
+  "recorded": "2026-12-26",
+  "host": "windows-x86_64",
+  "real_programs": {
+    "zjson": {
+      "path": "examples/zjson",
+      "commands": ["format", "format --write", "minify", "validate", "get"],
+      "regression_test": "cli::zjson_example_formats_queries_validates_and_rewrites"
+    }
+  },
+  "diagnostics": {
+    "documented_codes": 104,
+    "reserved_codes": ["E0000", "E4002", "E4008", "E5006"],
+    "byte_exact_corpus_cases": 33,
+    "std_programs": 42,
+    "tests": [
+      "corpus::diagnostic_corpus_matches_byte_for_byte",
+      "never_panics::every_prefix_of_every_input_returns_a_result",
+      "conformance::mutations_never_panic_the_compiler",
+      "conformance::reserved_diagnostic_codes_are_exactly_four"
+    ]
+  },
+  "verification": {
+    "bootstrap_mir_corpus_files": 29,
+    "bootstrap_llvm_corpus_files": 21,
+    "gates": [
+      "bootstrap::bootstrap_mir_matches_stage0",
+      "bootstrap::bootstrap_llvm_ir_compiles_and_runs"
+    ],
+    "string_view_corpus": [
+      "bootstrap/mir-corpus/string_borrows.zyl",
+      "bootstrap/llvm-corpus/string_borrows.zyl"
+    ]
+  },
+  "runtime": {
+    "results_file": "bench/results/windows-14e2f29.json",
+    "commit": "14e2f29",
+    "geomean_vs_rust": 1.011,
+    "geomean_vs_c": 1.2007,
+    "budget_vs_rust": 1.05,
+    "budget_vs_c": 1.15,
+    "cold_check_ms": 5568.9,
+    "incremental_check_ms": 887.6
+  }
+}

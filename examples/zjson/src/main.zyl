@@ -1,0 +1,148 @@
+// zjson — a small JSON formatter, minifier, validator, and path query tool.
+//
+//   zjson format [--write] <file>
+//   zjson minify <file>
+//   zjson validate <file>
+//   zjson get <path> <file>
+//
+// Built with the Zyl standard library only (std::json, std::io, std::env,
+// std::process). `format`/`minify`/`get` write to stdout; `format --write`
+// rewrites the input file in place.
+
+mod format;
+mod query;
+
+import crate::std::json::{ parse, stringify, Json };
+
+fn eprint_line(text: &str) -> () {
+    eprint(text);
+    eprint("\n");
+}
+
+fn usage() -> () {
+    eprint_line("usage: zjson <format [--write] | minify | validate | get PATH> <file>");
+}
+
+fn parse_error_name(code: int) -> string {
+    let mut name = "parse failure".to_string();
+    if code == 1 {
+        name = "unexpected character".to_string();
+    } else if code == 2 {
+        name = "unterminated string".to_string();
+    } else if code == 3 {
+        name = "invalid number".to_string();
+    } else if code == 4 {
+        name = "trailing characters after value".to_string();
+    } else if code == 5 {
+        name = "invalid literal".to_string();
+    } else if code == 6 {
+        name = "invalid escape".to_string();
+    } else if code == 7 {
+        name = "unexpected end of input".to_string();
+    }
+    name
+}
+
+fn parse_or_exit(text: &str, path: &str) -> Json {
+    match parse(text) {
+        Result::Ok(v) => return v,
+        Result::Err(code) => {
+            eprint_line("zjson: ${path}: invalid JSON: ${parse_error_name(code)} (code ${code})");
+            std::process::exit(1);
+        }
+    }
+    // The match above always returns or exits.
+    Json::Null
+}
+
+fn read_or_exit(path: &str) -> string {
+    match std::io::read_file(path) {
+        Result::Ok(text) => return text,
+        Result::Err(code) => {
+            eprint_line("zjson: cannot read `${path}` (error ${code})");
+            std::process::exit(2);
+        }
+    }
+    // The match above always returns or exits.
+    "".to_string()
+}
+
+fn emit(text: &str) -> () {
+    print(text);
+    print("\n");
+}
+
+fn main() -> () {
+    let args = std::env::args();
+    if args.len() < 3 {
+        usage();
+        std::process::exit(2);
+    }
+    if args[1] == "format" {
+        if args.len() == 4 && args[2] == "--write" {
+            let path = args[3].as_str();
+            let text = read_or_exit(path);
+            let value = parse_or_exit(text.as_str(), path);
+            let mut pretty = format::pretty(&value);
+            pretty.push('\n');
+            match std::io::write_file(path, pretty.as_str()) {
+                Result::Ok(_) => (),
+                Result::Err(code) => {
+                    eprint_line("zjson: cannot write `${path}` (error ${code})");
+                    std::process::exit(2);
+                }
+            }
+            return ();
+        }
+        if args.len() != 3 {
+            usage();
+            std::process::exit(2);
+        }
+        let path = args[2].as_str();
+        let text = read_or_exit(path);
+        let value = parse_or_exit(text.as_str(), path);
+        emit(format::pretty(&value));
+        return ();
+    }
+    if args[1] == "minify" {
+        if args.len() != 3 {
+            usage();
+            std::process::exit(2);
+        }
+        let path = args[2].as_str();
+        let text = read_or_exit(path);
+        let value = parse_or_exit(text.as_str(), path);
+        emit(stringify(&value));
+        return ();
+    }
+    if args[1] == "validate" {
+        if args.len() != 3 {
+            usage();
+            std::process::exit(2);
+        }
+        let path = args[2].as_str();
+        let text = read_or_exit(path);
+        let value = parse_or_exit(text.as_str(), path);
+        let _ = stringify(&value);
+        return ();
+    }
+    if args[1] == "get" {
+        if args.len() != 4 {
+            usage();
+            std::process::exit(2);
+        }
+        let path = args[3].as_str();
+        let text = read_or_exit(path);
+        let value = parse_or_exit(text.as_str(), path);
+        match query::select(&value, args[2].as_str()) {
+            Option::Some(found) => emit(stringify(found)),
+            Option::None => {
+                eprint_line("zjson: no value at `${args[2]}`");
+                std::process::exit(1);
+            }
+        }
+        return ();
+    }
+    usage();
+    std::process::exit(2);
+}

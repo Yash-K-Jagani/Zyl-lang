@@ -1,0 +1,77 @@
+// Path selection over parsed JSON: `user.items[0].name`. Object keys are
+// dot-separated; array elements use bracketed non-negative indices.
+
+import crate::std::json::Json;
+
+fn select_at(cur: &Json, chars: &Vec<char>, pos: int) -> Option<&Json> {
+    let mut i = pos;
+    while i < chars.len() && chars[i] == '.' {
+        i = i + 1;
+    }
+    if i >= chars.len() {
+        return Option::Some(cur);
+    }
+    if chars[i] == '[' {
+        i = i + 1;
+        let start = i;
+        let mut index = 0;
+        while i < chars.len() && chars[i] >= '0' && chars[i] <= '9' {
+            index = index * 10 + (chars[i] as int - '0' as int);
+            i = i + 1;
+        }
+        if i == start || i >= chars.len() || chars[i] != ']' {
+            return Option::None;
+        }
+        i = i + 1;
+        match cur {
+            Json::Arr(items) => {
+                if index < items.len() {
+                    return select_at(&items[index], chars, i);
+                }
+            }
+            Json::Null => {}
+            Json::Bool(_) => {}
+            Json::Num(_) => {}
+            Json::Str(_) => {}
+            Json::Obj(_) => {}
+        }
+        return Option::None;
+    }
+    let start = i;
+    while i < chars.len() && chars[i] != '.' && chars[i] != '[' {
+        i = i + 1;
+    }
+    if i == start {
+        return Option::None;
+    }
+    let mut key: string = "".to_string();
+    let mut k = start;
+    while k < i {
+        key.push(chars[k]);
+        k = k + 1;
+    }
+    match cur {
+        Json::Obj(pairs) => {
+            let mut p = 0;
+            while p < pairs.len() {
+                if pairs[p].0.as_str() == key.as_str() {
+                    return select_at(&pairs[p].1, chars, i);
+                }
+                p = p + 1;
+            }
+        }
+        Json::Null => {}
+        Json::Bool(_) => {}
+        Json::Num(_) => {}
+        Json::Str(_) => {}
+        Json::Arr(_) => {}
+    }
+    Option::None
+}
+
+/// Select the value at `path`, or `None` when a key/index is missing or the
+/// path is malformed for the value's shape.
+pub fn select(root: &Json, path: &str) -> Option<&Json> {
+    let cs = path.trim().chars();
+    select_at(root, &cs, 0)
+}

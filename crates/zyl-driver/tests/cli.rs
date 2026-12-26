@@ -1251,6 +1251,202 @@ fn why_type_reports_annotation_and_inference() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn borrowed_string_methods_and_temporary_str_coercion_agree_across_engines() {
+    let dir = tempdir();
+    let source = r#"enum Tag {
+    Text(string),
+    Count(int),
+}
+
+fn make() -> string {
+    let mut s = "ab".to_string();
+    s.push('c');
+    s
+}
+
+fn take(text: &str) -> int {
+    text.len()
+}
+
+fn clone_tag(t: &Tag) -> string {
+    match t {
+        Tag::Text(s) => s.to_string(),
+        Tag::Count(_) => "count".to_string(),
+    }
+}
+
+fn main() -> () {
+    print(take(make()));
+    print("\n");
+    let mut original = "x".to_string();
+    original.push('y');
+    let tag = Tag::Text(original);
+    let mut copy = clone_tag(&tag);
+    copy.push('!');
+    print(copy.as_str());
+    print(" ");
+    match &tag {
+        Tag::Text(s) => print(s.as_str()),
+        Tag::Count(_) => print("count"),
+    }
+    print("\n");
+    let owned = make();
+    let view = owned.as_str();
+    print(view.trim());
+    print(" ");
+    print(view.as_str().trim().len());
+    print("\n");
+    let mut source = "  hi  ".to_string();
+    let mut trimmed = source.as_str().trim().to_string();
+    trimmed.push('?');
+    print(trimmed.as_str());
+    print("\n");
+}
+"#;
+    std::fs::write(dir.join("strings.zyl"), source).unwrap();
+    let expected = "3\nxy! xy\nabc 3\nhi?\n";
+    for engine in ["interp", "native", "jit"] {
+        let output = zyl()
+            .current_dir(&dir)
+            .args(["run", &format!("--engine={engine}"), "strings.zyl"])
+            .output()
+            .expect("run borrowed-string program");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{engine}: {stdout} {stderr}");
+        assert_eq!(stdout, expected, "{engine}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zjson_example_formats_queries_validates_and_rewrites() {
+    let dir = tempdir();
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/zjson");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    for name in ["zyl.toml", "sample.json"] {
+        std::fs::copy(example.join(name), dir.join(name)).unwrap();
+    }
+    for name in ["main.zyl", "format.zyl", "query.zyl"] {
+        std::fs::copy(example.join("src").join(name), dir.join("src").join(name)).unwrap();
+    }
+
+    let output = zyl()
+        .current_dir(&dir)
+        .args(["check", "src/main.zyl"])
+        .output()
+        .expect("check zjson");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("0 errors, 0 warnings"), "{stdout}");
+
+    let pretty = "{\n  \"name\": \"zyl\",\n  \"version\": 1,\n  \"tags\": [\n    \"strict\",\n    \"verified\",\n    \"self-hosted\"\n  ],\n  \"owner\": {\n    \"name\": \"Yash\",\n    \"active\": true\n  },\n  \"items\": [\n    {\n      \"id\": 1,\n      \"ok\": true\n    },\n    {\n      \"id\": 2,\n      \"ok\": false\n    }\n  ],\n  \"empty\": [],\n  \"nothing\": null\n}\n";
+    let compact = "{\"name\":\"zyl\",\"version\":1,\"tags\":[\"strict\",\"verified\",\"self-hosted\"],\"owner\":{\"name\":\"Yash\",\"active\":true},\"items\":[{\"id\":1,\"ok\":true},{\"id\":2,\"ok\":false}],\"empty\":[],\"nothing\":null}\n";
+
+    let run_zjson = |args: &[&str]| {
+        let mut command = zyl();
+        command
+            .current_dir(&dir)
+            .args(["run", "--engine=native", "src/main.zyl", "--"])
+            .args(args);
+        command.output().expect("run zjson")
+    };
+
+    let output = run_zjson(&["format", "sample.json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), pretty);
+
+    let output = run_zjson(&["minify", "sample.json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), compact);
+
+    let output = run_zjson(&["get", "owner.name", "sample.json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "\"Yash\"\n");
+
+    let output = run_zjson(&["get", "items[1].id", "sample.json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "2\n");
+
+    let output = run_zjson(&["validate", "sample.json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+
+    let output = run_zjson(&["get", "owner.missing", "sample.json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no value at `owner.missing`"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run_zjson(&["validate", "missing.json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot read `missing.json`"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run_zjson(&[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("usage: zjson"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    std::fs::write(dir.join("bad.json"), "{\"a\":}").unwrap();
+    let output = run_zjson(&["validate", "bad.json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid JSON: unexpected character"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run_zjson(&["format", "--write", "sample.json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("sample.json")).unwrap(),
+        pretty
+    );
+
+    if zyl_driver::link::native_link_available()
+        && zyl_driver::link::find_runtime_archive().is_some()
+    {
+        let exe = dir.join(if cfg!(windows) {
+            "zjson-test.exe"
+        } else {
+            "zjson-test"
+        });
+        let output = zyl()
+            .current_dir(&dir)
+            .args([
+                "build",
+                "--offline",
+                "src/main.zyl",
+                "-o",
+                exe.to_string_lossy().as_ref(),
+            ])
+            .output()
+            .expect("build zjson");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        let output = Command::new(&exe)
+            .current_dir(&dir)
+            .args(["format", "sample.json"])
+            .output()
+            .expect("run built zjson");
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), pretty);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn tempdir() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);

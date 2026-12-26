@@ -12894,6 +12894,9 @@ impl Checker {
                     if str_eq(fname.as_str(), "is_empty") {
                         return ty_bool_t();
                     }
+                    if str_eq(fname.as_str(), "as_str") {
+                        return self.mir_ref_ty(&self.mir_str_ty(), false);
+                    }
                     if str_eq(fname.as_str(), "trim") {
                         return self.mir_ref_ty(&self.mir_str_ty(), false);
                     }
@@ -14867,6 +14870,16 @@ impl Checker {
             }
             if !done {
                 local = self.mir_lower_expr(m, arg, &expected);
+                if has_expected && expected.kind == TY_REF && expected.args.len() > 0 && expected.args[0].kind == TY_PRIM && str_eq(expected.args[0].name.as_str(), "str") {
+                    let lty = self.mir_local_ty(local);
+                    if lty.kind == TY_PRIM && str_eq(lty.name.as_str(), "string") {
+                        let mut text: string = "str_as_str(_".to_string();
+                        text.push_str(int_str(local).as_str());
+                        text.push_str(")");
+                        let et = ty_clone(&expected);
+                        local = self.mir_assign_new(&et, text.as_str());
+                    }
+                }
             }
             out.push(local);
             i = i + 1;
@@ -17080,6 +17093,27 @@ impl Checker {
                 return self.mir_lower_string_parse(place, &target);
             }
             if str_eq(fname.as_str(), "to_string") {
+                let mut borrowed_text = recv_ty.kind == TY_PRIM && str_eq(recv_ty.name.as_str(), "str");
+                if recv_ty.kind == TY_REF && recv_ty.args.len() > 0 && recv_ty.args[0].kind == TY_PRIM && (str_eq(recv_ty.args[0].name.as_str(), "str") || str_eq(recv_ty.args[0].name.as_str(), "string")) {
+                    borrowed_text = true;
+                }
+                if borrowed_text {
+                    let rt = self.mir_ref_str_ty();
+                    let mut stext: string = "str_as_str(".to_string();
+                    stext.push_str(pt.as_str());
+                    stext.push_str(")");
+                    let src = self.mir_assign_new(&rt, stext.as_str());
+                    let sty = self.mir_string_ty();
+                    let empty_dbg = mir_debug_str("");
+                    let empty = self.mir_const_local(empty_dbg.as_str(), &sty);
+                    let sty2 = self.mir_string_ty();
+                    let mut text: string = "str_push_str(_".to_string();
+                    text.push_str(int_str(empty).as_str());
+                    text.push_str(", _");
+                    text.push_str(int_str(src).as_str());
+                    text.push_str(")");
+                    return self.mir_assign_new(&sty2, text.as_str());
+                }
                 let sty = self.mir_string_ty();
                 let local = self.mir_copy_place(place, &sty);
                 let sty2 = self.mir_string_ty();

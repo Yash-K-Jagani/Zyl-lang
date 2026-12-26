@@ -51,6 +51,23 @@ $ echo $?
 1
 ```
 
+## Examples
+
+Start with the tour in [docs/book.md](docs/book.md) and
+[examples/hello.zyl](examples/hello.zyl). For a complete multi-file project,
+[examples/zjson/](examples/zjson) is a JSON formatter, minifier, validator,
+and path query CLI:
+
+```console
+$ cd examples/zjson
+$ zyl run src/main.zyl -- get owner.name sample.json
+"Yash"
+$ zyl build --offline src/main.zyl
+```
+
+See [examples/README.md](examples/README.md) for all commands and
+[eval/README.md](eval/README.md) for the reproducible evaluation anchor.
+
 ## Documents
 
 | Document | Contents |

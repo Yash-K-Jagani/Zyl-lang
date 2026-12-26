@@ -3929,6 +3929,51 @@ fn em_push_char(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int) -> () {
     em_store(s, dest, "{ ptr, i64, i64 }", agg.as_str());
 }
 
+fn em_str_trim(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int) -> () {
+    let inner = em_paren_inner(rhs);
+    let p = em_place_of(s, f, em_trim(inner.as_str()).as_str());
+    let view = em_str_view(s, p.ty.as_str(), p.addr.as_str());
+    let out_ptr = em_alloca_ty(s, "ptr");
+    let out_len = em_alloca_ty(s, "i64");
+    s.put("  call void @zyl_str_trim(ptr ");
+    s.put(view.ptr.as_str());
+    s.put(", i64 ");
+    s.put(view.len.as_str());
+    s.put(", ptr ");
+    s.put(out_ptr.as_str());
+    s.put(", ptr ");
+    s.put(out_len.as_str());
+    s.put(")\n");
+    let tptr = s.temp_name();
+    s.put("  ");
+    s.put(tptr.as_str());
+    s.put(" = load ptr, ptr ");
+    s.put(out_ptr.as_str());
+    s.put("\n");
+    let tlen = s.temp_name();
+    s.put("  ");
+    s.put(tlen.as_str());
+    s.put(" = load i64, ptr ");
+    s.put(out_len.as_str());
+    s.put("\n");
+    let mut slot = "".to_string();
+    if s.fat_stack_ok {
+        slot = em_alloca_ty(s, "{ ptr, i64 }");
+    } else {
+        slot = s.temp_name();
+        s.put("  ");
+        s.put(slot.as_str());
+        s.put(" = call ptr @zyl_alloc(i64 16, i64 8)\n");
+    }
+    let fat = em_make_str2(s, tptr.as_str(), tlen.as_str());
+    s.put("  store { ptr, i64 } ");
+    s.put(fat.as_str());
+    s.put(", ptr ");
+    s.put(slot.as_str());
+    s.put("\n");
+    em_store(s, dest, "ptr", slot.as_str());
+}
+
 fn em_str_as_str(s: &mut EmSink, f: &EmFn, rhs: &str, dest: int) -> () {
     let place = em_paren_inner(rhs);
     let p = em_place_of(s, f, place.as_str());
@@ -9174,6 +9219,10 @@ fn em_stmt_inner(
         em_str_as_str(s, f, rhs.as_str(), dest);
         return;
     }
+    if em_starts(rhs.as_str(), "str_trim(") {
+        em_str_trim(s, f, rhs.as_str(), dest);
+        return;
+    }
     if em_starts(rhs.as_str(), "str_push_str(") {
         em_push_str(s, f, rhs.as_str(), dest);
         return;
@@ -9820,6 +9869,7 @@ pub fn emit(mir: &str, path: &str, debug_info: bool, opt: int) -> string {
     out.push_str("declare i32 @zyl_bytes_eq(ptr, ptr, i64)\n");
     out.push_str("declare ptr @zyl_str_push_char(ptr, i64, i64, i32, ptr, ptr)\n");
     out.push_str("declare ptr @zyl_str_push_str(ptr, i64, i64, ptr, i64, ptr)\n");
+    out.push_str("declare void @zyl_str_trim(ptr, i64, ptr, ptr)\n");
     out.push_str("declare ptr @zyl_vec_ensure(ptr, i64, i64, i64, i64, i64, ptr)\n");
     out.push_str("declare void @zyl_cleanup_unwind()\n");
     out.push_str("declare void @zyl_cleanup_push(ptr, ptr, ptr)\n");

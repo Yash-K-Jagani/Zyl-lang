@@ -1,0 +1,81 @@
+// Pretty-printing for parsed `std::json` values. Scalars and strings are
+// serialized by delegating to `std::json::stringify`, so the escaping rules
+// live in exactly one place.
+
+import crate::std::json::{ stringify, Json };
+
+struct Writer {
+    out: string,
+    width: int,
+}
+
+impl Writer {
+    fn indent(&mut self, depth: int) -> () {
+        let mut i = 0;
+        while i < depth * self.width {
+            self.out.push(' ');
+            i = i + 1;
+        }
+    }
+
+    fn scalar(&mut self, v: &Json) -> () {
+        self.out.push_str(stringify(v).as_str());
+    }
+
+    fn value(&mut self, v: &Json, depth: int) -> () {
+        match v {
+            Json::Arr(items) => {
+                if items.len() == 0 {
+                    self.out.push_str("[]");
+                    return ();
+                }
+                self.out.push_str("[\n");
+                let mut i = 0;
+                while i < items.len() {
+                    self.indent(depth + 1);
+                    self.value(&items[i], depth + 1);
+                    if i + 1 < items.len() {
+                        self.out.push(',');
+                    }
+                    self.out.push('\n');
+                    i = i + 1;
+                }
+                self.indent(depth);
+                self.out.push(']');
+            }
+            Json::Obj(pairs) => {
+                if pairs.len() == 0 {
+                    self.out.push_str("{}");
+                    return ();
+                }
+                self.out.push_str("{\n");
+                let mut i = 0;
+                while i < pairs.len() {
+                    self.indent(depth + 1);
+                    let key = Json::Str(pairs[i].0.to_string());
+                    self.out.push_str(stringify(&key).as_str());
+                    self.out.push_str(": ");
+                    self.value(&pairs[i].1, depth + 1);
+                    if i + 1 < pairs.len() {
+                        self.out.push(',');
+                    }
+                    self.out.push('\n');
+                    i = i + 1;
+                }
+                self.indent(depth);
+                self.out.push('}');
+            }
+            Json::Null => self.scalar(v),
+            Json::Bool(_) => self.scalar(v),
+            Json::Num(_) => self.scalar(v),
+            Json::Str(_) => self.scalar(v),
+        }
+    }
+}
+
+/// Render `v` with two-space indentation and a trailing-free body.
+pub fn pretty(v: &Json) -> string {
+    let mut w = Writer { out: "".to_string(), width: 2 };
+    w.value(v, 0);
+    w.out
+}
