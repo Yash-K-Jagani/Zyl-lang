@@ -28,7 +28,8 @@
     "bootstrap_llvm_corpus_files": 22,
     "gates": [
       "bootstrap::bootstrap_mir_matches_stage0",
-      "bootstrap::bootstrap_llvm_ir_compiles_and_runs"
+      "bootstrap::bootstrap_llvm_ir_compiles_and_runs",
+      "bootstrap::bootstrap_stage2_fixpoint"
     ],
     "string_view_corpus": [
       "bootstrap/mir-corpus/string_borrows.zyl",

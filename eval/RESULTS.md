@@ -14,7 +14,7 @@ clang from the host PATH). Commands are in [`README.md`](README.md).
 | Borrowed string lowering | pass | interp/native/JIT agree |
 | Bootstrap MIR parity | pass | 30 corpus files, ~115 s |
 | Bootstrap LLVM-IR parity | pass | 22 corpus files, six clang configs, ~376 s |
-| Bootstrap stage-2 fixpoint | pending run | wired into `scripts/eval.* --full` |
+| Bootstrap stage-2 fixpoint | pass | B2/B3 self-hosted MIR and corpus agree, ~423 s |
 
 ## Self-hosting corpus
 
