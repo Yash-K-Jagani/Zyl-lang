@@ -144,3 +144,23 @@ checksum run (no separate warmup).
 
 The full std fixture suite, the three-engine `sort_stability` test, and the
 comparison-suite programs kept byte-identical stdout and matching exit codes.
+
+## Insertion-ordered SwissTable Map
+
+Date: 2026-12-27. Host: Windows x86-64. Workloads: two deterministic map
+programs that build a map, overwrite all entries, probe both present and
+missing keys, remove a third of the entries, reinsert them, and finish with
+another probe and miss sweep. The int workload uses 3,000 `Map<int, int>`
+entries; the string workload uses 1,200 runtime-built `Map<string, int>`
+keys. Times are the median of five release-binary runs after one warm-up.
+Both builds printed the same checksums as before the change (int-key
+`866132994`; string-key `666958833`).
+
+| Workload | Before ms | After ms | Change |
+|---|---:|---:|---:|
+| `Map<int, int>` | 136.9254 | 52.6820 | 2.6× faster |
+| `Map<string, int>` | 93.8630 | 28.1477 | 3.3× faster |
+
+The full std fixture suite, the three-engine `map_swiss`, `map`,
+`determinism`, and `vec_drop` fixtures, and the comparison-suite programs
+(including `zword`) kept byte-identical stdout and matching exit codes.

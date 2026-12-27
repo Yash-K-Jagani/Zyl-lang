@@ -1,7 +1,7 @@
 # Insertion-ordered SwissTable `Map` (design)
 
 Date: 2026-12-27
-Status: proposed
+Status: implemented
 
 ## Intent
 
