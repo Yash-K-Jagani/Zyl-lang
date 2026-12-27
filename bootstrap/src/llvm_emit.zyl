@@ -424,7 +424,10 @@ fn em_llvm_ty(t: &str) -> string {
         return "{ ptr, i64 }".to_string();
     }
     if em_ends(t, ">") {
-        if em_starts(t, "Vec<") || em_starts(t, "Map<") {
+        if em_starts(t, "Map<") {
+            return "{ ptr, ptr, i64, i64, ptr, ptr, ptr, i64, i64 }".to_string();
+        }
+        if em_starts(t, "Vec<") {
             return "{ ptr, i64, i64 }".to_string();
         }
         if em_starts(t, "ArenaVec<") {
@@ -1067,7 +1070,10 @@ fn em_size_align(types: &Vec<EmTy>, t: &str) -> EmSize {
     if em_str_eq(base, "string") {
         return EmSize { size: 24, align: 8 };
     }
-    if em_starts(base, "Vec<") || em_starts(base, "Map<") {
+    if em_starts(base, "Map<") {
+        return EmSize { size: 72, align: 8 };
+    }
+    if em_starts(base, "Vec<") {
         return EmSize { size: 24, align: 8 };
     }
     if em_starts(base, "ArenaVec<") {
@@ -6573,35 +6579,40 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
         if args.len() > 1 {
             val_ty = em_dup(args[1].as_str());
         }
+        let ksa = em_size_align(&s.types, key_ty.as_str());
+        let vsa = em_size_align(&s.types, val_ty.as_str());
         let agg = s.temp_name();
         s.put("  ");
         s.put(agg.as_str());
-        s.put(" = load { ptr, i64, i64 }, ptr ");
+        s.put(" = load { ptr, ptr, i64, i64, ptr, ptr, ptr, i64, i64 }, ptr ");
         s.put(addr);
         s.put(", align 1\n");
-        let ptr = s.temp_name();
+        let keys_ptr = s.temp_name();
         s.put("  ");
-        s.put(ptr.as_str());
-        s.put(" = extractvalue { ptr, i64, i64 } ");
+        s.put(keys_ptr.as_str());
+        s.put(" = extractvalue { ptr, ptr, i64, i64, ptr, ptr, ptr, i64, i64 } ");
         s.put(agg.as_str());
         s.put(", 0\n");
+        let values_ptr = s.temp_name();
+        s.put("  ");
+        s.put(values_ptr.as_str());
+        s.put(" = extractvalue { ptr, ptr, i64, i64, ptr, ptr, ptr, i64, i64 } ");
+        s.put(agg.as_str());
+        s.put(", 1\n");
         let len = s.temp_name();
         s.put("  ");
         s.put(len.as_str());
-        s.put(" = extractvalue { ptr, i64, i64 } ");
-        s.put(agg.as_str());
-        s.put(", 1\n");
-        let cap = s.temp_name();
-        s.put("  ");
-        s.put(cap.as_str());
-        s.put(" = extractvalue { ptr, i64, i64 } ");
+        s.put(" = extractvalue { ptr, ptr, i64, i64, ptr, ptr, ptr, i64, i64 } ");
         s.put(agg.as_str());
         s.put(", 2\n");
-        let mut entry_fields: Vec<string> = Vec::new();
-        entry_fields.push(em_dup(key_ty.as_str()));
-        entry_fields.push(em_dup(val_ty.as_str()));
-        let esa = em_fields_size_align(&s.types, &entry_fields);
-        let val_off = em_field_offset(&s.types, &entry_fields, 1);
+        let mut key_stride = ksa.size;
+        if key_stride < 1 {
+            key_stride = 1;
+        }
+        let mut val_stride = vsa.size;
+        if val_stride < 1 {
+            val_stride = 1;
+        }
         if em_needs_drop(&s.types, &s.drops, key_ty.as_str()) || em_needs_drop(&s.types, &s.drops, val_ty.as_str()) {
             let k = s.next_label();
             let mut head: string = "emmap.head".to_string();
@@ -6647,35 +6658,43 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
             s.put("\n");
             s.put(body.as_str());
             s.put(":\n");
-            let off = s.temp_name();
+            let koff = s.temp_name();
             s.put("  ");
-            s.put(off.as_str());
+            s.put(koff.as_str());
             s.put(" = mul i64 ");
             s.put(iv.as_str());
             s.put(", ");
-            s.push_int(esa.size);
+            s.push_int(key_stride);
             s.put("\n");
-            let entry = s.temp_name();
+            let key_entry = s.temp_name();
             s.put("  ");
-            s.put(entry.as_str());
+            s.put(key_entry.as_str());
             s.put(" = getelementptr i8, ptr ");
-            s.put(ptr.as_str());
+            s.put(keys_ptr.as_str());
             s.put(", i64 ");
-            s.put(off.as_str());
+            s.put(koff.as_str());
             s.put("\n");
             if em_needs_drop(&s.types, &s.drops, key_ty.as_str()) {
-                em_drop_at(s, key_ty.as_str(), entry.as_str(), visiting);
+                em_drop_at(s, key_ty.as_str(), key_entry.as_str(), visiting);
             }
             if em_needs_drop(&s.types, &s.drops, val_ty.as_str()) {
-                let va = s.temp_name();
+                let voff = s.temp_name();
                 s.put("  ");
-                s.put(va.as_str());
-                s.put(" = getelementptr i8, ptr ");
-                s.put(entry.as_str());
-                s.put(", i64 ");
-                s.push_int(val_off);
+                s.put(voff.as_str());
+                s.put(" = mul i64 ");
+                s.put(iv.as_str());
+                s.put(", ");
+                s.push_int(val_stride);
                 s.put("\n");
-                em_drop_at(s, val_ty.as_str(), va.as_str(), visiting);
+                let val_entry = s.temp_name();
+                s.put("  ");
+                s.put(val_entry.as_str());
+                s.put(" = getelementptr i8, ptr ");
+                s.put(values_ptr.as_str());
+                s.put(", i64 ");
+                s.put(voff.as_str());
+                s.put("\n");
+                em_drop_at(s, val_ty.as_str(), val_entry.as_str(), visiting);
             }
             s.put("  ");
             s.put(next.as_str());
@@ -6691,14 +6710,16 @@ fn em_drop_at(s: &mut EmSink, ty: &str, addr: &str, visiting: &mut Vec<int>) -> 
             s.put(exit.as_str());
             s.put(":\n");
         }
-        s.put("  call void @zyl_vec_free(ptr ");
-        s.put(ptr.as_str());
+        s.put("  call void @zyl_map_free(ptr ");
+        s.put(addr);
         s.put(", i64 ");
-        s.put(cap.as_str());
+        s.push_int(ksa.size);
         s.put(", i64 ");
-        s.push_int(esa.size);
+        s.push_int(ksa.align);
         s.put(", i64 ");
-        s.push_int(esa.align);
+        s.push_int(vsa.size);
+        s.put(", i64 ");
+        s.push_int(vsa.align);
         s.put(")\n");
         return;
     }
@@ -9866,6 +9887,7 @@ pub fn emit(mir: &str, path: &str, debug_info: bool, opt: int) -> string {
     out.push_str("declare ptr @zyl_alloc(i64, i64)\n");
     out.push_str("declare void @zyl_free(ptr, i64, i64)\n");
     out.push_str("declare void @zyl_vec_free(ptr, i64, i64, i64)\n");
+    out.push_str("declare void @zyl_map_free(ptr, i64, i64, i64, i64)\n");
     out.push_str("declare i32 @zyl_bytes_eq(ptr, ptr, i64)\n");
     out.push_str("declare ptr @zyl_str_push_char(ptr, i64, i64, i32, ptr, ptr)\n");
     out.push_str("declare ptr @zyl_str_push_str(ptr, i64, i64, ptr, i64, ptr)\n");
