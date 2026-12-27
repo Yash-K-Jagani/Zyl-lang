@@ -1796,65 +1796,49 @@ impl<'p> Interpreter<'p> {
             }
             Rvalue::VecSortBy { vec, closure } => {
                 let target = self.get_place(func, locals, vec, span)?;
-                if let Value::Array(data) = &target {
+                if let Some(data) = array_entries(&target) {
                     let obj = locals[closure.0 as usize].clone();
                     let func_id = match &obj {
                         Value::Closure { func, .. } => *func,
                         _ => usize::MAX,
                     };
                     let mut elems = data.borrow().clone();
-                    let mut i = 1;
-                    while i < elems.len() {
-                        let mut j = i;
-                        while j > 0 {
-                            let args = vec![
-                                obj.clone(),
-                                Value::Ref(Rc::new(RefCell::new(elems[j - 1].clone()))),
-                                Value::Ref(Rc::new(RefCell::new(elems[j].clone()))),
-                            ];
-                            let order = match self.call_function(func_id, args, span)? {
-                                Value::Int(bits) => sign_extend(bits, 64),
-                                _ => 0,
-                            };
-                            if order <= 0 {
-                                break;
-                            }
-                            elems.swap(j - 1, j);
-                            j -= 1;
+                    let mut elem_cmp = |a: &Value, b: &Value| -> Result<i128, Panic> {
+                        let args = vec![
+                            obj.clone(),
+                            Value::Ref(Rc::new(RefCell::new(a.clone()))),
+                            Value::Ref(Rc::new(RefCell::new(b.clone()))),
+                        ];
+                        match self.call_function(func_id, args, span)? {
+                            Value::Int(bits) => Ok(sign_extend(bits, 64)),
+                            _ => Ok(0),
                         }
-                        i += 1;
-                    }
+                    };
+                    merge_sort_values(&mut elems, &mut elem_cmp)?;
                     *data.borrow_mut() = elems;
                 }
                 Value::Unit
             }
             Rvalue::VecSort { vec, cmp_fn } => {
                 let target = self.get_place(func, locals, vec, span)?;
-                if let Value::Array(data) = &target {
+                if let Some(data) = array_entries(&target) {
                     let mut elems = data.borrow().clone();
-                    let mut i = 1;
-                    while i < elems.len() {
-                        let mut j = i;
-                        while j > 0 {
-                            let order = match cmp_fn {
-                                Some(slot) => {
-                                    let a = Value::Ref(Rc::new(RefCell::new(elems[j - 1].clone())));
-                                    let b = Value::Ref(Rc::new(RefCell::new(elems[j].clone())));
-                                    match self.call_function(*slot, vec![a, b], span)? {
-                                        Value::Int(bits) => sign_extend(bits, 64),
-                                        _ => 0,
-                                    }
+                    let mut elem_cmp = |a: &Value, b: &Value| -> Result<i128, Panic> {
+                        match cmp_fn {
+                            Some(slot) => {
+                                let args = vec![
+                                    Value::Ref(Rc::new(RefCell::new(a.clone()))),
+                                    Value::Ref(Rc::new(RefCell::new(b.clone()))),
+                                ];
+                                match self.call_function(*slot, args, span)? {
+                                    Value::Int(bits) => Ok(sign_extend(bits, 64)),
+                                    _ => Ok(0),
                                 }
-                                None => scalar_cmp(&elems[j - 1], &elems[j]),
-                            };
-                            if order <= 0 {
-                                break;
                             }
-                            elems.swap(j - 1, j);
-                            j -= 1;
+                            None => Ok(scalar_cmp(a, b)),
                         }
-                        i += 1;
-                    }
+                    };
+                    merge_sort_values(&mut elems, &mut elem_cmp)?;
                     *data.borrow_mut() = elems;
                 }
                 Value::Unit
@@ -2006,7 +1990,7 @@ impl<'p> Interpreter<'p> {
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = locals[key.0 as usize].clone();
                 let value_v = locals[value.0 as usize].clone();
-                match map_entries(&self.get_place(func, locals, map, span)?) {
+                match array_entries(&self.get_place(func, locals, map, span)?) {
                     Some(entries) => {
                         let mut borrowed = entries.borrow_mut();
                         for entry in borrowed.iter_mut() {
@@ -2041,7 +2025,7 @@ impl<'p> Interpreter<'p> {
                     .map(|def| def.id)
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = &locals[key.0 as usize];
-                match map_entries(&self.get_place(func, locals, map, span)?) {
+                match array_entries(&self.get_place(func, locals, map, span)?) {
                     Some(entries) => {
                         for entry in entries.borrow().iter() {
                             if let Value::Tuple(pair) = entry
@@ -2074,7 +2058,7 @@ impl<'p> Interpreter<'p> {
                     .map(|def| def.id)
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = locals[key.0 as usize].clone();
-                match map_entries(&self.get_place(func, locals, map, span)?) {
+                match array_entries(&self.get_place(func, locals, map, span)?) {
                     Some(entries) => {
                         let found = entries
                             .borrow()
@@ -3564,10 +3548,10 @@ fn scalar_cmp(a: &Value, b: &Value) -> i128 {
     }
 }
 
-/// Entry storage of a map place. A local mutably borrowed via `&mut`
-/// stays wrapped in `Value::Ref` afterward; follow the cell to the
-/// shared entry array so later map operations still see the map.
-fn map_entries(value: &Value) -> Option<Rc<RefCell<Vec<Value>>>> {
+/// Entry storage of an array/map place. A local mutably borrowed via `&mut`
+/// stays wrapped in `Value::Ref` afterward; follow the cell to the shared
+/// entry array so later map and vec operations still see the collection.
+fn array_entries(value: &Value) -> Option<Rc<RefCell<Vec<Value>>>> {
     match value {
         Value::Array(entries) => Some(entries.clone()),
         Value::Ref(cell) => match &*cell.borrow() {
@@ -3576,6 +3560,55 @@ fn map_entries(value: &Value) -> Option<Rc<RefCell<Vec<Value>>>> {
         },
         _ => None,
     }
+}
+
+/// Stable bottom-up merge sort over interpreter values.
+fn merge_sort_values<F>(elems: &mut Vec<Value>, mut cmp: F) -> Result<(), Panic>
+where
+    F: FnMut(&Value, &Value) -> Result<i128, Panic>,
+{
+    let len = elems.len();
+    if len < 2 {
+        return Ok(());
+    }
+    let mut src = std::mem::take(elems);
+    let mut dst = vec![Value::Unit; len];
+    let mut width = 1usize;
+    while width < len {
+        let mut left = 0usize;
+        while left < len {
+            let mid = left.saturating_add(width).min(len);
+            let right = left.saturating_add(width.saturating_mul(2)).min(len);
+            let mut i = left;
+            let mut j = mid;
+            let mut k = left;
+            while i < mid && j < right {
+                if cmp(&src[i], &src[j])? <= 0 {
+                    dst[k] = src[i].clone();
+                    i += 1;
+                } else {
+                    dst[k] = src[j].clone();
+                    j += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                dst[k] = src[i].clone();
+                i += 1;
+                k += 1;
+            }
+            while j < right {
+                dst[k] = src[j].clone();
+                j += 1;
+                k += 1;
+            }
+            left = right;
+        }
+        std::mem::swap(&mut src, &mut dst);
+        width = width.saturating_mul(2);
+    }
+    *elems = src;
+    Ok(())
 }
 
 fn key_eq(a: &Value, b: &Value) -> bool {

@@ -1,0 +1,136 @@
+// Stable Vec::sort / Vec::sort_by and linearithmic comparison work.
+
+struct Rec {
+    key: int,
+    seq: int,
+}
+
+impl Ord for Rec {
+    fn cmp(&self, other: &Rec) -> int {
+        self.key - other.key
+    }
+}
+
+impl Eq for Rec {
+    fn eq(&self, other: &Rec) -> bool {
+        self.key == other.key
+    }
+}
+
+fn push(v: &mut Vec<Rec>, key: int, seq: int) -> () {
+    v.push(Rec { key: key, seq: seq });
+}
+
+fn print_seq(v: &Vec<Rec>) -> () {
+    let mut i = 0;
+    while i < v.len() {
+        if i > 0 {
+            print(" ");
+        }
+        print(v[i].seq);
+        i += 1;
+    }
+    print("\n");
+}
+
+fn sorted_stable(v: &Vec<Rec>) -> bool {
+    let mut i = 1;
+    while i < v.len() {
+        if v[i - 1].key > v[i].key {
+            return false;
+        }
+        if v[i - 1].key == v[i].key && v[i - 1].seq > v[i].seq {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> () {
+    let mut a: Vec<Rec> = Vec::new();
+    push(&mut a, 2, 0);
+    push(&mut a, 1, 1);
+    push(&mut a, 2, 2);
+    push(&mut a, 1, 3);
+    push(&mut a, 2, 4);
+    a.sort();
+    print_seq(&a);
+    print(sorted_stable(&a));
+    print("\n");
+
+    let mut b: Vec<Rec> = Vec::new();
+    push(&mut b, 3, 10);
+    push(&mut b, 1, 11);
+    push(&mut b, 2, 12);
+    push(&mut b, 1, 13);
+    push(&mut b, 3, 14);
+    push(&mut b, 2, 15);
+    b.sort_by(|x: Rec, y: Rec| x.key - y.key);
+    print_seq(&b);
+    print(sorted_stable(&b));
+    print("\n");
+
+    let mut empty: Vec<Rec> = Vec::new();
+    empty.sort();
+    print(sorted_stable(&empty));
+    print(" ");
+
+    let mut single: Vec<Rec> = Vec::new();
+    push(&mut single, 7, 77);
+    single.sort_by(|x: Rec, y: Rec| x.key - y.key);
+    print(sorted_stable(&single));
+    print(" ");
+
+    let mut rev: Vec<Rec> = Vec::new();
+    let mut r = 9;
+    while r > 0 {
+        push(&mut rev, r, 100 - r);
+        r -= 1;
+    }
+    rev.sort();
+    print(sorted_stable(&rev));
+    print("\n");
+
+    let mut same: Vec<Rec> = Vec::new();
+    let mut s = 0;
+    while s < 8 {
+        push(&mut same, 5, s);
+        s += 1;
+    }
+    same.sort_by(|x: Rec, y: Rec| x.key - y.key);
+    print_seq(&same);
+    print(sorted_stable(&same));
+    print("\n");
+
+    let mut medium: Vec<Rec> = Vec::new();
+    let mut state: int = 999;
+    let mut i = 0;
+    while i < 257 {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        let key = (state / 65536) % 17;
+        push(&mut medium, key, i);
+        i += 1;
+    }
+    medium.sort();
+    print(sorted_stable(&medium));
+    print(" ");
+    print(medium.len());
+    print("\n");
+
+    let mut counted: Vec<Rec> = Vec::new();
+    let mut k = 256;
+    while k > 0 {
+        push(&mut counted, k, 300 - k);
+        k -= 1;
+    }
+    let mut comparisons = 0;
+    counted.sort_by(|x: Rec, y: Rec| {
+        comparisons = comparisons + 1;
+        x.key - y.key
+    });
+    print(sorted_stable(&counted));
+    print(" ");
+    print(comparisons <= 2048);
+    print("\n");
+}

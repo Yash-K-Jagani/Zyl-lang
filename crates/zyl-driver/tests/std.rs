@@ -20,6 +20,7 @@ fn std_agrees_across_engines() {
     assert_agrees("mem");
     assert_agrees("fmt");
     assert_agrees("sort");
+    assert_agrees("sort_stability");
     assert_agrees("closures");
     assert_agrees("higher");
     assert_agrees("sync");
