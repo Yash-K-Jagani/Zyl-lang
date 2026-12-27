@@ -5446,7 +5446,13 @@ impl<'p> Codegen<'p> {
                 .ctx
                 .const_int(self.ctx.int1(), u128::from(*value), false),
             Constant::Int { value, ty } => self.const_like(ty, *value),
-            Constant::Float(value) => self.ctx.const_real(self.ctx.double_ty(), *value),
+            Constant::Float(value) => {
+                let ty = match dest_ty {
+                    Some(MirTy::F32) => self.ctx.float_ty(),
+                    _ => self.ctx.double_ty(),
+                };
+                self.ctx.const_real(ty, *value)
+            }
             Constant::Char(value) => self.ctx.const_int(self.ctx.int32(), *value as u128, false),
             Constant::Str(text) => {
                 // `&str` destinations get the fat (ptr, len) form; the
