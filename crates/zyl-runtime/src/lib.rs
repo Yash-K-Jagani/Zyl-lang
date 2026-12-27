@@ -646,7 +646,98 @@ pub extern "C" fn zyl_bytes_cmp(a: *const u8, a_len: usize, b: *const u8, b_len:
     }
 }
 
-/// Stable insertion sort over a raw element buffer (Vec::sort).
+/// Stable bottom-up merge sort over raw element bytes.
+/// `cmp` returns negative/zero/positive like `Ord::cmp`.
+unsafe fn stable_merge_sort<F>(base: *mut u8, len: usize, elem_size: usize, mut cmp: F)
+where
+    F: FnMut(*const c_void, *const c_void) -> i32,
+{
+    if base.is_null() || len < 2 || elem_size == 0 {
+        return;
+    }
+    let total = len
+        .checked_mul(elem_size)
+        .expect("sort buffer size overflow");
+    let words = total.div_ceil(16);
+    // A u128-backed scratch buffer is 16-byte aligned for typed
+    // comparator loads and is released automatically on unwind.
+    let mut scratch = vec![0u128; words];
+    let mut src = base;
+    let mut dst = scratch.as_mut_ptr() as *mut u8;
+    let mut width = 1usize;
+    while width < len {
+        let mut left = 0usize;
+        while left < len {
+            let mid = left.saturating_add(width).min(len);
+            let right = left.saturating_add(width.saturating_mul(2)).min(len);
+            let mut i = left;
+            let mut j = mid;
+            let mut k = left;
+            while i < mid && j < right {
+                // SAFETY: src/dst hold `len` elements of `elem_size` bytes
+                // and all indices are bounded by `len`.
+                let take_left = unsafe {
+                    cmp(
+                        src.add(i * elem_size) as *const c_void,
+                        src.add(j * elem_size) as *const c_void,
+                    ) <= 0
+                };
+                // SAFETY: destination `k` is within this merge's run.
+                unsafe {
+                    if take_left {
+                        std::ptr::copy_nonoverlapping(
+                            src.add(i * elem_size),
+                            dst.add(k * elem_size),
+                            elem_size,
+                        );
+                        i += 1;
+                    } else {
+                        std::ptr::copy_nonoverlapping(
+                            src.add(j * elem_size),
+                            dst.add(k * elem_size),
+                            elem_size,
+                        );
+                        j += 1;
+                    }
+                }
+                k += 1;
+            }
+            // SAFETY: copy remaining left/right run elements into dst.
+            unsafe {
+                while i < mid {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(i * elem_size),
+                        dst.add(k * elem_size),
+                        elem_size,
+                    );
+                    i += 1;
+                    k += 1;
+                }
+                while j < right {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(j * elem_size),
+                        dst.add(k * elem_size),
+                        elem_size,
+                    );
+                    j += 1;
+                    k += 1;
+                }
+            }
+            left = right;
+        }
+        std::mem::swap(&mut src, &mut dst);
+        width = width.saturating_mul(2);
+    }
+    if src != base {
+        // SAFETY: the final pass left the sorted bytes in scratch; copy
+        // them back to the caller's buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, base, total);
+        }
+    }
+}
+
+/// Stable merge sort over a raw element buffer (Vec::sort).
 /// `cmp` returns negative/zero/positive like `Ord::cmp`.
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffer from generated code.
@@ -656,21 +747,7 @@ pub extern "C" fn zyl_vec_sort(ptr: *mut c_void, len: usize, elem_size: usize, c
     }
     // SAFETY: the whole ABI is the caller contract (generated code).
     unsafe {
-        let base = ptr as *mut u8;
-        let mut tmp = vec![0u8; elem_size];
-        for i in 1..len {
-            std::ptr::copy_nonoverlapping(base.add(i * elem_size), tmp.as_mut_ptr(), elem_size);
-            let mut j = i;
-            while j > 0 {
-                let prev = base.add((j - 1) * elem_size);
-                if cmp(prev as *const c_void, tmp.as_ptr() as *const c_void) <= 0 {
-                    break;
-                }
-                std::ptr::copy_nonoverlapping(prev, base.add(j * elem_size), elem_size);
-                j -= 1;
-            }
-            std::ptr::copy_nonoverlapping(tmp.as_ptr(), base.add(j * elem_size), elem_size);
-        }
+        stable_merge_sort(ptr as *mut u8, len, elem_size, |a, b| cmp(a, b));
     }
 }
 
@@ -1105,7 +1182,7 @@ pub extern "C" fn zyl_format_char(out: *mut Slice, v: u32) {
     write_slice(out, leak_slice_u8(text.into_bytes()));
 }
 
-/// Stable insertion sort with a context pointer (Vec::sort_by).
+/// Stable merge sort with a context pointer (Vec::sort_by).
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffer + ctx from generated code.
 pub extern "C" fn zyl_vec_sort_ctx(
@@ -1120,21 +1197,7 @@ pub extern "C" fn zyl_vec_sort_ctx(
     }
     // SAFETY: the whole ABI is the caller contract (generated code).
     unsafe {
-        let base = ptr as *mut u8;
-        let mut tmp = vec![0u8; elem_size];
-        for i in 1..len {
-            std::ptr::copy_nonoverlapping(base.add(i * elem_size), tmp.as_mut_ptr(), elem_size);
-            let mut j = i;
-            while j > 0 {
-                let prev = base.add((j - 1) * elem_size);
-                if cmp(ctx, prev as *const c_void, tmp.as_ptr() as *const c_void) <= 0 {
-                    break;
-                }
-                std::ptr::copy_nonoverlapping(prev, base.add(j * elem_size), elem_size);
-                j -= 1;
-            }
-            std::ptr::copy_nonoverlapping(tmp.as_ptr(), base.add(j * elem_size), elem_size);
-        }
+        stable_merge_sort(ptr as *mut u8, len, elem_size, |a, b| cmp(ctx, a, b));
     }
 }
 
@@ -2454,5 +2517,154 @@ mod tests {
         assert_eq!(zyl_fs_remove_file(file_s.as_ptr(), file_s.len()), 0);
         assert_eq!(zyl_fs_remove_dir(sub_s.as_ptr(), sub_s.len()), 0);
         assert_eq!(zyl_fs_remove_dir(base_s.as_ptr(), base_s.len()), 0);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct SortItem {
+        key: i64,
+        seq: i64,
+    }
+
+    unsafe extern "C" fn sort_item_cmp(a: *const c_void, b: *const c_void) -> i32 {
+        let a = unsafe { &*(a as *const SortItem) };
+        let b = unsafe { &*(b as *const SortItem) };
+        match a.key.cmp(&b.key) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
+    }
+
+    struct SortCtx {
+        factor: i64,
+    }
+
+    unsafe extern "C" fn sort_item_ctx_cmp(
+        ctx: *const c_void,
+        a: *const c_void,
+        b: *const c_void,
+    ) -> i32 {
+        let factor = unsafe { (*(ctx as *const SortCtx)).factor };
+        let a = unsafe { &*(a as *const SortItem) };
+        let b = unsafe { &*(b as *const SortItem) };
+        let order = match a.key.cmp(&b.key) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        };
+        order * factor as i32
+    }
+
+    static SORT_CMP_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C" fn counting_i64_cmp(a: *const c_void, b: *const c_void) -> i32 {
+        SORT_CMP_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let a = unsafe { *(a as *const i64) };
+        let b = unsafe { *(b as *const i64) };
+        match a.cmp(&b) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
+    }
+
+    #[test]
+    fn vec_sort_orders_edges_and_stays_stable() {
+        let sort_items = |items: &mut Vec<SortItem>| {
+            zyl_vec_sort(
+                items.as_mut_ptr() as *mut c_void,
+                items.len(),
+                std::mem::size_of::<SortItem>(),
+                sort_item_cmp,
+            );
+        };
+        let mut items = vec![
+            SortItem { key: 2, seq: 0 },
+            SortItem { key: 1, seq: 1 },
+            SortItem { key: 2, seq: 2 },
+            SortItem { key: 1, seq: 3 },
+            SortItem { key: 2, seq: 4 },
+        ];
+        sort_items(&mut items);
+        assert_eq!(
+            items.iter().map(|i| (i.key, i.seq)).collect::<Vec<_>>(),
+            vec![(1, 1), (1, 3), (2, 0), (2, 2), (2, 4)]
+        );
+        let mut empty: Vec<SortItem> = Vec::new();
+        sort_items(&mut empty);
+        assert!(empty.is_empty());
+        let mut one = vec![SortItem { key: 5, seq: 9 }];
+        sort_items(&mut one);
+        assert_eq!(one, vec![SortItem { key: 5, seq: 9 }]);
+        let mut sorted = vec![
+            SortItem { key: 1, seq: 0 },
+            SortItem { key: 2, seq: 1 },
+            SortItem { key: 3, seq: 2 },
+        ];
+        sort_items(&mut sorted);
+        assert_eq!(
+            sorted,
+            vec![
+                SortItem { key: 1, seq: 0 },
+                SortItem { key: 2, seq: 1 },
+                SortItem { key: 3, seq: 2 },
+            ]
+        );
+        let mut reverse = vec![
+            SortItem { key: 3, seq: 0 },
+            SortItem { key: 2, seq: 1 },
+            SortItem { key: 1, seq: 2 },
+        ];
+        sort_items(&mut reverse);
+        assert_eq!(
+            reverse,
+            vec![
+                SortItem { key: 1, seq: 2 },
+                SortItem { key: 2, seq: 1 },
+                SortItem { key: 3, seq: 0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn vec_sort_ctx_forwards_context_and_is_stable() {
+        let mut items = vec![
+            SortItem { key: 2, seq: 0 },
+            SortItem { key: 1, seq: 1 },
+            SortItem { key: 2, seq: 2 },
+            SortItem { key: 1, seq: 3 },
+            SortItem { key: 2, seq: 4 },
+        ];
+        let ctx = SortCtx { factor: -1 };
+        zyl_vec_sort_ctx(
+            items.as_mut_ptr() as *mut c_void,
+            items.len(),
+            std::mem::size_of::<SortItem>(),
+            sort_item_ctx_cmp,
+            &ctx as *const SortCtx as *const c_void,
+        );
+        assert_eq!(
+            items.iter().map(|i| (i.key, i.seq)).collect::<Vec<_>>(),
+            vec![(2, 0), (2, 2), (2, 4), (1, 1), (1, 3)]
+        );
+    }
+
+    #[test]
+    fn vec_sort_uses_at_most_n_log_n_comparisons() {
+        let mut values: Vec<i64> = (0..256).rev().collect();
+        SORT_CMP_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        zyl_vec_sort(
+            values.as_mut_ptr() as *mut c_void,
+            values.len(),
+            std::mem::size_of::<i64>(),
+            counting_i64_cmp,
+        );
+        assert!(values.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(
+            SORT_CMP_CALLS.load(std::sync::atomic::Ordering::SeqCst) <= 256 * 8,
+            "sort must stay O(n log n)"
+        );
     }
 }
