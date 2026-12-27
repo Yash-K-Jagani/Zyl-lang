@@ -65,6 +65,14 @@ and byte-identical stdout/exit codes. Each directory has a shared `cases.txt`
 - [`compare/zmd/`](compare/zmd) — Markdown-to-HTML renderer for a small
   subset: `zmd sample.md`. Handles headings, unordered and ordered lists,
   paragraphs, inline strong/emphasis/code/links, and HTML escaping.
+- [`compare/zword/`](compare/zword) — word-frequency report top five:
+  `zword sample.txt`. Exercises file I/O, `Map<string, int>` lookup,
+  replacement and insertion-order tracking, mutable map borrows, ASCII
+  lowercasing, sorting with a custom comparator, and explicit tie-breaking.
+- [`compare/ztree/`](compare/ztree) — sorted recursive directory inventory:
+  `ztree tree`. Exercises recursive directory traversal, `std::fs` path
+  joining, byte sizes, sorted listings, mutable struct accumulation, and
+  usage/not-a-directory error paths.
 
 [`zlisp/`](zlisp) is the largest comparison project and the largest of the real
 programs so far: a Lisp interpreter (`zlisp <program>`) with a lexer/parser,
@@ -83,10 +91,10 @@ $ ./scripts/eval.ps1 --compare
 
 The test also checks matching error behavior (usage, invalid expression,
 division by zero, missing file, parse error, unbound symbol, invalid CSV
-header, malformed CSV row, invalid Mandelbrot arguments, and missing
-Markdown input) across the implementations. Python and Rust runs are skipped
-with a note if those toolchains are not installed; the Zyl implementation is
-always checked.
+header, malformed CSV row, invalid Mandelbrot arguments, missing Markdown
+input, and missing or non-directory tree roots) across the implementations.
+Python and Rust runs are skipped with a note if those toolchains are not
+installed; the Zyl implementation is always checked.
 
 `zlisp` lives directly under [`zlisp/`](zlisp) rather than `compare/`; the
 same test discovers it, runs its fixtures, and records its metrics alongside

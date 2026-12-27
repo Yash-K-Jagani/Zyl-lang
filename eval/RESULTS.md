@@ -1,7 +1,8 @@
 # Evaluation results
 
 Recorded 2026-12-26 on Windows x86-64 (PowerShell 7, Rust stable GNU toolchain,
-clang from the host PATH). Commands are in [`README.md`](README.md).
+clang from the host PATH); comparison suite refreshed 2026-12-27. Commands are
+in [`README.md`](README.md).
 
 ## Core gates
 
@@ -82,12 +83,14 @@ messages for the shared fixtures. Machine-readable values are in
 
 | Program | Source lines (Zyl/Py/Rust) | Release build ms (Zyl/Rust) | Artifact bytes (Zyl/Rust) | Run ms (Zyl/Py/Rust) |
 |---|---|---|---|---|
-| `zcalc` | 163/93/125 | 2697.8/1118.9 | 1155072/5066468 | 16.0/63.2/16.2 |
-| `zcsv` | 160/81/74 | 2557.5/1760.7 | 1153024/5112046 | 16.4/63.7/16.6 |
-| `zlisp` | 839/428/605 | 5245.8/2096.8 | 1254400/5102741 | 148.7/137.6/28.9 |
-| `zlog` | 129/54/59 | 2723.1/1459.4 | 1152512/5099514 | 16.9/74.6/16.8 |
-| `zmandel` | 70/61/61 | 2582.0/849.2 | 1148928/5064869 | 17.9/86.5/16.5 |
-| `zmd` | 243/142/212 | 2723.4/1529.5 | 1157120/5082675 | 16.9/65.1/17.0 |
+| `zcalc` | 163/93/125 | 3028.4/1465.8 | 1155072/5066468 | 20.2/72.9/19.6 |
+| `zcsv` | 160/81/74 | 2735.8/2077.9 | 1153024/5112046 | 19.8/71.6/19.7 |
+| `zlisp` | 839/428/605 | 5672.2/2383.4 | 1254400/5102741 | 160.2/149.5/34.0 |
+| `zlog` | 129/54/59 | 2908.2/1778.3 | 1152512/5099514 | 19.7/80.4/19.4 |
+| `zmandel` | 70/61/61 | 2734.1/1099.9 | 1148928/5064869 | 22.6/104.3/19.3 |
+| `zmd` | 243/142/212 | 2930.0/1709.6 | 1157120/5082675 | 20.0/77.1/20.0 |
+| `ztree` | 96/54/66 | 2677.9/1378.3 | 1149952/5083166 | 23.3/69.0/21.7 |
+| `zword` | 125/56/66 | 2842.5/1652.6 | 1150976/5091838 | 19.8/72.6/17.6 |
 
 Run time is the average of 10 process invocations with the fixture arguments,
 so it includes process startup (which is why Python's interpreter startup is
@@ -97,8 +100,8 @@ artifact. These are developer-visible observations on one host, not a
 statistical benchmark.
 
 `zlisp` (`examples/zlisp/`) is the largest comparison program and the first
-where Zyl is slower than Python on wall-clock run time (148.7 ms vs 137.6 ms;
-Rust 28.9 ms) on this host. Writing it exposed a compiler bug: named-field
+where Zyl is slower than Python on wall-clock run time (160.2 ms vs 149.5 ms;
+Rust 34.0 ms) on this host. Writing it exposed a compiler bug: named-field
 enum variant literals were parsed and checked but lowered as unit values;
 stage-0 sema/MIR and the self-hosted compiler now construct real variant
 payloads, covered by `tests/std/enum_named_fields.zyl` and
@@ -112,3 +115,15 @@ instead of stderr. The runtime now provides the full `zyl_eprint_*` family
 with `print`-identical, newline-free formatting, and
 `cli::eprint_formats_like_print_on_stderr_without_a_newline` checks interp,
 native, and JIT agreement.
+
+`zword` and `ztree` add map-backed word counting and recursive directory
+traversal. Writing `zword` exposed three `Map` correctness bugs: native
+`Map<string, T>` and `Map<&str, T>` keys compared raw header bytes instead of
+contents; interpreter map operations returned unit after a `&mut` borrow
+wrapped the map local in a reference; and `Map` method lowering skipped the
+string-to-`&str` coercion used by ordinary calls, producing wrong keys or an
+access violation for `Map<&str, _>`. Native codegen now compares key lengths
+and bytes, interpreter map operations follow reference cells, and `Map`
+lowering uses the shared argument coercion. `tests/std/map.zyl` and
+`cli::map_string_keys_and_mutable_borrows_agree_across_engines` cover the
+cases across engines.

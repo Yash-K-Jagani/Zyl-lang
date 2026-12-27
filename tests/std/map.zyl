@@ -48,4 +48,90 @@ fn main() -> () {
         Option::None => print(0),
     }
     print(by_int.len());
+
+    // String keys compare by content even when the strings were built
+    // separately at runtime (different buffers and capacities).
+    print("\n");
+    let mut dyn_map: Map<string, int> = Map::new();
+    let mut k1 = "he".to_string();
+    k1.push_str("llo");
+    dyn_map.insert(k1, 5);
+    let mut k2 = "".to_string();
+    k2.push_str("hel");
+    k2.push_str("lo");
+    let old_val = match dyn_map.insert(k2, 6) {
+        Option::Some(v) => v,
+        Option::None => 99,
+    };
+    let mut k3 = "hel".to_string();
+    k3.push_str("lo!");
+    let mut k4 = "".to_string();
+    k4.push_str("hello");
+    let got_val = match dyn_map.get(k4) {
+        Option::Some(v) => *v,
+        Option::None => 77,
+    };
+    print(old_val);
+    print(" ");
+    print(dyn_map.len());
+    print(" ");
+    print(got_val);
+    print("\n");
+
+    // A map borrowed mutably stays usable in the caller afterward.
+    let mut shared: Map<string, int> = Map::new();
+    bump_count(&mut shared, "the");
+    bump_count(&mut shared, "cat");
+    bump_count(&mut shared, "the");
+    print(shared.len());
+    print(" ");
+    match shared.get("the".to_string()) {
+        Option::Some(v) => print(*v),
+        Option::None => print(0),
+    }
+    print(" ");
+    print(shared.contains("cat".to_string()));
+    print(" ");
+    match shared.remove("cat".to_string()) {
+        Option::Some(v) => print(v),
+        Option::None => print(0),
+    }
+    print(" ");
+    print(shared.len());
+    print("\n");
+
+    // A Map<&str, ...> takes owned strings at call sites through the
+    // usual string-to-&str view and compares keys by content.
+    let mut views: Map<&str, int> = Map::new();
+    let mut vkey = "al".to_string();
+    vkey.push_str("pha");
+    views.insert(vkey, 7);
+    let mut vprobe = "alph".to_string();
+    vprobe.push_str("a");
+    print(views.len());
+    print(" ");
+    match views.get(vprobe) {
+        Option::Some(v) => print(*v),
+        Option::None => print(0),
+    }
+    print(" ");
+    match views.remove(vprobe) {
+        Option::Some(v) => print(v),
+        Option::None => print(0),
+    }
+    print(" ");
+    print(views.len());
+    print("\n");
+}
+
+fn bump_count(map: &mut Map<string, int>, key: &str) -> () {
+    match map.get(key.to_string()) {
+        Option::Some(v) => {
+            let next = *v + 1;
+            map.insert(key.to_string(), next);
+        }
+        Option::None => {
+            map.insert(key.to_string(), 1);
+        }
+    }
 }

@@ -4,44 +4,58 @@
     {
       "name": "zcalc",
       "source_lines": {"zyl": 163, "python": 93, "rust": 125},
-      "build_ms": {"zyl": 2697.79, "rust": 1118.92},
+      "build_ms": {"zyl": 3028.45, "rust": 1465.85},
       "artifact_bytes": {"zyl": 1155072, "rust": 5066468},
-      "run_ms": {"zyl": 15.99, "python": 63.21, "rust": 16.18}
+      "run_ms": {"zyl": 20.18, "python": 72.93, "rust": 19.62}
     },
     {
       "name": "zcsv",
       "source_lines": {"zyl": 160, "python": 81, "rust": 74},
-      "build_ms": {"zyl": 2557.47, "rust": 1760.66},
+      "build_ms": {"zyl": 2735.76, "rust": 2077.85},
       "artifact_bytes": {"zyl": 1153024, "rust": 5112046},
-      "run_ms": {"zyl": 16.38, "python": 63.68, "rust": 16.59}
+      "run_ms": {"zyl": 19.79, "python": 71.58, "rust": 19.69}
     },
     {
       "name": "zlisp",
       "source_lines": {"zyl": 839, "python": 428, "rust": 605},
-      "build_ms": {"zyl": 5245.84, "rust": 2096.84},
+      "build_ms": {"zyl": 5672.22, "rust": 2383.45},
       "artifact_bytes": {"zyl": 1254400, "rust": 5102741},
-      "run_ms": {"zyl": 148.69, "python": 137.64, "rust": 28.93}
+      "run_ms": {"zyl": 160.22, "python": 149.48, "rust": 34.01}
     },
     {
       "name": "zlog",
       "source_lines": {"zyl": 129, "python": 54, "rust": 59},
-      "build_ms": {"zyl": 2723.07, "rust": 1459.37},
+      "build_ms": {"zyl": 2908.16, "rust": 1778.35},
       "artifact_bytes": {"zyl": 1152512, "rust": 5099514},
-      "run_ms": {"zyl": 16.89, "python": 74.65, "rust": 16.75}
+      "run_ms": {"zyl": 19.69, "python": 80.42, "rust": 19.44}
     },
     {
       "name": "zmandel",
       "source_lines": {"zyl": 70, "python": 61, "rust": 61},
-      "build_ms": {"zyl": 2582.05, "rust": 849.17},
+      "build_ms": {"zyl": 2734.10, "rust": 1099.94},
       "artifact_bytes": {"zyl": 1148928, "rust": 5064869},
-      "run_ms": {"zyl": 17.88, "python": 86.52, "rust": 16.47}
+      "run_ms": {"zyl": 22.65, "python": 104.33, "rust": 19.29}
     },
     {
       "name": "zmd",
       "source_lines": {"zyl": 243, "python": 142, "rust": 212},
-      "build_ms": {"zyl": 2723.44, "rust": 1529.55},
+      "build_ms": {"zyl": 2929.95, "rust": 1709.58},
       "artifact_bytes": {"zyl": 1157120, "rust": 5082675},
-      "run_ms": {"zyl": 16.94, "python": 65.11, "rust": 17.04}
+      "run_ms": {"zyl": 20.01, "python": 77.11, "rust": 19.98}
+    },
+    {
+      "name": "ztree",
+      "source_lines": {"zyl": 96, "python": 54, "rust": 66},
+      "build_ms": {"zyl": 2677.91, "rust": 1378.30},
+      "artifact_bytes": {"zyl": 1149952, "rust": 5083166},
+      "run_ms": {"zyl": 23.32, "python": 69.04, "rust": 21.68}
+    },
+    {
+      "name": "zword",
+      "source_lines": {"zyl": 125, "python": 56, "rust": 66},
+      "build_ms": {"zyl": 2842.53, "rust": 1652.61},
+      "artifact_bytes": {"zyl": 1150976, "rust": 5091838},
+      "run_ms": {"zyl": 19.76, "python": 72.62, "rust": 17.61}
     }
   ]
 }

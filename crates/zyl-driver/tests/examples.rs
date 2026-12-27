@@ -413,6 +413,50 @@ fn compare_examples_agree_and_record_metrics() {
                     "malformed row",
                 );
             }
+            "zword" => {
+                assert_error(
+                    &program,
+                    &runners,
+                    &[],
+                    2,
+                    "usage: zword <textfile>\n",
+                    "no arguments",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["missing.txt".to_string()],
+                    2,
+                    "error: cannot read file\n",
+                    "missing file",
+                );
+            }
+            "ztree" => {
+                assert_error(
+                    &program,
+                    &runners,
+                    &[],
+                    2,
+                    "usage: ztree <dir>\n",
+                    "no arguments",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["missing-dir".to_string()],
+                    2,
+                    "error: not a directory\n",
+                    "missing directory",
+                );
+                assert_error(
+                    &program,
+                    &runners,
+                    &["tree/a.txt".to_string()],
+                    2,
+                    "error: not a directory\n",
+                    "file instead of directory",
+                );
+            }
             "zmandel" => {
                 assert_error(
                     &program,

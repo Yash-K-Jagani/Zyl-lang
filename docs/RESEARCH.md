@@ -25,7 +25,8 @@ or a general-purpose language benchmark.
 
 ## System and method
 
-- **Version:** Zyl 1.0.0, recorded 2026-12-26.
+- **Version:** Zyl 1.0.0, recorded 2026-12-26; comparison suite refreshed
+  2026-12-27.
 - **Host:** Windows x86-64, PowerShell 7, Rust stable GNU toolchain, Python
   3.12, `clang` from the host `PATH` for the bootstrap gates.
 - **Correctness:** the repository's gate suites, run through the driver test
@@ -58,7 +59,7 @@ or a general-purpose language benchmark.
 | Bootstrap MIR parity | pass | 30 corpus files, ~115 s |
 | Bootstrap LLVM-IR parity | pass | 22 corpus files, six clang configurations, ~376 s |
 | Bootstrap stage-2 fixpoint | pass | B2/B3 self-hosted MIR and corpus agree, ~423 s |
-| Comparison suite | 6/6 programs pass all implementations | `examples` test |
+| Comparison suite | 8/8 programs pass all implementations | `examples` test |
 
 The self-hosting gates matter because they test a second implementation of
 the compiler, not only the Rust stage-0 compiler: the bootstrap compiler has
@@ -96,12 +97,14 @@ Command: `cargo test -p zyl-driver --test examples -- --nocapture` (or
 
 | Program | Source lines (Zyl/Py/Rust) | Build ms (Zyl/Rust) | Artifact bytes (Zyl/Rust) | Run ms (Zyl/Py/Rust) |
 |---|---|---|---|---|
-| `zcalc` | 163/93/125 | 2697.8/1118.9 | 1155072/5066468 | 16.0/63.2/16.2 |
-| `zcsv` | 160/81/74 | 2557.5/1760.7 | 1153024/5112046 | 16.4/63.7/16.6 |
-| `zlisp` | 839/428/605 | 5245.8/2096.8 | 1254400/5102741 | 148.7/137.6/28.9 |
-| `zlog` | 129/54/59 | 2723.1/1459.4 | 1152512/5099514 | 16.9/74.6/16.8 |
-| `zmandel` | 70/61/61 | 2582.0/849.2 | 1148928/5064869 | 17.9/86.5/16.5 |
-| `zmd` | 243/142/212 | 2723.4/1529.5 | 1157120/5082675 | 16.9/65.1/17.0 |
+| `zcalc` | 163/93/125 | 3028.4/1465.8 | 1155072/5066468 | 20.2/72.9/19.6 |
+| `zcsv` | 160/81/74 | 2735.8/2077.9 | 1153024/5112046 | 19.8/71.6/19.7 |
+| `zlisp` | 839/428/605 | 5672.2/2383.4 | 1254400/5102741 | 160.2/149.5/34.0 |
+| `zlog` | 129/54/59 | 2908.2/1778.3 | 1152512/5099514 | 19.7/80.4/19.4 |
+| `zmandel` | 70/61/61 | 2734.1/1099.9 | 1148928/5064869 | 22.6/104.3/19.3 |
+| `zmd` | 243/142/212 | 2930.0/1709.6 | 1157120/5082675 | 20.0/77.1/20.0 |
+| `ztree` | 96/54/66 | 2677.9/1378.3 | 1149952/5083166 | 23.3/69.0/21.7 |
+| `zword` | 125/56/66 | 2842.5/1652.6 | 1150976/5091838 | 19.8/72.6/17.6 |
 
 What the programs cover:
 
@@ -117,29 +120,36 @@ What the programs cover:
   markup, links, and HTML escaping.
 - `zlisp` — Lisp interpreter with lexer/parser, quoted data, closures,
   environments, named-field enum values, and builtins.
+- `zword` — word-frequency report; file I/O, `Map<string, int>` insertion and
+  replacement, mutable map borrows, ASCII lowercasing, and deterministic
+  sorting with explicit tie-breaking.
+- `ztree` — recursive directory inventory; `std::fs` traversal, sorted
+  listings, mutable struct accumulation, and file-byte totals.
 
 ### Interpretation
 
-- **Run time:** for the five smaller programs, the native Zyl binary and the
+- **Run time:** for the seven smaller programs, the native Zyl binary and the
   optimized Rust binary are effectively tied on process wall-clock time
-  (roughly 16–18 ms each), while Python pays about 63–87 ms of interpreter
-  startup. The runtime workload in these fixtures is too small to distinguish
-  code-generation throughput; these rows measure CLI responsiveness.
+  (roughly 20–23 ms for Zyl and 18–22 ms for Rust), while Python pays about
+  69–104 ms of interpreter startup. The runtime workload in these fixtures is
+  too small to distinguish code-generation throughput; these rows measure CLI
+  responsiveness.
 - **`zlisp` is the honest exception:** the Lisp interpreter is compute-heavy
-  enough that Zyl is slower than Python on this host (148.7 ms vs 137.6 ms;
-  Rust 28.9 ms). This is consistent with the interpreter's use of owned
+  enough that Zyl is slower than Python on this host (160.2 ms vs 149.5 ms;
+  Rust 34.0 ms). This is consistent with the interpreter's use of owned
   `Vec`/`string` operations and dynamic environments; it is a concrete target
   for optimization, not a result to hide.
-- **Artifact size:** stripped Zyl executables are about 1.15 MB versus about
-  5.1 MB for statically linked Rust executables on this toolchain.
-- **Build time:** Zyl release builds take about 2.6–2.7 s for the small
-  programs (5.2 s for `zlisp`) versus 0.85–2.1 s for `rustc`. Zyl's build path
+- **Artifact size:** stripped Zyl executables are about 1.15–1.25 MB versus
+  about 5.1 MB for statically linked Rust executables on this toolchain.
+- **Build time:** Zyl release builds take about 2.7–3.0 s for the small
+  programs (5.7 s for `zlisp`) versus 1.1–2.4 s for `rustc`. Zyl's build path
   is slower here; the release gate does not claim faster compilation.
 - **Source lines:** Python is the most concise implementation on most tasks,
   Rust is usually between Python and Zyl, and Zyl is often longest
-  (`zcsv` 160 vs 81/74; `zmd` 243 vs 142/212). Explicit types, ownership
-  conversions, and standard-library call shapes account for much of the gap.
-  We report this rather than claiming a concision advantage.
+  (`zcsv` 160 vs 81/74; `zmd` 243 vs 142/212; `ztree` 96 vs 54/66).
+  Explicit types, ownership conversions, and standard-library call shapes
+  account for much of the gap. We report this rather than claiming a concision
+  advantage.
 
 ## Findings that changed the implementation
 
@@ -165,6 +175,24 @@ fixed real defects, each now covered by a regression test:
    linker, its runtime DLLs, the Zyl runtime archive, and the CRT/import
    libraries, and bare `zyl run`/`zyl build` default to `src/main.zyl` in a
    project. The clean-machine table above is the regression evidence.
+5. **Native `Map` string keys compared raw headers instead of contents.**
+   `Map<string, T>` and `Map<&str, T>` compared the inline pointer/length (plus
+   capacity) bytes, so equal strings built from different buffers missed and
+   replaced entries were duplicated. Native codegen now compares length first
+   and then key bytes, including empty keys; covered by
+   `tests/std/map.zyl` and the CLI Map regression.
+6. **Interpreter map operations failed after a mutable borrow.** A map local
+   borrowed as `&mut` stayed wrapped in a reference cell, but interpreter
+   `MapGet`/`MapInsert`/`MapRemove` only matched an unwrapped array and
+   returned unit. Map operations now follow the reference cell; covered by
+   `tests/std/map.zyl` and
+   `cli::map_string_keys_and_mutable_borrows_agree_across_engines`.
+7. **`Map` method arguments skipped string-to-`&str` coercion.** Passing a
+   `string` variable to a `Map<&str, T>` method lowered it as a `string` value
+   into a pointer-shaped `&str` slot, causing wrong keys on native builds and
+   an access violation. The special Map lowering paths now use the same
+   argument coercion as ordinary calls; covered by the same std and CLI Map
+   regressions.
 
 ## Reproducing
 
@@ -175,6 +203,7 @@ $ cargo test -p zyl-driver --test examples -- --nocapture
 $ ./scripts/eval.ps1 --compare
 $ ./scripts/eval.ps1 --full
 $ cargo test -p zyl-driver --test cli eprint_formats_like_print_on_stderr_without_a_newline
+$ cargo test -p zyl-driver --test cli map_string_keys_and_mutable_borrows_agree_across_engines
 $ cargo test -p zyl-driver --test std std_agrees_across_engines
 ```
 
@@ -222,12 +251,12 @@ steps are recorded in [`eval/RESULTS.md`](../eval/RESULTS.md).
 
 The evidence supports the narrow 1.0 claim: a fresh install can build and run
 native, JIT, and interpreter programs without a host Rust/LLVM/clang toolchain;
-the compiler passes its diagnostic, safety, and self-hosting gates; and six
+the compiler passes its diagnostic, safety, and self-hosting gates; and eight
 deterministic Zyl programs agree with Python and Rust implementations while
 matching Rust on CLI startup for small workloads. The evidence also bounds
 that claim: Zyl is not more concise than Python in these programs, its release
 builds are slower than `rustc`, it loses to Python on the compute-heavy
 `zlisp` workload, and the throughput benchmark's C budget remains an explicit
-exception. Writing the programs surfaced and fixed four real defects, which
+exception. Writing the programs surfaced and fixed seven real defects, which
 is the main qualitative result: the artifact is being tested as a tool, not
 only as a type checker.

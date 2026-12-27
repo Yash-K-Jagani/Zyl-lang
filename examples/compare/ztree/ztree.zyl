@@ -1,0 +1,108 @@
+// ztree — print a sorted recursive directory inventory.
+//
+//   ztree <dir>
+//
+// Directories are listed before their children, entries are sorted by
+// name, and the trailer reports counts and total file bytes.
+
+struct Stats {
+    files: int,
+    dirs: int,
+    bytes: int,
+}
+
+fn fail(message: &str, code: int) -> () {
+    eprint(message);
+    eprint("\n");
+    std::process::exit(code);
+}
+
+fn trim_trailing_slashes(path: &str) -> string {
+    let chars = path.chars();
+    let mut end = chars.len();
+    while end > 1 && (chars[end - 1] == '/' || chars[end - 1] == '\\') {
+        end = end - 1;
+    }
+    let mut out = "".to_string();
+    let mut i = 0;
+    while i < end {
+        out.push(chars[i]);
+        i = i + 1;
+    }
+    out
+}
+
+fn print_indent(depth: int) -> () {
+    let mut i = 0;
+    while i < depth * 2 {
+        print(" ");
+        i = i + 1;
+    }
+}
+
+fn walk(dir_path: &str, depth: int, stats: &mut Stats) -> () {
+    let mut names: Vec<string> = match std::fs::read_dir(dir_path) {
+        Result::Ok(value) => value,
+        Result::Err(_) => {
+            fail("error: cannot read directory", 2);
+            Vec::new()
+        }
+    };
+    names.sort();
+    let mut i = 0;
+    while i < names.len() {
+        let name = names[i].as_str();
+        let full = std::fs::join(dir_path, name);
+        if std::fs::is_dir(full.as_str()) {
+            print_indent(depth);
+            print(name);
+            print("/\n");
+            stats.dirs = stats.dirs + 1;
+            walk(full.as_str(), depth + 1, stats);
+        } else {
+            let data = match std::io::read_bytes(full.as_str()) {
+                Result::Ok(value) => value,
+                Result::Err(_) => {
+                    fail("error: cannot read file", 2);
+                    Vec::new()
+                }
+            };
+            print_indent(depth);
+            print(name);
+            print(" ");
+            print(data.len());
+            print("\n");
+            stats.files = stats.files + 1;
+            stats.bytes = stats.bytes + data.len();
+        }
+        i = i + 1;
+    }
+}
+
+fn main() -> () {
+    let args = std::env::args();
+    if args.len() != 2 {
+        fail("usage: ztree <dir>", 2);
+        return ();
+    }
+    let root = trim_trailing_slashes(args[1].as_str());
+    if !std::fs::is_dir(root.as_str()) {
+        fail("error: not a directory", 2);
+        return ();
+    }
+    if root.as_str() == "/" {
+        print("/\n");
+    } else {
+        print(root.as_str());
+        print("/\n");
+    }
+    let mut stats = Stats { files: 0, dirs: 0, bytes: 0 };
+    walk(root.as_str(), 1, &mut stats);
+    print("files: ");
+    print(stats.files);
+    print("\ndirs: ");
+    print(stats.dirs);
+    print("\nbytes: ");
+    print(stats.bytes);
+    print("\n");
+}

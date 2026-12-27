@@ -90,7 +90,7 @@ $ zyl build --offline src/main.zyl
 ```
 
 See [examples/README.md](examples/README.md) for all commands, including the
-Zyl/Python/Rust comparison programs (five under
+Zyl/Python/Rust comparison programs (seven under
 [examples/compare/](examples/compare) plus
 [examples/zlisp/](examples/zlisp)), [eval/README.md](eval/README.md) for the
 reproducible evaluation anchor, and [docs/RESEARCH.md](docs/RESEARCH.md) for

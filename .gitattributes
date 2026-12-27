@@ -8,5 +8,9 @@ corpus/** -text
 *.out -text
 *.in -text
 
+# Comparison expected output is byte-exact stdout; keep LF on every platform.
+examples/compare/*/expected.txt -text
+examples/zlisp/expected.txt -text
+
 # Shell scripts run on Linux runners and in WSL; keep LF.
 *.sh text eol=lf

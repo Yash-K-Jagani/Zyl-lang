@@ -31,6 +31,7 @@ harness.
 | Comparison programs agree in Zyl, Python and Rust | `cargo test -p zyl-driver --test examples -- --nocapture` | every `examples/compare/*` program and `examples/zlisp` produces identical stdout, exit codes and error behavior; metrics table printed |
 | Named-field enum variant literals agree across engines | `cargo test -p zyl-driver --test std std_agrees_across_engines` | `tests/std/enum_named_fields.zyl` matches on interp/native/JIT |
 | `eprint` formatting matches `print` on stderr across engines | `cargo test -p zyl-driver --test cli eprint_formats_like_print_on_stderr_without_a_newline` | interp/native/JIT agree; no implicit newline |
+| Map content keys and mutable borrows agree across engines | `cargo test -p zyl-driver --test cli map_string_keys_and_mutable_borrows_agree_across_engines` | interp/native/JIT agree on dynamic string keys, empty keys, `&mut Map` reuse, and `Map<&str, _>` coercion |
 | Self-hosted compiler matches stage-0 MIR | `cargo test -p zyl-driver --test bootstrap bootstrap_mir_matches_stage0` | identical MIR over `bootstrap/mir-corpus/` (30 files) |
 | Self-hosted LLVM IR compiles and behaves like stage 0 | `cargo test -p zyl-driver --test bootstrap bootstrap_llvm_ir_compiles_and_runs` | six clang configurations agree on stdout and exit code over 22 corpus files |
 | Bootstrap reaches a stage-2 fixpoint | `cargo test -p zyl-driver --test bootstrap bootstrap_stage2_fixpoint` | B2 and B3 produce identical expanded source and MIR, and corpus MIR matches stage 0 |

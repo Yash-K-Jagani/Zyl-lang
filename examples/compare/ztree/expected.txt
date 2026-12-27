@@ -1,0 +1,12 @@
+tree/
+  a.txt 5
+  empty.txt 0
+  sub/
+    b.txt 4
+    c.txt 5
+    deep/
+      d.txt 5
+  z.txt 1
+files: 6
+dirs: 2
+bytes: 20

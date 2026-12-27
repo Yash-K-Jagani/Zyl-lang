@@ -87,8 +87,9 @@ in Zyl, Python, and Rust. `zcalc` evaluates integer expressions with a
 recursive-descent parser, `zlog` summarizes an access log with file I/O,
 splitting, parsing, and sorting, `zcsv` validates and aggregates a sales CSV,
 `zmandel` renders a fixed-point ASCII Mandelbrot set, `zmd` converts a small
-Markdown subset to HTML, and `zlisp` (under
-[`examples/zlisp/`](../examples/zlisp)) is a small Lisp interpreter with
+Markdown subset to HTML, `zword` reports the top words in a text file using a
+`Map`, `ztree` prints a sorted recursive directory inventory, and `zlisp`
+(under [`examples/zlisp/`](../examples/zlisp)) is a small Lisp interpreter with
 closures, quoted lists, and named-field enum variants for runtime values.
 `cargo test -p zyl-driver --test examples` runs every implementation against
 the shared `cases.txt` and `expected.txt` files and checks that stdout, exit

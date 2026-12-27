@@ -1394,6 +1394,88 @@ fn main() -> () {
 }
 
 #[test]
+fn map_string_keys_and_mutable_borrows_agree_across_engines() {
+    let dir = tempdir();
+    let source = r#"fn bump(map: &mut Map<string, int>, key: &str) -> () {
+    match map.get(key.to_string()) {
+        Option::Some(v) => {
+            let next = *v + 1;
+            map.insert(key.to_string(), next);
+        }
+        Option::None => {
+            map.insert(key.to_string(), 1);
+        }
+    }
+}
+
+fn main() -> () {
+    let mut m: Map<string, int> = Map::new();
+    let mut k = "he".to_string();
+    k.push_str("llo");
+    m.insert(k, 1);
+    let mut k2 = "hel".to_string();
+    k2.push_str("lo");
+    match m.insert(k2, 2) {
+        Option::Some(v) => print(v),
+        Option::None => print(0),
+    }
+    print(" ");
+    let mut k3 = "".to_string();
+    k3.push_str("hello");
+    match m.get(k3) {
+        Option::Some(v) => print(*v),
+        Option::None => print(0),
+    }
+    print(" ");
+    m.insert("".to_string(), 9);
+    match m.get("".to_string()) {
+        Option::Some(v) => print(*v),
+        Option::None => print(0),
+    }
+    print(" ");
+    let mut s: Map<string, int> = Map::new();
+    bump(&mut s, "the");
+    bump(&mut s, "cat");
+    bump(&mut s, "the");
+    print(s.len());
+    print(" ");
+    match s.get("the".to_string()) {
+        Option::Some(v) => print(*v),
+        Option::None => print(0),
+    }
+    print(" ");
+    print(s.contains("cat".to_string()));
+    print(" ");
+    let mut v: Map<&str, int> = Map::new();
+    let mut vk = "al".to_string();
+    vk.push_str("pha");
+    v.insert(vk, 7);
+    let mut vp = "alph".to_string();
+    vp.push_str("a");
+    match v.get(vp) {
+        Option::Some(x) => print(*x),
+        Option::None => print(0),
+    }
+    print("\n");
+}
+"#;
+    std::fs::write(dir.join("map_keys.zyl"), source).unwrap();
+    let expected = "1 2 9 2 2 true 7\n";
+    for engine in ["interp", "native", "jit"] {
+        let output = zyl()
+            .current_dir(&dir)
+            .args(["run", &format!("--engine={engine}"), "map_keys.zyl"])
+            .output()
+            .expect("run map-key program");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{engine}: {stdout} {stderr}");
+        assert_eq!(stdout, expected, "{engine}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn zjson_example_formats_queries_validates_and_rewrites() {
     let dir = tempdir();
     let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/zjson");

@@ -1,0 +1,8 @@
+words: 30
+unique: 22
+top:
+  the 4
+  zyl 3
+  42 2
+  dog 2
+  fox 2

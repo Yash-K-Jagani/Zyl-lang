@@ -8476,11 +8476,25 @@ impl<'g> Lowerer<'g> {
                         _ => (MirTy::Error, MirTy::Error),
                     };
                     let key_local = match args.first() {
-                        Some(arg) => self.lower_expr(module, builder, *arg, Some(key_ty)),
+                        Some(arg) => lower_arg_locals(
+                            self,
+                            module,
+                            builder,
+                            std::slice::from_ref(arg),
+                            std::slice::from_ref(&key_ty),
+                        )
+                        .remove(0),
                         None => self.unit_local(builder, span),
                     };
                     let value_local = match args.get(1) {
-                        Some(arg) => self.lower_expr(module, builder, *arg, Some(val_ty.clone())),
+                        Some(arg) => lower_arg_locals(
+                            self,
+                            module,
+                            builder,
+                            std::slice::from_ref(arg),
+                            std::slice::from_ref(&val_ty),
+                        )
+                        .remove(0),
                         None => self.unit_local(builder, span),
                     };
                     for extra in args.iter().skip(2) {
@@ -8504,7 +8518,14 @@ impl<'g> Lowerer<'g> {
                         _ => (MirTy::Error, MirTy::Error),
                     };
                     let key_local = match args.first() {
-                        Some(arg) => self.lower_expr(module, builder, *arg, Some(key_ty)),
+                        Some(arg) => lower_arg_locals(
+                            self,
+                            module,
+                            builder,
+                            std::slice::from_ref(arg),
+                            std::slice::from_ref(&key_ty),
+                        )
+                        .remove(0),
                         None => self.unit_local(builder, span),
                     };
                     for extra in args.iter().skip(1) {
@@ -8528,7 +8549,14 @@ impl<'g> Lowerer<'g> {
                         _ => (MirTy::Error, MirTy::Error),
                     };
                     let key_local = match args.first() {
-                        Some(arg) => self.lower_expr(module, builder, *arg, Some(key_ty)),
+                        Some(arg) => lower_arg_locals(
+                            self,
+                            module,
+                            builder,
+                            std::slice::from_ref(arg),
+                            std::slice::from_ref(&key_ty),
+                        )
+                        .remove(0),
                         None => self.unit_local(builder, span),
                     };
                     for extra in args.iter().skip(1) {
@@ -8562,7 +8590,14 @@ impl<'g> Lowerer<'g> {
                         _ => (MirTy::Error, MirTy::Error),
                     };
                     let key_local = match args.first() {
-                        Some(arg) => self.lower_expr(module, builder, *arg, Some(key_ty)),
+                        Some(arg) => lower_arg_locals(
+                            self,
+                            module,
+                            builder,
+                            std::slice::from_ref(arg),
+                            std::slice::from_ref(&key_ty),
+                        )
+                        .remove(0),
                         None => self.unit_local(builder, span),
                     };
                     for extra in args.iter().skip(1) {

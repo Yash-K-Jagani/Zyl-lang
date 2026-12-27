@@ -2006,8 +2006,8 @@ impl<'p> Interpreter<'p> {
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = locals[key.0 as usize].clone();
                 let value_v = locals[value.0 as usize].clone();
-                match &self.get_place(func, locals, map, span)? {
-                    Value::Array(entries) => {
+                match map_entries(&self.get_place(func, locals, map, span)?) {
+                    Some(entries) => {
                         let mut borrowed = entries.borrow_mut();
                         for entry in borrowed.iter_mut() {
                             if let Value::Tuple(pair) = entry
@@ -2029,7 +2029,7 @@ impl<'p> Interpreter<'p> {
                             fields: Rc::new(RefCell::new(Vec::new())),
                         }
                     }
-                    _ => Value::Unit,
+                    None => Value::Unit,
                 }
             }
             Rvalue::MapGet { map, key } => {
@@ -2041,8 +2041,8 @@ impl<'p> Interpreter<'p> {
                     .map(|def| def.id)
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = &locals[key.0 as usize];
-                match &self.get_place(func, locals, map, span)? {
-                    Value::Array(entries) => {
+                match map_entries(&self.get_place(func, locals, map, span)?) {
+                    Some(entries) => {
                         for entry in entries.borrow().iter() {
                             if let Value::Tuple(pair) = entry
                                 && key_eq(&pair.borrow()[0], key_v)
@@ -2062,7 +2062,7 @@ impl<'p> Interpreter<'p> {
                             fields: Rc::new(RefCell::new(Vec::new())),
                         }
                     }
-                    _ => Value::Unit,
+                    None => Value::Unit,
                 }
             }
             Rvalue::MapRemove { map, key } => {
@@ -2074,8 +2074,8 @@ impl<'p> Interpreter<'p> {
                     .map(|def| def.id)
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = locals[key.0 as usize].clone();
-                match &self.get_place(func, locals, map, span)? {
-                    Value::Array(entries) => {
+                match map_entries(&self.get_place(func, locals, map, span)?) {
+                    Some(entries) => {
                         let found = entries
                             .borrow()
                             .iter()
@@ -2102,7 +2102,7 @@ impl<'p> Interpreter<'p> {
                             },
                         }
                     }
-                    _ => Value::Unit,
+                    None => Value::Unit,
                 }
             }
             Rvalue::SyncNew { value } => {
@@ -3561,6 +3561,20 @@ fn scalar_cmp(a: &Value, b: &Value) -> i128 {
         (Value::Char(x), Value::Char(y)) => (*x as i128).cmp(&(*y as i128)) as i128,
         (Value::Str(x), Value::Str(y)) => x.cmp(y) as i128,
         _ => 0,
+    }
+}
+
+/// Entry storage of a map place. A local mutably borrowed via `&mut`
+/// stays wrapped in `Value::Ref` afterward; follow the cell to the
+/// shared entry array so later map operations still see the map.
+fn map_entries(value: &Value) -> Option<Rc<RefCell<Vec<Value>>>> {
+    match value {
+        Value::Array(entries) => Some(entries.clone()),
+        Value::Ref(cell) => match &*cell.borrow() {
+            Value::Array(entries) => Some(entries.clone()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

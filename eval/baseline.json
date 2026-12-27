@@ -2,7 +2,7 @@
   "schema": 1,
   "compiler": "1.0.0",
   "edge": "2027",
-  "recorded": "2026-12-26",
+  "recorded": "2026-12-27",
   "host": "windows-x86_64",
   "real_programs": {
     "zjson": {
@@ -31,6 +31,7 @@
       "bootstrap::bootstrap_llvm_ir_compiles_and_runs",
       "bootstrap::bootstrap_stage2_fixpoint"
     ],
+    "map_regression_test": "cli::map_string_keys_and_mutable_borrows_agree_across_engines",
     "string_view_corpus": [
       "bootstrap/mir-corpus/string_borrows.zyl",
       "bootstrap/llvm-corpus/string_borrows.zyl"
@@ -48,7 +49,7 @@
   },
   "comparison": {
     "languages": ["zyl", "python", "rust"],
-    "programs": ["zcalc", "zcsv", "zlisp", "zlog", "zmandel", "zmd"],
+    "programs": ["zcalc", "zcsv", "zlisp", "zlog", "zmandel", "zmd", "ztree", "zword"],
     "results_file": "eval/compare-results.json",
     "test": "examples::compare_examples_agree_and_record_metrics",
     "note": "Run time averages 10 CLI invocations including process startup; build time and artifact size use release builds."

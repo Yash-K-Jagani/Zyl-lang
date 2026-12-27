@@ -6476,6 +6476,47 @@ impl<'p> Codegen<'p> {
             let b = self.builder.load(key_llvm, params[1], "keyb");
             let eq = self.builder.fcmp(OEQ, a, b, "keyeq");
             self.builder.zext(eq, i32t, "keyeq32")
+        } else if matches!(key_ty.deref_ref(), MirTy::Str | MirTy::String) {
+            // String keys own or borrow a buffer: comparing the inline
+            // header bytes would compare pointers/capacities and miss
+            // equal content built separately. Compare lengths first,
+            // then the bytes; an empty equal-length pair matches even
+            // when the buffers differ.
+            let fat_ty = self.ty(&key_ty.deref_ref().clone());
+            let fat_a = if matches!(key_ty, MirTy::Ref { .. } | MirTy::RawPtr { .. }) {
+                let ptr = self.builder.load(self.ctx.ptr_ty(), params[0], "keyaref");
+                self.builder.load(fat_ty, ptr, "keya")
+            } else {
+                self.builder.load(fat_ty, params[0], "keya")
+            };
+            let fat_b = if matches!(key_ty, MirTy::Ref { .. } | MirTy::RawPtr { .. }) {
+                let ptr = self.builder.load(self.ctx.ptr_ty(), params[1], "keybref");
+                self.builder.load(fat_ty, ptr, "keyb")
+            } else {
+                self.builder.load(fat_ty, params[1], "keyb")
+            };
+            let a_ptr = self.builder.extract_value(fat_a, 0, "keyaptr");
+            let a_len = self.builder.extract_value(fat_a, 1, "keyalen");
+            let b_ptr = self.builder.extract_value(fat_b, 0, "keybptr");
+            let b_len = self.builder.extract_value(fat_b, 1, "keyblen");
+            let i64t = self.ctx.int64();
+            let zero = self.ctx.const_int(i64t, 0, false);
+            let len_eq = self.builder.icmp(ICMP_EQ, a_len, b_len, "keyleneq");
+            let cmp_len = self.builder.select(len_eq, a_len, zero, "keycmplen");
+            let (callee, ty) = self.runtime.bytes_eq;
+            let bytes = self
+                .builder
+                .call(ty, callee, &[a_ptr, b_ptr, cmp_len], "keybytes");
+            let bytes_ok = self.builder.icmp(
+                ICMP_NE,
+                bytes,
+                self.ctx.const_int(i32t, 0, false),
+                "keybytesok",
+            );
+            let empty = self.builder.icmp(ICMP_EQ, cmp_len, zero, "keyempty");
+            let content_ok = self.builder.or(empty, bytes_ok, "keycontentok");
+            let eq = self.builder.and(len_eq, content_ok, "keyeq");
+            self.builder.zext(eq, i32t, "keyeq32")
         } else if key_ty.is_integral()
             || matches!(key_ty, MirTy::Bool)
             || matches!(key_ty, MirTy::Char)
