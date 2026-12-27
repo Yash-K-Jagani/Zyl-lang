@@ -233,8 +233,20 @@ pub fn runtime_symbols() -> Vec<(&'static str, usize)> {
         ),
         ("zyl_free", zyl_runtime::zyl_free as *const () as usize),
         (
+            "zyl_map_free",
+            zyl_runtime::zyl_map_free as *const () as usize,
+        ),
+        (
             "zyl_map_get",
             zyl_runtime::zyl_map_get as *const () as usize,
+        ),
+        (
+            "zyl_map_hash_bytes",
+            zyl_runtime::zyl_map_hash_bytes as *const () as usize,
+        ),
+        (
+            "zyl_map_hash_u64",
+            zyl_runtime::zyl_map_hash_u64 as *const () as usize,
         ),
         (
             "zyl_map_insert",

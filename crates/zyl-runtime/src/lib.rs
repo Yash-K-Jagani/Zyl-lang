@@ -622,6 +622,99 @@ pub extern "C" fn zyl_bytes_eq(a: *const c_void, b: *const c_void, n: usize) -> 
 }
 
 type MapCmp = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
+pub type MapHash = unsafe extern "C" fn(*const c_void) -> u64;
+
+/// Inline header for the prelude `Map` representation.
+#[repr(C)]
+pub struct MapHeader {
+    pub keys: *mut c_void,
+    pub values: *mut c_void,
+    pub len: i64,
+    pub cap: i64,
+    pub ctrl: *mut u8,
+    pub idx: *mut u64,
+    pub hashes: *mut u64,
+    pub slots: i64,
+    pub used: i64,
+}
+
+impl MapHeader {
+    pub fn empty() -> Self {
+        Self {
+            keys: std::ptr::null_mut(),
+            values: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+            ctrl: std::ptr::null_mut(),
+            idx: std::ptr::null_mut(),
+            hashes: std::ptr::null_mut(),
+            slots: 0,
+            used: 0,
+        }
+    }
+}
+
+const MAP_CTRL_EMPTY: u8 = 0x80;
+const MAP_CTRL_DELETED: u8 = 0xFE;
+const MAP_MIN_SLOTS: usize = 16;
+const MAP_MIN_CAP: usize = 8;
+
+#[derive(Debug, PartialEq, Eq)]
+struct MapAllocError;
+
+fn map_stride(size: usize) -> usize {
+    size.max(1)
+}
+
+fn map_max_load(slots: usize) -> usize {
+    slots - slots / 4
+}
+
+enum MapInsertProbe {
+    Vacant { slot: usize, was_empty: bool },
+    Occupied(usize),
+}
+
+struct MapTempBuffers {
+    keys: *mut c_void,
+    values: *mut c_void,
+    hashes: *mut u64,
+    ctrl: *mut u8,
+    idx: *mut u64,
+    key_bytes: usize,
+    val_bytes: usize,
+    hash_bytes: usize,
+    idx_bytes: usize,
+    slots: usize,
+    key_align: usize,
+    val_align: usize,
+    armed: bool,
+}
+
+impl Drop for MapTempBuffers {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        unsafe {
+            if !self.keys.is_null() {
+                zyl_free(self.keys, self.key_bytes, self.key_align);
+            }
+            if !self.values.is_null() {
+                zyl_free(self.values, self.val_bytes, self.val_align);
+            }
+            if !self.hashes.is_null() {
+                zyl_free(self.hashes as *mut c_void, self.hash_bytes, 8);
+            }
+            if !self.ctrl.is_null() {
+                zyl_free(self.ctrl as *mut c_void, self.slots, 1);
+            }
+            if !self.idx.is_null() {
+                zyl_free(self.idx as *mut c_void, self.idx_bytes, 8);
+            }
+        }
+    }
+}
 
 const MAP_HASH_FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const MAP_HASH_FNV_PRIME: u64 = 0x100000001b3;
@@ -785,127 +878,595 @@ pub extern "C" fn zyl_vec_sort(ptr: *mut c_void, len: usize, elem_size: usize, c
     }
 }
 
-/// Insertion-ordered map insert: linear scan (the order guarantees
-/// are the contract; hashing is a later optimization). On a hit the
-/// old value is copied to `out_old` and `*out_replaced` set to 1.
-/// Returns the (possibly grown) buffer; capacity goes to `out_cap`.
-/// Entries are `{key, value}` records of `entry_size` bytes with the
-/// key at `key_off` and the value at `val_off`.
+/// Place a cached hash in a freshly cleared table without invoking the key
+/// hasher or comparator.
+unsafe fn map_place_fresh(ctrl: *mut u8, idx: *mut u64, slots: usize, hash: u64, entry: usize) {
+    let groups = slots / 16;
+    let mask = groups - 1;
+    let h2 = (hash >> 57) as u8;
+    let home = (hash as usize) & mask;
+    let mut offset = 0usize;
+    let mut step = 1usize;
+    for _ in 0..groups {
+        let group = home.wrapping_add(offset) & mask;
+        let base = group * 16;
+        for lane in 0..16 {
+            let slot = base + lane;
+            if unsafe { *ctrl.add(slot) } == MAP_CTRL_EMPTY {
+                unsafe {
+                    *ctrl.add(slot) = h2;
+                    *idx.add(slot) = entry as u64;
+                }
+                return;
+            }
+        }
+        offset = offset.wrapping_add(step);
+        step = step.wrapping_add(1);
+    }
+    std::process::abort();
+}
+
+/// Find an existing key in an initialized table.
+unsafe fn map_find_slot(
+    header: &MapHeader,
+    key_size: usize,
+    key: *const c_void,
+    hash: u64,
+    cmp: MapCmp,
+) -> Option<(usize, usize)> {
+    let slots = header.slots as usize;
+    if slots == 0 {
+        return None;
+    }
+    let groups = slots / 16;
+    let mask = groups - 1;
+    let h2 = (hash >> 57) as u8;
+    let home = (hash as usize) & mask;
+    let key_stride = map_stride(key_size);
+    let ctrl = header.ctrl;
+    let idx = header.idx;
+    let keys = header.keys as *const u8;
+    let mut offset = 0usize;
+    let mut step = 1usize;
+    for _ in 0..groups {
+        let group = home.wrapping_add(offset) & mask;
+        let base = group * 16;
+        for lane in 0..16 {
+            let slot = base + lane;
+            let byte = unsafe { *ctrl.add(slot) };
+            if byte == MAP_CTRL_EMPTY {
+                return None;
+            }
+            if byte == MAP_CTRL_DELETED {
+                continue;
+            }
+            if byte == h2 {
+                let entry = unsafe { *idx.add(slot) } as usize;
+                let entry_key = unsafe { keys.add(entry * key_stride) } as *const c_void;
+                if unsafe { cmp(entry_key, key) == 1 } {
+                    return Some((slot, entry));
+                }
+            }
+        }
+        offset = offset.wrapping_add(step);
+        step = step.wrapping_add(1);
+    }
+    None
+}
+
+/// Probe an initialized table for insertion, tracking the first tombstone
+/// seen before the terminating empty lane.
+unsafe fn map_find_insert_slot(
+    header: &MapHeader,
+    key_size: usize,
+    key: *const c_void,
+    hash: u64,
+    cmp: MapCmp,
+) -> MapInsertProbe {
+    let slots = header.slots as usize;
+    if slots < MAP_MIN_SLOTS {
+        std::process::abort();
+    }
+    let groups = slots / 16;
+    let mask = groups - 1;
+    let h2 = (hash >> 57) as u8;
+    let home = (hash as usize) & mask;
+    let key_stride = map_stride(key_size);
+    let ctrl = header.ctrl;
+    let idx = header.idx;
+    let keys = header.keys as *const u8;
+    let mut first_deleted: Option<usize> = None;
+    let mut offset = 0usize;
+    let mut step = 1usize;
+    for _ in 0..groups {
+        let group = home.wrapping_add(offset) & mask;
+        let base = group * 16;
+        for lane in 0..16 {
+            let slot = base + lane;
+            let byte = unsafe { *ctrl.add(slot) };
+            if byte == MAP_CTRL_EMPTY {
+                if let Some(deleted) = first_deleted {
+                    return MapInsertProbe::Vacant {
+                        slot: deleted,
+                        was_empty: false,
+                    };
+                }
+                return MapInsertProbe::Vacant {
+                    slot,
+                    was_empty: true,
+                };
+            }
+            if byte == MAP_CTRL_DELETED {
+                if first_deleted.is_none() {
+                    first_deleted = Some(slot);
+                }
+                continue;
+            }
+            if byte == h2 {
+                let entry = unsafe { *idx.add(slot) } as usize;
+                let entry_key = unsafe { keys.add(entry * key_stride) } as *const c_void;
+                if unsafe { cmp(entry_key, key) == 1 } {
+                    return MapInsertProbe::Occupied(entry);
+                }
+            }
+        }
+        offset = offset.wrapping_add(step);
+        step = step.wrapping_add(1);
+    }
+    std::process::abort();
+}
+
+unsafe fn map_overwrite_entry(
+    header: &mut MapHeader,
+    entry: usize,
+    val_size: usize,
+    value: *const c_void,
+    out_replaced: *mut u8,
+    out_old: *mut c_void,
+) {
+    if val_size > 0 {
+        let val_stride = map_stride(val_size);
+        let slot = unsafe { (header.values as *mut u8).add(entry * val_stride) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(slot, out_old as *mut u8, val_size);
+            std::ptr::copy_nonoverlapping(value as *const u8, slot, val_size);
+        }
+    }
+    unsafe {
+        out_replaced.write(1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn map_insert_checked(
+    map: *mut MapHeader,
+    key_size: usize,
+    key_align: usize,
+    val_size: usize,
+    val_align: usize,
+    key: *const c_void,
+    value: *const c_void,
+    hash: MapHash,
+    cmp: MapCmp,
+    out_replaced: *mut u8,
+    out_old: *mut c_void,
+) -> Result<(), MapAllocError> {
+    if map.is_null() {
+        return Err(MapAllocError);
+    }
+    let header = unsafe { &mut *map };
+    let len = usize::try_from(header.len).map_err(|_| MapAllocError)?;
+    let cap = usize::try_from(header.cap).map_err(|_| MapAllocError)?;
+    let slots = usize::try_from(header.slots).map_err(|_| MapAllocError)?;
+    let used = usize::try_from(header.used).map_err(|_| MapAllocError)?;
+    let key_stride = map_stride(key_size);
+    let val_stride = map_stride(val_size);
+    let key_align = key_align.max(1);
+    let val_align = val_align.max(1);
+
+    let hash_value = unsafe { hash(key) };
+    if slots != 0 {
+        if let Some((_slot, entry)) =
+            unsafe { map_find_slot(header, key_size, key, hash_value, cmp) }
+        {
+            unsafe {
+                map_overwrite_entry(header, entry, val_size, value, out_replaced, out_old);
+            }
+            return Ok(());
+        }
+    }
+
+    let needed_len = len.checked_add(1).ok_or(MapAllocError)?;
+    let need_entries = len == cap;
+    let new_cap = if need_entries {
+        let mut growth = if cap == 0 {
+            MAP_MIN_CAP
+        } else {
+            cap.checked_mul(2).ok_or(MapAllocError)?
+        };
+        while growth < needed_len {
+            growth = growth.checked_mul(2).ok_or(MapAllocError)?;
+        }
+        growth
+    } else {
+        cap
+    };
+    let new_cap_i64 = i64::try_from(new_cap).map_err(|_| MapAllocError)?;
+    let mut new_slots = if slots == 0 { MAP_MIN_SLOTS } else { slots };
+    while map_max_load(new_slots) < needed_len {
+        new_slots = new_slots.checked_mul(2).ok_or(MapAllocError)?;
+    }
+    let new_slots_i64 = i64::try_from(new_slots).map_err(|_| MapAllocError)?;
+    let tombstone_pressure = if slots != 0 && new_slots == slots {
+        used.checked_add(1).ok_or(MapAllocError)? > map_max_load(new_slots)
+    } else {
+        false
+    };
+    let rebuild = new_slots != slots || tombstone_pressure;
+
+    let (key_bytes, val_bytes, hash_bytes) = if need_entries {
+        (
+            new_cap.checked_mul(key_stride).ok_or(MapAllocError)?,
+            new_cap.checked_mul(val_stride).ok_or(MapAllocError)?,
+            new_cap.checked_mul(8).ok_or(MapAllocError)?,
+        )
+    } else {
+        (0, 0, 0)
+    };
+    let table_idx_bytes = if rebuild {
+        new_slots.checked_mul(8).ok_or(MapAllocError)?
+    } else {
+        0
+    };
+
+    let old_keys = header.keys;
+    let old_values = header.values;
+    let old_hashes = header.hashes;
+    let old_ctrl = header.ctrl;
+    let old_idx = header.idx;
+
+    let mut temps = MapTempBuffers {
+        keys: std::ptr::null_mut(),
+        values: std::ptr::null_mut(),
+        hashes: std::ptr::null_mut(),
+        ctrl: std::ptr::null_mut(),
+        idx: std::ptr::null_mut(),
+        key_bytes,
+        val_bytes,
+        hash_bytes,
+        idx_bytes: table_idx_bytes,
+        slots: new_slots,
+        key_align,
+        val_align,
+        armed: true,
+    };
+    if need_entries {
+        temps.keys = zyl_alloc(key_bytes, key_align);
+        if temps.keys.is_null() {
+            return Err(MapAllocError);
+        }
+        temps.values = zyl_alloc(val_bytes, val_align);
+        if temps.values.is_null() {
+            return Err(MapAllocError);
+        }
+        temps.hashes = zyl_alloc(hash_bytes, 8) as *mut u64;
+        if temps.hashes.is_null() {
+            return Err(MapAllocError);
+        }
+    }
+    if rebuild {
+        temps.ctrl = zyl_alloc(new_slots, 1) as *mut u8;
+        if temps.ctrl.is_null() {
+            return Err(MapAllocError);
+        }
+        temps.idx = zyl_alloc(table_idx_bytes, 8) as *mut u64;
+        if temps.idx.is_null() {
+            return Err(MapAllocError);
+        }
+    }
+
+    if need_entries && len > 0 {
+        unsafe {
+            if key_size > 0 {
+                std::ptr::copy_nonoverlapping(
+                    old_keys as *const u8,
+                    temps.keys as *mut u8,
+                    len * key_stride,
+                );
+            }
+            if val_size > 0 {
+                std::ptr::copy_nonoverlapping(
+                    old_values as *const u8,
+                    temps.values as *mut u8,
+                    len * val_stride,
+                );
+            }
+            std::ptr::copy_nonoverlapping(
+                old_hashes as *const u8,
+                temps.hashes as *mut u8,
+                len * 8,
+            );
+        }
+    }
+    if rebuild {
+        unsafe {
+            std::ptr::write_bytes(temps.ctrl, MAP_CTRL_EMPTY, new_slots);
+            std::ptr::write_bytes(temps.idx, 0u8, new_slots);
+        }
+        let hash_source: *const u64 = if need_entries {
+            temps.hashes
+        } else {
+            old_hashes
+        };
+        for index in 0..len {
+            let entry_hash = unsafe { *hash_source.add(index) };
+            unsafe {
+                map_place_fresh(temps.ctrl, temps.idx, new_slots, entry_hash, index);
+            }
+        }
+    }
+
+    if need_entries {
+        header.keys = temps.keys;
+        header.values = temps.values;
+        header.hashes = temps.hashes;
+        header.cap = new_cap_i64;
+    }
+    if rebuild {
+        header.ctrl = temps.ctrl;
+        header.idx = temps.idx;
+        header.slots = new_slots_i64;
+        header.used = header.len;
+    }
+    temps.armed = false;
+
+    if need_entries {
+        unsafe {
+            if !old_keys.is_null() && cap > 0 {
+                zyl_free(old_keys, cap * key_stride, key_align);
+            }
+            if !old_values.is_null() && cap > 0 {
+                zyl_free(old_values, cap * val_stride, val_align);
+            }
+            if !old_hashes.is_null() && cap > 0 {
+                zyl_free(old_hashes as *mut c_void, cap * 8, 8);
+            }
+        }
+    }
+    if rebuild && slots > 0 {
+        unsafe {
+            if !old_ctrl.is_null() {
+                zyl_free(old_ctrl as *mut c_void, slots, 1);
+            }
+            if !old_idx.is_null() {
+                zyl_free(old_idx as *mut c_void, slots * 8, 8);
+            }
+        }
+    }
+
+    match unsafe { map_find_insert_slot(header, key_size, key, hash_value, cmp) } {
+        MapInsertProbe::Occupied(entry) => {
+            unsafe {
+                map_overwrite_entry(header, entry, val_size, value, out_replaced, out_old);
+            }
+            Ok(())
+        }
+        MapInsertProbe::Vacant { slot, was_empty } => {
+            let key_slot = unsafe { (header.keys as *mut u8).add(len * key_stride) };
+            let val_slot = unsafe { (header.values as *mut u8).add(len * val_stride) };
+            unsafe {
+                if key_size > 0 {
+                    std::ptr::copy_nonoverlapping(key as *const u8, key_slot, key_size);
+                }
+                if val_size > 0 {
+                    std::ptr::copy_nonoverlapping(value as *const u8, val_slot, val_size);
+                }
+                *header.hashes.add(len) = hash_value;
+                *header.ctrl.add(slot) = (hash_value >> 57) as u8;
+                *header.idx.add(slot) = len as u64;
+                if was_empty {
+                    header.used += 1;
+                }
+                header.len += 1;
+                out_replaced.write(0);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Insert or overwrite a prelude-map entry.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)] // ABI: generated code passes all thirteen.
-#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffers from generated code.
+#[allow(clippy::too_many_arguments)] // ABI: generated code passes all eleven.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: header and key/value slots from generated code.
 pub extern "C" fn zyl_map_insert(
-    ptr: *mut c_void,
-    len: usize,
-    cap: usize,
-    entry_size: usize,
-    entry_align: usize,
-    key_off: usize,
-    val_off: usize,
+    map: *mut MapHeader,
+    key_size: usize,
+    key_align: usize,
+    val_size: usize,
+    val_align: usize,
+    key: *const c_void,
+    value: *const c_void,
+    hash: MapHash,
+    cmp: MapCmp,
+    out_replaced: *mut u8,
+    out_old: *mut c_void,
+) {
+    let result = unsafe {
+        map_insert_checked(
+            map,
+            key_size,
+            key_align,
+            val_size,
+            val_align,
+            key,
+            value,
+            hash,
+            cmp,
+            out_replaced,
+            out_old,
+        )
+    };
+    if result.is_err() {
+        std::process::abort();
+    }
+}
+
+/// Map get: pointer to the dense value slot, or null when absent.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: header and key from generated code.
+pub extern "C" fn zyl_map_get(
+    map: *const MapHeader,
     key_size: usize,
     val_size: usize,
     key: *const c_void,
-    val: *const c_void,
-    cmp: MapCmp,
-    out_cap: *mut usize,
-    out_replaced: *mut u8,
-    out_old: *mut c_void,
-) -> *mut c_void {
-    // SAFETY: the whole ABI is the caller contract (generated code).
-    unsafe {
-        for i in 0..len {
-            let entry = (ptr as *const u8).add(i * entry_size);
-            if cmp(entry.add(key_off) as *const c_void, key) == 1 {
-                std::ptr::copy_nonoverlapping(entry.add(val_off), out_old as *mut u8, val_size);
-                std::ptr::copy_nonoverlapping(val, entry.add(val_off) as *mut c_void, val_size);
-                out_replaced.write(1);
-                out_cap.write(cap);
-                return ptr;
-            }
-        }
-        out_replaced.write(0);
-    }
-    let needed = len + 1;
-    let new_ptr = zyl_vec_ensure(ptr, len, cap, entry_size, entry_align, needed, out_cap);
-    if new_ptr.is_null() {
-        return new_ptr;
-    }
-    // SAFETY: new_ptr holds at least `needed` entries.
-    unsafe {
-        let entry = (new_ptr as *mut u8).add(len * entry_size);
-        std::ptr::copy_nonoverlapping(key, entry.add(key_off) as *mut c_void, key_size);
-        std::ptr::copy_nonoverlapping(val, entry.add(val_off) as *mut c_void, val_size);
-    }
-    new_ptr
-}
-
-/// Map get: pointer to the value slot, or null when absent.
-#[unsafe(no_mangle)]
-#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffer from generated code.
-pub extern "C" fn zyl_map_get(
-    ptr: *const c_void,
-    len: usize,
-    entry_size: usize,
-    key_off: usize,
-    val_off: usize,
-    key: *const c_void,
+    hash: MapHash,
     cmp: MapCmp,
 ) -> *const c_void {
-    if ptr.is_null() {
+    if map.is_null() {
         return std::ptr::null();
     }
-    // SAFETY: the whole ABI is the caller contract (generated code).
-    unsafe {
-        for i in 0..len {
-            let entry = (ptr as *const u8).add(i * entry_size);
-            if cmp(entry.add(key_off) as *const c_void, key) == 1 {
-                return entry.add(val_off) as *const c_void;
-            }
-        }
+    let header = unsafe { &*map };
+    let hash_value = unsafe { hash(key) };
+    if header.slots <= 0 {
+        return std::ptr::null();
+    }
+    if let Some((_slot, entry)) =
+        unsafe { map_find_slot(header, key_size, key, hash_value, cmp) }
+    {
+        let val_stride = map_stride(val_size);
+        return unsafe { (header.values as *const u8).add(entry * val_stride) } as *const c_void;
     }
     std::ptr::null()
 }
 
-/// Map remove: shifts later entries down (insertion order preserved),
-/// copies the old value to `out_old`, writes the new length, returns
-/// 1 when found.
+/// Map remove: shifts later dense entries down (insertion order preserved),
+/// marks the slot deleted, and returns 1 when found.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)] // ABI: generated code passes all nine.
-#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: buffer from generated code.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: header and key from generated code.
 pub extern "C" fn zyl_map_remove(
-    ptr: *mut c_void,
-    len: usize,
-    entry_size: usize,
-    key_off: usize,
-    val_off: usize,
+    map: *mut MapHeader,
+    key_size: usize,
     val_size: usize,
     key: *const c_void,
+    hash: MapHash,
     cmp: MapCmp,
     out_old: *mut c_void,
-    out_len: *mut usize,
 ) -> i32 {
-    if ptr.is_null() {
+    if map.is_null() {
         return 0;
     }
-    // SAFETY: the whole ABI is the caller contract (generated code).
-    unsafe {
-        for i in 0..len {
-            let entry = (ptr as *mut u8).add(i * entry_size);
-            if cmp(entry.add(key_off) as *const c_void, key) == 1 {
-                std::ptr::copy_nonoverlapping(entry.add(val_off), out_old as *mut u8, val_size);
-                if i + 1 < len {
-                    std::ptr::copy(
-                        (ptr as *const u8).add((i + 1) * entry_size),
-                        (ptr as *mut u8).add(i * entry_size),
-                        (len - i - 1) * entry_size,
-                    );
+    let header = unsafe { &mut *map };
+    let hash_value = unsafe { hash(key) };
+    if header.slots <= 0 {
+        return 0;
+    }
+    let Some((slot, entry)) =
+        (unsafe { map_find_slot(header, key_size, key, hash_value, cmp) })
+    else {
+        return 0;
+    };
+    let key_stride = map_stride(key_size);
+    let val_stride = map_stride(val_size);
+    let len = header.len as usize;
+    let slots = header.slots as usize;
+    let keys = header.keys as *mut u8;
+    let values = header.values as *mut u8;
+    let hashes = header.hashes;
+    if val_size > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                values.add(entry * val_stride),
+                out_old as *mut u8,
+                val_size,
+            );
+        }
+    }
+    let tail = len.saturating_sub(entry + 1);
+    if tail > 0 {
+        unsafe {
+            if key_size > 0 {
+                std::ptr::copy(
+                    keys.add((entry + 1) * key_stride),
+                    keys.add(entry * key_stride),
+                    tail * key_stride,
+                );
+            }
+            if val_size > 0 {
+                std::ptr::copy(
+                    values.add((entry + 1) * val_stride),
+                    values.add(entry * val_stride),
+                    tail * val_stride,
+                );
+            }
+            std::ptr::copy(hashes.add(entry + 1), hashes.add(entry), tail);
+        }
+    }
+    for s in 0..slots {
+        unsafe {
+            let byte = *header.ctrl.add(s);
+            if byte & 0x80 == 0 {
+                let slot_idx = header.idx.add(s);
+                let dense = *slot_idx;
+                if dense > entry as u64 {
+                    *slot_idx = dense - 1;
                 }
-                out_len.write(len - 1);
-                return 1;
             }
         }
     }
-    0
+    unsafe {
+        *header.ctrl.add(slot) = MAP_CTRL_DELETED;
+    }
+    header.len -= 1;
+    1
+}
+
+/// Free all map buffers and zero the inline header.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: header from generated code.
+pub extern "C" fn zyl_map_free(
+    map: *mut MapHeader,
+    key_size: usize,
+    key_align: usize,
+    val_size: usize,
+    val_align: usize,
+) {
+    if map.is_null() {
+        return;
+    }
+    let header = unsafe { &mut *map };
+    let key_stride = map_stride(key_size);
+    let val_stride = map_stride(val_size);
+    let key_align = key_align.max(1);
+    let val_align = val_align.max(1);
+    let cap = usize::try_from(header.cap).unwrap_or(0);
+    let slots = usize::try_from(header.slots).unwrap_or(0);
+    unsafe {
+        if !header.keys.is_null() && cap > 0 {
+            if let Some(bytes) = cap.checked_mul(key_stride) {
+                zyl_free(header.keys, bytes, key_align);
+            }
+        }
+        if !header.values.is_null() && cap > 0 {
+            if let Some(bytes) = cap.checked_mul(val_stride) {
+                zyl_free(header.values, bytes, val_align);
+            }
+        }
+        if !header.hashes.is_null() && cap > 0 {
+            if let Some(bytes) = cap.checked_mul(8) {
+                zyl_free(header.hashes as *mut c_void, bytes, 8);
+            }
+        }
+        if !header.ctrl.is_null() && slots > 0 {
+            zyl_free(header.ctrl as *mut c_void, slots, 1);
+        }
+        if !header.idx.is_null() && slots > 0 {
+            if let Some(bytes) = slots.checked_mul(8) {
+                zyl_free(header.idx as *mut c_void, bytes, 8);
+            }
+        }
+    }
+    *header = MapHeader::empty();
 }
 
 /// Append one Unicode scalar (UTF-8 encoded) to a string buffer.
@@ -2329,6 +2890,122 @@ pub extern "C" fn zyl_atomic_cas_i64(
 mod tests {
     use super::*;
 
+    static MAP_HASH_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C" fn map_cmp_i64(a: *const c_void, b: *const c_void) -> i32 {
+        let left = unsafe { *(a as *const i64) };
+        let right = unsafe { *(b as *const i64) };
+        i32::from(left == right)
+    }
+    unsafe extern "C" fn map_hash_i64(k: *const c_void) -> u64 {
+        zyl_map_hash_u64(unsafe { *(k as *const i64) } as u64)
+    }
+    unsafe extern "C" fn map_hash_i64_counting(k: *const c_void) -> u64 {
+        MAP_HASH_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        unsafe { map_hash_i64(k) }
+    }
+    unsafe extern "C" fn map_hash_zero(_: *const c_void) -> u64 {
+        0
+    }
+    #[allow(dead_code)]
+    unsafe extern "C" fn map_cmp_zero(_: *const c_void, _: *const c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn map_cmp_always_equal(_: *const c_void, _: *const c_void) -> i32 {
+        1
+    }
+
+    fn insert_i64(
+        map: &mut MapHeader,
+        key: i64,
+        value: i64,
+        hash: MapHash,
+    ) -> (u8, i64) {
+        let mut replaced = 0u8;
+        let mut old = 0i64;
+        zyl_map_insert(
+            map as *mut MapHeader,
+            8,
+            8,
+            8,
+            8,
+            &key as *const i64 as *const c_void,
+            &value as *const i64 as *const c_void,
+            hash,
+            map_cmp_i64,
+            &mut replaced as *mut u8,
+            &mut old as *mut i64 as *mut c_void,
+        );
+        (replaced, old)
+    }
+
+    fn get_i64(map: &MapHeader, key: i64, hash: MapHash) -> Option<i64> {
+        let ptr = zyl_map_get(
+            map as *const MapHeader,
+            8,
+            8,
+            &key as *const i64 as *const c_void,
+            hash,
+            map_cmp_i64,
+        );
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { *(ptr as *const i64) })
+        }
+    }
+
+    fn remove_i64(map: &mut MapHeader, key: i64, hash: MapHash) -> (i32, i64) {
+        let mut old = 0i64;
+        let removed = zyl_map_remove(
+            map as *mut MapHeader,
+            8,
+            8,
+            &key as *const i64 as *const c_void,
+            hash,
+            map_cmp_i64,
+            &mut old as *mut i64 as *mut c_void,
+        );
+        (removed, old)
+    }
+
+    fn free_i64(map: &mut MapHeader) {
+        zyl_map_free(map as *mut MapHeader, 8, 8, 8, 8);
+    }
+
+    fn keys_i64(map: &MapHeader) -> Vec<i64> {
+        if map.len <= 0 {
+            return Vec::new();
+        }
+        unsafe { std::slice::from_raw_parts(map.keys as *const i64, map.len as usize).to_vec() }
+    }
+
+    fn values_i64(map: &MapHeader) -> Vec<i64> {
+        if map.len <= 0 {
+            return Vec::new();
+        }
+        unsafe {
+            std::slice::from_raw_parts(map.values as *const i64, map.len as usize).to_vec()
+        }
+    }
+
+    fn hash_i64(key: i64) -> u64 {
+        unsafe { map_hash_i64(&key as *const i64 as *const c_void) }
+    }
+
+    fn header_is_empty(map: &MapHeader) -> bool {
+        map.keys.is_null()
+            && map.values.is_null()
+            && map.len == 0
+            && map.cap == 0
+            && map.ctrl.is_null()
+            && map.idx.is_null()
+            && map.hashes.is_null()
+            && map.slots == 0
+            && map.used == 0
+    }
+
     #[test]
     fn thread_spawn_join_round_trip() {
         unsafe extern "C" fn answer(_ctx: *mut c_void) -> *mut c_void {
@@ -2700,6 +3377,442 @@ mod tests {
             SORT_CMP_CALLS.load(std::sync::atomic::Ordering::SeqCst) <= 256 * 8,
             "sort must stay O(n log n)"
         );
+    }
+
+    #[test]
+    fn map_scalar_insert_get_overwrite_remove_roundtrip() {
+        let mut map = MapHeader::empty();
+        for (key, value) in [(10i64, 100i64), (20, 200), (30, 300)] {
+            let (replaced, _) = insert_i64(&mut map, key, value, map_hash_i64);
+            assert_eq!(replaced, 0);
+        }
+        assert_eq!(map.len, 3);
+        assert!(map.cap >= 3);
+        assert!(map.slots >= 16);
+        assert_eq!(map.used, 3);
+
+        assert_eq!(get_i64(&map, 20, map_hash_i64), Some(200));
+        assert_eq!(get_i64(&map, 99, map_hash_i64), None);
+        let (removed, _) = remove_i64(&mut map, 99, map_hash_i64);
+        assert_eq!(removed, 0);
+        assert_eq!(map.len, 3);
+        assert_eq!(keys_i64(&map), vec![10, 20, 30]);
+
+        let (replaced, old) = insert_i64(&mut map, 20, 222, map_hash_i64);
+        assert_eq!(replaced, 1);
+        assert_eq!(old, 200);
+        assert_eq!(map.len, 3);
+        assert_eq!(get_i64(&map, 20, map_hash_i64), Some(222));
+        assert_eq!(keys_i64(&map), vec![10, 20, 30]);
+
+        let (removed, old) = remove_i64(&mut map, 20, map_hash_i64);
+        assert_eq!(removed, 1);
+        assert_eq!(old, 222);
+        assert_eq!(map.len, 2);
+        assert_eq!(get_i64(&map, 20, map_hash_i64), None);
+        assert_eq!(get_i64(&map, 10, map_hash_i64), Some(100));
+        assert_eq!(get_i64(&map, 30, map_hash_i64), Some(300));
+
+        free_i64(&mut map);
+        assert!(header_is_empty(&map));
+    }
+
+    #[test]
+    fn map_grows_entries_and_table_across_hundreds_of_keys() {
+        let mut map = MapHeader::empty();
+        for i in 0..300i64 {
+            let (replaced, _) = insert_i64(&mut map, i, i * 10 + 1, map_hash_i64);
+            assert_eq!(replaced, 0);
+        }
+        assert_eq!(map.len, 300);
+        assert!(map.cap >= 300);
+        assert!(map.slots >= 512);
+        for i in 0..300i64 {
+            assert_eq!(get_i64(&map, i, map_hash_i64), Some(i * 10 + 1));
+        }
+        assert_eq!(get_i64(&map, -1, map_hash_i64), None);
+        assert_eq!(get_i64(&map, 3000, map_hash_i64), None);
+
+        let (replaced, old) = insert_i64(&mut map, 150, 9999, map_hash_i64);
+        assert_eq!(replaced, 1);
+        assert_eq!(old, 150 * 10 + 1);
+        assert_eq!(map.len, 300);
+        assert_eq!(get_i64(&map, 150, map_hash_i64), Some(9999));
+
+        free_i64(&mut map);
+        assert!(header_is_empty(&map));
+    }
+
+    #[test]
+    fn map_tombstone_churn_rehashes_at_same_size_without_rehashing_old_keys() {
+        let mut map = MapHeader::empty();
+        for i in 0..12i64 {
+            let (replaced, _) = insert_i64(&mut map, i, i * 10 + 1, map_hash_i64);
+            assert_eq!(replaced, 0);
+        }
+        assert_eq!(map.len, 12);
+        assert_eq!(map.used, 12);
+        assert_eq!(map.slots, 16);
+
+        let (removed, old) = remove_i64(&mut map, 5, map_hash_i64);
+        assert_eq!(removed, 1);
+        assert_eq!(old, 51);
+        assert_eq!(map.len, 11);
+        assert_eq!(map.used, 12);
+        assert_eq!(map.slots, 16);
+
+        MAP_HASH_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let (replaced, old) = insert_i64(&mut map, 100, 1001, map_hash_i64_counting);
+        assert_eq!(replaced, 0);
+        assert_eq!(old, 0);
+        assert_eq!(
+            MAP_HASH_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(map.slots, 16);
+        assert_eq!(map.len, 12);
+        assert_eq!(map.used, 12);
+        assert_eq!(
+            keys_i64(&map),
+            vec![0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 100]
+        );
+        for key in (0..12i64).filter(|&k| k != 5).chain(std::iter::once(100)) {
+            let expected = key * 10 + 1;
+            assert_eq!(get_i64(&map, key, map_hash_i64), Some(expected));
+        }
+
+        for key in [0i64, 1] {
+            let (removed, _) = remove_i64(&mut map, key, map_hash_i64);
+            assert_eq!(removed, 1);
+        }
+        assert_eq!(map.len, 10);
+        assert_eq!(map.used, 12);
+        assert_eq!(map.slots, 16);
+        let survivors = [2i64, 3, 4, 6, 7, 8, 9, 10, 11, 100];
+        assert_eq!(keys_i64(&map), survivors.to_vec());
+
+        let mut saw_same_size_rebuild = false;
+        for cycle in 0..40i64 {
+            let fresh = 200 + cycle;
+            let value = fresh * 10 + 1;
+            let used_before = map.used;
+            let (replaced, _) = insert_i64(&mut map, fresh, value, map_hash_i64);
+            assert_eq!(replaced, 0);
+            if map.used < used_before {
+                saw_same_size_rebuild = true;
+            }
+            assert_eq!(get_i64(&map, fresh, map_hash_i64), Some(value));
+            assert_eq!(map.len, 11);
+            assert_eq!(map.slots, 16);
+            assert!(map.used <= 12);
+            for &key in &survivors {
+                assert_eq!(get_i64(&map, key, map_hash_i64), Some(key * 10 + 1));
+            }
+
+            let (removed, old) = remove_i64(&mut map, fresh, map_hash_i64);
+            assert_eq!(removed, 1);
+            assert_eq!(old, value);
+            assert_eq!(get_i64(&map, fresh, map_hash_i64), None);
+            assert_eq!(map.len, 10);
+            assert_eq!(map.slots, 16);
+            assert!(map.used <= 12);
+            for &key in &survivors {
+                assert_eq!(get_i64(&map, key, map_hash_i64), Some(key * 10 + 1));
+            }
+        }
+        assert!(saw_same_size_rebuild);
+        assert_eq!(map.slots, 16);
+        assert_eq!(map.len, 10);
+        assert!(map.used <= 12);
+
+        free_i64(&mut map);
+        assert!(header_is_empty(&map));
+    }
+
+    #[test]
+    fn map_middle_remove_shifts_order_and_slot_indices() {
+        let mut map = MapHeader::empty();
+        for (key, value) in [(10i64, 100i64), (20, 200), (30, 300), (40, 400)] {
+            let (replaced, _) = insert_i64(&mut map, key, value, map_hash_i64);
+            assert_eq!(replaced, 0);
+        }
+        let used_before = map.used;
+
+        let (removed, old) = remove_i64(&mut map, 20, map_hash_i64);
+        assert_eq!(removed, 1);
+        assert_eq!(old, 200);
+        assert_eq!(map.len, 3);
+        assert_eq!(map.used, used_before);
+        assert_eq!(keys_i64(&map), vec![10, 30, 40]);
+        assert_eq!(values_i64(&map), vec![100, 300, 400]);
+        let hashes =
+            unsafe { std::slice::from_raw_parts(map.hashes, map.len as usize).to_vec() };
+        assert_eq!(hashes, vec![hash_i64(10), hash_i64(30), hash_i64(40)]);
+
+        let ctrl = unsafe { std::slice::from_raw_parts(map.ctrl, map.slots as usize) };
+        let mut dense_indices = Vec::new();
+        for (slot, &byte) in ctrl.iter().enumerate() {
+            if byte & 0x80 == 0 {
+                let dense = unsafe { *map.idx.add(slot) } as usize;
+                assert!(dense < map.len as usize);
+                dense_indices.push(dense);
+            }
+        }
+        assert_eq!(dense_indices.len(), map.len as usize);
+        dense_indices.sort_unstable();
+        assert_eq!(dense_indices, vec![0, 1, 2]);
+
+        let (replaced, _) = insert_i64(&mut map, 20, 2000, map_hash_i64);
+        assert_eq!(replaced, 0);
+        assert_eq!(map.len, 4);
+        assert_eq!(keys_i64(&map), vec![10, 30, 40, 20]);
+        assert_eq!(get_i64(&map, 10, map_hash_i64), Some(100));
+        assert_eq!(get_i64(&map, 30, map_hash_i64), Some(300));
+        assert_eq!(get_i64(&map, 40, map_hash_i64), Some(400));
+        assert_eq!(get_i64(&map, 20, map_hash_i64), Some(2000));
+
+        free_i64(&mut map);
+        assert!(header_is_empty(&map));
+    }
+
+    #[test]
+    fn map_hash_collisions_still_resolve_by_compare() {
+        let mut map = MapHeader::empty();
+        for i in 0..100i64 {
+            let (replaced, _) = insert_i64(&mut map, i, i * 3 + 1, map_hash_zero);
+            assert_eq!(replaced, 0);
+        }
+        assert_eq!(map.len, 100);
+
+        for i in 0..50i64 {
+            let (replaced, old) = insert_i64(&mut map, i, i * 3 + 1001, map_hash_zero);
+            assert_eq!(replaced, 1);
+            assert_eq!(old, i * 3 + 1);
+        }
+        for i in 0..100i64 {
+            let expected = if i < 50 { i * 3 + 1001 } else { i * 3 + 1 };
+            assert_eq!(get_i64(&map, i, map_hash_zero), Some(expected));
+        }
+
+        for i in (0..100i64).step_by(2) {
+            let expected = if i < 50 { i * 3 + 1001 } else { i * 3 + 1 };
+            let (removed, old) = remove_i64(&mut map, i, map_hash_zero);
+            assert_eq!(removed, 1);
+            assert_eq!(old, expected);
+        }
+        assert_eq!(map.len, 50);
+        for i in 0..100i64 {
+            let expected = if i < 50 { i * 3 + 1001 } else { i * 3 + 1 };
+            if i % 2 == 0 {
+                assert_eq!(get_i64(&map, i, map_hash_zero), None);
+            } else {
+                assert_eq!(get_i64(&map, i, map_hash_zero), Some(expected));
+            }
+        }
+        for i in 100..110i64 {
+            assert_eq!(get_i64(&map, i, map_hash_zero), None);
+        }
+        assert_eq!(get_i64(&map, -1, map_hash_zero), None);
+
+        free_i64(&mut map);
+        assert!(header_is_empty(&map));
+    }
+
+    #[test]
+    fn map_empty_zero_strides_and_free() {
+        let mut map = MapHeader::empty();
+        assert_eq!(get_i64(&map, 0, map_hash_i64), None);
+        let (removed, _) = remove_i64(&mut map, 0, map_hash_i64);
+        assert_eq!(removed, 0);
+        free_i64(&mut map);
+        assert!(header_is_empty(&map));
+
+        let mut zero_sized = MapHeader::empty();
+        let mut replaced = 0u8;
+        let mut old_dummy = 0i64;
+        zyl_map_insert(
+            &mut zero_sized as *mut MapHeader,
+            0,
+            1,
+            0,
+            1,
+            std::ptr::null(),
+            std::ptr::null(),
+            map_hash_zero,
+            map_cmp_always_equal,
+            &mut replaced as *mut u8,
+            &mut old_dummy as *mut i64 as *mut c_void,
+        );
+        assert_eq!(replaced, 0);
+        assert_eq!(zero_sized.len, 1);
+        assert_eq!(zero_sized.used, 1);
+        assert!(!zero_sized.keys.is_null());
+        assert!(!zero_sized.values.is_null());
+        let found = zyl_map_get(
+            &zero_sized as *const MapHeader,
+            0,
+            0,
+            std::ptr::null(),
+            map_hash_zero,
+            map_cmp_always_equal,
+        );
+        assert!(!found.is_null());
+
+        replaced = 0xAA;
+        zyl_map_insert(
+            &mut zero_sized as *mut MapHeader,
+            0,
+            1,
+            0,
+            1,
+            std::ptr::null(),
+            std::ptr::null(),
+            map_hash_zero,
+            map_cmp_always_equal,
+            &mut replaced as *mut u8,
+            &mut old_dummy as *mut i64 as *mut c_void,
+        );
+        assert_eq!(replaced, 1);
+        assert_eq!(zero_sized.len, 1);
+        let removed = zyl_map_remove(
+            &mut zero_sized as *mut MapHeader,
+            0,
+            0,
+            std::ptr::null(),
+            map_hash_zero,
+            map_cmp_always_equal,
+            &mut old_dummy as *mut i64 as *mut c_void,
+        );
+        assert_eq!(removed, 1);
+        assert_eq!(zero_sized.len, 0);
+        let found_after_remove = zyl_map_get(
+            &zero_sized as *const MapHeader,
+            0,
+            0,
+            std::ptr::null(),
+            map_hash_zero,
+            map_cmp_always_equal,
+        );
+        assert!(found_after_remove.is_null());
+        zyl_map_free(&mut zero_sized as *mut MapHeader, 0, 1, 0, 1);
+        assert!(header_is_empty(&zero_sized));
+
+        let mut int_keys = MapHeader::empty();
+        let key7 = 7i64;
+        let key8 = 8i64;
+        let mut replaced = 0u8;
+        let mut old_dummy = 0i64;
+        zyl_map_insert(
+            &mut int_keys as *mut MapHeader,
+            8,
+            8,
+            0,
+            1,
+            &key7 as *const i64 as *const c_void,
+            std::ptr::null(),
+            map_hash_i64,
+            map_cmp_i64,
+            &mut replaced as *mut u8,
+            &mut old_dummy as *mut i64 as *mut c_void,
+        );
+        assert_eq!(replaced, 0);
+        assert_eq!(int_keys.len, 1);
+        assert_eq!(int_keys.cap, 8);
+        let ptr7 = zyl_map_get(
+            &int_keys as *const MapHeader,
+            8,
+            0,
+            &key7 as *const i64 as *const c_void,
+            map_hash_i64,
+            map_cmp_i64,
+        );
+        assert!(!ptr7.is_null());
+
+        replaced = 0xAA;
+        zyl_map_insert(
+            &mut int_keys as *mut MapHeader,
+            8,
+            8,
+            0,
+            1,
+            &key8 as *const i64 as *const c_void,
+            std::ptr::null(),
+            map_hash_i64,
+            map_cmp_i64,
+            &mut replaced as *mut u8,
+            &mut old_dummy as *mut i64 as *mut c_void,
+        );
+        assert_eq!(replaced, 0);
+        assert_eq!(int_keys.len, 2);
+        let ptr8 = zyl_map_get(
+            &int_keys as *const MapHeader,
+            8,
+            0,
+            &key8 as *const i64 as *const c_void,
+            map_hash_i64,
+            map_cmp_i64,
+        );
+        assert!(!ptr8.is_null());
+        assert_eq!(ptr8 as usize - ptr7 as usize, 1);
+
+        let removed = zyl_map_remove(
+            &mut int_keys as *mut MapHeader,
+            8,
+            0,
+            &key7 as *const i64 as *const c_void,
+            map_hash_i64,
+            map_cmp_i64,
+            &mut old_dummy as *mut i64 as *mut c_void,
+        );
+        assert_eq!(removed, 1);
+        let ptr7_after = zyl_map_get(
+            &int_keys as *const MapHeader,
+            8,
+            0,
+            &key7 as *const i64 as *const c_void,
+            map_hash_i64,
+            map_cmp_i64,
+        );
+        assert!(ptr7_after.is_null());
+        let ptr8_after = zyl_map_get(
+            &int_keys as *const MapHeader,
+            8,
+            0,
+            &key8 as *const i64 as *const c_void,
+            map_hash_i64,
+            map_cmp_i64,
+        );
+        assert!(!ptr8_after.is_null());
+        zyl_map_free(&mut int_keys as *mut MapHeader, 8, 8, 0, 1);
+        assert!(header_is_empty(&int_keys));
+    }
+
+    #[test]
+    fn map_growth_overflow_leaves_header_and_out_params_unchanged() {
+        let mut map = MapHeader::empty();
+        let mut replaced = 0xAAu8;
+        let mut old: i64 = 0x1122334455667788;
+        let key: i64 = 1;
+        let value: i64 = 2;
+        let result = unsafe {
+            map_insert_checked(
+                &mut map as *mut MapHeader,
+                usize::MAX,
+                8,
+                8,
+                8,
+                &key as *const i64 as *const c_void,
+                &value as *const i64 as *const c_void,
+                map_hash_i64,
+                map_cmp_i64,
+                &mut replaced as *mut u8,
+                &mut old as *mut i64 as *mut c_void,
+            )
+        };
+        assert_eq!(result, Err(MapAllocError));
+        assert!(header_is_empty(&map));
+        assert_eq!(replaced, 0xAA);
+        assert_eq!(old, 0x1122334455667788);
     }
 
     #[test]
