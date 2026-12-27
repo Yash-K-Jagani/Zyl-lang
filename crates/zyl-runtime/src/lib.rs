@@ -623,6 +623,40 @@ pub extern "C" fn zyl_bytes_eq(a: *const c_void, b: *const c_void, n: usize) -> 
 
 type MapCmp = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
 
+const MAP_HASH_FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const MAP_HASH_FNV_PRIME: u64 = 0x100000001b3;
+
+fn map_hash_finish(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+/// Deterministic hash for generated map byte-key comparators.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: generated code passes key slots.
+pub extern "C" fn zyl_map_hash_bytes(ptr: *const u8, len: usize) -> u64 {
+    if ptr.is_null() || len == 0 {
+        return map_hash_finish(MAP_HASH_FNV_OFFSET);
+    }
+    // SAFETY: forwarded from the caller contract (key bytes of `len`).
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut hash = MAP_HASH_FNV_OFFSET;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(MAP_HASH_FNV_PRIME);
+    }
+    map_hash_finish(hash)
+}
+
+/// Deterministic hash for scalar generated map keys normalized to 64 bits.
+#[unsafe(no_mangle)]
+pub extern "C" fn zyl_map_hash_u64(bits: u64) -> u64 {
+    map_hash_finish(bits)
+}
+
 /// Lexicographic byte comparison returning -1/0/1 (string Ord).
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI: string buffers from generated code.
@@ -2666,5 +2700,23 @@ mod tests {
             SORT_CMP_CALLS.load(std::sync::atomic::Ordering::SeqCst) <= 256 * 8,
             "sort must stay O(n log n)"
         );
+    }
+
+    #[test]
+    fn map_hash_helpers_are_deterministic_and_handle_empty() {
+        assert_eq!(
+            zyl_map_hash_bytes(std::ptr::null(), 0),
+            zyl_map_hash_bytes(b"".as_ptr(), 0)
+        );
+        assert_eq!(
+            zyl_map_hash_bytes(b"abc".as_ptr(), 3),
+            zyl_map_hash_bytes(b"abc".as_ptr(), 3)
+        );
+        assert_ne!(
+            zyl_map_hash_bytes(b"abc".as_ptr(), 3),
+            zyl_map_hash_bytes(b"abd".as_ptr(), 3)
+        );
+        assert_eq!(zyl_map_hash_u64(42), zyl_map_hash_u64(42));
+        assert_ne!(zyl_map_hash_u64(0), zyl_map_hash_u64(1));
     }
 }
