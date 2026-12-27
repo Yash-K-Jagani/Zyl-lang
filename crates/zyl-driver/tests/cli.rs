@@ -1603,6 +1603,27 @@ fn zjson_example_formats_queries_validates_and_rewrites() {
 }
 
 #[test]
+fn map_swiss_fixture_agrees_across_engines_including_jit() {
+    let program = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/std/map_swiss.zyl");
+    let expected = std::fs::read(program.with_extension("out")).unwrap();
+    for engine in ["interp", "native", "jit"] {
+        let output = zyl()
+            .args([
+                "run",
+                &format!("--engine={engine}"),
+                program.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run map swiss fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{engine}: {stdout} {stderr}");
+        assert_eq!(output.stdout, expected, "{engine} stdout");
+    }
+}
+
+#[test]
 fn sort_stability_agrees_across_engines() {
     let program = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/std/sort_stability.zyl");

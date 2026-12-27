@@ -2,6 +2,7 @@
 //! for LLVM codegen.
 
 pub mod eval;
+pub mod map;
 pub mod value;
 
 pub use eval::{Interpreter, Outcome, Panic};

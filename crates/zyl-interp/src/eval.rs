@@ -12,6 +12,7 @@ use zyl_mir::{
 };
 use zyl_sema::ty::AdtId;
 
+use crate::map::MapData;
 use crate::value::{Value, default_value};
 
 #[derive(Clone, Debug)]
@@ -779,18 +780,16 @@ impl<'p> Interpreter<'p> {
                     }
                 }
                 "Map" => {
-                    if let Value::Array(data) = value
+                    if let Value::Map(data) = value
                         && args.len() >= 2
                     {
-                        let entries = data.borrow().clone();
-                        for entry in &entries {
-                            if let Value::Tuple(pair) = entry {
-                                let fields = pair.borrow().clone();
-                                if fields.len() >= 2 {
-                                    self.drop_value_typed(&fields[0], &args[0], span)?;
-                                    self.drop_value_typed(&fields[1], &args[1], span)?;
-                                }
-                            }
+                        let (keys, values) = {
+                            let borrowed = data.borrow();
+                            (borrowed.keys.clone(), borrowed.values.clone())
+                        };
+                        for index in 0..keys.len().min(values.len()) {
+                            self.drop_value_typed(&keys[index], &args[0], span)?;
+                            self.drop_value_typed(&values[index], &args[1], span)?;
                         }
                     }
                 }
@@ -1443,6 +1442,15 @@ impl<'p> Interpreter<'p> {
                 {
                     return Ok(Value::Ref(cell.clone()));
                 }
+                // A `str` local is already a fat view (string literal);
+                // borrowing it immutably yields the view itself, like
+                // `str_as_str`, instead of wrapping it in a cell.
+                if !*mutable
+                    && let Place::Local(id) = place
+                    && matches!(func.local_ty(*id), MirTy::Str)
+                {
+                    return Ok(locals[id.0 as usize].clone());
+                }
                 // `string` locals become their borrow cell so writes
                 // through `&mut string` params reach the caller (other
                 // aggregates already share storage via `Rc` fields).
@@ -1979,7 +1987,7 @@ impl<'p> Interpreter<'p> {
                     Value::Str(text.replace(&from_s, &to_s))
                 }
             }
-            Rvalue::MapNew { .. } => Value::Array(Rc::new(RefCell::new(Vec::new()))),
+            Rvalue::MapNew { .. } => Value::Map(Rc::new(RefCell::new(MapData::new()))),
             Rvalue::MapInsert { map, key, value } => {
                 let option_id = self
                     .program
@@ -1990,27 +1998,20 @@ impl<'p> Interpreter<'p> {
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = locals[key.0 as usize].clone();
                 let value_v = locals[value.0 as usize].clone();
-                match array_entries(&self.get_place(func, locals, map, span)?) {
-                    Some(entries) => {
-                        let mut borrowed = entries.borrow_mut();
-                        for entry in borrowed.iter_mut() {
-                            if let Value::Tuple(pair) = entry
-                                && key_eq(&pair.borrow()[0], &key_v)
-                            {
-                                let old = pair.borrow()[1].clone();
-                                pair.borrow_mut()[1] = value_v;
-                                return Ok(Value::Enum {
-                                    adt: option_id,
-                                    variant: 0,
-                                    fields: Rc::new(RefCell::new(vec![old])),
-                                });
-                            }
-                        }
-                        borrowed.push(Value::Tuple(Rc::new(RefCell::new(vec![key_v, value_v]))));
-                        Value::Enum {
-                            adt: option_id,
-                            variant: 1,
-                            fields: Rc::new(RefCell::new(Vec::new())),
+                match map_cell(&self.get_place(func, locals, map, span)?) {
+                    Some(cell) => {
+                        let old = cell.borrow_mut().insert(key_v, value_v);
+                        match old {
+                            Some(old) => Value::Enum {
+                                adt: option_id,
+                                variant: 0,
+                                fields: Rc::new(RefCell::new(vec![old])),
+                            },
+                            None => Value::Enum {
+                                adt: option_id,
+                                variant: 1,
+                                fields: Rc::new(RefCell::new(Vec::new())),
+                            },
                         }
                     }
                     None => Value::Unit,
@@ -2025,25 +2026,25 @@ impl<'p> Interpreter<'p> {
                     .map(|def| def.id)
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = &locals[key.0 as usize];
-                match array_entries(&self.get_place(func, locals, map, span)?) {
-                    Some(entries) => {
-                        for entry in entries.borrow().iter() {
-                            if let Value::Tuple(pair) = entry
-                                && key_eq(&pair.borrow()[0], key_v)
-                            {
-                                return Ok(Value::Enum {
-                                    adt: option_id,
-                                    variant: 0,
-                                    fields: Rc::new(RefCell::new(vec![Value::Ref(Rc::new(
-                                        RefCell::new(pair.borrow()[1].clone()),
-                                    ))])),
-                                });
-                            }
-                        }
-                        Value::Enum {
-                            adt: option_id,
-                            variant: 1,
-                            fields: Rc::new(RefCell::new(Vec::new())),
+                match map_cell(&self.get_place(func, locals, map, span)?) {
+                    Some(cell) => {
+                        let found = {
+                            let data = cell.borrow();
+                            data.find_index(key_v).map(|index| data.values[index].clone())
+                        };
+                        match found {
+                            Some(value) => Value::Enum {
+                                adt: option_id,
+                                variant: 0,
+                                fields: Rc::new(RefCell::new(vec![Value::Ref(Rc::new(
+                                    RefCell::new(value),
+                                ))])),
+                            },
+                            None => Value::Enum {
+                                adt: option_id,
+                                variant: 1,
+                                fields: Rc::new(RefCell::new(Vec::new())),
+                            },
                         }
                     }
                     None => Value::Unit,
@@ -2058,27 +2059,15 @@ impl<'p> Interpreter<'p> {
                     .map(|def| def.id)
                     .unwrap_or(zyl_sema::ty::AdtId(0));
                 let key_v = locals[key.0 as usize].clone();
-                match array_entries(&self.get_place(func, locals, map, span)?) {
-                    Some(entries) => {
-                        let found = entries
-                            .borrow()
-                            .iter()
-                            .position(|entry| {
-                                matches!(entry, Value::Tuple(pair) if key_eq(&pair.borrow()[0], &key_v))
-                            });
-                        match found {
-                            Some(index) => {
-                                let removed = entries.borrow_mut().remove(index);
-                                let old = match removed {
-                                    Value::Tuple(pair) => pair.borrow()[1].clone(),
-                                    other => other,
-                                };
-                                Value::Enum {
-                                    adt: option_id,
-                                    variant: 0,
-                                    fields: Rc::new(RefCell::new(vec![old])),
-                                }
-                            }
+                match map_cell(&self.get_place(func, locals, map, span)?) {
+                    Some(cell) => {
+                        let old = cell.borrow_mut().remove(&key_v);
+                        match old {
+                            Some(old) => Value::Enum {
+                                adt: option_id,
+                                variant: 0,
+                                fields: Rc::new(RefCell::new(vec![old])),
+                            },
                             None => Value::Enum {
                                 adt: option_id,
                                 variant: 1,
@@ -3548,14 +3537,27 @@ fn scalar_cmp(a: &Value, b: &Value) -> i128 {
     }
 }
 
-/// Entry storage of an array/map place. A local mutably borrowed via `&mut`
+/// Entry storage of an array/vec place. A local mutably borrowed via `&mut`
 /// stays wrapped in `Value::Ref` afterward; follow the cell to the shared
-/// entry array so later map and vec operations still see the collection.
+/// entry array so later vec operations still see the collection.
 fn array_entries(value: &Value) -> Option<Rc<RefCell<Vec<Value>>>> {
     match value {
         Value::Array(entries) => Some(entries.clone()),
         Value::Ref(cell) => match &*cell.borrow() {
             Value::Array(entries) => Some(entries.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Shared map storage of a map place, following one `Value::Ref` layer
+/// (mutable-borrow receiver wrapping) like `array_entries` does for vecs.
+fn map_cell(value: &Value) -> Option<Rc<RefCell<MapData>>> {
+    match value {
+        Value::Map(data) => Some(data.clone()),
+        Value::Ref(cell) => match &*cell.borrow() {
+            Value::Map(data) => Some(data.clone()),
             _ => None,
         },
         _ => None,
@@ -3897,6 +3899,7 @@ pub fn format_value(program: &Program, value: &Value) -> String {
         Value::Str(text) => text.clone(),
         Value::Closure { .. } => "<closure>".to_string(),
         Value::Arena(_) => "<arena>".to_string(),
+        Value::Map(_) => "<map>".to_string(),
         Value::Ref(cell) => format_value(program, &cell.borrow().clone()),
         Value::Dyn { data, .. } => format_value(program, &data.borrow().clone()),
         Value::Array(data) => {
@@ -3989,6 +3992,7 @@ fn format_value_untyped(value: &Value) -> String {
         Value::Float(f) => f.to_string(),
         Value::Char(ch) => ch.to_string(),
         Value::Str(text) => text.clone(),
+        Value::Map(_) => "<map>".to_string(),
         Value::Ref(cell) => format_value_untyped(&cell.borrow().clone()),
         _ => value.kind_name().to_string(),
     }

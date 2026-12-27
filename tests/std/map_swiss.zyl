@@ -1,0 +1,515 @@
+// Prelude Map SwissTable behavior: insertion order, growth, tombstone
+// churn, scalar/string key shapes, and drop order across all engines.
+struct S {
+    id: int,
+}
+
+impl Drop for S {
+    fn drop(&mut self) -> () {
+        print("d");
+        print(self.id);
+        print(" ");
+    }
+}
+
+fn key_for(i: int) -> string {
+    let mut s = "k".to_string();
+    s.push_str(i.to_string().as_str());
+    s
+}
+
+fn section_growth_churn() -> int {
+    let mut fail = 0;
+    let mut m: Map<int, int> = Map::new();
+    let mut i = 0;
+    while i < 300 {
+        match m.insert(i, i * 10 + 1) {
+            Option::Some(_) => { fail = fail + 1; },
+            Option::None => {},
+        }
+        i = i + 1;
+    }
+    if m.len() != 300 { fail = fail + 1; }
+    i = 0;
+    while i < 300 {
+        match m.get(i) {
+            Option::Some(v) => { if *v != i * 10 + 1 { fail = fail + 1; } },
+            Option::None => { fail = fail + 1; },
+        }
+        i = i + 1;
+    }
+    match m.get(0 - 1) {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+    match m.get(3000) {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+
+    i = 0;
+    while i < 300 {
+        if i % 17 == 0 {
+            match m.insert(i, i * 10 + 2) {
+                Option::Some(v) => { if v != i * 10 + 1 { fail = fail + 1; } },
+                Option::None => { fail = fail + 1; },
+            }
+        }
+        i = i + 1;
+    }
+    if m.len() != 300 { fail = fail + 1; }
+    i = 0;
+    while i < 300 {
+        let mut want = i * 10 + 1;
+        if i % 17 == 0 { want = i * 10 + 2; }
+        match m.get(i) {
+            Option::Some(v) => { if *v != want { fail = fail + 1; } },
+            Option::None => { fail = fail + 1; },
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < 300 {
+        if i % 5 == 0 {
+            let mut want = i * 10 + 1;
+            if i % 17 == 0 { want = i * 10 + 2; }
+            match m.remove(i) {
+                Option::Some(v) => { if v != want { fail = fail + 1; } },
+                Option::None => { fail = fail + 1; },
+            }
+        }
+        i = i + 1;
+    }
+    if m.len() != 240 { fail = fail + 1; }
+    i = 0;
+    while i < 300 {
+        if i % 5 == 0 {
+            match m.get(i) {
+                Option::Some(_) => { fail = fail + 1; },
+                Option::None => {},
+            }
+        } else {
+            let mut want = i * 10 + 1;
+            if i % 17 == 0 { want = i * 10 + 2; }
+            match m.get(i) {
+                Option::Some(v) => { if *v != want { fail = fail + 1; } },
+                Option::None => { fail = fail + 1; },
+            }
+        }
+        i = i + 1;
+    }
+    let selected: [int; 3] = [0, 5, 10];
+    let mut j = 0;
+    while j < 3 {
+        match m.insert(selected[j], selected[j] * 10 + 7) {
+            Option::Some(_) => { fail = fail + 1; },
+            Option::None => {},
+        }
+        j = j + 1;
+    }
+    if m.len() != 243 { fail = fail + 1; }
+    j = 0;
+    while j < 3 {
+        match m.get(selected[j]) {
+            Option::Some(v) => { if *v != selected[j] * 10 + 7 { fail = fail + 1; } },
+            Option::None => { fail = fail + 1; },
+        }
+        j = j + 1;
+    }
+    match m.get(15) {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+
+    let mut churn: Map<int, int> = Map::new();
+    i = 0;
+    while i < 10 {
+        churn.insert(i, i + 1);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 10 {
+        if i % 2 == 0 {
+            match churn.remove(i) {
+                Option::Some(v) => { if v != i + 1 { fail = fail + 1; } },
+                Option::None => { fail = fail + 1; },
+            }
+        }
+        i = i + 1;
+    }
+    if churn.len() != 5 { fail = fail + 1; }
+    let mut cycle = 0;
+    while cycle < 60 {
+        let fresh = 1000 + cycle;
+        let value = cycle + 50;
+        match churn.insert(fresh, value) {
+            Option::Some(_) => { fail = fail + 1; },
+            Option::None => {},
+        }
+        match churn.get(fresh) {
+            Option::Some(v) => { if *v != value { fail = fail + 1; } },
+            Option::None => { fail = fail + 1; },
+        }
+        if churn.len() != 6 { fail = fail + 1; }
+        let survivors: [int; 5] = [1, 3, 5, 7, 9];
+        let mut k = 0;
+        while k < 5 {
+            match churn.get(survivors[k]) {
+                Option::Some(v) => {
+                    if *v != survivors[k] + 1 { fail = fail + 1; }
+                },
+                Option::None => { fail = fail + 1; },
+            }
+            k = k + 1;
+        }
+        match churn.remove(fresh) {
+            Option::Some(v) => { if v != value { fail = fail + 1; } },
+            Option::None => { fail = fail + 1; },
+        }
+        if churn.len() != 5 { fail = fail + 1; }
+        match churn.get(fresh) {
+            Option::Some(_) => { fail = fail + 1; },
+            Option::None => {},
+        }
+        match churn.get(0) {
+            Option::Some(_) => { fail = fail + 1; },
+            Option::None => {},
+        }
+        cycle = cycle + 1;
+    }
+
+    print("growth_churn fail=");
+    print(fail);
+    print("\n");
+    return fail
+}
+
+fn section_scalars() -> int {
+    let mut fail = 0;
+
+    let mut mu8: Map<u8, int> = Map::new();
+    let k200: u8 = 200;
+    let k255: u8 = 255;
+    match mu8.insert(k200, 20) {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+    match mu8.insert(k255, 25) {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+    if mu8.len() != 2 { fail = fail + 1; }
+    match mu8.get(k200) {
+        Option::Some(v) => { if *v != 20 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mu8.insert(k200, 21) {
+        Option::Some(v) => { if v != 20 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mu8.remove(k255) {
+        Option::Some(v) => { if v != 25 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mu8.get(k255) {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+    if mu8.len() != 1 { fail = fail + 1; }
+
+    let mut mi16: Map<i16, int> = Map::new();
+    let neg: i16 = -5;
+    let pos: i16 = 7;
+    mi16.insert(neg, 50);
+    mi16.insert(pos, 70);
+    match mi16.get(neg) {
+        Option::Some(v) => { if *v != 50 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mi16.insert(neg, 51) {
+        Option::Some(v) => { if v != 50 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mi16.remove(neg) {
+        Option::Some(v) => { if v != 51 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mi16.get(neg) {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+    if mi16.len() != 1 { fail = fail + 1; }
+
+    let mut mu32: Map<u32, int> = Map::new();
+    let big: u32 = 4000000000;
+    let odd: u32 = 17;
+    mu32.insert(big, 40);
+    mu32.insert(odd, 17);
+    match mu32.get(big) {
+        Option::Some(v) => { if *v != 40 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mu32.insert(big, 41) {
+        Option::Some(v) => { if v != 40 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mu32.remove(odd) {
+        Option::Some(v) => { if v != 17 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    if mu32.len() != 1 { fail = fail + 1; }
+
+    let mut mb: Map<bool, int> = Map::new();
+    let kt: bool = true;
+    let kf: bool = false;
+    mb.insert(kt, 1);
+    mb.insert(kf, 0);
+    match mb.get(kf) {
+        Option::Some(v) => { if *v != 0 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mb.insert(kt, 2) {
+        Option::Some(v) => { if v != 1 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mb.remove(kf) {
+        Option::Some(v) => { if v != 0 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    if mb.len() != 1 { fail = fail + 1; }
+
+    let mut mc: Map<char, int> = Map::new();
+    let ca: char = 'a';
+    let cz: char = 'z';
+    mc.insert(ca, 10);
+    mc.insert(cz, 26);
+    match mc.get(cz) {
+        Option::Some(v) => { if *v != 26 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mc.insert(ca, 11) {
+        Option::Some(v) => { if v != 10 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mc.remove(cz) {
+        Option::Some(v) => { if v != 26 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mc.get(cz) {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+    if mc.len() != 1 { fail = fail + 1; }
+
+    let mut mf: Map<float, int> = Map::new();
+    let zero: float = 0.0;
+    let neg_zero: float = -zero;
+    match mf.insert(neg_zero, 7) {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+    if mf.len() != 1 { fail = fail + 1; }
+    match mf.get(zero) {
+        Option::Some(v) => { if *v != 7 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mf.insert(zero, 8) {
+        Option::Some(v) => { if v != 7 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    if mf.len() != 1 { fail = fail + 1; }
+    match mf.get(neg_zero) {
+        Option::Some(v) => { if *v != 8 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mf.remove(zero) {
+        Option::Some(v) => { if v != 8 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mf.get(neg_zero) {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+    if mf.len() != 0 { fail = fail + 1; }
+
+    let mut mf32: Map<f32, int> = Map::new();
+    let z: f32 = 0.0;
+    let nz: f32 = -z;
+    match mf32.insert(nz, 9) {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+    if mf32.len() != 1 { fail = fail + 1; }
+    match mf32.get(z) {
+        Option::Some(v) => { if *v != 9 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mf32.insert(z, 10) {
+        Option::Some(v) => { if v != 9 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    if mf32.len() != 1 { fail = fail + 1; }
+    match mf32.get(nz) {
+        Option::Some(v) => { if *v != 10 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match mf32.remove(z) {
+        Option::Some(v) => { if v != 10 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    if mf32.len() != 0 { fail = fail + 1; }
+
+    let mut ms: Map<string, int> = Map::new();
+    let mut i = 0;
+    while i < 150 {
+        match ms.insert(key_for(i), i * 3 + 1) {
+            Option::Some(_) => { fail = fail + 1; },
+            Option::None => {},
+        }
+        i = i + 1;
+    }
+    if ms.len() != 150 { fail = fail + 1; }
+    i = 0;
+    while i < 150 {
+        match ms.get(key_for(i)) {
+            Option::Some(v) => { if *v != i * 3 + 1 { fail = fail + 1; } },
+            Option::None => { fail = fail + 1; },
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 150 {
+        if i % 7 == 0 {
+            match ms.insert(key_for(i), i * 3 + 2) {
+                Option::Some(v) => { if v != i * 3 + 1 { fail = fail + 1; } },
+                Option::None => { fail = fail + 1; },
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 150 {
+        if i % 11 == 0 {
+            let mut want = i * 3 + 1;
+            if i % 7 == 0 { want = i * 3 + 2; }
+            match ms.remove(key_for(i)) {
+                Option::Some(v) => { if v != want { fail = fail + 1; } },
+                Option::None => { fail = fail + 1; },
+            }
+        }
+        i = i + 1;
+    }
+    if ms.len() != 136 { fail = fail + 1; }
+    i = 0;
+    while i < 150 {
+        if i % 11 == 0 {
+            match ms.get(key_for(i)) {
+                Option::Some(_) => { fail = fail + 1; },
+                Option::None => {},
+            }
+        } else {
+            let mut want = i * 3 + 1;
+            if i % 7 == 0 { want = i * 3 + 2; }
+            match ms.get(key_for(i)) {
+                Option::Some(v) => { if *v != want { fail = fail + 1; } },
+                Option::None => { fail = fail + 1; },
+            }
+        }
+        i = i + 1;
+    }
+
+    let mut views: Map<&str, int> = Map::new();
+    views.insert("alpha", 1);
+    views.insert("beta", 2);
+    match views.get("alpha") {
+        Option::Some(v) => { if *v != 1 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match views.insert("beta", 3) {
+        Option::Some(v) => { if v != 2 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match views.get("beta") {
+        Option::Some(v) => { if *v != 3 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match views.remove("alpha") {
+        Option::Some(v) => { if v != 1 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match views.get("gamma") {
+        Option::Some(_) => { fail = fail + 1; },
+        Option::None => {},
+    }
+
+    let mut local_key = "ga".to_string();
+    local_key.push_str("mma");
+    let mut probe = "gam".to_string();
+    probe.push_str("ma");
+    let mut local_views: Map<&str, int> = Map::new();
+    local_views.insert(local_key, 4);
+    match local_views.get(probe) {
+        Option::Some(v) => { if *v != 4 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    match local_views.remove(probe) {
+        Option::Some(v) => { if v != 4 { fail = fail + 1; } },
+        Option::None => { fail = fail + 1; },
+    }
+    if local_views.len() != 0 { fail = fail + 1; }
+
+    print("scalars fail=");
+    print(fail);
+    print("\n");
+    return fail
+}
+
+fn section_drop() -> int {
+    let mut fail = 0;
+    print("drop= ");
+    {
+        let mut m: Map<int, S> = Map::new();
+        m.insert(1, S { id: 1 });
+        m.insert(2, S { id: 2 });
+        m.insert(3, S { id: 3 });
+        m.insert(4, S { id: 4 });
+        match m.insert(2, S { id: 20 }) {
+            Option::Some(old) => { let _held = old; },
+            Option::None => { fail = fail + 1; },
+        }
+        match m.remove(3) {
+            Option::Some(old) => { let _held = old; },
+            Option::None => { fail = fail + 1; },
+        }
+        m.insert(3, S { id: 30 });
+        print("intmap=");
+    }
+    print(" stringmap=");
+    {
+        let mut sm: Map<string, S> = Map::new();
+        sm.insert("b", S { id: 5 });
+        sm.insert("a", S { id: 6 });
+        sm.insert("c", S { id: 7 });
+        match sm.remove("a") {
+            Option::Some(old) => { let _held = old; },
+            Option::None => { fail = fail + 1; },
+        }
+        sm.insert("a", S { id: 8 });
+    }
+    print("\n");
+    print("drop fail=");
+    print(fail);
+    print("\n");
+    return fail
+}
+
+fn main() -> () {
+    let mut total = 0;
+    total = total + section_growth_churn();
+    total = total + section_scalars();
+    total = total + section_drop();
+    print("all fail=");
+    print(total);
+    print("\n");
+}

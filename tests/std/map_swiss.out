@@ -1,0 +1,5 @@
+growth_churn fail=0
+scalars fail=0
+drop= d2 d3 intmap=d1 d20 d4 d30  stringmap=d6 d5 d7 d8 
+drop fail=0
+all fail=0

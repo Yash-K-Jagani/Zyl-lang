@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::map::MapData;
 use zyl_mir::{MirTy, Program};
 use zyl_sema::ty::AdtId;
 
@@ -31,6 +32,7 @@ pub enum Value {
     /// so the block can free them wholesale at exit.
     Arena(Rc<RefCell<Vec<Value>>>),
     Array(Rc<RefCell<Vec<Value>>>),
+    Map(Rc<RefCell<MapData>>),
     Slice {
         data: Rc<RefCell<Vec<Value>>>,
         start: usize,
@@ -72,6 +74,7 @@ impl Value {
     pub fn len(&self) -> Option<usize> {
         match self {
             Value::Array(data) => Some(data.borrow().len()),
+            Value::Map(data) => Some(data.borrow().len()),
             Value::Slice { len, .. } => Some(*len),
             Value::Str(text) => Some(text.len()),
             _ => None,
@@ -90,6 +93,7 @@ impl Value {
             Value::Closure { .. } => "closure",
             Value::Arena(_) => "arena",
             Value::Array(_) => "array",
+            Value::Map(_) => "map",
             Value::Slice { .. } => "slice",
             Value::Struct { .. } => "struct",
             Value::Tuple(_) => "tuple",
@@ -171,7 +175,9 @@ pub fn default_value(program: &Program, ty: &MirTy, depth: usize) -> Value {
                             inclusive: false,
                             elem: args.first().cloned().unwrap_or(MirTy::Int),
                         }
-                    } else if def.name == "Vec" || def.name == "Map" || def.name == "ArenaVec" {
+                    } else if def.name == "Map" {
+                        Value::Map(Rc::new(RefCell::new(MapData::new())))
+                    } else if def.name == "Vec" || def.name == "ArenaVec" {
                         Value::Array(Rc::new(RefCell::new(Vec::new())))
                     } else {
                         Value::Struct {
