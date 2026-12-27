@@ -127,3 +127,20 @@ and bytes, interpreter map operations follow reference cells, and `Map`
 lowering uses the shared argument coercion. `tests/std/map.zyl` and
 `cli::map_string_keys_and_mutable_borrows_agree_across_engines` cover the
 cases across engines.
+
+## Stable linearithmic `Vec` sort
+
+Date: 2026-12-27. Host: Windows x86-64. Workload: a deterministic
+20,000-element `Vec<int>` built from an LCG fixture, copied twice, with one
+copy sorted by `Vec::sort` and the other by
+`Vec::sort_by(|a: int, b: int| ...)`; a checksum over both sorted vectors
+forces every element to be read. Both builds printed the same checksum
+(`218578404`). Times are the median of five release-binary runs after one
+checksum run (no separate warmup).
+
+| Metric | Before (insertion sort) | After (stable merge sort) | Change |
+|---|---:|---:|---:|
+| Median run ms | 2259.9471 | 37.7073 | 59.9× faster |
+
+The full std fixture suite, the three-engine `sort_stability` test, and the
+comparison-suite programs kept byte-identical stdout and matching exit codes.

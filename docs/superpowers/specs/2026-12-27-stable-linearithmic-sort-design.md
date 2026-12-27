@@ -1,7 +1,7 @@
 # Stable linearithmic `Vec` sort (design)
 
 Date: 2026-12-27
-Status: proposed
+Status: implemented
 
 ## Intent
 
