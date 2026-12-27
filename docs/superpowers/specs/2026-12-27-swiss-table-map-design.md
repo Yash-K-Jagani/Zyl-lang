@@ -200,7 +200,7 @@ kept under the existing `zyl_map_*` family):
 ```text
 zyl_map_insert(map, key_size, key_align, val_size, val_align,
                key, value, hash, cmp, out_replaced, out_old) -> ()
-zyl_map_get(map, val_size, key, hash, cmp) -> *const value
+zyl_map_get(map, key_size, val_size, key, hash, cmp) -> *const value
 zyl_map_remove(map, key_size, val_size, key, hash, cmp, out_old) -> i32
 zyl_map_free(map, key_size, key_align, val_size, val_align) -> ()
 zyl_map_hash_bytes(ptr, len) -> u64
@@ -215,10 +215,11 @@ zyl_map_hash_u64(bits) -> u64
   capacity. The incoming key is not stored or otherwise newly dropped on a
   hit, preserving current semantics.
 - `get` is read-only and returns a pointer into the dense values buffer
-  (`values + idx * max(val_size, 1)`), or null; `val_size` is therefore part
-  of its ABI. The returned reference is valid for the borrow that produced
-  it; mutation/reallocation while it is held is already rejected by the borrow
-  checker.
+  (`values + idx * max(val_size, 1)`), or null; `key_size` (to locate
+  `keys + idx * max(key_size, 1)` for comparator confirmation) and `val_size`
+  are therefore part of its ABI. The returned reference is valid for the
+  borrow that produced it; mutation/reallocation while it is held is already
+  rejected by the borrow checker.
 - `remove` returns 1 when present and copies the removed value to `out_old`,
   updating the header length itself; it returns 0 and leaves the header alone
   when absent.
