@@ -49,6 +49,19 @@ impl<'a> Printer<'a> {
             NodeKind::Match => self.print_match(id, indent, inline),
             NodeKind::Call => self.print_call(id, indent, inline),
             NodeKind::StructLiteral => self.print_struct_literal(id, indent, inline),
+            // New service declarations are brace-bodied item lists; ops,
+            // fields, and layer ops print through the generic walker.
+            NodeKind::ServiceDecl | NodeKind::LayerDecl => {
+                self.print_declaration_body(id, indent, inline)
+            }
+            NodeKind::ServiceOp | NodeKind::LayerField | NodeKind::LayerOp => {
+                self.print_generic(id, indent, inline)
+            }
+            NodeKind::BundleDecl => self.print_bundle_decl(id, indent, inline),
+            NodeKind::TestDecl => self.print_generic(id, indent, inline),
+            NodeKind::NeedsClause => self.print_needs_clause(id, indent, inline),
+            NodeKind::ProvideExpr => self.print_provide_expr(id, indent, inline),
+            NodeKind::ProvideEntry => self.print_provide_entry(id, indent, inline),
             NodeKind::ParamList => self.print_param_list(id, indent, inline),
             NodeKind::GenericArgs => self.print_angle_list(id, indent, inline, TokenKind::Lt),
             NodeKind::GenericParams => self.print_angle_list(id, indent, inline, TokenKind::Lt),
@@ -688,6 +701,389 @@ impl<'a> Printer<'a> {
         out
     }
 
+    // -- service declarations and provider expressions -------------------------------
+
+    fn direct_token_index(
+        &self,
+        children: &[Element],
+        kind: TokenKind,
+        from_end: bool,
+    ) -> Option<usize> {
+        let matches = |element: &Element| matches!(*element, Element::Token(t) if self.tree.token(t).kind == kind);
+        if from_end {
+            children.iter().rposition(matches)
+        } else {
+            children.iter().position(matches)
+        }
+    }
+
+    /// Print a delimited sequence (`{ ... }`, `( ... )`) from its inner
+    /// elements. Every token, including commas and comments, is emitted
+    /// exactly once so the tree shape and token stream are preserved.
+    #[allow(clippy::too_many_arguments)]
+    fn print_delimited_elements(
+        &self,
+        inner: &[Element],
+        parent: NodeKind,
+        indent: usize,
+        inline: bool,
+        open: &str,
+        close: &str,
+        space_inside: bool,
+        break_after_nodes: bool,
+        break_on_comma: bool,
+        force_expand: bool,
+    ) -> String {
+        let has_content = inner.iter().any(|element| match *element {
+            Element::Node(_) => true,
+            Element::Token(t) => {
+                let kind = self.tree.token(t).kind;
+                kind != TokenKind::Whitespace && kind != TokenKind::Eof
+            }
+        });
+        if !has_content {
+            return format!("{open}{close}");
+        }
+        let inline_inner = self.print_elements(inner, parent, indent, true);
+        let inline_text = if space_inside {
+            format!("{open} {inline_inner} {close}")
+        } else {
+            format!("{open}{inline_inner}{close}")
+        };
+        let fits = self.options.fits(indent, inline_text.len());
+        if inline || (!force_expand && fits) {
+            return inline_text;
+        }
+        let body =
+            self.print_expanded_elements(inner, parent, indent, break_after_nodes, break_on_comma);
+        format!("{open}\n{body}{}{close}", self.options.indent_str(indent))
+    }
+
+    fn print_expanded_elements(
+        &self,
+        inner: &[Element],
+        parent: NodeKind,
+        indent: usize,
+        break_after_nodes: bool,
+        break_on_comma: bool,
+    ) -> String {
+        let child_indent = indent + 1;
+        let mut out = String::new();
+        let mut line = String::new();
+        let mut prev: Option<TokenKind> = None;
+        for element in inner {
+            match *element {
+                Element::Token(t) => {
+                    let token = self.tree.token(t);
+                    let kind = token.kind;
+                    if kind == TokenKind::Whitespace || kind == TokenKind::Eof {
+                        continue;
+                    }
+                    let text = token.text(self.source);
+                    if kind.is_comment() {
+                        if line.is_empty() {
+                            line.push_str(&self.options.indent_str(child_indent));
+                        } else if let Some(prev_kind) = prev
+                            && self.needs_space(prev_kind, kind, parent, None)
+                        {
+                            line.push(' ');
+                        }
+                        line.push_str(text.trim_end());
+                        if matches!(kind, TokenKind::LineComment | TokenKind::DocComment) {
+                            out.push_str(line.trim_end());
+                            out.push('\n');
+                            line.clear();
+                            prev = None;
+                        } else {
+                            prev = Some(kind);
+                        }
+                        continue;
+                    }
+                    if line.is_empty() {
+                        line.push_str(&self.options.indent_str(child_indent));
+                    }
+                    if let Some(prev_kind) = prev
+                        && self.needs_space(prev_kind, kind, parent, None)
+                    {
+                        line.push(' ');
+                    }
+                    line.push_str(text);
+                    prev = Some(kind);
+                    if break_on_comma && kind == TokenKind::Comma {
+                        out.push_str(line.trim_end());
+                        out.push('\n');
+                        line.clear();
+                        prev = None;
+                    }
+                }
+                Element::Node(child) => {
+                    let text = self.print_node(child, child_indent, false);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if line.is_empty() {
+                        line.push_str(&self.options.indent_str(child_indent));
+                    } else if let Some(prev_kind) = prev
+                        && let Some(first_kind) = self.first_significant_kind(child)
+                        && self.needs_space(
+                            prev_kind,
+                            first_kind,
+                            parent,
+                            Some(self.tree.kind(child)),
+                        )
+                    {
+                        line.push(' ');
+                    }
+                    line.push_str(&text);
+                    if let Some(last_kind) = self.last_significant_kind(child) {
+                        prev = Some(last_kind);
+                    }
+                    if break_after_nodes {
+                        out.push_str(line.trim_end());
+                        out.push('\n');
+                        line.clear();
+                        prev = None;
+                    }
+                }
+            }
+        }
+        if !line.is_empty() {
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
+    fn last_token_kind_including_comments(&self, elements: &[Element]) -> Option<TokenKind> {
+        for element in elements.iter().rev() {
+            match *element {
+                Element::Token(t) => {
+                    let kind = self.tree.token(t).kind;
+                    if kind != TokenKind::Whitespace && kind != TokenKind::Eof {
+                        return Some(kind);
+                    }
+                }
+                Element::Node(child) => {
+                    if let Some(kind) =
+                        self.last_token_kind_including_comments(self.tree.children(child))
+                    {
+                        return Some(kind);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn join_prefix_and_body(
+        &self,
+        prefix: &str,
+        prefix_elements: &[Element],
+        body: String,
+        indent: usize,
+    ) -> String {
+        if prefix.is_empty() {
+            return body;
+        }
+        if matches!(
+            self.last_token_kind_including_comments(prefix_elements),
+            Some(TokenKind::LineComment | TokenKind::DocComment)
+        ) {
+            format!("{prefix}\n{}{body}", self.options.indent_str(indent))
+        } else {
+            format!("{prefix} {body}")
+        }
+    }
+
+    /// `service`/`layer` declarations own their braces and member nodes
+    /// directly. Print the header, then the body as an item list.
+    fn print_declaration_body(&self, id: NodeId, indent: usize, inline: bool) -> String {
+        let children = self.tree.children(id);
+        let Some(open) = self.direct_token_index(children, TokenKind::LBrace, false) else {
+            return self.print_generic(id, indent, inline);
+        };
+        let Some(close) = self.direct_token_index(children, TokenKind::RBrace, true) else {
+            return self.print_generic(id, indent, inline);
+        };
+        if close <= open {
+            return self.print_generic(id, indent, inline);
+        }
+        let parent = self.tree.kind(id);
+        let prefix = self.print_elements(&children[..open], parent, indent, inline);
+        let inner = &children[open + 1..close];
+        let suffix = &children[close + 1..];
+        let body = self.print_delimited_elements(
+            inner,
+            parent,
+            indent,
+            inline,
+            "{",
+            "}",
+            true,
+            true,
+            false,
+            self.has_line_comment(id),
+        );
+        let mut out = self.join_prefix_and_body(&prefix, &children[..open], body, indent);
+        if !suffix.is_empty() {
+            let suffix_text = self.print_elements(suffix, parent, indent, inline);
+            out.push_str(&suffix_text);
+        }
+        out
+    }
+
+    fn print_bundle_decl(&self, id: NodeId, indent: usize, inline: bool) -> String {
+        let children = self.tree.children(id);
+        let Some(open) = self.direct_token_index(children, TokenKind::LBrace, false) else {
+            return self.print_generic(id, indent, inline);
+        };
+        let Some(close) = self.direct_token_index(children, TokenKind::RBrace, true) else {
+            return self.print_generic(id, indent, inline);
+        };
+        if close <= open {
+            return self.print_generic(id, indent, inline);
+        }
+        let parent = self.tree.kind(id);
+        let prefix = self.print_elements(&children[..open], parent, indent, inline);
+        let inner = &children[open + 1..close];
+        let suffix = &children[close + 1..];
+        let body = self.print_delimited_elements(
+            inner,
+            parent,
+            indent,
+            inline,
+            "{",
+            "}",
+            true,
+            false,
+            true,
+            self.elements_have_line_comment(inner),
+        );
+        let head = self.join_prefix_and_body(&prefix, &children[..open], body, indent);
+        let suffix_text = if suffix.is_empty() {
+            String::new()
+        } else {
+            self.print_elements(suffix, parent, indent, inline)
+        };
+        format!("{head}{suffix_text}")
+    }
+
+    fn print_needs_clause(&self, id: NodeId, indent: usize, inline: bool) -> String {
+        let children = self.tree.children(id);
+        let Some(open) = self.direct_token_index(children, TokenKind::LBrace, false) else {
+            return self.print_generic(id, indent, inline);
+        };
+        let Some(close) = self.direct_token_index(children, TokenKind::RBrace, true) else {
+            return self.print_generic(id, indent, inline);
+        };
+        if close <= open {
+            return self.print_generic(id, indent, inline);
+        }
+        let parent = self.tree.kind(id);
+        let prefix = self.print_elements(&children[..open], parent, indent, inline);
+        let inner = &children[open + 1..close];
+        let suffix = &children[close + 1..];
+        let body = self.print_delimited_elements(
+            inner,
+            parent,
+            indent,
+            inline,
+            "{",
+            "}",
+            true,
+            false,
+            true,
+            self.elements_have_line_comment(inner),
+        );
+        let head = self.join_prefix_and_body(&prefix, &children[..open], body, indent);
+        let suffix_text = if suffix.is_empty() {
+            String::new()
+        } else {
+            self.print_elements(suffix, parent, indent, inline)
+        };
+        format!("{head}{suffix_text}")
+    }
+
+    fn print_provide_expr(&self, id: NodeId, indent: usize, inline: bool) -> String {
+        let children = self.tree.children(id);
+        let Some(open) = self.direct_token_index(children, TokenKind::LBrace, false) else {
+            return self.print_generic(id, indent, inline);
+        };
+        let Some(close) =
+            children
+                .iter()
+                .enumerate()
+                .skip(open + 1)
+                .find_map(|(index, element)| {
+                    matches!(*element, Element::Token(t)
+                    if self.tree.token(t).kind == TokenKind::RBrace)
+                    .then_some(index)
+                })
+        else {
+            return self.print_generic(id, indent, inline);
+        };
+        let parent = self.tree.kind(id);
+        let prefix = self.print_elements(&children[..open], parent, indent, inline);
+        let inner = &children[open + 1..close];
+        let suffix = &children[close + 1..];
+        let body = self.print_delimited_elements(
+            inner,
+            parent,
+            indent,
+            inline,
+            "{",
+            "}",
+            true,
+            false,
+            true,
+            self.elements_have_line_comment(inner),
+        );
+        let mut out = self.join_prefix_and_body(&prefix, &children[..open], body, indent);
+        if !suffix.is_empty() {
+            let suffix_text = self.print_elements(suffix, parent, indent, inline);
+            if !suffix_text.is_empty() {
+                out.push(' ');
+                out.push_str(&suffix_text);
+            }
+        }
+        out
+    }
+
+    fn print_provide_entry(&self, id: NodeId, indent: usize, inline: bool) -> String {
+        let children = self.tree.children(id);
+        let Some(open) = self.direct_token_index(children, TokenKind::LParen, false) else {
+            return self.print_generic(id, indent, inline);
+        };
+        let Some(close) = self.direct_token_index(children, TokenKind::RParen, true) else {
+            return self.print_generic(id, indent, inline);
+        };
+        if close <= open {
+            return self.print_generic(id, indent, inline);
+        }
+        let parent = self.tree.kind(id);
+        let prefix = self.print_elements(&children[..open], parent, indent, inline);
+        let inner = &children[open + 1..close];
+        let suffix = &children[close + 1..];
+        let args = self.print_delimited_elements(
+            inner,
+            parent,
+            indent,
+            inline,
+            "(",
+            ")",
+            false,
+            false,
+            true,
+            self.elements_have_line_comment(inner),
+        );
+        let suffix_text = if suffix.is_empty() {
+            String::new()
+        } else {
+            self.print_elements(suffix, parent, indent, inline)
+        };
+        format!("{prefix}{args}{suffix_text}")
+    }
+
     // -- helpers ----------------------------------------------------------------------
 
     fn significant_elements(&self, id: NodeId) -> Vec<Element> {
@@ -743,7 +1139,7 @@ impl<'a> Printer<'a> {
         None
     }
 
-    fn has_line_comment(&self, id: NodeId) -> bool {
+    fn elements_have_line_comment(&self, elements: &[Element]) -> bool {
         fn walk(tree: &Tree, id: NodeId) -> bool {
             for element in tree.children(id) {
                 match *element {
@@ -764,7 +1160,17 @@ impl<'a> Printer<'a> {
             }
             false
         }
-        walk(self.tree, id)
+        elements.iter().any(|element| match *element {
+            Element::Token(t) => matches!(
+                self.tree.token(t).kind,
+                TokenKind::LineComment | TokenKind::DocComment
+            ),
+            Element::Node(child) => walk(self.tree, child),
+        })
+    }
+
+    fn has_line_comment(&self, id: NodeId) -> bool {
+        self.elements_have_line_comment(self.tree.children(id))
     }
 
     #[allow(dead_code)]
