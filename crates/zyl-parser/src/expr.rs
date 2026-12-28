@@ -224,6 +224,13 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // `provide` is a prefix expression only when followed by `{`;
+        // elsewhere it remains an ordinary identifier.
+        if self.at_word("provide") && self.peek_nth(1).kind == TokenKind::LBrace {
+            self.parse_provide_expr();
+            return;
+        }
+
         match self.peek_kind() {
             // Unary operators.
             TokenKind::Minus | TokenKind::Bang | TokenKind::Star | TokenKind::Tilde => {
@@ -538,6 +545,68 @@ impl<'a> Parser<'a> {
                 "expected `{{` after the match scrutinee, found {}",
                 self.describe_peek()
             ));
+        }
+        self.builder.finish_node();
+    }
+
+    /// `provide { Layer(args), Bundle } { body }` — a lexical provider block
+    /// whose value is the result of its body block.
+    fn parse_provide_expr(&mut self) {
+        self.builder.start_node(NodeKind::ProvideExpr);
+        self.bump(); // provide
+        if self.eat(TokenKind::LBrace) {
+            loop {
+                self.bump_trivia();
+                if self.at(TokenKind::RBrace) || self.at_eof() {
+                    break;
+                }
+                let before = self.pos;
+                self.parse_provide_entry();
+                if !self.eat(TokenKind::Comma) {
+                    if self.at(TokenKind::RBrace) || self.at_eof() {
+                        break;
+                    }
+                    self.error_here(&format!(
+                        "expected `,` or `}}` in `provide`, found {}",
+                        self.describe_peek()
+                    ));
+                    if !self.can_start_path() {
+                        break;
+                    }
+                }
+                if self.pos == before && !self.at_eof() {
+                    self.skip_one_into_error();
+                }
+            }
+            self.expect(TokenKind::RBrace, "`}`");
+        } else {
+            self.error_here(&format!("expected `{{`, found {}", self.describe_peek()));
+        }
+        self.parse_block();
+        self.builder.finish_node();
+    }
+
+    fn parse_provide_entry(&mut self) {
+        self.builder.start_node(NodeKind::ProvideEntry);
+        if self.can_start_path() {
+            self.parse_path();
+        } else {
+            self.error_here(&format!(
+                "expected a layer or bundle path in `provide`, found {}",
+                self.describe_peek()
+            ));
+        }
+        if self.eat(TokenKind::LParen) {
+            loop {
+                if self.at(TokenKind::RParen) || self.at_eof() {
+                    break;
+                }
+                self.parse_expr_bp(0, true);
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen, "`)`");
         }
         self.builder.finish_node();
     }

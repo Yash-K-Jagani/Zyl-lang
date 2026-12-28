@@ -164,6 +164,6 @@ impl<'a> Parser<'a> {
                 _ => false,
             };
         }
-        self.at(TokenKind::At)
+        self.at(TokenKind::At) || self.at_contextual_decl_start()
     }
 }

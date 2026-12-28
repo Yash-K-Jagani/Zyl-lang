@@ -34,20 +34,39 @@ impl<'a> Parser<'a> {
             Some(ItemKind::Import) => self.parse_import_item(),
             Some(ItemKind::ConstItem) => self.parse_const_item(),
             Some(ItemKind::ExternBlock) => self.parse_extern_block(),
+            Some(ItemKind::Service) => self.parse_service_item(),
+            Some(ItemKind::Layer) => self.parse_layer_item(),
+            Some(ItemKind::Bundle) => self.parse_bundle_item(),
+            Some(ItemKind::Test) => self.parse_test_item(),
             None => {
                 let _ = saw_attribute;
+                // Module-scope recovery for `test { ... }` with a missing
+                // string literal (`test` cannot start any other item here).
+                if self.at_word("test") {
+                    self.parse_test_item();
+                    return;
+                }
                 self.error_here(&format!("expected an item, found {}", self.describe_peek()));
                 self.sync_standard();
             }
         }
     }
 
+    /// Whether the cursor sits at one of the contextual declaration items
+    /// (`service`, `layer`, `bundle`, `test`) in its recognised form.
+    pub(crate) fn at_contextual_decl_start(&self) -> bool {
+        matches!(self.item_ahead(), Some(kind) if kind.is_contextual_decl())
+    }
+
     /// Look past `pub`, `unsafe`, `extern` and an optional `"C"` literal to
-    /// the keyword that decides the item kind.
-    fn item_ahead(&self) -> Option<ItemKind> {
+    /// the keyword (or contextual declaration word) that decides the item kind.
+    pub(crate) fn item_ahead(&self) -> Option<ItemKind> {
         let mut offset = 0usize;
         let mut saw_extern = false;
         loop {
+            if let Some(kind) = self.contextual_item_at(offset) {
+                return Some(kind);
+            }
             match self.peek_nth(offset).kind {
                 TokenKind::Keyword(Keyword::Pub) | TokenKind::Keyword(Keyword::Unsafe) => {
                     offset += 1
@@ -81,6 +100,53 @@ impl<'a> Parser<'a> {
                 TokenKind::Keyword(Keyword::Const) => return Some(ItemKind::ConstItem),
                 _ => return None,
             }
+        }
+    }
+
+    /// Contextual declaration lookahead at significant-token offset `offset`.
+    fn contextual_item_at(&self, offset: usize) -> Option<ItemKind> {
+        let token = self.peek_nth(offset);
+        if token.kind != TokenKind::Ident {
+            return None;
+        }
+        match token.text(self.source) {
+            "service" if self.peek_nth(offset + 1).kind == TokenKind::Ident => {
+                Some(ItemKind::Service)
+            }
+            "layer" if self.peek_nth(offset + 1).kind == TokenKind::Ident => Some(ItemKind::Layer),
+            "bundle" if self.peek_nth(offset + 1).kind == TokenKind::Ident => {
+                // `bundle Name<T> = ...`: find `=` after the optional generics.
+                let mut index = offset + 2;
+                if self.peek_nth(index).kind == TokenKind::Lt {
+                    let mut depth = 0i32;
+                    loop {
+                        match self.peek_nth(index).kind {
+                            TokenKind::Lt => depth += 1,
+                            TokenKind::Gt => depth -= 1,
+                            TokenKind::Shr => depth -= 2,
+                            TokenKind::Eof
+                            | TokenKind::Semi
+                            | TokenKind::LBrace
+                            | TokenKind::RBrace => return None,
+                            _ => {}
+                        }
+                        index += 1;
+                        if depth <= 0 {
+                            break;
+                        }
+                    }
+                }
+                (self.peek_nth(index).kind == TokenKind::Eq).then_some(ItemKind::Bundle)
+            }
+            "test"
+                if matches!(
+                    self.peek_nth(offset + 1).kind,
+                    TokenKind::Str | TokenKind::RawStr
+                ) =>
+            {
+                Some(ItemKind::Test)
+            }
+            _ => None,
         }
     }
 
@@ -170,6 +236,9 @@ impl<'a> Parser<'a> {
         }
         // A missing `-> T` is not a parse error: semantics reports it as
         // E2004 (R15), because the tree shape is still well-formed.
+        if self.at_word("needs") {
+            self.parse_needs_clause();
+        }
         self.parse_contracts();
         if self.at_kw(Keyword::Where) {
             self.parse_where_clause();
@@ -216,8 +285,13 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::LBrace, "`{`");
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
-            if self.item_ahead() == Some(ItemKind::Fn) {
+            let ahead = self.item_ahead();
+            if ahead == Some(ItemKind::Fn) {
                 self.parse_fn_like(FnBody::External);
+            } else if ahead.is_some_and(ItemKind::is_contextual_decl) {
+                // Accepted as a declaration node so semantics can report the
+                // misplaced declaration (E9006).
+                self.parse_contextual_item();
             } else {
                 self.error_here(&format!(
                     "only function declarations belong in an `extern` block, found {}",
@@ -227,6 +301,311 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RBrace, "`}`");
+        self.builder.finish_node();
+    }
+
+    fn parse_contextual_item(&mut self) {
+        match self.item_ahead() {
+            Some(ItemKind::Service) => self.parse_service_item(),
+            Some(ItemKind::Layer) => self.parse_layer_item(),
+            Some(ItemKind::Bundle) => self.parse_bundle_item(),
+            Some(ItemKind::Test) => self.parse_test_item(),
+            _ => {}
+        }
+    }
+
+    fn expect_word(&mut self, word: &str) -> bool {
+        if self.at_word(word) {
+            self.bump();
+            true
+        } else {
+            self.error_here(&format!("expected `{word}`"));
+            false
+        }
+    }
+
+    pub(crate) fn can_start_path(&self) -> bool {
+        self.at_ident()
+            || self.at_kw(Keyword::Crate)
+            || self.at_kw(Keyword::SelfValue)
+            || self.at_kw(Keyword::SelfType)
+    }
+
+    /// `needs { A, B, }` after a function return type or a layer header.
+    fn parse_needs_clause(&mut self) {
+        self.builder.start_node(NodeKind::NeedsClause);
+        self.expect_word("needs");
+        if self.eat(TokenKind::LBrace) {
+            loop {
+                self.bump_trivia();
+                if self.at(TokenKind::RBrace) || self.at_eof() {
+                    break;
+                }
+                let before = self.pos;
+                if self.can_start_path() {
+                    self.parse_path();
+                } else {
+                    self.error_here(&format!(
+                        "expected a service path in `needs`, found {}",
+                        self.describe_peek()
+                    ));
+                    self.bump();
+                    continue;
+                }
+                if !self.eat(TokenKind::Comma) {
+                    if self.at(TokenKind::RBrace) || self.at_eof() {
+                        break;
+                    }
+                    self.error_here(&format!(
+                        "expected `,` or `}}` in `needs`, found {}",
+                        self.describe_peek()
+                    ));
+                    if !self.can_start_path() {
+                        break;
+                    }
+                }
+                if self.pos == before && !self.at_eof() {
+                    self.skip_one_into_error();
+                }
+            }
+            self.expect(TokenKind::RBrace, "`}`");
+        } else {
+            self.error_here(&format!(
+                "expected `{{` after `needs`, found {}",
+                self.describe_peek()
+            ));
+        }
+        self.builder.finish_node();
+    }
+
+    /// One service or layer operation. Superset shape: generics, contracts,
+    /// `where`, and an optional body are all parsed so semantics owns the
+    /// shape validation (E9006).
+    fn parse_op_node(&mut self, kind: NodeKind) {
+        self.builder.start_node(kind);
+        self.expect_kw(Keyword::Fn);
+        if self.at_ident() {
+            self.bump();
+        } else {
+            self.error_here(&format!(
+                "expected an operation name, found {}",
+                self.describe_peek()
+            ));
+        }
+        self.parse_optional_generic_params();
+        self.parse_param_list();
+        if self.eat(TokenKind::Arrow) {
+            self.parse_ty();
+        }
+        self.parse_contracts();
+        if self.at_kw(Keyword::Where) {
+            self.parse_where_clause();
+        }
+        if self.at(TokenKind::LBrace) {
+            self.parse_block();
+        } else {
+            self.expect(TokenKind::Semi, "`;` or a block");
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_service_item(&mut self) {
+        self.builder.start_node(NodeKind::ServiceDecl);
+        self.eat_item_prefixes();
+        self.expect_word("service");
+        self.expect_name("a service name");
+        self.parse_optional_generic_params();
+        if self.at_word("default") {
+            self.bump();
+            self.parse_path();
+        }
+        if self.eat(TokenKind::LBrace) {
+            loop {
+                self.bump_trivia();
+                if self.at(TokenKind::RBrace) || self.at_eof() {
+                    break;
+                }
+                let before = self.pos;
+                if self.at_kw(Keyword::Fn) {
+                    self.parse_op_node(NodeKind::ServiceOp);
+                } else {
+                    self.error_here(&format!(
+                        "expected a service operation, found {}",
+                        self.describe_peek()
+                    ));
+                    self.bump();
+                }
+                if self.pos == before && !self.at_eof() && !self.at(TokenKind::RBrace) {
+                    self.skip_one_into_error();
+                }
+            }
+            self.expect(TokenKind::RBrace, "`}`");
+        } else {
+            self.error_here(&format!("expected `{{`, found {}", self.describe_peek()));
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_layer_field(&mut self) {
+        self.builder.start_node(NodeKind::LayerField);
+        self.bump(); // let
+        if self.at_kw(Keyword::Mut) {
+            self.bump();
+        }
+        if self.at_ident() {
+            self.bump();
+        } else {
+            self.error_here(&format!(
+                "expected a field name, found {}",
+                self.describe_peek()
+            ));
+        }
+        if self.eat(TokenKind::Colon) {
+            self.parse_ty();
+        } else {
+            self.error_here(&format!(
+                "expected `:` and a field type, found {}",
+                self.describe_peek()
+            ));
+        }
+        self.expect(TokenKind::Eq, "`=`");
+        self.parse_expr_bp(0, true);
+        self.expect(TokenKind::Semi, "`;`");
+        self.builder.finish_node();
+    }
+
+    fn parse_layer_item(&mut self) {
+        self.builder.start_node(NodeKind::LayerDecl);
+        self.eat_item_prefixes();
+        self.expect_word("layer");
+        self.expect_name("a layer name");
+        self.parse_optional_generic_params();
+        if self.at(TokenKind::LParen) {
+            self.parse_param_list();
+        }
+        let had_colon = self.eat(TokenKind::Colon);
+        if !had_colon {
+            self.error_here(&format!("expected `:`, found {}", self.describe_peek()));
+        }
+        if self.can_start_path() {
+            loop {
+                self.parse_path();
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+                if !self.can_start_path() {
+                    self.error_here(&format!(
+                        "expected a service path, found {}",
+                        self.describe_peek()
+                    ));
+                    break;
+                }
+            }
+        } else if had_colon {
+            self.error_here(&format!(
+                "expected a service path, found {}",
+                self.describe_peek()
+            ));
+        }
+        if self.at_word("needs") {
+            self.parse_needs_clause();
+        }
+        if self.eat(TokenKind::LBrace) {
+            loop {
+                self.bump_trivia();
+                if self.at(TokenKind::RBrace) || self.at_eof() {
+                    break;
+                }
+                let before = self.pos;
+                if self.at_kw(Keyword::Let) {
+                    self.parse_layer_field();
+                } else if self.at_kw(Keyword::Fn) {
+                    self.parse_op_node(NodeKind::LayerOp);
+                } else {
+                    self.error_here(&format!(
+                        "expected a layer field or operation, found {}",
+                        self.describe_peek()
+                    ));
+                    self.bump();
+                }
+                if self.pos == before && !self.at_eof() && !self.at(TokenKind::RBrace) {
+                    self.skip_one_into_error();
+                }
+            }
+            self.expect(TokenKind::RBrace, "`}`");
+        } else {
+            self.error_here(&format!("expected `{{`, found {}", self.describe_peek()));
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_bundle_item(&mut self) {
+        self.builder.start_node(NodeKind::BundleDecl);
+        self.eat_item_prefixes();
+        self.expect_word("bundle");
+        self.expect_name("a bundle name");
+        self.parse_optional_generic_params();
+        self.expect(TokenKind::Eq, "`=`");
+        if self.eat(TokenKind::LBrace) {
+            loop {
+                self.bump_trivia();
+                if self.at(TokenKind::RBrace) || self.at_eof() {
+                    break;
+                }
+                let before = self.pos;
+                if self.can_start_path() {
+                    self.parse_path();
+                } else {
+                    self.error_here(&format!(
+                        "expected a layer path in the bundle, found {}",
+                        self.describe_peek()
+                    ));
+                    self.bump();
+                    continue;
+                }
+                if !self.eat(TokenKind::Comma) {
+                    if self.at(TokenKind::RBrace) || self.at_eof() {
+                        break;
+                    }
+                    self.error_here(&format!(
+                        "expected `,` or `}}` in the bundle list, found {}",
+                        self.describe_peek()
+                    ));
+                    if !self.can_start_path() {
+                        break;
+                    }
+                }
+                if self.pos == before && !self.at_eof() {
+                    self.skip_one_into_error();
+                }
+            }
+            self.expect(TokenKind::RBrace, "`}`");
+        } else {
+            self.error_here(&format!("expected `{{`, found {}", self.describe_peek()));
+        }
+        self.expect(TokenKind::Semi, "`;`");
+        self.builder.finish_node();
+    }
+
+    fn parse_test_item(&mut self) {
+        self.builder.start_node(NodeKind::TestDecl);
+        self.eat_item_prefixes();
+        self.expect_word("test");
+        if matches!(self.peek_kind(), TokenKind::Str | TokenKind::RawStr) {
+            self.bump();
+        } else {
+            self.error_here(&format!(
+                "expected a test name string literal, found {}",
+                self.describe_peek()
+            ));
+        }
+        if self.at(TokenKind::LParen) {
+            self.parse_param_list();
+        }
+        if self.at_word("needs") {
+            self.parse_needs_clause();
+        }
+        self.parse_block();
         self.builder.finish_node();
     }
 
@@ -482,12 +861,15 @@ impl<'a> Parser<'a> {
                 }
                 let before = self.pos;
                 self.builder.start_node(NodeKind::TraitItem);
-                if self.item_ahead() == Some(ItemKind::Fn) {
+                let ahead = self.item_ahead();
+                if ahead == Some(ItemKind::Fn) {
                     self.parse_fn_like(FnBody::Optional);
-                } else if self.item_ahead() == Some(ItemKind::TypeAlias) {
+                } else if ahead == Some(ItemKind::TypeAlias) {
                     self.parse_type_alias_item(true);
-                } else if self.item_ahead() == Some(ItemKind::ConstItem) {
+                } else if ahead == Some(ItemKind::ConstItem) {
                     self.parse_const_item();
+                } else if ahead.is_some_and(ItemKind::is_contextual_decl) {
+                    self.parse_contextual_item();
                 } else {
                     self.error_here(&format!(
                         "expected a method, found {}",
@@ -530,6 +912,7 @@ impl<'a> Parser<'a> {
                     Some(ItemKind::Fn) => self.parse_fn_like(FnBody::Required),
                     Some(ItemKind::TypeAlias) => self.parse_type_alias_item(false),
                     Some(ItemKind::ConstItem) => self.parse_const_item(),
+                    Some(kind) if kind.is_contextual_decl() => self.parse_contextual_item(),
                     _ => {
                         self.error_here(&format!(
                             "expected a method, found {}",
@@ -702,7 +1085,7 @@ impl<'a> Parser<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ItemKind {
+pub(crate) enum ItemKind {
     Fn,
     Struct,
     Enum,
@@ -713,6 +1096,16 @@ enum ItemKind {
     Import,
     ConstItem,
     ExternBlock,
+    Service,
+    Layer,
+    Bundle,
+    Test,
+}
+
+impl ItemKind {
+    fn is_contextual_decl(self) -> bool {
+        matches!(self, Self::Service | Self::Layer | Self::Bundle | Self::Test)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

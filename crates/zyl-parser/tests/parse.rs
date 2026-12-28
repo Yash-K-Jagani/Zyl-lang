@@ -31,6 +31,21 @@ fn has_kind(tree: &Tree, id: NodeId, wanted: NodeKind) -> bool {
     count_kind(tree, id, wanted) > 0
 }
 
+fn find_kind(tree: &Tree, id: NodeId, wanted: NodeKind) -> Option<NodeId> {
+    if tree.kind(id) == wanted {
+        return Some(id);
+    }
+    tree.child_nodes(id).find_map(|c| find_kind(tree, c, wanted))
+}
+
+fn parse_recover(source: &str) -> (Tree, Vec<zyl_common::Diagnostic>) {
+    let (tree, diagnostics) = parse(source, FileId(0));
+    assert_eq!(tree.text(source), source, "not lossless: {source:?}");
+    tree.check_invariants()
+        .unwrap_or_else(|e| panic!("invariants violated for {source:?}: {e}"));
+    (tree, diagnostics)
+}
+
 // -- Step 1: one item of each kind ------------------------------------------
 
 #[test]
@@ -425,4 +440,257 @@ fn every_node_text_reconstructs() {
         }
     }
     check(&tree, tree.root(), source);
+}
+
+// -- needs / provide syntax ---------------------------------------------------
+
+#[test]
+fn parses_service_layer_bundle_and_needs_surface_syntax() {
+    let source = r#"
+service Clock default SystemClock {
+    fn now() -> int;
+    fn sleep_ms(ms: int) -> ();
+}
+
+layer SystemClock: Clock {
+    fn now() -> int { 0 }
+    fn sleep_ms(ms: int) -> () { let _ = ms; }
+}
+
+layer FixedClock(start: int): Clock {
+    let now_ms: int = start;
+    fn now() -> int { self.now_ms }
+    fn sleep_ms(ms: int) -> () { self.now_ms = self.now_ms + ms; }
+}
+
+layer LoggedClock: Clock needs { Clock, Logger } {
+    let calls: int = 0;
+    fn now() -> int {
+        self.calls = self.calls + 1;
+        Logger::log("clock");
+        Clock::now()
+    }
+    fn sleep_ms(ms: int) -> () { Clock::sleep_ms(ms) }
+}
+
+service Logger {
+    fn log(message: &str) -> ();
+}
+
+layer MemoryLogger: Logger {
+    let writes: int = 0;
+    fn log(message: &str) -> () { self.writes = self.writes + 1; let _ = message; }
+}
+
+bundle Host = { SystemClock, MemoryLogger };
+
+fn read_pair() -> int needs { Clock, Logger } {
+    Logger::log("read");
+    Clock::now()
+}
+"#;
+    let tree = parse_ok(source);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::ServiceDecl), 2);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::LayerDecl), 4);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::BundleDecl), 1);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::Fn), 1);
+
+    let clock = find_kind(&tree, tree.root(), NodeKind::ServiceDecl).expect("service");
+    assert_eq!(count_kind(&tree, clock, NodeKind::ServiceOp), 2);
+    assert!(count_kind(&tree, clock, NodeKind::PathExpr) >= 1);
+
+    let logged = tree
+        .child_nodes(tree.root())
+        .find(|id| {
+            tree.kind(*id) == NodeKind::LayerDecl
+                && tree.node_text(*id, source).trim_start().starts_with("layer LoggedClock")
+        })
+        .expect("LoggedClock");
+    assert_eq!(count_kind(&tree, logged, NodeKind::LayerField), 1);
+    assert_eq!(count_kind(&tree, logged, NodeKind::LayerOp), 2);
+    assert_eq!(count_kind(&tree, logged, NodeKind::NeedsClause), 1);
+
+    let fixed = tree
+        .child_nodes(tree.root())
+        .find(|id| {
+            tree.kind(*id) == NodeKind::LayerDecl
+                && tree.node_text(*id, source).trim_start().starts_with("layer FixedClock")
+        })
+        .expect("FixedClock");
+    assert_eq!(count_kind(&tree, fixed, NodeKind::LayerField), 1);
+    assert_eq!(count_kind(&tree, fixed, NodeKind::LayerOp), 2);
+
+    let bundle = find_kind(&tree, tree.root(), NodeKind::BundleDecl).expect("bundle");
+    assert_eq!(count_kind(&tree, bundle, NodeKind::PathExpr), 2);
+
+    let read_pair = tree
+        .child_nodes(tree.root())
+        .find(|id| {
+            tree.kind(*id) == NodeKind::Fn
+                && tree.node_text(*id, source).trim_start().starts_with("fn read_pair")
+        })
+        .expect("read_pair");
+    let needs = tree
+        .child_nodes(read_pair)
+        .find(|id| tree.kind(*id) == NodeKind::NeedsClause)
+        .expect("needs clause");
+    assert_eq!(count_kind(&tree, needs, NodeKind::PathExpr), 2);
+
+    // Superset shapes the parser accepts (sema validates).
+    parse_ok("bundle Extra = { SystemClock, MemoryLogger, };");
+    parse_ok("service Generic<T> { }");
+    parse_ok("layer Generic<T>: Base { }");
+    parse_ok("bundle Generic<T> = { L };");
+    parse_ok(
+        "service Superset { fn op<U>(x: int) -> int requires x > 0 where U: Ord { x } }",
+    );
+}
+
+#[test]
+fn parses_provide_entries_and_nesting() {
+    let source = "fn f() -> int { provide { FixedClock(10), MemoryLogger } { read_pair() } }";
+    let tree = parse_ok(source);
+    let provide = find_kind(&tree, tree.root(), NodeKind::ProvideExpr).expect("provide");
+    let entries: Vec<_> = tree
+        .child_nodes(provide)
+        .filter(|id| tree.kind(*id) == NodeKind::ProvideEntry)
+        .collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        tree.child_nodes(entries[0])
+            .filter(|id| tree.kind(*id) == NodeKind::PathExpr)
+            .count(),
+        1
+    );
+    assert_eq!(
+        tree.child_nodes(entries[0])
+            .filter(|id| tree.kind(*id) == NodeKind::Literal)
+            .count(),
+        1
+    );
+    let second_children: Vec<_> = tree.child_nodes(entries[1]).collect();
+    assert_eq!(second_children.len(), 1);
+    assert_eq!(tree.kind(second_children[0]), NodeKind::PathExpr);
+    assert!(has_kind(&tree, provide, NodeKind::Block));
+    assert!(has_kind(&tree, provide, NodeKind::Call));
+
+    let nested = parse_ok("fn f() -> int { provide { A } { provide { B } { 1 } } }");
+    let outer = find_kind(&nested, nested.root(), NodeKind::ProvideExpr).expect("outer provide");
+    assert_eq!(count_kind(&nested, outer, NodeKind::ProvideExpr), 2);
+    parse_ok("fn f() -> int { provide { } { 1 } }");
+    parse_ok("fn f() -> int { provide { A, } { 1 } }");
+}
+
+#[test]
+fn parses_named_tests() {
+    let source = "test \"name\" { assert(true); }";
+    let tree = parse_ok(source);
+    let test = first_child(&tree, tree.root(), "test");
+    assert_eq!(tree.kind(test), NodeKind::TestDecl);
+    assert!(has_kind(&tree, test, NodeKind::Block));
+    assert!(has_kind(&tree, test, NodeKind::Call));
+}
+
+#[test]
+fn contextual_words_remain_ordinary_identifiers() {
+    let source = r#"
+fn contextual() -> int {
+    let service = 1;
+    let provide = 2;
+    let layer = 3;
+    let bundle = 4;
+    let default = 5;
+    let needs = 6;
+    let test = 7;
+    let assert = true;
+    provide(provide);
+    service + layer + bundle + default + needs + test + provide
+}
+fn provide(x: int) -> int { x }
+struct Holds { layer: int, default: int, test: int, provide: int, service: int }
+fn fields(h: Holds) -> int { h.layer + h.default + h.test + h.provide + h.service }
+"#;
+    let tree = parse_ok(source);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::ServiceDecl), 0);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::LayerDecl), 0);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::BundleDecl), 0);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::TestDecl), 0);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::ProvideExpr), 0);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::Fn), 3);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::Struct), 1);
+    assert!(has_kind(&tree, tree.root(), NodeKind::Call));
+}
+
+#[test]
+fn malformed_service_layer_bundle_provide_and_test_inputs_recover() {
+    let (tree, diagnostics) = parse_recover("service S { fn op() -> int }");
+    assert!(!diagnostics.is_empty());
+    assert!(has_kind(&tree, tree.root(), NodeKind::ServiceDecl));
+    assert!(has_kind(&tree, tree.root(), NodeKind::ServiceOp));
+
+    let (tree, diagnostics) = parse_recover("layer L Service { }");
+    assert!(!diagnostics.is_empty());
+    assert!(has_kind(&tree, tree.root(), NodeKind::LayerDecl));
+
+    let (tree, diagnostics) = parse_recover("test { }");
+    assert!(!diagnostics.is_empty());
+    assert!(has_kind(&tree, tree.root(), NodeKind::TestDecl));
+
+    let (tree, diagnostics) = parse_recover("test \"name\"");
+    assert!(!diagnostics.is_empty());
+    assert!(has_kind(&tree, tree.root(), NodeKind::TestDecl));
+
+    let (tree, diagnostics) = parse_recover("bundle Host = { SystemClock MemoryLogger };");
+    assert!(!diagnostics.is_empty());
+    let bundle = find_kind(&tree, tree.root(), NodeKind::BundleDecl).expect("bundle");
+    assert_eq!(count_kind(&tree, bundle, NodeKind::PathExpr), 2);
+
+    let (tree, diagnostics) = parse_recover("fn f() -> int needs Clock { 1 }");
+    assert!(!diagnostics.is_empty());
+    assert!(has_kind(&tree, tree.root(), NodeKind::NeedsClause));
+
+    let (tree, diagnostics) = parse_recover("fn f() -> int { provide { A( } { 1 } }");
+    assert!(!diagnostics.is_empty());
+    assert!(has_kind(&tree, tree.root(), NodeKind::ProvideExpr));
+}
+
+#[test]
+fn misplaced_declarations_parse_as_declaration_nodes() {
+    let source = r#"
+fn host() -> () {
+    service Local { fn op() -> int; }
+    layer LocalLayer: Local { fn op() -> int { 0 } }
+    bundle LocalBundle = { LocalLayer };
+    test "inner" { assert(true); }
+}
+impl S {
+    service InImpl { fn op() -> int; }
+    layer InImplLayer: InImpl { fn op() -> int { 0 } }
+    bundle InImplBundle = { InImplLayer };
+    test "impl" { assert(true); }
+}
+trait T {
+    service InTrait { fn op() -> int; }
+    layer InTraitLayer: InTrait { fn op() -> int { 0 } }
+    bundle InTraitBundle = { InTraitLayer };
+    test "trait" { assert(true); }
+}
+extern "C" {
+    service InExtern { fn op() -> int; }
+    layer InExternLayer: InExtern { fn op() -> int { 0 } }
+    bundle InExternBundle = { InExternLayer };
+    test "extern" { assert(true); }
+}
+mod inner {
+    service InMod { fn op() -> int; }
+    layer InModLayer: InMod { fn op() -> int { 0 } }
+    bundle InModBundle = { InModLayer };
+    test "mod" { assert(true); }
+}
+"#;
+    let tree = parse_ok(source);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::ServiceDecl), 5);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::LayerDecl), 5);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::BundleDecl), 5);
+    assert_eq!(count_kind(&tree, tree.root(), NodeKind::TestDecl), 5);
 }

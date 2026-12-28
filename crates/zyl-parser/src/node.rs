@@ -92,6 +92,19 @@ pub enum NodeKind {
     LiteralPattern,
     RangePattern,
     OrPattern,
+
+    // Static service declarations (contextual identifiers; appended so existing
+    // node kinds keep their numbering).
+    ServiceDecl,
+    ServiceOp,
+    LayerDecl,
+    LayerField,
+    LayerOp,
+    BundleDecl,
+    TestDecl,
+    NeedsClause,
+    ProvideExpr,
+    ProvideEntry,
 }
 
 /// Index into [`Tree::nodes`](crate::Tree).
